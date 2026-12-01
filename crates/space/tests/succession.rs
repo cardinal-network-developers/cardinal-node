@@ -605,11 +605,21 @@ fn put(sp: &mut Space, p: &Person, ops: Vec<SpaceOp>) -> EntryId {
     wrote.unwrap().0
 }
 
+/// Two of the copies at once, to give one what the other holds.
+fn pair_of(spaces: &mut [Space], from: usize, to: usize) -> [&mut Space; 2] {
+    let (l, r) = spaces.split_at_mut(from.max(to));
+    if from < to {
+        [&mut l[from], &mut r[0]]
+    } else {
+        [&mut r[0], &mut l[to]]
+    }
+}
+
 /// Every copy given what the others hold; they come out alike.
 fn all_synced(t: &mut Three) -> Record {
     for (i, j) in [(0, 1), (1, 2), (2, 0), (0, 1), (1, 0)] {
         let encs = [&t.ana.enc, &t.bo.enc, &t.cy.enc];
-        let [from, to] = t.spaces.get_disjoint_mut([i, j]).unwrap();
+        let [from, to] = pair_of(&mut t.spaces, i, j);
         sync(from, to, encs[j]);
     }
     let one = settled(&t.spaces[0]);
@@ -1236,7 +1246,7 @@ fn a_groups_settings_come_out_alike_however_they_come() {
                 let (from, to) = (roll(3), roll(3));
                 if from != to {
                     let keys = [&t.ana, &t.bo, &t.cy][to];
-                    let [from, to] = t.spaces.get_disjoint_mut([from, to]).unwrap();
+                    let [from, to] = pair_of(&mut t.spaces, from, to);
                     sync(from, to, &keys.enc);
                 }
             }
