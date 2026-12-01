@@ -76,8 +76,10 @@ pub fn open_socket(cfg: &MdnsConfig) -> std::io::Result<UdpSocket> {
     s.set_reuse_port(true)?;
     s.bind(&SocketAddr::V4(SocketAddrV4::new(bound_to(cfg), cfg.port)).into())?;
     // Linux gives a socket what came to any group any program here joined,
-    // on whatever interface, unless told otherwise.
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    // on whatever interface, unless told otherwise. (Android does too, but
+    // socket2 has the option for Linux alone; an interface is named there
+    // by nothing but a test.)
+    #[cfg(target_os = "linux")]
     if !cfg.interface.is_unspecified() {
         s.set_multicast_all_v4(false)?;
     }
