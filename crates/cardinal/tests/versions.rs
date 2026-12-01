@@ -1,5 +1,7 @@
 //! A person updates one device at a time, so a release has to work beside
-//! the one before it. `CARDINAL_OLD_BIN` names that release's binary.
+//! the one before it. `CARDINAL_OLD_BIN` names that release's binary, and
+//! `CARDINAL_BIN_0_1_27` that of 0.1.27, for the one test that needs a
+//! release from before groups made for a call.
 //!
 //! Skipped (with a message) without it, or when `/dev/fuse` or `fusermount3`
 //! is missing.
@@ -25,6 +27,17 @@ fn old_bin() -> Option<PathBuf> {
     let old = std::env::var_os("CARDINAL_OLD_BIN").map(PathBuf::from);
     if old.is_none() {
         skipping("CARDINAL_OLD_BIN is not set");
+    }
+    old
+}
+
+/// The last release before groups made for a call (D92), named apart from
+/// the release before: a later one knows them, so it is no stand-in.
+fn bin_before_call_groups() -> Option<PathBuf> {
+    old_bin()?;
+    let old = std::env::var_os("CARDINAL_BIN_0_1_27").map(PathBuf::from);
+    if old.is_none() {
+        skipping("CARDINAL_BIN_0_1_27 is not set");
     }
     old
 }
@@ -373,7 +386,9 @@ fn an_old_contact_that_cannot_be_read_is_named() {
 /// after the mark is set false ("Keep this group").
 #[test]
 fn an_old_device_in_a_call_group_sees_an_ordinary_group() {
-    let Some(old) = old_bin() else { return };
+    let Some(old) = bin_before_call_groups() else {
+        return;
+    };
     use serde_json::json;
     let root = tempfile::tempdir().unwrap();
     let mut ana = Dev::new(root.path(), "ana", free_port());

@@ -34,6 +34,10 @@ Options:
   --list           print what would run, without building or running
   --old-bin PATH   the release before, for the versions tests (release
                    needs it here or in CARDINAL_OLD_BIN)
+  --bin-0-1-27 PATH
+                   the 0.1.27 binary, for the one versions test that needs
+                   a release from before call groups (release needs it here
+                   or in CARDINAL_BIN_0_1_27)
   --port-base N    the first port of the blocks (default 20000, or
                    CARDINAL_TEST_PORT_BASE): two runs on one machine at
                    once each need blocks of their own, --jobs x 1500 ports
@@ -317,6 +321,7 @@ def main():
     ap.add_argument("--timeout", type=int, default=1200)
     ap.add_argument("--list", action="store_true")
     ap.add_argument("--old-bin")
+    ap.add_argument("--bin-0-1-27", dest="bin_0_1_27")
     ap.add_argument("--port-base", type=int)
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("-h", "--help", action="store_true")
@@ -363,6 +368,12 @@ def main():
         if not os.access(old, os.X_OK):
             fail(f"the old binary {old} cannot be run")
         env["CARDINAL_OLD_BIN"] = str(Path(old).resolve())
+        pinned = a.bin_0_1_27 or env.get("CARDINAL_BIN_0_1_27")
+        if not pinned:
+            fail("release needs the 0.1.27 binary: --bin-0-1-27 or CARDINAL_BIN_0_1_27")
+        if not os.access(pinned, os.X_OK):
+            fail(f"the 0.1.27 binary {pinned} cannot be run")
+        env["CARDINAL_BIN_0_1_27"] = str(Path(pinned).resolve())
 
     target = Path(env.get("CARGO_TARGET_DIR", ROOT / "target"))
     logs = Path(a.logs) if a.logs else target / "test-tier" / (
