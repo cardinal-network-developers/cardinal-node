@@ -2564,10 +2564,9 @@ asks for around that is not built yet.
     `recover-start` with an `identity` given as text that is a space, NUL,
     then an id's 64 hex digits takes it as that id and starts a recovery,
     as the way by name trimmed before it told text from an id given as
-    bytes (as `before` above). Kept and not fixed, the same on main:
-    `host-offer` to a trusted contact with a `relay_mb` of about 1.8e13 or
-    more multiplies past a u64 (`mb * 1_000_000`), which in a debug build
-    panics in the connection's task and in a release build wraps.
+    bytes (as `before` above). `host-offer`'s `relay_mb` whose bytes are
+    2^60 or more, which a grant cannot hold, is refused ("<mb> MB a day is
+    more than a quota can say").
   - **Read straight from the bytes.** A request in the service, and a
     reply, an event or a frame in a client, is read field by field from
     its bytes (`Wire::read`, `Fields::read_fields` on a `Walk` through the

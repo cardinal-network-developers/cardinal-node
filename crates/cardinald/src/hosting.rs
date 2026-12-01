@@ -1328,6 +1328,14 @@ fn held(r: Ref<'_>) -> String {
     }
 }
 
+/// A day's relay quota in bytes, as the grant says it: an integer the
+/// encoding cannot hold is refused, not wrapped to another quota.
+fn relay_bytes(mb: u64) -> anyhow::Result<u64> {
+    mb.checked_mul(1_000_000)
+        .filter(|b| *b < 1 << 60)
+        .ok_or_else(|| anyhow::anyhow!("{mb} MB a day is more than a quota can say"))
+}
+
 /// Offers to host a trusted contact on this person's devices that can
 /// (`devices`, by name; all of them if none is named), each with what it
 /// can give, with a quota; or, where an offer stands, adds the devices
@@ -1382,7 +1390,7 @@ pub fn offer(
         class.per_day = Some(n);
     }
     if let Some(mb) = relay_mb {
-        class.relay_bytes = Some(mb * 1_000_000);
+        class.relay_bytes = Some(relay_bytes(mb)?);
     }
     let grant_for = |services: Vec<u64>, endpoints: &[Endpoint], link_key: &HybridPublicKey| {
         Grant {
@@ -1661,7 +1669,7 @@ pub fn offer_by_name(
         class.per_day = Some(n);
     }
     if let Some(mb) = relay_mb {
-        class.relay_bytes = Some(mb * 1_000_000);
+        class.relay_bytes = Some(relay_bytes(mb)?);
     }
     let grant_for = |services: Vec<u64>, endpoints: &[Endpoint], link_key: &HybridPublicKey| {
         Grant {
@@ -1995,6 +2003,31 @@ mod tests {
         assert_eq!(s.len(), 1);
         assert!(s[0].active);
         s[0].grant.clone()
+    }
+
+    /// A relay quota the grant cannot hold is refused in words, and the
+    /// largest it can hold is the one granted.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_relay_quota_past_what_a_grant_holds_is_refused() {
+        let mut h = Two::new().await;
+        crate::host::enable(&h.d, &["203.0.113.5:7171".to_owned()]).unwrap();
+        let most = ((1u64 << 60) - 1) / 1_000_000;
+        let bo = || Ref::Typed("Bo");
+        for mb in [most + 1, u64::MAX / 1_000_000 + 1, (1 << 60) - 1, u64::MAX] {
+            let e = offer(&h.d, bo(), &[], Some(1), Some(mb)).unwrap_err();
+            assert_eq!(
+                e.to_string(),
+                format!("{mb} MB a day is more than a quota can say")
+            );
+        }
+        assert!(h.hostings().is_empty(), "nothing is offered");
+        offer(&h.d, bo(), &[], Some((1 << 60) - 1), Some(most)).unwrap();
+        h.bo_hears();
+        let me = h.d.core().me().unwrap();
+        let hosting = &h.hostings()[0];
+        let grants = grants(&h.d, &me, &h.bo_id, hosting);
+        assert_eq!(grants[0].1.classes[0].relay_bytes, Some(most * 1_000_000));
+        assert_eq!(grants[0].1.classes[0].outstanding, Some((1 << 60) - 1));
     }
 
     /// A household whose one always-on device sits behind a router, with
