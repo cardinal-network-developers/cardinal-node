@@ -32,6 +32,10 @@ fn old_bin() -> Option<PathBuf> {
 fn old_device(root: &Path, name: &'static str, old: &Path) -> Dev {
     let mut d = Dev::new(root, name, free_port());
     d.bin = old.to_owned();
+    // Up to 0.1.28 a code shown is advertised even with discovery off: on
+    // loopback, then.
+    d.env
+        .push(("CARDINAL_TEST_MDNS_INTERFACE".into(), "127.0.0.1".into()));
     // Another build: a release, or the one before, while the version is
     // not yet raised.
     let version = d.cli(&["version"]);
