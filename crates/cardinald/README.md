@@ -85,7 +85,9 @@ cached in the session table for this reason).
   device without one makes a proof of possession); an admin device runs
   `cardinal pair <code>` and *types* it. The admin finds the new device by
   `_cardinal-pair._udp` multicast DNS, or `--at ip:port` printed next to
-  the code. It then appends `add_key` (device power, or admin with
+  the code. With local discovery off (`--no-discovery`) neither side uses
+  multicast, and `--at` is needed. The pairing socket is bound to the
+  address the service listens on. The admin then appends `add_key` (device power, or admin with
   `--admin` on both sides) with a wrap of the encryption key, names the
   device in the account space, and opens a link session with
   `derive("invite", K)`. Over it the new device fetches the identity log
@@ -174,7 +176,9 @@ LAN discovery advertises `_cardinal._udp` with the rotating tags of
 `hosts.md#local-discovery`: `t=`, keyed by the discovery secret from the
 account space, for the person's own devices, and `c=`, keyed by their
 presence secret, for trusted contacts who were given it in the
-relationship's reach node (D74, `presence.rs`). The advertised port is
+relationship's reach node (D74, `presence.rs`). It runs on the interface
+of the address the service listens on: the system's default for
+`0.0.0.0`, loopback alone for `127.0.0.1`. The advertised port is
 the **TCP** link port (the link listens on TCP only by default; UDP is
 experimental and off). A `c=` that matches a trusted contact's secret
 has each of their devices dialled at that address; `cardinal contacts

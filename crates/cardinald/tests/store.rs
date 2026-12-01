@@ -15,7 +15,10 @@ fn cmd(home: &Path) -> Command {
     let mut c = Command::new(BIN);
     c.env("CARDINAL_HOME", home)
         .env("CARDINAL_SOCKET", home.join("control.sock"))
-        .env("HOME", home);
+        .env("HOME", home)
+        // No looking for releases on the internet: it asks through
+        // loopback, where nothing answers.
+        .env("ALL_PROXY", "http://127.0.0.1:9");
     c
 }
 

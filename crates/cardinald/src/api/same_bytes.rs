@@ -486,7 +486,6 @@ fn a_full_call_is_what_its_tree_was() {
             waiting: false,
             what: vec!["1.2.3.4:5".into()],
             who: vec!["B".into(), "C".into()],
-            named: None,
         }),
         for_call: Some(true),
     };

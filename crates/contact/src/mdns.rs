@@ -51,14 +51,36 @@ impl MdnsConfig {
     }
 }
 
+/// Where the socket is bound. With no interface named, every address, as
+/// the system's default interface may change. With one named, only what
+/// was sent to the group: a socket bound to every address would also take
+/// datagrams sent to this device's own address on its other networks. On
+/// Windows a socket cannot be bound to a group, and is bound to the
+/// interface's address, which takes the group there.
+fn bound_to(cfg: &MdnsConfig) -> Ipv4Addr {
+    if cfg.interface.is_unspecified() {
+        Ipv4Addr::UNSPECIFIED
+    } else if cfg!(windows) {
+        cfg.interface
+    } else {
+        cfg.group
+    }
+}
+
 /// Opens a socket bound to the mDNS port (shared with other responders)
-/// and joined to the group.
+/// and joined to the group, on the interface named alone if one is.
 pub fn open_socket(cfg: &MdnsConfig) -> std::io::Result<UdpSocket> {
     let s = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
     s.set_reuse_address(true)?;
     #[cfg(all(unix, not(any(target_os = "solaris", target_os = "illumos"))))]
     s.set_reuse_port(true)?;
-    s.bind(&SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, cfg.port)).into())?;
+    s.bind(&SocketAddr::V4(SocketAddrV4::new(bound_to(cfg), cfg.port)).into())?;
+    // Linux gives a socket what came to any group any program here joined,
+    // on whatever interface, unless told otherwise.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if !cfg.interface.is_unspecified() {
+        s.set_multicast_all_v4(false)?;
+    }
     s.join_multicast_v4(&cfg.group, &cfg.interface)?;
     s.set_multicast_loop_v4(true)?;
     s.set_multicast_ttl_v4(255)?;

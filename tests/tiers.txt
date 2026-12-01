@@ -96,6 +96,7 @@ cardinal/storage                quick   files           3
 cardinal/introductions          quick   contacts        4
 cardinal/group_call_attacks     quick   calls,groups    4
 cardinal/ignore                 quick   files           4
+cardinal/pair_quiet             quick   contacts,reach  7
 cardinal/removal                quick   groups          4
 cardinal/cleanup                quick   files           5
 

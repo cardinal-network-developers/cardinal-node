@@ -104,11 +104,16 @@ impl Dev {
             port,
             child: None,
             bin: BIN.into(),
-            // Whether the test machine is plugged in is not under test.
-            env: vec![(
-                "CARDINAL_TEST_POWER_SUPPLIES".into(),
-                "/nothing/here".into(),
-            )],
+            env: vec![
+                // Whether the test machine is plugged in is not under test.
+                (
+                    "CARDINAL_TEST_POWER_SUPPLIES".into(),
+                    "/nothing/here".into(),
+                ),
+                // No service looks for releases on the internet: it
+                // asks through loopback, where nothing answers.
+                ("ALL_PROXY".into(), "http://127.0.0.1:9".into()),
+            ],
         }
     }
 
@@ -426,13 +431,15 @@ pub fn pair_with(
             code = Some(c.to_owned());
         }
         if let Some(i) = l.find("--at ") {
-            let rest = &l[i + 5..];
-            let port = rest
-                .trim_end_matches(|c: char| !c.is_ascii_digit())
-                .rsplit(':')
-                .next()
-                .unwrap();
-            at = Some(format!("127.0.0.1:{port}"));
+            let shown = l[i + 5..].trim_end_matches(|c: char| !c.is_ascii_digit());
+            // Where it listens: loopback, but for a release before the
+            // pairing socket followed the listen address, which showed the
+            // machine's own address.
+            let port = shown.rsplit(':').next().unwrap();
+            at = Some(match shown.starts_with("127.") {
+                true => shown.to_owned(),
+                false => format!("127.0.0.1:{port}"),
+            });
         }
     }
     let (code, at) = (code.unwrap(), at.unwrap());
