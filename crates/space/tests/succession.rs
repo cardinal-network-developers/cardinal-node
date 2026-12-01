@@ -362,11 +362,7 @@ fn what_the_cut_left_behind_is_posted_again_beside_what_its_writer_had_not_seen(
         )
         .unwrap();
     }
-    let named = [
-        (t.ana.id(), OWNER),
-        (t.bo.id(), ADMIN),
-        (t.cy.id(), WRITER),
-    ];
+    let named = [(t.ana.id(), OWNER), (t.bo.id(), ADMIN), (t.cy.id(), WRITER)];
     let keys = [
         t.ana.enc.public_key().clone(),
         t.bo.enc.public_key().clone(),
@@ -845,7 +841,10 @@ fn an_admins_delete_does_not_yield_to_a_writer() {
             put(&mut t.spaces[1], &t.bo, vec![op]);
         }
     }
-    // nor does a move of one into a folder touch the folder
+    // nor does a move of one into a folder, or making one there, touch the
+    // folder
+    let new = SpaceOp::create(NodeKind::Uint(group::MEMBER), top, "m", Record::new());
+    put(&mut t.spaces[0], &t.ana, vec![new]);
     put(&mut t.spaces[2], &t.cy, vec![SpaceOp::delete(top)]);
     all_synced(&mut t);
     for n in [cy, c, top] {
