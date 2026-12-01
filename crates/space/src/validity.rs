@@ -1199,14 +1199,30 @@ impl Judge {
             .expect("entries judged are in the graph")
             .author();
         // a valid entry in its causal past gave its author a role that may
-        // perform every op in it: the genesis, or an addition since
-        let given = g.top.get(&author).is_some_and(|r| *r >= need)
-            || self.adds_of.get(&author).is_some_and(|adds| {
+        // perform every op in it
+        self.given(g, &author, need, &i.past) && !self.closed_in(dag, &i.past)
+    }
+
+    /// Whether a valid entry among these marks, or the genesis, gave `who`
+    /// the role `need` or a higher one.
+    fn given(&self, g: &Genesis, who: &IdentityId, need: u64, past: &Bits) -> bool {
+        g.top.get(who).is_some_and(|r| *r >= need)
+            || self.adds_of.get(who).is_some_and(|adds| {
                 adds.iter().any(|(m, r)| {
-                    *r >= need && i.past.get(*m) && self.info[&self.marks[*m as usize]].valid
+                    *r >= need && past.get(*m) && self.info[&self.marks[*m as usize]].valid
                 })
-            });
-        given && !self.closed_in(dag, &i.past)
+            })
+    }
+
+    /// Whether the author of the valid entry `id` was an admin or the owner
+    /// in its causal past, or it is the genesis: whether what it says of a
+    /// group's settings counts (`profiles.md#group`). It changes for an
+    /// entry only as the validity of one that it descends from does.
+    pub fn admin_at(&self, dag: &Dag<SpaceEntry>, id: &EntryId) -> bool {
+        let (Some(g), Some(i), Some(e)) = (&self.genesis, self.info.get(id), dag.get(id)) else {
+            return false;
+        };
+        self.root && (g.id == *id || self.given(g, &e.author(), ADMIN, &i.past))
     }
 
     /// Judges again the entries in `dirty`, whose signatures started or

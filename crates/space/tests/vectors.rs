@@ -325,7 +325,7 @@ fn conflict_successor_vector(
     let s1_id = s1.id();
     dag.insert(s1_id, vec![space], s1);
     let valid: HashSet<_> = dag.log_order().iter().copied().collect();
-    let back = State::compute_from(Profile::FILES, Some(&initial), &dag, &valid);
+    let back = State::compute_from(Profile::FILES, Some(&initial), &dag, &valid, &|_| true);
     let n = |id: &[u8; 16]| back.node(id).unwrap();
     assert!([trip, a, b].iter().all(|x| !n(x).deleted));
     assert!(!n(&trip).delete_conflict);
@@ -398,7 +398,7 @@ fn successor_vector(
     };
     let state_of = |dag: &Dag<SpaceEntry>| {
         let valid: HashSet<_> = dag.log_order().iter().copied().collect();
-        State::compute_from(Profile::FILES, Some(&initial), dag, &valid)
+        State::compute_from(Profile::FILES, Some(&initial), dag, &valid, &|_| true)
     };
     let deleted = |st: &State, n: &[u8; 16]| st.node(n).unwrap().deleted;
     let s1 = write(&mut dag, vec![SpaceOp::restore(trip)]);

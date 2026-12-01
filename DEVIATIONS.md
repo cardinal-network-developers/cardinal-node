@@ -2832,17 +2832,24 @@ asks for around that is not built yet.
   records the host as a fetcher that never acknowledges, so acknowledgements
   from the owner's other devices free nothing and retention does. Nothing asks
   a host for envelopes yet except itself, which lets go of them one by one.
-### Deletes in a group (D101, `profiles.md#group`)
 
-- **Who is an admin** is read for a `delete` as for a `set`: whom any valid
-  entry of the space made one, whenever. A delete that did not count comes
-  to count once its writer is made an admin, and the state is worked out
-  again then (`State::changes_what_counts`).
-- **"As the delete's causal past has it"** includes the ops before it in its
-  own entry, as a delete's touching does (`state.md`, Deletion).
-- A `move` of a member node or the conversation node, and a `restore` of
-  one an admin deleted, are anybody's, as the specification says nothing
-  else.
+### A group's settings (D101, `profiles.md#group`, `state.md#operations`)
+
+- **What does not count is still an op of its entry** when the entry is
+  accepted for state or not: one that names a node that does not exist, a
+  field key too large, or an author-owned node of somebody else's makes the
+  whole entry one that is not accepted, whether or not it would count.
+- **A `create` whose fields do not count** makes a node that is not
+  author-owned either, as it has no field 15; and its field 3 (kind 1) does
+  not count with the rest, though any `set` of it does.
+- **The fields a successor's genesis sets again** are those of every member
+  node it carries, the deleted ones too, which an admin there can restore.
+- **Of two member nodes for one person**, the one read is the one with the
+  smaller id, as before. Nothing in the specification says which; a `move`
+  must not change it.
+- A delete posted again (`plan_repost`) is written beside for what is beneath
+  its node as a delete sees it: not for a placeless node put there, nor for
+  where one was put.
 
 ### Calls with several people (D92 to D94, `profiles.md#a-group-made-for-a-call`)
 

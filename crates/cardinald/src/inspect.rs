@@ -250,14 +250,10 @@ pub(crate) fn label_of(core: &Core, id: &SpaceId, sp: Option<&Space>) -> Option<
         return Some("files".into());
     }
     // a group's name is its conversation's title
-    let conv = sp
-        .state()
-        .children(&ROOT)
-        .into_iter()
-        .find(|n| n.kind == NodeKind::Uint(1));
-    conv.and_then(|n| n.field(1))
-        .and_then(Value::as_text)
-        .map(str::to_owned)
+    let group = sp.profile() == cardinal_space::group::GROUP;
+    group
+        .then(|| cardinal_space::group::name(sp))
+        .filter(|name| !name.is_empty())
 }
 
 pub(crate) fn sealed_total(hd: &Holder) -> (usize, usize) {

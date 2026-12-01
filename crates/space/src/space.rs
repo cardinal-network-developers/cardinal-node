@@ -197,7 +197,9 @@ impl Space {
             .is_some()
             .then(|| (**succession).clone());
         let state = match &initial {
-            Some(i) => State::compute_from(profile, Some(i), &Dag::new(), &HashSet::new()),
+            Some(i) => {
+                State::compute_from(profile, Some(i), &Dag::new(), &HashSet::new(), &|_| false)
+            }
             None => State::new(profile),
         };
         let mut space = Space {
@@ -814,10 +816,11 @@ impl Space {
                     .collect();
                 self.valid_heads = left;
                 self.valid_heads.insert(*id);
-                if after_all && !self.state.changes_what_counts(e) {
+                if after_all {
                     // It descends from everything applied, so it comes last
                     // in log order among what is valid.
-                    self.state.append(&self.dag, e);
+                    let counts = |x: &EntryId| self.judge.admin_at(&self.dag, x);
+                    self.state.append(&self.dag, e, &counts);
                     if e.starts_epoch() {
                         self.current_epoch = Some((*id, e.epoch()));
                     }
@@ -839,7 +842,9 @@ impl Space {
     fn recompute_state(&mut self) {
         self.stats.recomputed += 1;
         let initial = self.initial.as_deref();
-        self.state = State::compute_from(self.profile, initial, &self.dag, &self.validity().valid);
+        let counts = |x: &EntryId| self.judge.admin_at(&self.dag, x);
+        let valid = &self.validity().valid;
+        self.state = State::compute_from(self.profile, initial, &self.dag, valid, &counts);
         self.current_epoch = self.compute_epoch();
     }
 

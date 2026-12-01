@@ -646,7 +646,7 @@ pub fn conversation(space: &Space) -> Option<NodeId> {
 /// never it. Another a writer made is not it, and nothing is read from it.
 pub fn the_conversation(space: &Space) -> Option<NodeId> {
     let state = space.state();
-    let n = state.first_of_kind(&NodeKind::Uint(CONVERSATION))?;
+    let n = state.of_kind(&NodeKind::Uint(CONVERSATION)).next()?;
     let it = match space.succeeds() {
         None => n.created_in == space.id(),
         Some(_) => state.is_carried(&n.id),

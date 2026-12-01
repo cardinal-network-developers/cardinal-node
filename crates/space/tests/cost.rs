@@ -247,3 +247,175 @@ fn cost_of_an_entry_beside_one_that_does_not_count() {
     }
     eprintln!("MEASURE {:?}", p.b.stats());
 }
+
+/// A space of `n` entries that `ops` gives, by its number and whether it is
+/// written without the one before it, each by whoever `by` says. The owner
+/// is the first.
+fn long_space(
+    profile: Profile,
+    people: &[Person],
+    genesis: Vec<SpaceOp>,
+    n: usize,
+    mut ops: impl FnMut(&Space, usize) -> (usize, Vec<SpaceOp>),
+) -> Space {
+    let keys: Vec<_> = people.iter().map(|p| p.enc.public_key()).collect();
+    let (mut sp, _) = Space::create_with(
+        profile,
+        Policy::default(),
+        &people[0].log,
+        &people[0].device.signing,
+        &keys,
+        genesis,
+        None,
+    )
+    .unwrap();
+    sp.set_identities(people.iter().map(|p| p.log.state()));
+    let mut last = Vec::new();
+    for i in 1..n {
+        let (who, ops) = ops(&sp, i);
+        let p = &people[who];
+        let apart: &[_] = if i % 97 == 0 { &last } else { &[] };
+        let wrote = sp.write_concurrent(
+            &p.log,
+            &p.device.signing,
+            apart,
+            ops.clone(),
+            Some(i as u64),
+        );
+        last = vec![match wrote {
+            Ok((id, _)) => id,
+            Err(_) => {
+                sp.write_entry(&p.log, &p.device.signing, ops, None)
+                    .unwrap()
+                    .0
+            }
+        }];
+    }
+    sp
+}
+
+/// The space opened again on its entries, one at a time in log order, with
+/// what each of the last thousand cost; and what one that comes beside the
+/// last costs, which works the state out again.
+fn measure(what: &str, sp: &Space, people: &[Person]) {
+    let genesis = sp.sealed(&sp.id()).unwrap();
+    let open = || {
+        let mut s = Space::open_genesis(genesis, &[&people[0].enc], None).unwrap();
+        s.set_identities(people.iter().map(|p| p.log.state()));
+        s
+    };
+    let entries: Vec<_> = {
+        let order = sp.dag().log_order().iter();
+        order.map(|x| sp.entry(x).unwrap().clone()).collect()
+    };
+    let mut again = open();
+    let (mut took, mut whole) = (Vec::new(), Duration::ZERO);
+    for e in &entries[1..] {
+        let (e, before) = (e.clone(), again.stats().appended);
+        let start = Instant::now();
+        again.insert_entry(e);
+        let one = start.elapsed();
+        if again.stats().appended > before {
+            whole += one;
+            took.push(one);
+        }
+    }
+    assert_eq!(again.state().root_hash(), sp.state().root_hash());
+    let n = took.len() as u32;
+    let recent = median(took.split_off(took.len().saturating_sub(1000)));
+    // Beside the newest entry: the same one, twenty-one times over.
+    let mut full = Vec::new();
+    for i in 0..21u64 {
+        let p = &people[0];
+        let (id, _) = again
+            .write_entry(&p.log, &p.device.signing, Vec::new(), Some(i))
+            .unwrap();
+        let start = Instant::now();
+        again
+            .write_concurrent(&p.log, &p.device.signing, &[id], Vec::new(), Some(i + 1000))
+            .unwrap();
+        full.push(start.elapsed());
+    }
+    eprintln!(
+        "MEASURE {what}, {} entries: {:?} an entry appended ({recent:?} the median of the last \
+         thousand), {:?} the whole worked out again",
+        entries.len(),
+        whole / n,
+        median(full)
+    );
+}
+
+/// What the state of a group's conversation and of a files space costs at
+/// twenty thousand entries, an entry at a time and worked out again.
+#[test]
+#[ignore]
+fn cost_of_a_state_of_twenty_thousand_entries() {
+    use cardinal_space::{group, ROOT};
+    let n = 20_000;
+    let people = [person(61), person(62), person(63)];
+    let mut ops = group::genesis_ops(people[0].log.id(), "Family");
+    for p in &people[1..] {
+        ops.push(SpaceOp::add_member(p.log.id(), group::WRITER));
+        ops.push(group::create_member(&p.log.id(), "someone", true));
+    }
+    let mut mine: Vec<Vec<NodeId>> = vec![Vec::new(); 3];
+    let sp = long_space(group::GROUP, &people, ops, n, |sp, i| {
+        let who = i % 3;
+        let c = relationship::conversation(sp).unwrap();
+        // what the one who writes wrote lately
+        let last = sp.heads();
+        for h in last {
+            let e = sp.entry(&h).unwrap();
+            let by = people
+                .iter()
+                .position(|p| p.log.id() == e.author())
+                .unwrap();
+            for k in 0..e.ops().len() {
+                let id = cardinal_space::files::created_node(&h, k);
+                if sp.state().node(&id).is_some() {
+                    mine[by].push(id);
+                }
+            }
+        }
+        let member = {
+            let all = group::members(sp);
+            all.iter().find_map(|m| m.node).unwrap()
+        };
+        let op = match i {
+            _ if i % 100 == 0 => group::set_member_name(member, &format!("name {i}")),
+            _ if i % 40 == 1 && mine[who].len() > 5 => SpaceOp::delete(mine[who].remove(2)),
+            _ => relationship::create_message(c, &format!("message {i}")),
+        };
+        (who, vec![op])
+    });
+    measure("a group", &sp, &people);
+
+    let one = [person(64)];
+    let mut made: Vec<NodeId> = Vec::new();
+    let mut folders: Vec<NodeId> = vec![ROOT];
+    let genesis = vec![SpaceOp::add_member(one[0].log.id(), group::OWNER)];
+    let sp = long_space(Profile::FILES, &one, genesis, n, |sp, i| {
+        for h in sp.heads() {
+            let id = cardinal_space::files::created_node(&h, 0);
+            if let Some(node) = sp.state().node(&id) {
+                match node.kind {
+                    cardinal_space::NodeKind::Uint(1) => folders.push(id),
+                    _ => made.push(id),
+                }
+            }
+        }
+        let under = folders[i * 7 % folders.len()];
+        let kind = |k| cardinal_space::NodeKind::Uint(k);
+        let none = cardinal_encoding::Record::new();
+        let op = match i {
+            _ if i % 50 == 0 => SpaceOp::create(kind(1), under, "folder", none),
+            _ if i % 13 == 0 && !made.is_empty() => {
+                SpaceOp::mv(made[i * 31 % made.len()], under, "moved")
+            }
+            _ if i % 17 == 0 && !made.is_empty() => SpaceOp::delete(made[i * 5 % made.len()]),
+            _ => SpaceOp::create(kind(2), under, &format!("file {i}"), none),
+        };
+        (0, vec![op])
+    });
+    measure("files", &sp, &one);
+}

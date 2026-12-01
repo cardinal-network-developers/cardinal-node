@@ -361,14 +361,18 @@ pub fn plan_repost(
                 break;
             }
             let Some(nd) = target.node(&x) else { continue };
-            let moved = !target.is_carried(&x) || nd.position_writer != nd.created_in;
-            if moved && !seen(&nd.position_writer) && !seen(&nd.created_in) {
+            // putting a placeless node somewhere touches nothing
+            let placed = !target.is_placeless(&x)
+                && (!target.is_carried(&x) || nd.position_writer != nd.created_in);
+            if placed && !seen(&nd.position_writer) && !seen(&nd.created_in) {
                 return true;
             }
             if nd.fields.values().flatten().any(|v| !seen(&v.entry)) {
                 return true;
             }
-            todo.extend(target.children(&x).iter().map(|c| c.id));
+            // a placeless node is beneath no other
+            let beneath = target.children(&x).into_iter().map(|c| c.id);
+            todo.extend(beneath.filter(|c| !target.is_placeless(c)));
         }
         false
     };

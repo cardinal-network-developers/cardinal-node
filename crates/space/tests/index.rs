@@ -92,7 +92,7 @@ impl One {
         let valid = &self.space.validity().valid;
         let full = State::compute(Profile::FILES, self.space.dag(), valid);
         assert_eq!(full.canonical(), here, "from scratch");
-        let plain = State::compute_by_definition(Profile::FILES, self.space.dag(), valid);
+        let plain = State::compute_by_definition(Profile::FILES, None, self.space.dag(), valid);
         assert_eq!(plain.canonical(), here, "by the definition");
     }
 

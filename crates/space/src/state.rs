@@ -10,7 +10,8 @@
 //! 1. **Acceptance.** Whether an entry is accepted for state depends only
 //!    on which nodes exist in its causal past, their kinds and creators, so
 //!    it is decided in one pass with a registry of created nodes. O(ops),
-//!    plus an ancestor check per named node.
+//!    plus an ancestor check per named node. Which of a group's ops count
+//!    ([`Counts`]) is settled with the entry too, and asked as they come.
 //! 2. **Deletes.** Each `delete` is decided against the positions in its
 //!    own causal past and the ops of concurrent accepted entries
 //!    (`delete_effect` is the definition). Deletes in one entry share that
@@ -37,7 +38,7 @@ use cardinal_identity::EntryId;
 use crate::entry::{
     derived_id, IdentityId, NodeId, NodeKind, Profile, SpaceEntry, SpaceOp, SpaceOpBody, ADMIN,
 };
-use crate::group::{GROUP, MEMBER};
+use crate::group::{FOR_CALL, GROUP, MEMBER};
 use crate::relationship::CONVERSATION;
 
 /// The root node's id: sixteen zero bytes.
@@ -225,6 +226,86 @@ pub fn named_nodes(op: &SpaceOpBody) -> Vec<NodeId> {
     }
 }
 
+/// Whether an entry's author was an admin or the owner in its causal past
+/// ([`crate::Judge::admin_at`]): whether what it says of a group's settings
+/// counts (`profiles.md#group`).
+pub type Counts<'a> = &'a dyn Fn(&EntryId) -> bool;
+
+/// Whether nodes of `kind` are placeless: beneath no other node, wherever
+/// they were put (`state.md#deletion-yields-to-concurrent-work`,
+/// `profiles.md#shared-rules-normative`).
+fn placeless_kind(profile: Profile, kind: NodeKind) -> bool {
+    match profile {
+        GROUP => kind == NodeKind::Uint(CONVERSATION) || kind == NodeKind::Uint(MEMBER),
+        Profile::RELATIONSHIP => kind == NodeKind::Uint(CONVERSATION),
+        _ => false,
+    }
+}
+
+/// The placeless nodes of a space, with their kinds. In a group they are
+/// also its settings, on which the word of an admin of the time counts.
+type Placeless = HashMap<NodeId, NodeKind>;
+
+/// Whether an op counts only if its entry's author was an admin or the
+/// owner in its causal past (`profiles.md#group`): a `set`, a `delete` or a
+/// `restore` of a group's member or conversation node, but for a `set` of
+/// the field that says a group was made for a call, on which any counts.
+/// (The fields of a `create` are under the same rule.)
+fn admins_word(profile: Profile, placeless: &Placeless, op: &SpaceOpBody) -> bool {
+    if profile != GROUP {
+        return false;
+    }
+    match op {
+        SpaceOpBody::Set { node, key, .. } => placeless
+            .get(node)
+            .is_some_and(|k| *k != NodeKind::Uint(CONVERSATION) || *key != FOR_CALL),
+        SpaceOpBody::Delete { node, .. } | SpaceOpBody::Restore { node } => {
+            placeless.contains_key(node)
+        }
+        _ => false,
+    }
+}
+
+/// What decides which ops touch what, the same for every delete of one
+/// computation: by the definition or not, only how it is used differs.
+struct Rules<'a> {
+    profile: Profile,
+    placeless: Placeless,
+    counts: Counts<'a>,
+}
+
+impl Rules<'_> {
+    fn placeless(&self, n: &NodeId) -> bool {
+        self.placeless.contains_key(n)
+    }
+
+    /// The nodes the ops of an accepted entry touch by naming them. One
+    /// that does not count touches nothing, and putting a placeless node
+    /// somewhere touches neither it nor where it goes.
+    fn touches(&self, x: &EntryId, e: &SpaceEntry) -> Vec<NodeId> {
+        let mut counts = None;
+        let mut out = Vec::new();
+        for (i, op) in e.ops().iter().enumerate() {
+            let op = op.body();
+            if !self.placeless.is_empty() {
+                let nothing = match op {
+                    SpaceOpBody::Create { .. } => self.placeless(&derived_id(x, i)),
+                    SpaceOpBody::Move { node, .. } => self.placeless(node),
+                    op => {
+                        admins_word(self.profile, &self.placeless, op)
+                            && !*counts.get_or_insert_with(|| (self.counts)(x))
+                    }
+                };
+                if nothing {
+                    continue;
+                }
+            }
+            out.extend(named_nodes(op));
+        }
+        out
+    }
+}
+
 /// The state tree of a space.
 #[derive(Clone, Debug)]
 pub struct State {
@@ -250,23 +331,12 @@ pub struct State {
     /// named the node by one of them writes in its place
     /// (`spaces.md#what-the-successor-does-not-carry`).
     was: HashMap<NodeId, NodeId>,
-    /// In a group, whom a valid entry made an admin or its owner, and who
-    /// wrote a delete that does not count for want of it ([`Ignored`]).
-    admins: HashSet<IdentityId>,
-    ignored_of: HashSet<IdentityId>,
-    /// In a group, the nodes only an admin's `delete` counts on: its member
-    /// nodes and its conversation node.
-    kept: HashSet<NodeId>,
+    /// The placeless nodes, and the same by kind, in the order they were
+    /// created: what a group's member nodes, and the conversation, are
+    /// found by, wherever they are.
+    placeless: Placeless,
+    by_kind: HashMap<NodeKind, Vec<NodeId>>,
 }
-
-/// The delete ops that do not count, by their places: in a group, one by
-/// anybody but an admin or the owner that names a member node or the
-/// conversation node, or a node with one of them beneath it as the delete's
-/// causal past and the ops before it in its entry have it, beside or not. It
-/// does nothing and touches nothing; the rest of its entry stands
-/// (`profiles.md#group`). Who is an admin is whom any valid entry made one,
-/// as it is for a `set` on those nodes.
-type Ignored = HashSet<(EntryId, u32)>;
 
 /// The effect of one delete op, decided against the whole set.
 #[derive(Clone, Debug, Default)]
@@ -356,15 +426,16 @@ impl Positions {
         self.children.entry(p).or_default().insert(n);
     }
 
-    /// `n` and the nodes beneath it. (Accepted entries name only nodes
-    /// from their past and moves that would cycle are skipped, so this is
-    /// a tree; the bound is for safety against what others send.)
-    fn subtree(&self, n: &NodeId) -> Vec<NodeId> {
+    /// `n` and the nodes beneath it, which a placeless node never is.
+    /// (Accepted entries name only nodes from their past and moves that
+    /// would cycle are skipped, so this is a tree; the bound is for safety
+    /// against what others send.)
+    fn subtree(&self, n: &NodeId, rules: &Rules) -> Vec<NodeId> {
         let mut out = vec![*n];
         let mut i = 0;
         while i < out.len() && i <= self.parent.len() {
             if let Some(cs) = self.children.get(&out[i]) {
-                out.extend(cs.iter().copied());
+                out.extend(cs.iter().filter(|c| !rules.placeless(c)));
             }
             i += 1;
         }
@@ -385,8 +456,7 @@ impl Positions {
 /// replayed, where others can be concurrent with it.
 struct Deletes<'a> {
     dag: &'a Dag<SpaceEntry>,
-    /// The deletes that do not count, which touch nothing.
-    ignored: &'a Ignored,
+    rules: &'a Rules<'a>,
     is_accepted: Vec<bool>,
     /// By log position: the least prefix from there on. Everything from
     /// the first position above `i` descends from the entry at `i`.
@@ -417,7 +487,7 @@ impl<'a> Deletes<'a> {
         dag: &'a Dag<SpaceEntry>,
         accepted: &[EntryId],
         base: &[(NodeId, NodeId)],
-        ignored: &'a Ignored,
+        rules: &'a Rules<'a>,
     ) -> Deletes<'a> {
         let order = dag.log_order();
         let mut is_accepted = vec![false; order.len()];
@@ -434,7 +504,7 @@ impl<'a> Deletes<'a> {
         }
         Deletes {
             dag,
-            ignored,
+            rules,
             is_accepted,
             least,
             related: vec![usize::MAX; order.len()],
@@ -510,28 +580,27 @@ impl<'a> Deletes<'a> {
         let concurrent = (start..end).filter(|y| self.related[*y] != mark && self.is_accepted[*y]);
         self.named = concurrent
             .flat_map(|y| {
-                let ops = dag.get(&order[y]).expect("entry").ops().iter();
-                ops.enumerate().map(move |(i, op)| (order[y], i as u32, op))
+                let e = dag.get(&order[y]).expect("entry");
+                self.rules.touches(&order[y], e)
             })
-            .filter(|(y, i, _)| self.ignored.is_empty() || !self.ignored.contains(&(*y, *i)))
-            .flat_map(|(_, _, op)| named_nodes(op.body()))
             .collect();
         self.done = 0;
         self.touched = None;
     }
 
     /// What concurrent entries touch, as the positions stand: every node
-    /// they name and every node above one. A node of it that is beneath a
-    /// deleted node, or is that node, is what the delete leaves, so one set
-    /// answers for every delete of the entry; a chain kept for each deleted
-    /// node on a path is the square of the path's length.
+    /// they name and every node above one, up to a placeless node. A node
+    /// of it that is beneath a deleted node, or is that node, is what the
+    /// delete leaves, so one set answers for every delete of the entry; a
+    /// chain kept for each deleted node on a path is the square of the
+    /// path's length.
     fn touched_now(&self) -> HashSet<NodeId> {
         let at = &self.at;
         let mut touched: HashSet<NodeId> = HashSet::new();
         for z in &self.named {
             let mut cur = *z;
             // what is above a node already in is in: a path is walked once
-            while touched.insert(cur) {
+            while touched.insert(cur) && !self.rules.placeless(&cur) {
                 match at.parent.get(&cur) {
                     Some(p) => cur = *p,
                     None => break,
@@ -555,33 +624,11 @@ impl<'a> Deletes<'a> {
             self.touched = Some(self.touched_now());
         }
         let t = self.touched.as_ref().expect("worked out above");
-        let beneath = self.at.subtree(n).into_iter();
+        let beneath = self.at.subtree(n, self.rules).into_iter();
         DeleteEffect {
             delete: beneath.filter(|m| !t.contains(m)).collect(),
             conflict: t.contains(n),
         }
-    }
-
-    /// Whether one of `kept` is `n`, or beneath it, at place `op` of the
-    /// entry in hand, `x`.
-    fn holds(&mut self, x: &EntryId, op: u32, n: &NodeId, kept: &HashSet<NodeId>) -> bool {
-        let entry = self.dag.get(x).expect("entry");
-        let places = self.done..op as usize;
-        if self.at.replay_ops(x, entry, places, &mut self.undo) {
-            self.touched = None;
-        }
-        self.done = op as usize;
-        kept.iter().any(|k| {
-            let (mut cur, mut steps) = (Some(k), 0);
-            while let Some(c) = cur.filter(|_| steps <= self.at.parent.len()) {
-                if c == n {
-                    return true;
-                }
-                cur = self.at.parent.get(c);
-                steps += 1;
-            }
-            false
-        })
     }
 
     /// Lets go of the entry in hand.
@@ -591,20 +638,36 @@ impl<'a> Deletes<'a> {
     }
 }
 
-/// Those an entry makes an admin, or the owner: whom its valid entries made
-/// one stays one, as roles are only raised in a space.
-fn made_admins(e: &SpaceEntry) -> impl Iterator<Item = IdentityId> + '_ {
-    e.ops().iter().filter_map(|op| match op.body() {
-        SpaceOpBody::AddMember { identity, role, .. } if *role >= ADMIN => Some(*identity),
-        _ => None,
-    })
+/// Whether an entry's author was an admin or the owner in its causal past,
+/// from the valid entries alone: the genesis counts whole, and for another
+/// a valid entry that it descends from gave them the role.
+fn admin_by_definition(dag: &Dag<SpaceEntry>, valid: &HashSet<EntryId>, x: &EntryId) -> bool {
+    let Some(e) = dag.get(x) else { return false };
+    let gives = |y: &EntryId| {
+        let ops = dag.get(y).into_iter().flat_map(|e| e.ops());
+        ops.into_iter().any(|op| {
+            matches!(op.body(), SpaceOpBody::AddMember { identity, role, .. }
+                if *identity == e.author() && *role >= ADMIN)
+        })
+    };
+    let past = dag.ancestors(x);
+    e.is_genesis() || valid.iter().any(|y| past.contains(y) && gives(y))
 }
 
-/// The chain from `m` up to `n`, if `m` is `n` or beneath it.
-fn chain_to(parent: &HashMap<NodeId, NodeId>, m: &NodeId, n: &NodeId) -> Option<Vec<NodeId>> {
+/// The chain from `m` up to `n`, if `m` is `n` or beneath it: a placeless
+/// node is beneath no other.
+fn chain_to(
+    parent: &HashMap<NodeId, NodeId>,
+    rules: &Rules,
+    m: &NodeId,
+    n: &NodeId,
+) -> Option<Vec<NodeId>> {
     let mut chain = vec![*m];
     let mut cur = *m;
     while cur != *n {
+        if rules.placeless(&cur) {
+            return None;
+        }
         cur = *parent.get(&cur)?;
         chain.push(cur);
         if chain.len() > parent.len() + 2 {
@@ -628,9 +691,8 @@ impl State {
             applied: Vec::new(),
             carried: HashMap::new(),
             was: HashMap::new(),
-            admins: HashSet::new(),
-            ignored_of: HashSet::new(),
-            kept: HashSet::new(),
+            placeless: HashMap::new(),
+            by_kind: HashMap::new(),
         }
     }
 
@@ -742,6 +804,11 @@ impl State {
                 },
             );
             st.carried.insert(id, rank);
+            st.index(id, kind);
+        }
+        // in the order they were created
+        for of_kind in st.by_kind.values_mut() {
+            of_kind.sort_by_key(|n| (st.carried[n], *n));
         }
         // The deletes are numbered from 1 in the order the records list the
         // first node each took: what a state computed from entries numbers.
@@ -781,9 +848,8 @@ impl State {
             applied: Vec::new(),
             carried: self.carried.clone(),
             was: self.was.clone(),
-            admins: HashSet::new(),
-            ignored_of: HashSet::new(),
-            kept: HashSet::new(),
+            placeless: self.placeless.clone(),
+            by_kind: self.by_kind.clone(),
         }
     }
 
@@ -833,32 +899,39 @@ impl State {
         self.profile
     }
 
-    /// Computes the state of the `valid` entries of `dag`.
+    /// Computes the state of the `valid` entries of `dag`. In a group, who
+    /// was an admin when is worked out from them by the definition: a
+    /// space says so from how it judged them ([`State::compute_from`]).
     pub fn compute(profile: Profile, dag: &Dag<SpaceEntry>, valid: &HashSet<EntryId>) -> State {
-        State::compute_with(profile, None, dag, valid, false)
+        let counts = |x: &EntryId| admin_by_definition(dag, valid, x);
+        State::compute_with(profile, None, dag, valid, &counts, false)
     }
 
     /// Computes the state of the `valid` entries of `dag`, starting from
     /// `initial`: a successor's initial state, whose nodes need no
-    /// `create` and whose values every entry here descends from.
+    /// `create` and whose values every entry here descends from. `counts`
+    /// says whether an entry's word on a group's settings counts.
     pub fn compute_from(
         profile: Profile,
         initial: Option<&State>,
         dag: &Dag<SpaceEntry>,
         valid: &HashSet<EntryId>,
+        counts: Counts<'_>,
     ) -> State {
-        State::compute_with(profile, initial, dag, valid, false)
+        State::compute_with(profile, initial, dag, valid, counts, false)
     }
 
-    /// [`State::compute`] with each delete decided on its own by the
-    /// definition, to test the faster way against.
+    /// [`State::compute`], from `initial`, with each delete decided on its
+    /// own by the definition, to test the faster way against.
     #[doc(hidden)]
     pub fn compute_by_definition(
         profile: Profile,
+        initial: Option<&State>,
         dag: &Dag<SpaceEntry>,
         valid: &HashSet<EntryId>,
     ) -> State {
-        State::compute_with(profile, None, dag, valid, true)
+        let counts = |x: &EntryId| admin_by_definition(dag, valid, x);
+        State::compute_with(profile, initial, dag, valid, &counts, true)
     }
 
     fn compute_with(
@@ -866,6 +939,7 @@ impl State {
         initial: Option<&State>,
         dag: &Dag<SpaceEntry>,
         valid: &HashSet<EntryId>,
+        counts: Counts<'_>,
         by_definition: bool,
     ) -> State {
         let mut st = match initial {
@@ -883,7 +957,7 @@ impl State {
         // pass 1: acceptance
         for x in &order {
             let e = dag.get(x).expect("entry");
-            if st.accept(dag, e) {
+            if st.accept(dag, e, counts) {
                 st.accepted.insert(*x);
             } else {
                 st.rejected.insert(*x);
@@ -894,200 +968,77 @@ impl State {
             .filter(|x| st.accepted.contains(*x))
             .copied()
             .collect();
-        let ignored = st.ignored(dag, &order, &accepted, &base, by_definition);
-        st.ignored_of = ignored
-            .iter()
-            .filter_map(|(x, _)| Some(dag.get(x)?.author()))
-            .collect();
+        let rules = Rules {
+            profile,
+            placeless: st.placeless.clone(),
+            counts,
+        };
         // pass 2: application, each delete decided as its turn comes, so
         // that what one takes is let go before the next is worked out
-        let mut shared = (!by_definition).then(|| Deletes::new(dag, &accepted, &base, &ignored));
+        let mut shared = (!by_definition).then(|| Deletes::new(dag, &accepted, &base, &rules));
         for x in &accepted {
             let e = dag.get(x).expect("entry");
             let deletes =
                 |op: &SpaceOp| matches!(op.body(), SpaceOpBody::Delete { beside: false, .. });
             if !e.ops().iter().any(deletes) {
-                st.apply(dag, e, None, &ignored, false);
+                st.apply(dag, e, None, counts);
                 continue;
             }
             match shared.as_mut() {
                 Some(shared) => {
                     shared.begin(x);
-                    st.apply(
-                        dag,
-                        e,
-                        Some(&mut |op, n| shared.effect(x, op, n)),
-                        &ignored,
-                        false,
-                    );
+                    st.apply(dag, e, Some(&mut |op, n| shared.effect(x, op, n)), counts);
                     shared.end();
                 }
                 None => {
                     let mut decide = |op: u32, n: &NodeId| {
-                        State::delete_effect(dag, &accepted, &base, &ignored, (x, op as usize), n)
+                        State::delete_effect(dag, &accepted, &base, &rules, (x, op as usize), n)
                     };
-                    st.apply(dag, e, Some(&mut decide), &ignored, false);
+                    st.apply(dag, e, Some(&mut decide), counts);
                 }
             }
         }
         st
     }
 
-    /// Whether an entry makes an admin of someone whose delete did not
-    /// count for their not being one, so that the state is another, worked
-    /// out again, rather than this with the entry appended.
-    pub fn changes_what_counts(&self, e: &SpaceEntry) -> bool {
-        made_admins(e).any(|who| self.ignored_of.contains(&who))
-    }
-
-    /// Whether only an admin's `delete` counts on a node of this kind: a
-    /// member node, wherever it is, in a group.
-    fn keeps_kind(&self, kind: NodeKind) -> bool {
-        self.profile == GROUP && kind == NodeKind::Uint(MEMBER)
-    }
-
-    /// A group's conversation node: the one the genesis made, or in a
-    /// successor the lowest-ranked of its kind it carried, wherever it is
-    /// and deleted or not (`profiles.md#relationship`).
-    fn conversation_of(&self, dag: &Dag<SpaceEntry>, genesis: Option<&EntryId>) -> Option<NodeId> {
-        let kind = NodeKind::Uint(CONVERSATION);
-        if !self.carried.is_empty() {
-            let of_kind = self.carried.iter();
-            let mine = of_kind.filter(|(n, _)| self.nodes.get(*n).is_some_and(|n| n.kind == kind));
-            return mine.min_by_key(|(_, rank)| **rank).map(|(n, _)| *n);
+    /// Notes a node among the placeless ones, if it is one.
+    fn index(&mut self, id: NodeId, kind: NodeKind) {
+        if placeless_kind(self.profile, kind) {
+            self.placeless.insert(id, kind);
+            self.by_kind.entry(kind).or_default().push(id);
         }
-        let id = genesis?;
-        let mut ops = dag.get(id)?.ops().iter().enumerate();
-        ops.find_map(|(i, op)| match op.body() {
-            SpaceOpBody::Create { kind: k, .. } if *k == kind => Some(derived_id(id, i)),
-            _ => None,
-        })
     }
 
-    /// The deletes of a group that do not count, among the accepted entries
-    /// (`order` is every valid one), and who is an admin and which nodes
-    /// they keep, which are noted.
-    fn ignored(
-        &mut self,
-        dag: &Dag<SpaceEntry>,
-        order: &[EntryId],
-        accepted: &[EntryId],
-        base: &[(NodeId, NodeId)],
-        by_definition: bool,
-    ) -> Ignored {
-        let mut ignored = Ignored::new();
-        if self.profile != GROUP {
-            return ignored;
-        }
-        let entry = |x: &EntryId| dag.get(x).expect("entry");
-        self.admins = order.iter().flat_map(|x| made_admins(entry(x))).collect();
-        self.kept = self
-            .conversation_of(dag, order.first())
-            .into_iter()
-            .collect();
-        let members = self.registry.iter();
-        let members = members.filter(|(_, m)| self.keeps_kind(m.kind));
-        self.kept
-            .extend(members.map(|(n, _)| *n).collect::<Vec<_>>());
-        let deletes = |x: &EntryId| {
-            let e = entry(x);
-            let any = e
-                .ops()
-                .iter()
-                .any(|op| matches!(op.body(), SpaceOpBody::Delete { .. }));
-            any && !self.admins.contains(&e.author())
-        };
-        // Beneath nothing but the root, as they are made, what a delete
-        // names is all there is to look at.
-        let top = |n: &NodeId| !self.kept.contains(n);
-        let away = base.iter().any(|(n, p)| !top(n) && *p != ROOT)
-            || accepted.iter().any(|x| {
-                let mut ops = entry(x).ops().iter().enumerate();
-                ops.any(|(i, op)| match op.body() {
-                    SpaceOpBody::Create { parent, .. } => {
-                        *parent != ROOT && !top(&derived_id(x, i))
-                    }
-                    SpaceOpBody::Move { node, parent, .. } => *parent != ROOT && !top(node),
-                    _ => false,
-                })
-            });
-        let none = Ignored::new();
-        let mut at = (away && !by_definition).then(|| Deletes::new(dag, accepted, base, &none));
-        for x in accepted.iter().filter(|x| deletes(x)) {
-            if let Some(at) = at.as_mut() {
-                at.begin(x);
-            }
-            for (i, op) in entry(x).ops().iter().enumerate() {
-                let SpaceOpBody::Delete { node, .. } = op.body() else {
-                    continue;
-                };
-                let holds = match at.as_mut() {
-                    _ if self.kept.contains(node) => true,
-                    Some(at) => at.holds(x, i as u32, node, &self.kept),
-                    None if by_definition => {
-                        let parent = State::positions_before(dag, accepted, base, x, i);
-                        let mut kept = self.kept.iter();
-                        kept.any(|k| chain_to(&parent, k, node).is_some())
-                    }
-                    None => false,
-                };
-                if holds {
-                    ignored.insert((*x, i as u32));
-                }
-            }
-            if let Some(at) = at.as_mut() {
-                at.end();
-            }
-        }
-        ignored
+    /// The nodes of a [placeless kind](State::is_placeless), deleted or not
+    /// and wherever they are, in the order they were created: by rank
+    /// (`state.md#canonical-state`, field 10), the nodes an initial state
+    /// carried first, then by log order, and within an entry by the order
+    /// of its ops. Of any other kind, none.
+    pub fn of_kind(&self, kind: &NodeKind) -> impl Iterator<Item = &Node> {
+        let ids = self.by_kind.get(kind).into_iter().flatten();
+        ids.filter_map(|n| self.nodes.get(n))
     }
 
-    /// Whether an entry that descends from every entry applied has, at the
-    /// op now come to, a delete of `node` that does not count.
-    fn does_not_count(&self, e: &SpaceEntry, node: &NodeId) -> bool {
-        self.profile == GROUP
-            && !self.admins.contains(&e.author())
-            && self.kept.iter().any(|k| self.is_beneath(k, node))
+    /// Whether a node is placeless: beneath no other node, wherever it was
+    /// put.
+    pub fn is_placeless(&self, node: &NodeId) -> bool {
+        self.placeless.contains_key(node)
     }
 
     /// Applies an entry that descends from every entry already applied
-    /// (and is valid, and does not [change what
-    /// counts](State::changes_what_counts)). Returns whether it was
-    /// accepted for state.
-    pub fn append(&mut self, dag: &Dag<SpaceEntry>, e: &SpaceEntry) -> bool {
-        if self.profile == GROUP {
-            self.admins.extend(made_admins(e));
-        }
-        if !self.accept(dag, e) {
+    /// (and is valid); `counts` says whether its word on a group's settings
+    /// counts. Returns whether it was accepted for state.
+    pub fn append(&mut self, dag: &Dag<SpaceEntry>, e: &SpaceEntry, counts: Counts<'_>) -> bool {
+        if !self.accept(dag, e, counts) {
             self.rejected.insert(e.id());
             return false;
         }
         self.accepted.insert(e.id());
-        if self.profile == GROUP {
-            let id = e.id();
-            for (i, op) in e.ops().iter().enumerate() {
-                if let SpaceOpBody::Create { kind, .. } = op.body() {
-                    if self.keeps_kind(*kind) {
-                        self.kept.insert(derived_id(&id, i));
-                    }
-                }
-            }
-            if self.applied.is_empty() {
-                let conversation = self.conversation_of(dag, Some(&id));
-                self.kept.extend(conversation);
-                let carried = self.carried.keys();
-                let members: Vec<NodeId> = carried
-                    .filter(|n| self.nodes.get(*n).is_some_and(|n| self.keeps_kind(n.kind)))
-                    .copied()
-                    .collect();
-                self.kept.extend(members);
-            }
-        }
         // Nothing is concurrent with it, and the state so far is the state
         // of its causal past: each of its deletes takes what is beneath
         // the node when its turn comes, the ops before it in the entry
         // applied.
-        self.apply(dag, e, None, &Ignored::new(), true);
+        self.apply(dag, e, None, counts);
         true
     }
 
@@ -1103,7 +1054,7 @@ impl State {
     /// A reach node is in no registry, so every op that names one is
     /// refused as naming a node that was never created, but one: its own
     /// identity's `set`.
-    fn accept(&mut self, dag: &Dag<SpaceEntry>, e: &SpaceEntry) -> bool {
+    fn accept(&mut self, dag: &Dag<SpaceEntry>, e: &SpaceEntry, counts: Counts<'_>) -> bool {
         let id = e.id();
         let own_reach = reach_node_id(&e.author());
         let mut local: HashMap<NodeId, Meta> = HashMap::new();
@@ -1145,7 +1096,9 @@ impl State {
                         && known(parent, &local, &self.registry)
                         && names
                             .is_none_or(|v| names_known(v, |n| known(n, &local, &self.registry)));
-                    let owned = fields.get(AUTHOR_OWNED_FIELD).and_then(|v| v.as_uint()) == Some(1);
+                    let owned = fields.get(AUTHOR_OWNED_FIELD).and_then(|v| v.as_uint()) == Some(1)
+                        // where its fields do not count, it has none
+                        && (!self.admins_fields(*kind) || counts(&id));
                     local.insert(
                         derived_id(&id, i),
                         Meta {
@@ -1188,17 +1141,29 @@ impl State {
                 return false;
             }
         }
+        for (i, op) in e.ops().iter().enumerate() {
+            if let SpaceOpBody::Create { kind, .. } = op.body() {
+                self.index(derived_id(&id, i), *kind);
+            }
+        }
         self.registry.extend(local);
         true
     }
 
-    /// The nodes beneath `n` (and `n`) in the current tree.
+    /// Whether the fields a `create` of this kind gives count only if its
+    /// author was an admin or the owner (`profiles.md#group`).
+    fn admins_fields(&self, kind: NodeKind) -> bool {
+        self.profile == GROUP && placeless_kind(self.profile, kind)
+    }
+
+    /// The nodes beneath `n` (and `n`) in the current tree, which a
+    /// placeless node never is.
     fn subtree(&self, n: &NodeId) -> Vec<NodeId> {
         let mut out = vec![*n];
         let mut i = 0;
         while i < out.len() {
             if let Some(cs) = self.children.get(&out[i]) {
-                out.extend(cs.iter().copied());
+                out.extend(cs.iter().filter(|c| !self.is_placeless(c)));
             }
             i += 1;
         }
@@ -1212,13 +1177,13 @@ impl State {
         dag: &Dag<SpaceEntry>,
         accepted: &[EntryId],
         base: &[(NodeId, NodeId)],
-        ignored: &Ignored,
+        rules: &Rules,
         (d, at): (&EntryId, usize),
         n: &NodeId,
     ) -> DeleteEffect {
         let past = dag.ancestors(d);
         let parent = State::positions_before(dag, accepted, base, d, at);
-        let beneath = |m: &NodeId| chain_to(&parent, m, n);
+        let beneath = |m: &NodeId| chain_to(&parent, rules, m, n);
         let mut sub: Vec<NodeId> = parent
             .keys()
             .copied()
@@ -1234,14 +1199,9 @@ impl State {
             if c == d || past.contains(c) || dag.is_ancestor(d, c) {
                 continue;
             }
-            for (i, op) in dag.get(c).expect("entry").ops().iter().enumerate() {
-                if ignored.contains(&(*c, i as u32)) {
-                    continue;
-                }
-                for z in named_nodes(op.body()) {
-                    if let Some(chain) = beneath(&z) {
-                        touched.extend(chain);
-                    }
+            for z in rules.touches(c, dag.get(c).expect("entry")) {
+                if let Some(chain) = beneath(&z) {
+                    touched.extend(chain);
                 }
             }
         }
@@ -1313,15 +1273,13 @@ impl State {
     /// each of its deletes does, decided against the whole set, when its
     /// turn comes; with none, nothing is concurrent with the entry, and a
     /// delete takes what is beneath its node as the tree stands then.
-    /// Of its deletes, those in `ignored` do nothing, nor do those of an
-    /// entry appended that do not count.
+    /// What of it does not count on a group's settings does nothing.
     fn apply(
         &mut self,
         dag: &Dag<SpaceEntry>,
         e: &SpaceEntry,
         mut effects: Option<Decide<'_>>,
-        ignored: &Ignored,
-        appended: bool,
+        counts: Counts<'_>,
     ) {
         let id = e.id();
         // The entry's past is the same for all its ops. Whether an entry
@@ -1332,8 +1290,15 @@ impl State {
         let mut in_past: HashMap<EntryId, bool> = HashMap::new();
         let mut settled: HashMap<(NodeId, u64), usize> = HashMap::new();
         let mut set: HashSet<(NodeId, u64)> = HashSet::new();
+        // asked once, and only where something here turns on it
+        let mut admins: Option<bool> = None;
         for (i, op) in e.ops().iter().enumerate() {
             let i = i as u32;
+            if admins_word(self.profile, &self.placeless, op.body())
+                && !*admins.get_or_insert_with(|| counts(&id))
+            {
+                continue;
+            }
             match op.body() {
                 SpaceOpBody::Create {
                     kind,
@@ -1347,8 +1312,11 @@ impl State {
                         // the first node to say it had an id keeps it
                         self.was.entry(*w).or_insert(nid);
                     }
+                    let has_them =
+                        !self.admins_fields(*kind) || *admins.get_or_insert_with(|| counts(&id));
                     let fields = fields
                         .iter()
+                        .filter(|_| has_them)
                         .map(|(k, v)| {
                             (
                                 *k,
@@ -1435,10 +1403,6 @@ impl State {
                     n.name = name.clone();
                     n.position_writer = id;
                     n.arrived = Arrived::At(id, i);
-                }
-                SpaceOpBody::Delete { .. } if ignored.contains(&(id, i)) => {}
-                SpaceOpBody::Delete { node, .. } if appended && self.does_not_count(e, node) => {
-                    self.ignored_of.insert(e.author());
                 }
                 SpaceOpBody::Delete { node, beside: true } => {
                     // deletes nothing, and flags the node as a delete that
@@ -1544,25 +1508,6 @@ impl State {
         self.reach.iter()
     }
 
-    /// The node of `kind` created first, deleted or not and wherever it
-    /// is now: the lowest in rank (`state.md#canonical-state`, field 10),
-    /// the nodes an initial state carried first, in the order it ranked
-    /// them, then by log order, and within an entry by the order of its
-    /// ops.
-    pub fn first_of_kind(&self, kind: &NodeKind) -> Option<&Node> {
-        let rank = |n: &Node| match self.carried.get(&n.id) {
-            Some(r) => (0, *r as usize, 0),
-            None => {
-                let at = self.applied.iter().position(|e| *e == n.created_in);
-                (1, at.unwrap_or(usize::MAX), n.created_op)
-            }
-        };
-        self.nodes
-            .values()
-            .filter(|n| n.kind == *kind)
-            .min_by_key(|n| (rank(n), n.id))
-    }
-
     /// Every node.
     pub fn nodes(&self) -> impl Iterator<Item = &Node> {
         self.nodes.values()
@@ -1591,12 +1536,14 @@ impl State {
         v
     }
 
-    /// Whether a node and every node above it are not deleted.
+    /// Whether a node and every node above it are not deleted: above a
+    /// placeless node there is none.
     pub fn is_visible(&self, id: &NodeId) -> bool {
         let mut cur = *id;
         let mut steps = 0;
         while cur != ROOT {
             match self.nodes.get(&cur) {
+                Some(n) if !n.deleted && self.is_placeless(&cur) => return true,
                 Some(n) if !n.deleted => cur = n.parent,
                 _ => return false,
             }

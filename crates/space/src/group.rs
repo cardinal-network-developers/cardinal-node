@@ -4,14 +4,11 @@
 //! goes in a relationship space.
 
 use cardinal_encoding::{Record, Value};
-use cardinal_identity::EntryId;
 
-use crate::entry::{
-    derived_id, IdentityId, NodeId, NodeKind, Profile, SpaceEntry, SpaceId, SpaceOp, SpaceOpBody,
-};
+use crate::entry::{IdentityId, NodeId, NodeKind, Profile, SpaceId, SpaceOp};
 use crate::relationship::{the_conversation as conversation, CONVERSATION};
 use crate::space::Space;
-use crate::state::{FieldValue, Node, State, ROOT};
+use crate::state::{Node, State, ROOT};
 
 /// The group profile.
 pub const GROUP: Profile = Profile::Core(4);
@@ -171,56 +168,29 @@ pub fn role_of(space: &Space, who: &IdentityId) -> Option<u64> {
     space.role_of(who)
 }
 
-/// A field's value as admins and the owner set it: nobody else's `set`
-/// counts on a member node or the group's settings, and others are ignored
-/// (`profiles.md#group`), so one written over an admin's value leaves that
-/// value standing.
+/// A field's value on a member node or the group's settings: the last by
+/// entry when in conflict. The state holds only what admins and the owner
+/// set there (`profiles.md#group`).
 ///
-/// A value a successor carried counts for nothing by itself: who wrote it
-/// is not here to judge. The owner sets these fields again, as the old
-/// space resolved them, in the successor's genesis ([`reassert_ops`]).
+/// A value a successor carried counts for nothing: the owner sets these
+/// fields again, as the old space resolved them, in the successor's genesis
+/// ([`reassert_ops`]).
 fn admins_value<'a>(space: &'a Space, n: &'a Node, key: u64) -> Option<&'a Value> {
-    let dag = space.dag();
-    let admins = |e: &SpaceEntry| role_of(space, &e.author()).is_some_and(|r| r >= ADMIN);
-    let current = n.values(key);
-    let others = |v: &FieldValue| dag.get(&v.entry).is_some_and(|e| !admins(e));
-    if !current.iter().any(others) {
-        // Nothing an admin set was superseded by anyone else's.
-        return current.iter().rev().find_map(|v| {
-            let counts = dag.get(&v.entry).is_some();
-            counts.then_some(v.value.as_ref()).flatten()
-        });
-    }
-    // Somebody else's is among the current values, and what it superseded
-    // is not: what admins set is looked for in the entries themselves, and
-    // what another admin's `set` came after left out.
-    let mut set: Vec<(EntryId, Option<&Value>)> = Vec::new();
-    for id in space.state().applied() {
-        let Some(e) = dag.get(id).filter(|e| admins(e)) else {
-            continue;
-        };
-        let mut last = None;
-        for (i, op) in e.ops().iter().enumerate() {
-            match op.body() {
-                SpaceOpBody::Create { fields, .. } if derived_id(id, i) == n.id => {
-                    last = fields.get(key).map(Some).or(last);
-                }
-                SpaceOpBody::Set {
-                    node,
-                    key: k,
-                    value,
-                    ..
-                } if *node == n.id && *k == key => last = Some(value.as_ref()),
-                _ => {}
-            }
-        }
-        if let Some(value) = last {
-            set.retain(|(was, _)| !dag.is_ancestor(was, id));
-            set.push((*id, value));
-        }
-    }
-    set.sort_by_key(|(id, _)| *id);
-    set.into_iter().rev().find_map(|(_, v)| v)
+    let mut here = n.values(key).iter().rev();
+    here.find_map(|v| {
+        let written_here = space.dag().contains(&v.entry);
+        written_here.then_some(v.value.as_ref()).flatten()
+    })
+}
+
+/// A group's member nodes that are not deleted, wherever they are, by id:
+/// of two for one person, the first is the one read, and no `move` changes
+/// which that is.
+fn member_nodes(state: &State) -> Vec<&Node> {
+    let all = state.of_kind(&NodeKind::Uint(MEMBER));
+    let mut out: Vec<&Node> = all.filter(|n| !n.deleted).collect();
+    out.sort_by_key(|n| n.id);
+    out
 }
 
 /// What the owner writes in the genesis of a successor of the group `old`, whose
@@ -237,10 +207,9 @@ pub fn reassert_ops(old: &Space, carried: &State) -> Vec<SpaceOp> {
     if let Some(c) = conversation(old).and_then(|c| state.node(&c)) {
         fields.push((c, &[1, 2]));
     }
-    for n in state.children(&ROOT) {
-        if n.kind == NodeKind::Uint(MEMBER) && !n.deleted {
-            fields.push((n, &[1, 2, 3]));
-        }
+    // every one it carries: one deleted can be restored there
+    for n in state.of_kind(&NodeKind::Uint(MEMBER)) {
+        fields.push((n, &[1, 2, 3]));
     }
     let mut ops = Vec::new();
     // Made for a call at the cut, the successor is one too, by its own
@@ -288,11 +257,7 @@ pub struct Member {
 /// The members of a group, with the names and settings admins gave them.
 pub fn members(space: &Space) -> Vec<Member> {
     let state = space.state();
-    let nodes: Vec<&Node> = state
-        .children(&ROOT)
-        .into_iter()
-        .filter(|n| n.kind == NodeKind::Uint(MEMBER) && !n.deleted)
-        .collect();
+    let nodes = member_nodes(state);
     let mut out: Vec<Member> = Vec::new();
     for m in &space.validity().members {
         if let Some(seen) = out.iter_mut().find(|x| x.identity == m.identity) {
@@ -333,10 +298,7 @@ pub fn members(space: &Space) -> Vec<Member> {
 pub fn taken_out(space: &Space) -> Vec<Member> {
     let state = space.state();
     let mut out: Vec<Member> = Vec::new();
-    for n in state.children(&ROOT) {
-        if n.kind != NodeKind::Uint(MEMBER) || n.deleted {
-            continue;
-        }
+    for n in member_nodes(state) {
         let who = admins_value(space, n, 1).and_then(Value::as_bytes);
         let Some(who) = who.and_then(|b| IdentityId::try_from(b).ok()) else {
             continue;

@@ -952,7 +952,8 @@ fn a_restore_brings_back_what_its_delete_took_and_nothing_else() {
         let valid = &s.validity().valid;
         let full = cardinal_space::State::compute(Profile::FILES, s.dag(), valid);
         assert_eq!(full.canonical(), s.state().canonical());
-        let plain = cardinal_space::State::compute_by_definition(Profile::FILES, s.dag(), valid);
+        let plain =
+            cardinal_space::State::compute_by_definition(Profile::FILES, None, s.dag(), valid);
         assert_eq!(plain.canonical(), s.state().canonical());
     };
 
@@ -1031,7 +1032,8 @@ fn a_delete_of_what_is_deleted_does_nothing() {
         let valid = &s.validity().valid;
         let full = cardinal_space::State::compute(Profile::FILES, s.dag(), valid);
         assert_eq!(full.canonical(), s.state().canonical());
-        let plain = cardinal_space::State::compute_by_definition(Profile::FILES, s.dag(), valid);
+        let plain =
+            cardinal_space::State::compute_by_definition(Profile::FILES, None, s.dag(), valid);
         assert_eq!(plain.canonical(), s.state().canonical());
     };
     let made = write(&mut a, d0, vec![files::create_folder(ROOT, "Trip")]);
@@ -1179,8 +1181,12 @@ fn written_beside_supersedes_and_deletes_nothing() {
     // worked out from nothing, the same
     let full = cardinal_space::State::compute(Profile::FILES, a.dag(), &a.validity().valid);
     assert_eq!(full.canonical(), a.state().canonical());
-    let plain =
-        cardinal_space::State::compute_by_definition(Profile::FILES, a.dag(), &a.validity().valid);
+    let plain = cardinal_space::State::compute_by_definition(
+        Profile::FILES,
+        None,
+        a.dag(),
+        &a.validity().valid,
+    );
     assert_eq!(plain.canonical(), a.state().canonical());
     // a plain delete still deletes
     write(&mut a, SpaceOp::delete(f));
