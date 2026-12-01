@@ -1363,7 +1363,7 @@ fn offer_where_held(d: &Arc<Daemon>, id: &SpaceId, who: &[[u8; 32]]) -> Vec<[u8;
 /// After a session with `who` has asked what it asks of them: each group
 /// an undo owes them the offer of ([`undo_kept`]) is offered, as the group
 /// it has moved on to since, where their relationship is here now; the
-/// rest stays owed.
+/// rest stays owed, but what no longer names them.
 pub fn offer_owed(d: &Arc<Daemon>, who: &[u8; 32]) {
     let Some(r) = load_recovered(d) else {
         return;
@@ -1378,7 +1378,14 @@ pub fn offer_owed(d: &Arc<Daemon>, who: &[u8; 32]) {
     let mut given = Vec::new();
     for g in groups {
         let now = d.core().current(&g);
-        if offer_where_held(d, &now, &[*who]).is_empty() {
+        // Taken out again since, they are owed nothing: an offer of a group
+        // that does not name them offers nothing.
+        let named = {
+            let core = d.core();
+            let sp = core.spaces.get(&now).and_then(|h| h.space.as_ref());
+            sp.is_none_or(|sp| sp.role_of(who).is_some())
+        };
+        if !named || offer_where_held(d, &now, &[*who]).is_empty() {
             given.push(hex::encode(g));
         }
     }
@@ -2169,6 +2176,55 @@ mod tests {
         assert!(!at(Some(now - past)).fresh());
         // a file from before the window was kept keeps nothing
         assert!(!at(None).fresh());
+    }
+
+    /// Someone an undo added back, and who was taken out again before their
+    /// relationship came, is owed nothing: the group as it is now does not
+    /// name them, and is not offered to them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn one_taken_out_again_is_not_offered_the_group() {
+        use cardinal_space::account::{self, Regard};
+        let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+        let (paths, config) = crate::testing::set_up(dirs[0].path());
+        let d = Daemon::start(paths, config).await.unwrap();
+        let (paths, _) = crate::testing::set_up(dirs[1].path());
+        let keys = crate::keys::Keys::load_or_create(&paths.device_key()).unwrap();
+        let bo = crate::core::Core::load(&paths, Arc::new(keys)).unwrap();
+        let them = bo.me().unwrap();
+        let theirs = bo.identity.as_ref().unwrap().all_entries();
+        d.core().ingest_other(them, &theirs).unwrap();
+        let (rel, _) = d.core().create_relationship(&them).unwrap();
+        let account = d.core().account_id().unwrap();
+        let contact = account::create_contact(&them, "Bo", &rel, Regard::default());
+        d.write_and_push(&account, vec![contact]).unwrap();
+        let offered = || {
+            let core = d.core();
+            let sp = core.spaces[&rel].space.as_ref().unwrap();
+            let all = cardinal_space::group::offers(sp.state()).into_iter();
+            all.map(|o| o.space).collect::<Vec<_>>()
+        };
+        let bo_named = || crate::api::typed::Reference::Typed("Bo".into());
+        let made = crate::groups::create(&d, "Garden", &[bo_named()], false, true).unwrap();
+        let group = made.group;
+        let garden = crate::api::typed::Reference::Id(group.to_vec());
+        assert_eq!(offered(), [group]);
+        let owing = |d: &Arc<Daemon>| {
+            let owed = BTreeMap::from([(hex::encode(group), vec![hex::encode(them)])]);
+            let r = Recovered {
+                owed,
+                ..Recovered::default()
+            };
+            save_recovered(d, &r);
+        };
+        crate::groups::remove(&d, garden.as_ref(), &bo_named())
+            .await
+            .unwrap();
+        let now = d.core().current(&group);
+        assert_ne!(now, group, "the group moved on without him");
+        owing(&d);
+        offer_owed(&d, &them);
+        assert_eq!(offered(), [group], "the group without him is not offered");
+        assert!(load_recovered(&d).unwrap().owed.is_empty());
     }
 
     /// A person with a host, another device, and an admin.
