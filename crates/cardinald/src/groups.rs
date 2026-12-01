@@ -948,7 +948,6 @@ fn telling_of(core: &Core, id: &SpaceId, me: &[u8; 32]) -> api::GroupReach {
         said_no: t.said_no,
         set: t.set,
         what: t.what,
-        named: None,
     }
 }
 

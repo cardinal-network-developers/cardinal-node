@@ -1393,7 +1393,7 @@ typed!(
         7 waiting: bool,
         8 what: Vec<String>,
         9 who: Vec<String>,
-        10 named: Option<Vec<String>>,
+        10 gone named: Vec<String>,
     }
 );
 typed!(
