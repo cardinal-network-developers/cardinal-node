@@ -1,7 +1,7 @@
 //! The local interface of a Cardinal node (`apps.md#the-local-interface`),
 //! as typed records: every request, its arguments and its reply, every
-//! record a reply holds, the events of `watch` and the frames of
-//! `call-media`, declared once, with their encoding both ways in the base
+//! record a reply holds, the events of `watch`, the frames of `call-media`
+//! and the messages of the Bluetooth bridge, declared once, with their encoding both ways in the base
 //! encoding and their rows in the tables. The service (`cardinald`), its
 //! command line and any Rust client share them; nothing here answers a
 //! request or opens a socket.
@@ -18,7 +18,8 @@
 //!   typed, page after page (going past an item too large for a message,
 //!   where it asks to), over a transport it supplies.
 //! - [`new!`]: a record made with the fields it always has named.
-//! - [`Event`], [`Frame`]: a stream's message read by its key 0.
+//! - [`Event`], [`Frame`], [`BridgeSays`], [`BridgeAsks`]: a stream's
+//!   message read by its key 0.
 //! - Here: the numbers every message shares (status, why, [`key`]),
 //!   [`request_of`], `ref`s, the lookups in the tables, the text rendering
 //!   by the tables' names, and [`Bytes`], the type of a field of bytes.

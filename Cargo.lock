@@ -301,9 +301,9 @@ version = "0.1.28"
 dependencies = [
  "cardinal-crypto",
  "cardinal-encoding",
+ "cardinal-interface",
  "cardinal-link",
  "hex",
- "serde_json",
  "socket2",
  "tokio",
  "zeroize",

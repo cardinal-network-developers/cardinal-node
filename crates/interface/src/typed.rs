@@ -1646,7 +1646,7 @@ fn unread_request(msg: &[u8], e: Bad) -> Refused {
 /// A message of a stream, typed: an event of `watch` or a frame of
 /// `call-media` (`apps.md`, The local interface), whose key 0 says which.
 pub trait Streamed: Fields {
-    /// Its row in [`EVENTS`](crate::EVENTS) or [`FRAMES`](crate::FRAMES).
+    /// Its row, in its stream's table ([`EVENTS`](crate::EVENTS) and the others).
     const KIND: &'static Request;
 
     /// It as a message.

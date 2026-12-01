@@ -17,7 +17,8 @@ use cardinal_encoding::{Int, Record, Value};
 
 use crate::table::{Field, Ty};
 use crate::typed::{read_message, read_reply, read_reply_tree, Ask, At, Fields};
-use crate::{decode_record, request_of, Event, Frame, Refused, EVENTS, FRAMES, REQUESTS};
+use crate::{decode_record, request_of, Refused, REQUESTS};
+use crate::{BridgeAsks, BridgeSays, Event, Frame, BRIDGE_ASKS, BRIDGE_SAYS, EVENTS, FRAMES};
 
 /// A small generator of its own, the same every run.
 struct Rng(u64);
@@ -306,10 +307,11 @@ fn whole<R: Fields + PartialEq + Debug>(rng: &mut Rng, name: &'static str, first
 fn streams(rng: &mut Rng) -> [usize; 2] {
     let mut seen = [0; 2];
     for _ in 0..each() * 20 {
-        let (table, n) = if rng.chance(50) {
-            (EVENTS, 1 + rng.below(2))
-        } else {
-            (FRAMES, 1 + rng.below(8))
+        let (table, n) = match rng.below(4) {
+            0 => (EVENTS, 1 + rng.below(2)),
+            1 => (FRAMES, 1 + rng.below(8)),
+            2 => (BRIDGE_SAYS, 1 + rng.below(11)),
+            _ => (BRIDGE_ASKS, 33 + rng.below(10)),
         };
         let fields = table.iter().find(|k| k.n == n).map_or(&[][..], |k| k.args);
         let mut r = record(rng, fields, 4);
@@ -319,14 +321,21 @@ fn streams(rng: &mut Rng) -> [usize; 2] {
             _ => drop(r.insert(0, n)),
         }
         let msg = mutated(rng, r.encode());
+        macro_rules! both {
+            ($kind:ident) => {{
+                let direct = $kind::read(&msg);
+                assert_eq!(direct, $kind::read_tree(&msg), "{msg:02x?}");
+                seen[matches!(direct, Ok(Some(_))) as usize] += 1;
+            }};
+        }
         if std::ptr::eq(table, EVENTS) {
-            let direct = Event::read(&msg);
-            assert_eq!(direct, Event::read_tree(&msg), "event {msg:02x?}");
-            seen[matches!(direct, Ok(Some(_))) as usize] += 1;
+            both!(Event)
+        } else if std::ptr::eq(table, FRAMES) {
+            both!(Frame)
+        } else if std::ptr::eq(table, BRIDGE_SAYS) {
+            both!(BridgeSays)
         } else {
-            let direct = Frame::read(&msg);
-            assert_eq!(direct, Frame::read_tree(&msg), "frame {msg:02x?}");
-            seen[matches!(direct, Ok(Some(_))) as usize] += 1;
+            both!(BridgeAsks)
         }
     }
     seen

@@ -44,7 +44,7 @@ fn every_number_is_given_once() {
         check_fields(r.args, 1, r.name, &mut seen);
         check_fields(r.reply, 2, r.name, &mut seen);
     }
-    for t in [EVENTS, FRAMES] {
+    for t in [EVENTS, FRAMES, BRIDGE_SAYS, BRIDGE_ASKS] {
         for e in t {
             check_fields(e.args, 1, e.name, &mut seen);
         }

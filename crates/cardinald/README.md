@@ -197,8 +197,9 @@ only with the controller's privacy on (`Privacy = device` under
 `[General]` in `/etc/bluetooth/main.conf`, then restart bluetoothd):
 without it the computer would send its fixed address. On
 Android the app drives it, over the socket `CARDINAL_BLE_BRIDGE` names
-(`contact/src/ble/bridge.rs`); tests set `CARDINAL_TEST_BLE_ETHER` to a
-directory where simulated radios meet.
+(`contact/src/ble/bridge.rs`, in records declared with the interface's;
+an app of another version is refused, saying so); tests set
+`CARDINAL_TEST_BLE_ETHER` to a directory where simulated radios meet.
 
 ## The mount
 

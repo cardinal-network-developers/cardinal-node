@@ -4562,3 +4562,113 @@ streams! {
         7 "camera" Camera(CameraFrame) as FRAME_CAMERA,
     }
 }
+
+// ---- The Bluetooth bridge ----
+
+/// The version of the Bluetooth bridge: its messages, below, and how they
+/// go over its socket (`crates/contact/src/ble/bridge.rs`), between an app
+/// that drives a radio and the service it drives it for. The two are of one
+/// build (on Android the service is in the app), so there is no working
+/// with another version: each says its own first, and an end that hears
+/// another refuses, saying so. It rises whenever a message changes
+/// (`bridge.txt` beside this crate's `Cargo.toml` holds the messages it was
+/// last given for, and a test fails when they changed without it).
+pub const BRIDGE_VERSION: u64 = 1;
+
+/// The most a message of the bridge may be, in bytes.
+pub const MAX_BRIDGE_MESSAGE: usize = 16 * 1024;
+
+macro_rules! bridge_messages {
+    ($($(#[$m:meta])* $name:ident { $($body:tt)* })*) => {
+        $(typed!(fields $(#[$m])* $name { $($body)* });)*
+    };
+}
+
+bridge_messages! {
+    /// The first message of the connection that drives the radio: from the
+    /// app, the version it speaks.
+    BridgeControl { 1 version: u64 }
+    /// The first message of a channel's connection, which the service asked
+    /// for with `connect`, by its `id`. The channel's own bytes follow it,
+    /// both ways.
+    BridgeChannel { 1 id: u64 }
+    /// The first message of the connection of a channel another device
+    /// opened, and that device's address. The channel's own bytes follow it,
+    /// both ways.
+    BridgeIncoming { 1 addr: [u8; 6], 2 random: bool }
+    /// What the radio can do now, said first and at each change: why it
+    /// cannot be used, where it cannot, and whether it sends LE extended
+    /// advertisements (one that does not is too old).
+    BridgeState { 1 extended: bool, 2 why_not: Option<String> }
+    /// It listens for channels, on this PSM.
+    BridgeListening { 1 psm: u64 }
+    /// It could not listen, and why.
+    BridgeListenFailed { 1 why: String }
+    /// An advertisement under the service UUID: whose, and the service data
+    /// under it.
+    BridgeSeen { 1 addr: [u8; 6], 2 data: bytes::Bytes, 3 random: bool }
+    /// The channel asked for with this `id` could not be opened, and why.
+    BridgeConnectFailed { 1 id: u64, 2 why: String }
+    /// It could not advertise, and why.
+    BridgeAdvertiseFailed { 1 why: String }
+    /// Scanning stopped, and why: the service starts it again.
+    BridgeScanFailed { 1 why: String }
+
+    /// The service's answer to `control`: it speaks that version too.
+    BridgeAccepted { 1 version: u64 }
+    /// The service does not go on with this app, and why; the version it
+    /// speaks itself. The connection ends.
+    BridgeRefused { 1 version: u64, 2 why: String }
+    /// Listen for channels: answered with `listening` or `listen-failed`.
+    BridgeListen {}
+    /// Listen no more.
+    BridgeUnlisten {}
+    /// Advertise this service data, under the service UUID, in one extended
+    /// advertisement with the UUID in it too.
+    BridgeAdvertise { 1 data: bytes::Bytes }
+    /// Advertise no more.
+    BridgeUnadvertise {}
+    /// Scan: each advertisement is `seen`.
+    BridgeScan {}
+    /// Scan no more.
+    BridgeUnscan {}
+    /// Open a channel to this device, on this PSM: answered by a connection
+    /// that begins with `channel` and this `id`, or with `connect-failed`.
+    BridgeConnect { 1 addr: [u8; 6], 2 id: u64, 3 psm: u64, 4 random: bool }
+}
+
+streams! {
+    /// What an app that drives a radio says to the service on the Bluetooth
+    /// bridge: key 0 says which. A connection begins with one of the first
+    /// three.
+    BRIDGE_SAYS BridgeSays {
+        1 "control" Control(BridgeControl) as BRIDGE_CONTROL,
+        2 "channel" Channel(BridgeChannel) as BRIDGE_CHANNEL,
+        3 "incoming" Incoming(BridgeIncoming) as BRIDGE_INCOMING,
+        4 "state" State(BridgeState) as BRIDGE_STATE,
+        5 "listening" Listening(BridgeListening) as BRIDGE_LISTENING,
+        6 "listen-failed" ListenFailed(BridgeListenFailed) as BRIDGE_LISTEN_FAILED,
+        7 "seen" Seen(BridgeSeen) as BRIDGE_SEEN,
+        8 "connect-failed" ConnectFailed(BridgeConnectFailed) as BRIDGE_CONNECT_FAILED,
+        9 "advertise-failed" AdvertiseFailed(BridgeAdvertiseFailed) as BRIDGE_ADVERTISE_FAILED,
+        10 "scan-failed" ScanFailed(BridgeScanFailed) as BRIDGE_SCAN_FAILED,
+    }
+}
+
+streams! {
+    /// What the service says to the app on the bridge's control connection:
+    /// key 0 says which, by numbers apart from the app's, so that a message
+    /// the wrong way is none of either's. `accepted` or `refused` comes
+    /// first.
+    BRIDGE_ASKS BridgeAsks {
+        33 "accepted" Accepted(BridgeAccepted) as BRIDGE_ACCEPTED,
+        34 "refused" Refused(BridgeRefused) as BRIDGE_REFUSED,
+        35 "listen" Listen(BridgeListen) as BRIDGE_LISTEN,
+        36 "unlisten" Unlisten(BridgeUnlisten) as BRIDGE_UNLISTEN,
+        37 "advertise" Advertise(BridgeAdvertise) as BRIDGE_ADVERTISE,
+        38 "unadvertise" Unadvertise(BridgeUnadvertise) as BRIDGE_UNADVERTISE,
+        39 "scan" Scan(BridgeScan) as BRIDGE_SCAN,
+        40 "unscan" Unscan(BridgeUnscan) as BRIDGE_UNSCAN,
+        41 "connect" Connect(BridgeConnect) as BRIDGE_CONNECT,
+    }
+}
