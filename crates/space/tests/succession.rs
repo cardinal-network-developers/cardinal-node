@@ -552,6 +552,283 @@ fn a_writers_set_leaves_the_admins_value_standing() {
     assert_eq!(group::name(a), "The family");
 }
 
+/// The state held, worked out again, and by the definition: the same.
+fn settled(sp: &Space) -> cardinal_encoding::Record {
+    let valid = &sp.validity().valid;
+    let again = State::compute(group::GROUP, sp.dag(), valid).canonical();
+    let plain = State::compute_by_definition(group::GROUP, sp.dag(), valid).canonical();
+    assert_eq!(again, plain, "as the definition has it");
+    assert_eq!(sp.state().canonical(), again, "as it came");
+    again
+}
+
+fn member_node(sp: &Space, who: [u8; 32]) -> cardinal_space::NodeId {
+    let mut all = group::members(sp).into_iter();
+    all.find(|m| m.identity == who).unwrap().node.unwrap()
+}
+
+fn node_of(sp: &Space, id: &cardinal_space::NodeId) -> cardinal_space::Node {
+    sp.state().node(id).unwrap().clone()
+}
+
+/// D101: a writer's delete of a member node or of the conversation node
+/// does nothing, beside or not, and flags nothing; the rest of its entry
+/// stands.
+#[test]
+fn a_writers_delete_of_a_member_or_the_conversation_is_ignored() {
+    let mut t = three();
+    let c = relationship::conversation(&t.spaces[0]).unwrap();
+    let cy = member_node(&t.spaces[0], t.cy.id());
+    let before = said(&t.spaces[0]);
+    let [a, b, _] = &mut t.spaces;
+    for node in [c, cy] {
+        let mut beside = SpaceOp::delete(node);
+        beside = SpaceOp::from_record(beside.record().clone().with(2, true));
+        for op in [SpaceOp::delete(node), beside] {
+            let m = relationship::create_message(c, "beside it");
+            b.write(&t.bo.log, &t.bo.device.signing, vec![op, m], Some(4))
+                .unwrap();
+        }
+        assert!(!node_of(b, &node).deleted && !node_of(b, &node).delete_conflict);
+    }
+    sync(b, a, &t.ana.enc);
+    assert_eq!(settled(a), settled(b));
+    for sp in [&*a, &*b] {
+        assert_eq!(relationship::conversation(sp), Some(c));
+        assert_eq!(said(sp).len(), before.len() + 4);
+        assert_eq!(member_node(sp, t.cy.id()), cy);
+        assert!(sp.state().conflicts().is_empty());
+    }
+    // the owner's counts
+    a.write(
+        &t.ana.log,
+        &t.ana.device.signing,
+        vec![SpaceOp::delete(cy)],
+        Some(5),
+    )
+    .unwrap();
+    assert!(node_of(a, &cy).deleted);
+    let d = vec![SpaceOp::delete(c)];
+    a.write(&t.ana.log, &t.ana.device.signing, d, Some(5))
+        .unwrap();
+    assert_eq!(relationship::conversation(a), None);
+    settled(a);
+}
+
+/// D101: nor does a writer's delete of a node that has one of them beneath
+/// it, as the delete's causal past and its own entry have it; one with none
+/// beneath it counts, and one written not knowing of it yields to the move.
+#[test]
+fn a_writers_delete_of_what_holds_the_conversation_is_ignored() {
+    use cardinal_space::files::created_node as derived_id;
+    use cardinal_space::{NodeKind, ROOT};
+    let mut t = three();
+    let c = relationship::conversation(&t.spaces[0]).unwrap();
+    let cy = member_node(&t.spaces[0], t.cy.id());
+    let [a, b, d] = &mut t.spaces;
+    let folder = |name: &str, under| {
+        SpaceOp::create(
+            NodeKind::Uint(200),
+            under,
+            name,
+            cardinal_encoding::Record::new(),
+        )
+    };
+    let write = |sp: &mut Space, p: &Person, ops: Vec<SpaceOp>| {
+        sp.write_entry(&p.log, &p.device.signing, ops, Some(4))
+            .unwrap()
+            .0
+    };
+    let e = write(b, &t.bo, vec![folder("top", ROOT), folder("plain", ROOT)]);
+    let (top, plain) = (derived_id(&e, 0), derived_id(&e, 1));
+    let e = write(b, &t.bo, vec![folder("inner", top)]);
+    let inner = derived_id(&e, 0);
+    sync(b, d, &t.cy.enc);
+    // Bo moves the conversation into it; Cy, not knowing, deletes the folder.
+    write(b, &t.bo, vec![SpaceOp::mv(c, inner, "conversation")]);
+    write(d, &t.cy, vec![SpaceOp::delete(top)]);
+    // Then Bo deletes it, knowing, and one that holds nothing.
+    write(b, &t.bo, vec![SpaceOp::delete(top), SpaceOp::delete(plain)]);
+    assert!(!node_of(b, &top).deleted && !node_of(b, &c).deleted);
+    assert!(node_of(b, &plain).deleted, "the rest of the entry stands");
+    // Moved in and deleted in one entry.
+    let e = write(b, &t.bo, vec![folder("one", ROOT)]);
+    let one = derived_id(&e, 0);
+    let ops = vec![SpaceOp::mv(cy, one, "member"), SpaceOp::delete(one)];
+    write(b, &t.bo, ops);
+    assert!(!node_of(b, &one).deleted && !node_of(b, &cy).deleted);
+    settled(b);
+    // Moved out again, the folder is one like another.
+    write(b, &t.bo, vec![SpaceOp::mv(cy, ROOT, "member")]);
+    write(b, &t.bo, vec![SpaceOp::delete(one)]);
+    assert!(node_of(b, &one).deleted);
+    sync(b, a, &t.ana.enc);
+    sync(d, a, &t.ana.enc);
+    sync(d, b, &t.bo.enc);
+    assert_eq!(settled(a), settled(b));
+    // Cy's had nothing beneath it that she knew of: it yields to the move.
+    let n = node_of(a, &top);
+    assert!(!n.deleted && n.delete_conflict);
+    assert!(!node_of(a, &c).deleted);
+    assert!(said(a).contains(&"hello from cy".to_owned()));
+}
+
+/// D101: an ignored delete touches nothing, so an admin's delete written
+/// beside it takes effect, with no conflict.
+#[test]
+fn an_admins_delete_does_not_yield_to_an_ignored_one() {
+    let mut t = three();
+    let cy = member_node(&t.spaces[0], t.cy.id());
+    let c = relationship::conversation(&t.spaces[0]).unwrap();
+    let [a, b, _] = &mut t.spaces;
+    let gone = |n| vec![SpaceOp::delete(n)];
+    a.write(&t.ana.log, &t.ana.device.signing, gone(cy), Some(4))
+        .unwrap();
+    a.write(&t.ana.log, &t.ana.device.signing, gone(c), Some(4))
+        .unwrap();
+    b.write(&t.bo.log, &t.bo.device.signing, gone(cy), Some(4))
+        .unwrap();
+    b.write(&t.bo.log, &t.bo.device.signing, gone(c), Some(4))
+        .unwrap();
+    sync(a, b, &t.bo.enc);
+    sync(b, a, &t.ana.enc);
+    assert_eq!(settled(a), settled(b));
+    for n in [cy, c] {
+        assert!(node_of(a, &n).deleted && !node_of(a, &n).delete_conflict);
+    }
+}
+
+/// Who is an admin is whom any valid entry made one, as for a `set`: made
+/// one later, what they deleted before counts, in whatever order it comes.
+#[test]
+fn a_delete_counts_once_its_writer_is_an_admin() {
+    let mut t = three();
+    let cy = member_node(&t.spaces[0], t.cy.id());
+    let [a, b, d] = &mut t.spaces;
+    b.write(
+        &t.bo.log,
+        &t.bo.device.signing,
+        vec![SpaceOp::delete(cy)],
+        Some(4),
+    )
+    .unwrap();
+    sync(b, a, &t.ana.enc);
+    assert!(!node_of(a, &cy).deleted);
+    let up = vec![SpaceOp::add_member(t.bo.id(), ADMIN)];
+    a.write(&t.ana.log, &t.ana.device.signing, up, Some(5))
+        .unwrap();
+    assert!(node_of(a, &cy).deleted);
+    sync(a, b, &t.bo.enc);
+    sync(a, d, &t.cy.enc);
+    assert_eq!(settled(a), settled(b));
+    assert_eq!(settled(a), settled(d));
+}
+
+/// Moves, folders and deletes by the owner and two writers, apart and
+/// together: the state as it came, worked out again and by the definition
+/// is one state, and no writer's delete takes a member node or the
+/// conversation.
+#[test]
+fn ignored_deletes_come_out_alike_however_they_come() {
+    use cardinal_space::files::created_node as derived_id;
+    use cardinal_space::{NodeKind, ROOT};
+    for seed in 1u64..40 {
+        let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let mut roll = |n: usize| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x % n as u64) as usize
+        };
+        let mut t = three();
+        let c = relationship::conversation(&t.spaces[0]).unwrap();
+        let kept = [
+            c,
+            member_node(&t.spaces[0], t.bo.id()),
+            member_node(&t.spaces[0], t.cy.id()),
+        ];
+        let mut nodes = kept.to_vec();
+        for _ in 0..24 {
+            let who = roll(3);
+            let p = [&t.ana, &t.bo, &t.cy][who];
+            let sp = &mut t.spaces[who];
+            let known: Vec<_> = nodes
+                .iter()
+                .filter(|n| sp.state().node(n).is_some())
+                .copied()
+                .collect();
+            let mut ops = Vec::new();
+            let mut made = 0;
+            for _ in 0..1 + roll(3) {
+                let n = known[roll(known.len())];
+                let under = if roll(3) == 0 {
+                    ROOT
+                } else {
+                    known[roll(known.len())]
+                };
+                ops.push(match roll(4) {
+                    0 => {
+                        made += 1;
+                        SpaceOp::create(
+                            NodeKind::Uint(200),
+                            under,
+                            "f",
+                            cardinal_encoding::Record::new(),
+                        )
+                    }
+                    1 => SpaceOp::mv(n, under, "m"),
+                    // the owner's deletes of these are another matter
+                    _ if who == 0 && kept.contains(&n) => continue,
+                    _ => SpaceOp::delete(n),
+                });
+            }
+            if ops.is_empty() {
+                continue;
+            }
+            let places: Vec<usize> = (0..ops.len())
+                .filter(|i| {
+                    ops[*i]
+                        .record()
+                        .get(0)
+                        .and_then(cardinal_encoding::Value::as_uint)
+                        == Some(32)
+                })
+                .collect();
+            assert_eq!(places.len(), made);
+            let (e, _) = sp
+                .write_entry(&p.log, &p.device.signing, ops, Some(4))
+                .unwrap();
+            nodes.extend(places.into_iter().map(|i| derived_id(&e, i)));
+            if roll(3) == 0 {
+                let (from, to) = (roll(3), roll(3));
+                if from != to {
+                    let keys = [&t.ana, &t.bo, &t.cy][to];
+                    let [from, to] = t.spaces.get_disjoint_mut([from, to]).unwrap();
+                    sync(from, to, &keys.enc);
+                }
+            }
+        }
+        for i in [0, 1, 2, 0, 1] {
+            for (to, p) in [&t.ana, &t.bo, &t.cy].into_iter().enumerate() {
+                if to != i {
+                    let [from, to] = t.spaces.get_disjoint_mut([i, to]).unwrap();
+                    sync(from, to, &p.enc);
+                }
+            }
+        }
+        let one = settled(&t.spaces[0]);
+        assert_eq!(one, settled(&t.spaces[1]), "seed {seed}");
+        assert_eq!(one, settled(&t.spaces[2]), "seed {seed}");
+        // only the owner's delete of a folder above them may have taken one
+        let sp = &t.spaces[0];
+        for k in kept {
+            let by = node_of(sp, &k).deleted_in();
+            let by = by.and_then(|e| sp.entry(&e)).map(|e| e.author());
+            assert!(by.is_none_or(|w| w == t.ana.id()), "seed {seed}");
+        }
+    }
+}
+
 #[test]
 fn a_canonical_state_that_is_no_tree_is_refused() {
     let t = three();

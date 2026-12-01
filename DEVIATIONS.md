@@ -2832,6 +2832,18 @@ asks for around that is not built yet.
   records the host as a fetcher that never acknowledges, so acknowledgements
   from the owner's other devices free nothing and retention does. Nothing asks
   a host for envelopes yet except itself, which lets go of them one by one.
+### Deletes in a group (D101, `profiles.md#group`)
+
+- **Who is an admin** is read for a `delete` as for a `set`: whom any valid
+  entry of the space made one, whenever. A delete that did not count comes
+  to count once its writer is made an admin, and the state is worked out
+  again then (`State::changes_what_counts`).
+- **"As the delete's causal past has it"** includes the ops before it in its
+  own entry, as a delete's touching does (`state.md`, Deletion).
+- A `move` of a member node or the conversation node, and a `restore` of
+  one an admin deleted, are anybody's, as the specification says nothing
+  else.
+
 ### Calls with several people (D92 to D94, `profiles.md#a-group-made-for-a-call`)
 
 Readings chosen where the specification is silent, and what is not built:

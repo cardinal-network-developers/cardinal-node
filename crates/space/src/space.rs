@@ -814,7 +814,7 @@ impl Space {
                     .collect();
                 self.valid_heads = left;
                 self.valid_heads.insert(*id);
-                if after_all {
+                if after_all && !self.state.changes_what_counts(e) {
                     // It descends from everything applied, so it comes last
                     // in log order among what is valid.
                     self.state.append(&self.dag, e);
