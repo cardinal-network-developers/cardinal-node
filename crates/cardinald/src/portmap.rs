@@ -661,7 +661,11 @@ pub async fn keep(d: Arc<Daemon>) {
         // else nothing is asked of the router, and nothing sent to it: a
         // mapping held on another network is let go without a word to
         // this one's router, and lapses there.
-        let router = crate::networks::find_router().await;
+        // Nor is anything sent to find which it is, where none is asked.
+        let router = match port {
+            Some(_) => crate::networks::find_router().await,
+            None => crate::networks::router_now(),
+        };
         if !router.is_some_and(|_| crate::networks::on_mine(&d)) {
             let dropped = {
                 let mut st = d.portmap.lock().unwrap_or_else(|e| e.into_inner());

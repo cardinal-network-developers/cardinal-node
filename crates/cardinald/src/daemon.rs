@@ -2196,7 +2196,14 @@ impl Daemon {
         let Some(port) = self.endpoint.tcp_addr().map(|a| a.port()) else {
             return;
         };
-        let cfg = self.mdns_config();
+        let Some(cfg) = self.mdns_config() else {
+            tracing::warn!(
+                "LAN discovery: not running (it needs an IPv4 address to listen on, and this \
+                 device listens on {})",
+                self.config().listen
+            );
+            return;
+        };
         let d = self.clone();
         tokio::spawn(async move {
             use cardinal_contact::discovery::{self as disc, check_tag_txt, CONTACTS};
@@ -2342,19 +2349,30 @@ impl Daemon {
         });
     }
 
-    /// The multicast DNS configuration.
-    /// `CARDINAL_TEST_MDNS_INTERFACE` names the interface address to use,
-    /// as tests on loopback do.
-    pub fn mdns_config(&self) -> cardinal_contact::mdns::MdnsConfig {
-        let mut cfg = cardinal_contact::mdns::MdnsConfig {
-            port: self.config().mdns(),
-            ..Default::default()
-        };
-        let named = std::env::var("CARDINAL_TEST_MDNS_INTERFACE").ok();
-        if let Some(ip) = named.and_then(|i| i.parse().ok()) {
-            cfg.interface = ip;
+    /// The address this device listens on, every one (unspecified) or one
+    /// in particular.
+    pub fn listen_ip(&self) -> Option<std::net::IpAddr> {
+        let e = &self.endpoint;
+        e.tcp_addr().or(e.udp_addr()).map(|a| a.ip())
+    }
+
+    /// The multicast DNS configuration, for everything that announces or
+    /// looks on the local network, pairing included: `None` where this run
+    /// does neither (`--no-discovery`, or a listen address multicast does
+    /// not go with). It follows the address this device listens on
+    /// ([`multicast_on`]). `CARDINAL_TEST_MDNS_INTERFACE` names the
+    /// interface address to use instead, as tests on loopback do.
+    pub fn mdns_config(&self) -> Option<cardinal_contact::mdns::MdnsConfig> {
+        let config = self.config();
+        if !config.discovers() {
+            return None;
         }
-        cfg
+        let named = std::env::var("CARDINAL_TEST_MDNS_INTERFACE").ok();
+        Some(cardinal_contact::mdns::MdnsConfig {
+            port: config.mdns(),
+            interface: multicast_on(self.listen_ip()?, named.as_deref())?,
+            ..Default::default()
+        })
     }
 
     pub(crate) async fn discovered(self: &Arc<Self>, addr: SocketAddr) {
@@ -2653,6 +2671,24 @@ impl Daemon {
     }
 }
 
+/// The interface address multicast DNS (IPv4 only) runs on, unspecified for
+/// the system's default, for a device listening on `listen`: an address it
+/// does not listen on is not announced, so one that listens on a single
+/// address joins and sends there alone, and one that listens on a single
+/// IPv6 address not at all. `named` is a test's interface address, in place
+/// of that; one that is no address is none, and not the default.
+fn multicast_on(listen: std::net::IpAddr, named: Option<&str>) -> Option<std::net::Ipv4Addr> {
+    use std::net::{IpAddr, Ipv4Addr};
+    if let Some(named) = named {
+        return named.parse().ok();
+    }
+    match listen.to_canonical() {
+        IpAddr::V4(ip) => Some(ip),
+        IpAddr::V6(ip) if ip.is_unspecified() => Some(Ipv4Addr::UNSPECIFIED),
+        IpAddr::V6(_) => None,
+    }
+}
+
 /// Whether an address is one of this machine's.
 pub fn is_local_ip(ip: &std::net::IpAddr) -> bool {
     if ip.is_loopback() {
@@ -2673,6 +2709,33 @@ pub fn local_ips() -> Vec<std::net::IpAddr> {
         }
     }
     v
+}
+
+#[cfg(test)]
+mod multicast_tests {
+    use super::multicast_on;
+    use std::net::Ipv4Addr;
+
+    /// Multicast DNS runs where the device listens, and nowhere else.
+    #[test]
+    fn multicast_follows_the_listen_address() {
+        let on = |listen: &str, named| multicast_on(listen.parse().unwrap(), named);
+        assert_eq!(on("0.0.0.0", None), Some(Ipv4Addr::UNSPECIFIED));
+        assert_eq!(on("::", None), Some(Ipv4Addr::UNSPECIFIED));
+        assert_eq!(on("127.0.0.1", None), Some(Ipv4Addr::LOCALHOST));
+        assert_eq!(
+            on("::ffff:192.0.2.7", None),
+            Some(Ipv4Addr::new(192, 0, 2, 7))
+        );
+        assert_eq!(on("::1", None), None, "no IPv4 address listens");
+        assert_eq!(on("2001:db8::7", None), None);
+        assert_eq!(on("0.0.0.0", Some("127.0.0.1")), Some(Ipv4Addr::LOCALHOST));
+        assert_eq!(
+            on("0.0.0.0", Some("loopback")),
+            None,
+            "a test's interface mistyped is none, not the real one"
+        );
+    }
 }
 
 #[cfg(test)]

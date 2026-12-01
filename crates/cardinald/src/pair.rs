@@ -8,13 +8,17 @@
 //! pairing secret, over which the new device receives the log. Once the log
 //! names it, the new device reconnects as a member and everything syncs.
 //!
+//! The pairing socket is bound where the service listens, and the code is
+//! advertised and looked for by multicast DNS only where the service does
+//! local discovery; without it, pairing goes by the code and the address.
+//!
 //! Both carriers at once: the LAN (multicast DNS and UDP), and, where
 //! Bluetooth is on, the tag made from the code's channel, with the pairing
 //! and then the link session on one L2CAP channel. Over Bluetooth the admin
 //! dials the new device again once it has joined, since a new device knows
 //! no address of the admin's there.
 
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -63,25 +67,31 @@ pub async fn show(d: &Arc<Daemon>) -> anyhow::Result<Shown> {
         );
     }
     let local = local_device(d, None, None);
-    let shower = Shower::bind(local, "0.0.0.0:0".parse().expect("addr"), None).await?;
+    // Where the service listens, and nowhere else.
+    let ip = d.listen_ip().ok_or_else(|| {
+        anyhow::anyhow!("this device listens nowhere, so no device can reach it to add it")
+    })?;
+    let shower = Shower::bind(local, SocketAddr::new(ip, 0), None).await?;
     let code = shower.code().clone();
     // Over Bluetooth too, whenever it is on while the code shows.
     let (tx, rx) = tokio::sync::mpsc::channel(4);
     crate::bluetooth::show_pairing(d, code.channel, tx);
     let shower = shower.with_channels(rx);
     let port = shower.local_addr()?.port();
-    let ad = match advertise_pairing(d.mdns_config(), code.channel, port, Duration::from_secs(1)) {
-        Ok(a) => Some(a),
-        Err(e) => {
-            tracing::warn!("cannot advertise the pairing code on the LAN: {e}");
-            None
-        }
+    let ad = d.mdns_config().and_then(|cfg| {
+        advertise_pairing(cfg, code.channel, port, Duration::from_secs(1))
+            .map_err(|e| tracing::warn!("cannot advertise the pairing code on the LAN: {e}"))
+            .ok()
+    });
+    let addrs = if ip.is_unspecified() {
+        local_ips()
+            .into_iter()
+            .chain([Ipv4Addr::LOCALHOST.into()])
+            .map(|ip| SocketAddr::new(ip, port))
+            .collect()
+    } else {
+        vec![SocketAddr::new(ip, port)]
     };
-    let mut addrs: Vec<SocketAddr> = local_ips()
-        .into_iter()
-        .map(|ip| SocketAddr::new(ip, port))
-        .collect();
-    addrs.push(SocketAddr::from(([127, 0, 0, 1], port)));
     *d.pairing.lock().unwrap_or_else(|e| e.into_inner()) = PairState::Showing {
         code: code.to_string(),
     };
@@ -330,7 +340,17 @@ async fn find_and_pair(
     local: &LocalDevice,
     code: &PairingCode,
 ) -> anyhow::Result<(Paired, Over)> {
-    let lan = find_pairing(d.mdns_config(), code.channel, Duration::from_secs(20));
+    // With discovery off the network is not searched, and it is said so.
+    let mdns = d.mdns_config();
+    let search = || async move {
+        match mdns {
+            Some(cfg) => find_pairing(cfg, code.channel, Duration::from_secs(20))
+                .await
+                .ok(),
+            None => None,
+        }
+    };
+    let lan = search();
     let ble = crate::bluetooth::find_pairing(d, code.channel);
     tokio::pin!(lan, ble);
     let (mut lan_done, mut ble_done) = (false, false);
@@ -339,7 +359,7 @@ async fn find_and_pair(
         tokio::select! {
             r = &mut lan, if !lan_done => {
                 lan_done = true;
-                if let Ok(addr) = r {
+                if let Some(addr) = r {
                     return Ok((pair_on_lan(local, code, addr).await?, Over::Lan(addr)));
                 }
             }
@@ -371,7 +391,7 @@ async fn find_and_pair(
                 tracing::info!("pairing over Bluetooth failed: {e:#}; trying the local network");
                 ble_failed = Some(e);
                 if lan_done {
-                    lan.set(find_pairing(d.mdns_config(), code.channel, Duration::from_secs(20)));
+                    lan.set(search());
                     lan_done = false;
                 }
             }
@@ -379,7 +399,24 @@ async fn find_and_pair(
         }
     }
     if let Some(e) = ble_failed {
-        return Err(e.context("not found on the local network either"));
+        return Err(e.context(match mdns {
+            Some(_) => "not found on the local network either",
+            None => {
+                "this device does not look on the local network (give the new device's address \
+                 with `--at`)"
+            }
+        }));
+    }
+    if mdns.is_none() {
+        anyhow::bail!(
+            "{}this device does not look for others on the local network. Give the new \
+             device's address: `cardinal pair <code> --at <address shown on the new device>`",
+            if crate::bluetooth::is_running(d) {
+                "could not find the device showing that code over Bluetooth, and "
+            } else {
+                ""
+            }
+        );
     }
     anyhow::bail!(
         "could not find the device showing that code on the local network{}. Are both on the \
