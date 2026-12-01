@@ -4,11 +4,14 @@
 //! goes in a relationship space.
 
 use cardinal_encoding::{Record, Value};
+use cardinal_identity::EntryId;
 
-use crate::entry::{IdentityId, NodeId, NodeKind, Profile, SpaceId, SpaceOp};
+use crate::entry::{
+    derived_id, IdentityId, NodeId, NodeKind, Profile, SpaceEntry, SpaceId, SpaceOp, SpaceOpBody,
+};
 use crate::relationship::{the_conversation as conversation, CONVERSATION};
 use crate::space::Space;
-use crate::state::{Node, State, ROOT};
+use crate::state::{FieldValue, Node, State, ROOT};
 
 /// The group profile.
 pub const GROUP: Profile = Profile::Core(4);
@@ -168,24 +171,56 @@ pub fn role_of(space: &Space, who: &IdentityId) -> Option<u64> {
     space.role_of(who)
 }
 
-/// A field's current value among those an admin or the owner set: nobody
-/// else's say counts on a member node or the group's settings.
+/// A field's value as admins and the owner set it: nobody else's `set`
+/// counts on a member node or the group's settings, and others are ignored
+/// (`profiles.md#group`), so one written over an admin's value leaves that
+/// value standing.
+///
+/// A value a successor carried counts for nothing by itself: who wrote it
+/// is not here to judge. The owner sets these fields again, as the old
+/// space resolved them, in the successor's genesis ([`reassert_ops`]).
 fn admins_value<'a>(space: &'a Space, n: &'a Node, key: u64) -> Option<&'a Value> {
     let dag = space.dag();
-    n.values(key).iter().rev().find_map(|v| {
-        // A value a successor carried was judged where it was written,
-        // and the owner, who wrote the successor, stands behind it
-        // (`spaces.md#what-comes-across`).
-        // A value a successor carried counts for nothing by itself: who
-        // wrote it is not here to judge. The owner sets these fields again,
-        // as the old space resolved them, in the successor's genesis
-        // ([`reassert_ops`]).
-        let counts = match dag.get(&v.entry) {
-            Some(e) => role_of(space, &e.author()).is_some_and(|r| r >= ADMIN),
-            None => false,
+    let admins = |e: &SpaceEntry| role_of(space, &e.author()).is_some_and(|r| r >= ADMIN);
+    let current = n.values(key);
+    let others = |v: &FieldValue| dag.get(&v.entry).is_some_and(|e| !admins(e));
+    if !current.iter().any(others) {
+        // Nothing an admin set was superseded by anyone else's.
+        return current.iter().rev().find_map(|v| {
+            let counts = dag.get(&v.entry).is_some();
+            counts.then_some(v.value.as_ref()).flatten()
+        });
+    }
+    // Somebody else's is among the current values, and what it superseded
+    // is not: what admins set is looked for in the entries themselves, and
+    // what another admin's `set` came after left out.
+    let mut set: Vec<(EntryId, Option<&Value>)> = Vec::new();
+    for id in space.state().applied() {
+        let Some(e) = dag.get(id).filter(|e| admins(e)) else {
+            continue;
         };
-        counts.then_some(v.value.as_ref()).flatten()
-    })
+        let mut last = None;
+        for (i, op) in e.ops().iter().enumerate() {
+            match op.body() {
+                SpaceOpBody::Create { fields, .. } if derived_id(id, i) == n.id => {
+                    last = fields.get(key).map(Some).or(last);
+                }
+                SpaceOpBody::Set {
+                    node,
+                    key: k,
+                    value,
+                    ..
+                } if *node == n.id && *k == key => last = Some(value.as_ref()),
+                _ => {}
+            }
+        }
+        if let Some(value) = last {
+            set.retain(|(was, _)| !dag.is_ancestor(was, id));
+            set.push((*id, value));
+        }
+    }
+    set.sort_by_key(|(id, _)| *id);
+    set.into_iter().rev().find_map(|(_, v)| v)
 }
 
 /// What the owner writes in the genesis of a successor of the group `old`, whose

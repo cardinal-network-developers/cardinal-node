@@ -466,8 +466,9 @@ fn what_a_writer_set_where_only_an_admin_counts_does_not_count_after() {
     };
     let was_name = group::name(&t.spaces[0]);
     let was_bo = name_of(&t.spaces[0], t.bo.id());
-    assert_ne!(was_name, "Bo's club");
-    assert_ne!(was_bo.as_deref(), Some("Boss"));
+    // Ignored, not blanked: what Ana said stands.
+    assert_eq!(was_name, "Family");
+    assert_eq!(was_bo.as_deref(), Some("Bo"));
     let named = [(t.ana.id(), OWNER), (t.bo.id(), WRITER)];
     let keys = [
         t.ana.enc.public_key().clone(),
@@ -486,6 +487,69 @@ fn what_a_writer_set_where_only_an_admin_counts_does_not_count_after() {
     bare.set_identities([t.ana.log.state(), t.bo.log.state()]);
     assert_eq!(group::name(&bare), was_name);
     assert_eq!(name_of(&bare, t.bo.id()), was_bo);
+}
+
+/// `profiles.md#group`: only an admin's or the owner's `set` on the
+/// group's settings and its member nodes counts, and others are ignored.
+/// One a writer wrote over the owner's, knowing it, leaves the owner's
+/// standing, on both sides; what the owner sets after counts; and of what
+/// the owner set on two branches, one of them written over, the last by
+/// entry, as if nobody else had written.
+#[test]
+fn a_writers_set_leaves_the_admins_value_standing() {
+    let mut t = three();
+    let c = relationship::conversation(&t.spaces[0]).unwrap();
+    let node_of = |sp: &Space, who: [u8; 32]| {
+        let all = group::members(sp);
+        all.into_iter().find(|m| m.identity == who).unwrap()
+    };
+    let bo = node_of(&t.spaces[0], t.bo.id()).node.unwrap();
+    let write = |sp: &mut Space, p: &Person, ops: Vec<SpaceOp>| {
+        sp.write(&p.log, &p.device.signing, ops, Some(5)).unwrap();
+    };
+    // Bo sets, clears, and sets again what he saw; and Ana's member node's identity.
+    for ops in [
+        vec![group::rename(c, "Bo's club")],
+        vec![
+            SpaceOp::set(c, 1, None),
+            group::set_introductions(c, false),
+            SpaceOp::set(bo, 1, None),
+            group::set_member_name(bo, "Boss"),
+        ],
+    ] {
+        write(&mut t.spaces[1], &t.bo, ops);
+    }
+    let [a, b, _] = &mut t.spaces;
+    sync(b, a, &t.ana.enc);
+    for sp in [&*a, &*b] {
+        assert_eq!(group::name(sp), "Family");
+        assert!(group::introductions(sp));
+        let m = node_of(sp, t.bo.id());
+        assert_eq!((m.name.as_deref(), m.node), (Some("Bo"), Some(bo)));
+    }
+    // Ana renames it on two branches; Bo writes over one of them.
+    let mut other = Space::open_genesis(a.sealed(&a.id()).unwrap(), &[&t.ana.enc], None).unwrap();
+    other.set_identities([t.ana.log.state(), t.bo.log.state(), t.cy.log.state()]);
+    sync(a, &mut other, &t.ana.enc);
+    write(a, &t.ana, vec![group::rename(c, "Family one")]);
+    write(&mut other, &t.ana, vec![group::rename(c, "Family two")]);
+    let both = {
+        let mut seen =
+            Space::open_genesis(a.sealed(&a.id()).unwrap(), &[&t.ana.enc], None).unwrap();
+        seen.set_identities([t.ana.log.state(), t.bo.log.state(), t.cy.log.state()]);
+        sync(a, &mut seen, &t.ana.enc);
+        sync(&other, &mut seen, &t.ana.enc);
+        group::name(&seen)
+    };
+    sync(a, b, &t.bo.enc);
+    write(b, &t.bo, vec![group::rename(c, "mine")]);
+    sync(&other, b, &t.bo.enc);
+    assert_eq!(group::name(b), both);
+    sync(b, a, &t.ana.enc);
+    assert_eq!(group::name(a), both);
+    // What she says after both stands.
+    write(a, &t.ana, vec![group::rename(c, "The family")]);
+    assert_eq!(group::name(a), "The family");
 }
 
 #[test]
