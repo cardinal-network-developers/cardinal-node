@@ -4,7 +4,8 @@
 //! It works on a store of any format, because it parses none of it: it
 //! counts files and removes them by name. It removes this device's keys,
 //! the identity log, the spaces, the objects, files being written, other
-//! people's logs, the mailbox, the state files and the format marker. It
+//! people's logs, the mailbox, contacts' pictures, the state files and the
+//! format marker. It
 //! leaves `config.toml`, and anything in the directory that the node did
 //! not write. It leaves the files kept on this device only (`local/`,
 //! `local-shared/`), which are the person's own and exist nowhere else,
@@ -17,7 +18,7 @@ use crate::paths::Paths;
 
 /// The directories the node writes in a data directory, the two kept on
 /// this device only aside.
-const DIRS: [&str; 7] = [
+const DIRS: [&str; 8] = [
     "spaces",
     "blobs",
     "staging",
@@ -25,6 +26,7 @@ const DIRS: [&str; 7] = [
     "mailbox",
     "recovery-helper",
     "personas",
+    "pictures",
 ];
 
 /// What `.cardinalignore` keeps on this device only: the person's own
@@ -33,7 +35,7 @@ const LOCAL: [&str; 2] = ["local", "local-shared"];
 
 /// The files the node writes there. Each may have a `.tmp` beside it, left
 /// by a write that was interrupted.
-const STATE: [&str; 10] = [
+const STATE: [&str; 12] = [
     "link.json",
     "guarding.json",
     "recovering.json",
@@ -43,7 +45,9 @@ const STATE: [&str; 10] = [
     "peers.json",
     "copies.json",
     "old-versions.json",
+    "outside.json",
     "control.sock",
+    "bluetooth.sock",
 ];
 
 /// What is in a data directory, counted without reading any of it.
@@ -212,6 +216,9 @@ mod tests {
             put(f, b"{}");
         }
         put("old-versions.json", b"{}");
+        put("outside.json", b"{}");
+        put("pictures/ab.png", b"a face");
+        put("bluetooth.sock", b"");
         put("peers.tmp", b"{");
         put("control.sock", b"");
         put("local/notes/draft.txt", &[0; 5]);
@@ -246,7 +253,7 @@ mod tests {
         assert_eq!(f, all);
         assert!(f.anything(false));
         // nothing was touched
-        assert_eq!(names(&paths.home).len(), 19);
+        assert_eq!(names(&paths.home).len(), 22);
         let empty = tempfile::tempdir().unwrap();
         let none = found(&Paths::at(empty.path()));
         assert_eq!(none, Found::default());
