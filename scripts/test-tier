@@ -13,8 +13,8 @@ tests/tiers.txt names it (cardinal/guardians). Which binaries run:
             word every binary. Outside the release tier the slow tests of
             tests/tiers.txt are left out, unless --slow.
   release   every binary, every test, and the checks around them: fmt,
-            clippy, a build without a folder, the doc-tests and the API
-            tables. A test that cannot run here (no FUSE, no multicast, no
+            clippy, a build without a folder, a build for Android, the
+            doc-tests and the API tables. A test that cannot run here (no FUSE, no multicast, no
             specification checkout, CARDINAL_OLD_BIN not set) fails rather
             than skipping: CARDINAL_TEST_STRICT=1. With words, only those
             binaries run, strictly, without the checks around them: for a
@@ -38,6 +38,9 @@ Options:
                    the 0.1.27 binary, for the one versions test that needs
                    a release from before call groups (release needs it here
                    or in CARDINAL_BIN_0_1_27)
+  --android-ndk PATH
+                   the Android NDK, for the build for Android (release
+                   needs it here or in ANDROID_NDK_HOME)
   --port-base N    the first port of the blocks (default 20000, or
                    CARDINAL_TEST_PORT_BASE): two runs on one machine at
                    once each need blocks of their own, --jobs x 1500 ports
@@ -70,6 +73,9 @@ AREAS = {"all", "basics", "files", "groups", "recovery", "contacts", "reach",
 # another binary nor a daemon's outgoing socket takes a test's port between
 # its check and its bind.
 PORT_BASE, PORT_BLOCK, MAX_JOBS = 20000, 1500, 8
+# The build for Android: the phones' target, at the API level the app's
+# service is built for.
+ANDROID_TARGET, ANDROID_API = "aarch64-linux-android", 29
 # Where Linux starts handing out ports for port 0.
 EPHEMERAL = 32768
 
@@ -322,6 +328,7 @@ def main():
     ap.add_argument("--list", action="store_true")
     ap.add_argument("--old-bin")
     ap.add_argument("--bin-0-1-27", dest="bin_0_1_27")
+    ap.add_argument("--android-ndk", dest="android_ndk")
     ap.add_argument("--port-base", type=int)
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("-h", "--help", action="store_true")
@@ -374,6 +381,19 @@ def main():
         if not os.access(pinned, os.X_OK):
             fail(f"the 0.1.27 binary {pinned} cannot be run")
         env["CARDINAL_BIN_0_1_27"] = str(Path(pinned).resolve())
+    android_env = None
+    if release and not a.words:
+        ndk = a.android_ndk or env.get("ANDROID_NDK_HOME")
+        if not ndk:
+            fail("release needs the Android NDK: --android-ndk or ANDROID_NDK_HOME")
+        bin_dir = Path(ndk) / "toolchains" / "llvm" / "prebuilt" / "linux-x86_64" / "bin"
+        cc = bin_dir / f"{ANDROID_TARGET}{ANDROID_API}-clang"
+        if not os.access(cc, os.X_OK):
+            fail(f"the Android NDK at {ndk} has no {cc.name}")
+        under = ANDROID_TARGET.replace("-", "_")
+        android_env = dict(os.environ)
+        android_env[f"CC_{under}"] = str(cc)
+        android_env[f"AR_{under}"] = str(bin_dir / "llvm-ar")
 
     target = Path(env.get("CARGO_TARGET_DIR", ROOT / "target"))
     logs = Path(a.logs) if a.logs else target / "test-tier" / (
@@ -421,6 +441,13 @@ def main():
         checks_ok &= check("no-folder", ["cargo", "check", "-p", "cardinald",
                                          "--no-default-features", "--bin", "cardinald",
                                          "--locked"], logs)
+        # Main once stopped building for Android unseen (dba8ec2): a
+        # dependency's call that only Linux has. The phone's service is
+        # built as the app builds it.
+        checks_ok &= check("android", ["cargo", "check", "-p", "cardinald",
+                                       "--no-default-features", "--bin", "cardinald",
+                                       "--target", ANDROID_TARGET, "--locked"],
+                           logs, android_env)
         checks_ok &= check("doc-tests", ["cargo", "test", "--workspace", "--doc",
                                          "--locked"], logs, env)
         tables = logs / "api-tables.md"
