@@ -20,6 +20,10 @@ interface 11 schema uint
 interface 12 min_service text
 interface 13 unnamed_status text
 interface 14 why {field}
+interface 15 bridge_says [{message}]
+interface 16 bridge_asks [{message}]
+interface 17 bridge_version uint
+interface 18 max_bridge_message uint
 layout 1 arguments_from uint
 layout 2 fields_from uint
 layout 3 kind uint

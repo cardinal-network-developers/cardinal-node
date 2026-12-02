@@ -28,7 +28,13 @@
 //!   `version`, compared as `new_enough` in the crate's lib.rs says); key 1
 //!   of an error, `why` (a field: text, always there, so that an error's
 //!   reply without it, or with any of its fields of another type, is
-//!   unreadable, as a reply that was done is); what a refusal whose `why`
+//!   unreadable, as a reply that was done is); the messages of the
+//!   Bluetooth bridge (between an app that drives a radio and the service,
+//!   on a socket of their own; `crates/contact/src/ble/bridge.rs` says how
+//!   they go), what the app says, `bridge_says`, and what the service
+//!   says, `bridge_asks`, with the bridge's version, `bridge_version`,
+//!   which both ends must be of, and the largest message either way,
+//!   `max_bridge_message`, in bytes; what a refusal whose `why`
 //!   is empty is shown as when its status has no name in `statuses`,
 //!   `unnamed_status` (one that has a name is shown by it); and the
 //!   version of these records themselves, `schema`, which rises when a
@@ -59,7 +65,7 @@
 //!   the asking ends with that error; and a listing whose every item is too
 //!   large is answered empty, its items left out, as a page past the last
 //!   one is.
-//! - *message* (an event or a frame): its number `n` (key 0 of the
+//! - *message* (an event, a frame or a message of the bridge): its number `n` (key 0 of the
 //!   message), `name` and `fields`, numbered from 1.
 //! - *field*: its number `n`, `name`, `type`, whether it is `optional` (it
 //!   may be left out, and a reader takes its absence as none; a field not
@@ -89,6 +95,7 @@ use crate::table::{Field, Page, Request, Ty};
 use crate::typed::{Ask, Wire};
 use crate::{each_request, typed};
 use crate::{key, status, MAX_MESSAGE, MIN_SERVICE};
+use crate::{BRIDGE_ASKS, BRIDGE_SAYS, BRIDGE_VERSION, MAX_BRIDGE_MESSAGE};
 use crate::{ERROR_FIELDS, EVENTS, FRAMES, NODE_ONLY, PROGRAM, REQUESTS, TOOLING, VERSION};
 
 typed!(
@@ -165,6 +172,10 @@ typed!(INTERFACE "interface" Interface {
     12 min_service: String,
     13 unnamed_status: String,
     14 why: FieldOf,
+    15 bridge_says: Vec<MessageOf>,
+    16 bridge_asks: Vec<MessageOf>,
+    17 bridge_version: u64,
+    18 max_bridge_message: u64,
 });
 
 /// The version of the export's own records, above: it rises when a
@@ -344,7 +355,9 @@ fn records() -> Vec<RecordOf> {
             _ => {}
         }
     }
-    let every = REQUESTS.iter().chain(PROGRAM).chain(EVENTS).chain(FRAMES);
+    let streams = EVENTS.iter().chain(FRAMES).chain(BRIDGE_SAYS);
+    let every = REQUESTS.iter().chain(PROGRAM).chain(streams);
+    let every = every.chain(BRIDGE_ASKS);
     for r in every {
         for f in r.args.iter().chain(r.reply) {
             walk(&f.ty, &mut seen);
@@ -410,6 +423,10 @@ fn interface() -> Interface {
         why: fields_of(std::slice::from_ref(&crate::typed::WHY_ROW))
             .pop()
             .expect("why's row"),
+        bridge_says: BRIDGE_SAYS.iter().map(message_of).collect(),
+        bridge_asks: BRIDGE_ASKS.iter().map(message_of).collect(),
+        bridge_version: BRIDGE_VERSION,
+        max_bridge_message: MAX_BRIDGE_MESSAGE as u64,
     })
 }
 
@@ -555,6 +572,14 @@ fn the_export_reads_back_and_holds_every_request() {
         ("bytes", Some(32))
     );
     assert!(back.frames.iter().any(|f| f.name == "audio"));
+    // the bridge's, the two ways numbered apart
+    let says: Vec<u64> = back.bridge_says.iter().map(|m| m.n).collect();
+    assert!(back.bridge_says.iter().any(|m| m.name == "seen"));
+    assert!(back.bridge_asks.iter().any(|m| m.name == "connect"));
+    assert!(back.bridge_asks.iter().all(|m| !says.contains(&m.n)));
+    assert_eq!(back.bridge_version, BRIDGE_VERSION);
+    let seen = back.bridge_says.iter().find(|m| m.name == "seen").unwrap();
+    assert_eq!(seen.fields[0].r#type.size, Some(6));
     assert_eq!(back.version, VERSION);
     // what every message shares
     let st = |n: u64| {
@@ -699,4 +724,46 @@ fn the_exports_own_numbers_are_only_added() {
         "export-schema.txt lacks fields the export now has: write it anew with \
          CARDINAL_INTERFACE_EXPORT=write cargo test -p cardinal-interface --lib export"
     );
+}
+
+/// The bridge's messages, one to a line, after its version.
+fn bridge_text() -> String {
+    let mut out = format!("version {BRIDGE_VERSION}\n");
+    out += &format!("max {MAX_BRIDGE_MESSAGE}\n");
+    for (way, table) in [("says", BRIDGE_SAYS), ("asks", BRIDGE_ASKS)] {
+        for m in table {
+            out += &format!("{way} {} {}", m.n, m.name);
+            for f in m.args {
+                let optional = if f.optional { " optional" } else { "" };
+                out += &format!(", {} {} {}{optional}", f.n, f.name, ty_name(&f.ty));
+            }
+            out += "\n";
+        }
+    }
+    out
+}
+
+/// The bridge's messages are those [`BRIDGE_VERSION`] was given for
+/// (`bridge.txt`): any change of them raises it, and then
+/// `CARDINAL_INTERFACE_EXPORT=write` writes the file anew. Its two ends are
+/// of one build, and refuse each other where they are not.
+#[test]
+fn a_change_of_the_bridge_raises_its_version() {
+    let had = std::fs::read_to_string(path("bridge.txt")).unwrap_or_default();
+    let now = bridge_text();
+    if had == now {
+        return;
+    }
+    let version =
+        |t: &str| -> Option<u64> { t.lines().next()?.strip_prefix("version ")?.parse().ok() };
+    assert!(
+        version(&had).is_none_or(|v| v < BRIDGE_VERSION),
+        "the bridge's messages changed: raise BRIDGE_VERSION"
+    );
+    assert!(
+        std::env::var("CARDINAL_INTERFACE_EXPORT").as_deref() == Ok("write"),
+        "bridge.txt is of an earlier version: write it anew with \
+         CARDINAL_INTERFACE_EXPORT=write cargo test -p cardinal-interface --lib export"
+    );
+    std::fs::write(path("bridge.txt"), now).unwrap();
 }

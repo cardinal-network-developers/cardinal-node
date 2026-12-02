@@ -1,0 +1,21 @@
+version 1
+max 16384
+says 1 control, 1 version uint
+says 2 channel, 1 id uint
+says 3 incoming, 1 addr bytes6, 2 random bool
+says 4 state, 1 extended bool, 2 why_not text optional
+says 5 listening, 1 psm uint
+says 6 listen-failed, 1 why text
+says 7 seen, 1 addr bytes6, 2 data bytes, 3 random bool
+says 8 connect-failed, 1 id uint, 2 why text
+says 9 advertise-failed, 1 why text
+says 10 scan-failed, 1 why text
+asks 33 accepted, 1 version uint
+asks 34 refused, 1 version uint, 2 why text
+asks 35 listen
+asks 36 unlisten
+asks 37 advertise, 1 data bytes
+asks 38 unadvertise
+asks 39 scan
+asks 40 unscan
+asks 41 connect, 1 addr bytes6, 2 id uint, 3 psm uint, 4 random bool

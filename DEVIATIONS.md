@@ -1759,9 +1759,18 @@ Not implemented yet (the next milestone):
     and the internet still work." On BlueZ: an adapter whose
     `SupportedCapabilities` `MaxAdvLen` is shorter than the advertisement
     (105 bytes); one that does not say is tried. Through Android's bridge:
-    the app's `state` line carries `extended`
-    (`isLeExtendedAdvertisingSupported`); a state that says available
-    without it is not taken as available.
+    the app's `state` always carries `extended`
+    (`isLeExtendedAdvertisingSupported`).
+  - **The app's bridge is the node's own** (`crates/contact/src/ble/bridge.rs`,
+    not in the specification): where an app drives the radio, its messages
+    are records declared with the local interface's (`streams!`:
+    `BRIDGE_SAYS`, `BRIDGE_ASKS`) and exported with them, on a stream
+    socket, each with its length before it. The two ends are of one build:
+    each says `BRIDGE_VERSION` first, and an app of another, or one whose
+    messages are not these (JSON lines, before version 1), is refused with
+    why, which `why_not` then says; nothing is passed over and nothing
+    older is worked with. A test fails when a message changes without the
+    version rising.
   - **BlueZ only with privacy on.** Without the controller's privacy
     (`Privacy = device` in `/etc/bluetooth/main.conf`), BlueZ advertises
     and opens channels from the adapter's fixed public address, which
