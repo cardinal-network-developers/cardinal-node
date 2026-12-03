@@ -172,7 +172,7 @@ async fn fill(d: &Arc<Daemon>, dir: &std::path::Path) -> String {
         t.elapsed().as_secs_f64()
     );
     let t = Instant::now();
-    let g = cardinald::groups::create(d, "Bench", &[], false, true).unwrap();
+    let g = cardinald::groups::create(d, "Bench", &[], false).unwrap();
     let group = hex::encode(g.group);
     let text: String = "word ".repeat(MESSAGE_TEXT / 5);
     // more than a page: a page holds about 256 KiB
@@ -191,7 +191,7 @@ async fn fill(d: &Arc<Daemon>, dir: &std::path::Path) -> String {
     eprintln!("{n} messages written in {:.1} s", t.elapsed().as_secs_f64());
     let t = Instant::now();
     for i in 0..GROUPS {
-        cardinald::groups::create(d, &format!("Group {i:03}"), &[], false, true).unwrap();
+        cardinald::groups::create(d, &format!("Group {i:03}"), &[], false).unwrap();
     }
     eprintln!("{GROUPS} groups made in {:.1} s", t.elapsed().as_secs_f64());
     group
