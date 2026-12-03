@@ -940,10 +940,55 @@ impl Drop for Fetcher {
     }
 }
 
+/// `want` batches in flight to one peer. One at a time costs a round trip
+/// per 256 objects, which on a long path is most of the time a large
+/// difference takes (`benchmarks/reconcile.md` on branch `iblt`): eight
+/// keep a path of a few Mbit/s busy at an 80 ms round trip and cut a new
+/// device's fetch on a 20-minute one eightfold. A contact's device serves 32
+/// of a session's streams at once and own devices any number; a session
+/// opened with a token is served 8 streams at once and resets the rest
+/// (`mailbox::TOKEN_STREAMS`), so with any peer that is neither, four, which
+/// leave room for the reconciliation's own stream.
+const WANTS_IN_FLIGHT: usize = 8;
+const WANTS_IN_FLIGHT_OTHERS: usize = 4;
+
+/// The most one peer's fetcher holds or expects, in bytes: what has come and
+/// not been taken in, and an estimate of what the batches in flight bring,
+/// from the objects seen so far. A batch of 256 large entries (up to 256 KiB
+/// each) is let out alone however large; 32 MiB keeps eight batches of
+/// ordinary entries in flight, and a phone fetching from several peers at
+/// once within a few hundred MiB at worst.
+const FETCH_BUDGET: usize = 32 << 20;
+
+/// An object's size before any has been seen, for the estimate.
+const FIRST_GUESS: usize = 4096;
+
+/// Whether one more batch may go out, with `inflight` out already and
+/// `held` bytes come or expected; and if so, the size expected of each of
+/// its objects, from the `seen` objects of `seen_bytes` so far.
+fn room_for_a_batch(inflight: usize, held: usize, seen: usize, seen_bytes: usize) -> Option<usize> {
+    let each = seen_bytes.checked_div(seen).unwrap_or(FIRST_GUESS);
+    let next = each * cardinal_sync::MAX_WANT;
+    (inflight == 0 || held + next <= FETCH_BUDGET).then_some(each)
+}
+
+/// How many `want` batches to keep in flight to a peer of this kind.
+fn wants_in_flight(kind: PeerKind) -> usize {
+    match kind {
+        PeerKind::Own(_) | PeerKind::Contact(..) => WANTS_IN_FLIGHT,
+        _ => WANTS_IN_FLIGHT_OTHERS,
+    }
+}
+
+/// What one `want` batch brought: its ids, the bytes it was expected to
+/// bring, and the objects.
+type Fetched = (Vec<[u8; 32]>, usize, anyhow::Result<Vec<Vec<u8>>>);
+
 /// Takes batches of what `s`'s peer holds and this side lacks, asks for
-/// them, and takes the objects in, until the reconciliation has ended and
-/// nothing it learned is left: nothing for this peer, and nothing another
-/// peer is being asked for that this one could give if that one does not.
+/// them, several at a time, and takes the objects in, until the
+/// reconciliation has ended and nothing it learned is left: nothing for
+/// this peer, and nothing another peer is being asked for that this one
+/// could give if that one does not.
 async fn fetch_worker(
     d: &Arc<Daemon>,
     s: &Session,
@@ -953,18 +998,43 @@ async fn fetch_worker(
     ended: &std::sync::atomic::AtomicBool,
 ) -> anyhow::Result<()> {
     let peer = s.peer_static();
+    let window = wants_in_flight(d.classify(s));
     let mut got: Vec<Vec<u8>> = Vec::new();
     let mut bytes = 0usize;
     let mut asked: Vec<[u8; 32]> = Vec::new();
+    let mut inflight: tokio::task::JoinSet<Fetched> = tokio::task::JoinSet::new();
+    let mut expected = 0usize;
+    let (mut seen, mut seen_bytes) = (0usize, 0usize);
     let r: anyhow::Result<()> = async {
         loop {
             let over = ended.load(std::sync::atomic::Ordering::Acquire);
-            let batch = d
-                .spread
-                .lock()
-                .unwrap()
-                .take(&label, peer, cardinal_sync::MAX_WANT);
-            if batch.is_empty() {
+            // Ask for more while there is room, in batches and in bytes.
+            while inflight.len() < window {
+                let Some(each) =
+                    room_for_a_batch(inflight.len(), expected + bytes, seen, seen_bytes)
+                else {
+                    break;
+                };
+                let batch = d
+                    .spread
+                    .lock()
+                    .unwrap()
+                    .take(&label, peer, cardinal_sync::MAX_WANT);
+                if batch.is_empty() {
+                    break;
+                }
+                let guess = each * batch.len();
+                expected += guess;
+                let (d2, s2) = (d.clone(), s.clone());
+                inflight.spawn(async move {
+                    if let Some(t) = crate::news::late() {
+                        tokio::time::sleep(t).await;
+                    }
+                    let r = fetch_raw(&d2, &s2, label, &batch, access).await;
+                    (batch, guess, r)
+                });
+            }
+            if inflight.is_empty() {
                 if !got.is_empty() {
                     // Nothing more to ask for now: take in what came.
                     bytes = 0;
@@ -986,17 +1056,28 @@ async fn fetch_worker(
                 }
                 continue;
             }
-            if let Some(t) = crate::news::late() {
-                tokio::time::sleep(t).await;
-            }
-            let r = fetch_raw(d, s, label, &batch, access).await;
+            // An answer, or news of more to ask for while there is room.
+            let room = inflight.len() < window;
+            let joined = tokio::select! {
+                j = inflight.join_next() => j,
+                _ = wake.notified(), if room => None,
+            };
+            let Some(joined) = joined else { continue };
+            let (batch, guess, r) = joined?;
+            expected -= guess;
             asked.extend_from_slice(&batch);
             match r {
                 Ok(objects) => {
-                    bytes += objects.iter().map(Vec::len).sum::<usize>();
+                    let n = objects.iter().map(Vec::len).sum::<usize>();
+                    seen += objects.len();
+                    seen_bytes += n;
+                    bytes += n;
                     got.extend(objects);
                 }
                 Err(e) => {
+                    // What the others were asked for goes back to other
+                    // holders when this peer leaves.
+                    inflight.abort_all();
                     let objects = std::mem::take(&mut got);
                     let _ = ingest_from(d, s, label, objects, access, true).await;
                     settle(d, &label, peer, &std::mem::take(&mut asked));
@@ -1014,6 +1095,7 @@ async fn fetch_worker(
         }
     }
     .await;
+    inflight.abort_all();
     d.spread.lock().unwrap().leave(&label, peer);
     if r.is_ok() && d.spread.lock().unwrap().len(&label) == 0 {
         tracing::trace!("reconcile {}: all fetched", short(&label));
@@ -1637,6 +1719,43 @@ pub fn holds_all(set: &MemSet, ids: &[[u8; 32]]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wants_in_flight_follow_who_serves_them() {
+        assert_eq!(wants_in_flight(PeerKind::Own([1; 32])), WANTS_IN_FLIGHT);
+        assert_eq!(
+            wants_in_flight(PeerKind::Contact([2; 32], [3; 32])),
+            WANTS_IN_FLIGHT
+        );
+        assert_eq!(wants_in_flight(PeerKind::Stranger), WANTS_IN_FLIGHT_OTHERS);
+        // With the reconciliation's own stream, inside what a session
+        // opened with a token is served at once.
+        assert!(WANTS_IN_FLIGHT_OTHERS < crate::mailbox::TOKEN_STREAMS);
+    }
+
+    #[test]
+    fn batches_in_flight_stay_within_the_budget() {
+        // Nothing seen yet: a guess, and room for several batches.
+        let each = room_for_a_batch(0, 0, 0, 0).unwrap();
+        assert_eq!(each, FIRST_GUESS);
+        let batch = each * cardinal_sync::MAX_WANT;
+        let mut held = 0;
+        let mut n = 0;
+        while let Some(e) = room_for_a_batch(n, held, 0, 0) {
+            held += e * cardinal_sync::MAX_WANT;
+            n += 1;
+            assert!(n <= 1000);
+        }
+        assert_eq!(n, FETCH_BUDGET / batch);
+        // Ordinary entries: the whole window fits.
+        assert!(FETCH_BUDGET / (1200 * cardinal_sync::MAX_WANT) >= WANTS_IN_FLIGHT);
+        // The largest entries: one batch at a time, but always one.
+        let big = 256 * 1024;
+        assert_eq!(room_for_a_batch(0, 0, 10, 10 * big), Some(big));
+        assert_eq!(room_for_a_batch(1, 0, 10, 10 * big), None);
+        // What has come and not been taken in counts too.
+        assert_eq!(room_for_a_batch(1, FETCH_BUDGET, 10, 10_000), None);
+    }
 
     #[test]
     fn a_token_fetches_one_space_and_sends_nothing() {
