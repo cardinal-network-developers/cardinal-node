@@ -360,7 +360,7 @@ network.
 
 One base-encoded record per message each way, on a `SOCK_SEQPACKET`
 socket (on Windows a named pipe in message mode), as
-`apps.md#the-local-interface` says: a request's number in key 0 and its
+`interface.md` says: a request's number in key 0 and its
 arguments by number; a reply's status in key 0 (0 done, else an error
 number, with why in key 1) and its fields from key 2. `crates/interface`
 numbers everything; inside, and in what follows, requests and fields go by
@@ -372,7 +372,7 @@ replies in the text rendering with these names, and `cardinal api-trace
 --listen PATH` passes a client's messages on to the daemon and shows them.
 
 A request whose answer grows with what the person holds answers a page of
-it (`apps.md`, Pages; `table.rs` marks each with `paged!`): `limit`
+it (`interface.md`, Pages; `table.rs` marks each with `paged!`): `limit`
 items at most, as many as fit in a message (256 KiB) with the reply's
 other fields, from a cursor on, with `more` and, when there is more,
 `next`, the cursor of the next page. `messages` pages back from the

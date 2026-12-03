@@ -1,4 +1,4 @@
-//! The local interface (`apps.md#the-local-interface`): one request per
+//! The local interface (`interface.md`): one request per
 //! message and one reply per message, each a record in the base encoding,
 //! over a channel only the user who runs the daemon can open
 //! (`transport.rs`). `api` turns messages into the named form the
@@ -2176,7 +2176,7 @@ fn strings(req: &Value, name: &str) -> Vec<String> {
 }
 
 /// What a client knows of this device's power and network
-/// (`apps.md#the-local-interface`), and what the service makes of it.
+/// (`interface.md`), and what the service makes of it.
 #[cfg(any(test, debug_assertions, feature = "by-name"))]
 fn conditions(d: &Arc<Daemon>, req: &Value) -> anyhow::Result<Value> {
     let flag = |name| req.get(name).and_then(|v| v.as_bool());

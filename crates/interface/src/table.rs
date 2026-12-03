@@ -1,5 +1,5 @@
 //! Every request of the local interface, its number, and the numbers and
-//! types of its arguments and its reply's fields (`apps.md`, Requests).
+//! types of its arguments and its reply's fields (`interface.md`, Requests).
 //! Numbers are only ever added: one given here is never given to anything
 //! else, nor its type changed.
 //!
@@ -86,7 +86,7 @@ pub struct Request {
     pub name: &'static str,
     pub args: &'static [Field],
     pub reply: &'static [Field],
-    /// Whether its answer comes in pages, and how (`apps.md`, Pages).
+    /// Whether its answer comes in pages, and how (`interface.md`, Pages).
     pub page: Page,
     /// A request no longer answered: the service says it has no such
     /// request, and its number stays taken.
@@ -97,7 +97,7 @@ pub struct Request {
     pub stream: bool,
 }
 
-/// How a request's answer comes in pages (`apps.md`, Pages). The lists of
+/// How a request's answer comes in pages (`interface.md`, Pages). The lists of
 /// a paged reply are its fields that are lists, in the order of their
 /// numbers; its other fields come whole on every page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1168,7 +1168,7 @@ typed!(
     }
 );
 typed!(
-    /// The call under way (`apps.md`, *call*).
+    /// The call under way (`interface.md`, *call*).
     CALL "call" Call {
         /// In a group: how many frames came, and how many of them new.
         1 frames: Option<CallFrames>,
@@ -4259,7 +4259,7 @@ macro_rules! request_rows {
 
 each_request!(request_rows);
 
-/// The requests this implementation answers that `apps.md` does not
+/// The requests this implementation answers that `interface.md` does not
 /// describe in words, the node's own: marked in its tables (†), and in the
 /// export.
 pub static NODE_ONLY: &[&str] = &[
@@ -4394,7 +4394,7 @@ macro_rules! program {
 program!(PROGRAM_STORE: 1 "--store" -> StoreReply);
 program!(PROGRAM_CLEAR: 2 "--clear" -> Done);
 
-/// What the service's program says without starting (`apps.md`, The local
+/// What the service's program says without starting (`interface.md`, The local
 /// interface), by the option that asks it: one record on its standard
 /// output, numbered as a reply is, with nothing after it. `--store` says
 /// which data is there and what it holds, counted without reading any of
@@ -4405,7 +4405,7 @@ pub static PROGRAM: &[Request] = &[PROGRAM_STORE, PROGRAM_CLEAR];
 typed!(
     fields
     /// What an error's reply says besides why, in key 1, numbered as a
-    /// reply's fields are (`apps.md`, Errors): of error 4 to a paged
+    /// reply's fields are (`interface.md`, Errors): of error 4 to a paged
     /// request, which item was too large for a message on its own, by its
     /// place in the answer as `after` counts (`at`), and by its `id` where
     /// it has one, so that a client can ask for what comes after it.

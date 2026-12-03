@@ -2000,7 +2000,7 @@ fn state_of(read: bool, waiting: bool) -> &'static str {
 
 /// How many of a conversation's messages, oldest first, come before the
 /// message `before` names: its id, as bytes or typed in hex, or typed, the
-/// start of one shown here (`apps.md`, Pages). One taken back since keeps
+/// start of one shown here (`interface.md`, Pages). One taken back since keeps
 /// its place, so a page asked for after it is still the one before it.
 pub(crate) fn upto(
     sp: &Space,

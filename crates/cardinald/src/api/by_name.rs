@@ -218,7 +218,7 @@ pub const PAGE_OLDER: &str = "_page_older";
 /// says which item.
 pub type Unpaged = (u64, String, ErrorMore);
 
-/// Cuts a paged reply (`apps.md`, Pages) to the page the request asks
+/// Cuts a paged reply (`interface.md`, Pages) to the page the request asks
 /// for: at most `limit` items, and as many as fit in a message with the
 /// reply's other fields, from the cursor on; with `more` and, when there
 /// is more, `next`. Lists not paged are left whole. An item too large for

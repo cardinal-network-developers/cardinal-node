@@ -65,7 +65,7 @@ impl Inspection {
 }
 
 /// Where a page of entries or nodes starts, and how many are rendered for
-/// it (`apps.md`, Pages).
+/// it (`interface.md`, Pages).
 fn page_of(req: &Json) -> (usize, usize) {
     let after = req.get("after").and_then(Json::as_u64).unwrap_or(0) as usize;
     let limit = req.get("limit").and_then(Json::as_u64).filter(|n| *n > 0);

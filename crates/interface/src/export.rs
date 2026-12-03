@@ -43,14 +43,14 @@
 //!   fails when one is moved, retyped or given again.
 //! - *request*: its number `n`, `name`, `args` and `reply` (fields; a
 //!   reply's numbered from 2, after the status, 0, and why, 1, as
-//!   `apps.md` says), `page` (`whole`, `after`: by position, through the
+//!   `interface.md` says), `page` (`whole`, `after`: by position, through the
 //!   `lists` in turn, the arguments' `after` and `limit` and the reply's
 //!   `more` and `next`; or `before`: back from the newest of its one list,
 //!   `before` an id, `next` the oldest given), the `lists` paged, each
 //!   with the `id` field of its records that error 4 and `before` name it
 //!   by, whether it is a `stream` (the connection carries one after it),
 //!   whether it is `gone` (its number no longer answered), whether it
-//!   is the node's `own` (not in `apps.md`), whether it is the node's
+//!   is the node's `own` (not in `interface.md`), whether it is the node's
 //!   `tooling` (inspection and measuring, of the node's own: a request no
 //!   window asks, which a generator for a window may leave out), and
 //!   whether it `reads`:

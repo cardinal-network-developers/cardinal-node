@@ -6087,7 +6087,7 @@ mod tests {
         assert!(bo.core.groups_shared_with(&ana.id()).is_empty());
     }
 
-    /// D68 (`apps.md`, `group-reach`). A yes given while there was no host
+    /// D68 (`interface.md`, `group-reach`). A yes given while there was no host
     /// to name is not kept: nothing records it. Once there is a host it is
     /// named nowhere until the person says where, and nothing asks as if
     /// they had not answered: their list is set, and empty.

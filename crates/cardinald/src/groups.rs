@@ -469,7 +469,7 @@ pub async fn set_role(
         let sp = sp.ok_or_else(|| anyhow::anyhow!("that group is not open yet"))?;
         let them = member_named_ref(&contacts, sp, who.as_ref())?;
         // Someone who left comes back by `group-add` or `group-rejoin`,
-        // never by being given a role (`apps.md`, `group-role`).
+        // never by being given a role (`interface.md`, `group-role`).
         anyhow::ensure!(
             !sp.has_left(&them),
             "{} has left {}: a role is not given to someone who left. They come back by being \
@@ -1780,7 +1780,7 @@ fn known_as_contact(
     m
 }
 
-/// What a ringing or live call in a group says of it (`apps.md`, *call*):
+/// What a ringing or live call in a group says of it (`interface.md`, *call*):
 /// `name`, the group's; `for_call`; `admins`, its owner and its admins who
 /// have not left, the owner first, each a *member* without how they are
 /// reached; `caller`, who rang, as one, where given; and where the group is
@@ -2250,7 +2250,7 @@ pub(crate) fn shared_group(d: &Daemon, space: &SpaceId, who: &[u8; 32]) -> Optio
 /// Those `call-start` `ring` names in group `space`, as contacts: each a
 /// member who has not left, not this person, and their contact, not
 /// refused. Where any is not, the request is refused, saying who and why
-/// (`apps.md`, `call-start`).
+/// (`interface.md`, `call-start`).
 pub(crate) fn to_ring(
     d: &Daemon,
     space: &SpaceId,
@@ -3000,7 +3000,7 @@ pub async fn set_role_by_name(
         let sp = sp.ok_or_else(|| anyhow::anyhow!("that group is not open yet"))?;
         let them = member_named_by_name(&contacts, sp, who)?;
         // Someone who left comes back by `group-add` or `group-rejoin`,
-        // never by being given a role (`apps.md`, `group-role`).
+        // never by being given a role (`interface.md`, `group-role`).
         anyhow::ensure!(
             !sp.has_left(&them),
             "{} has left {}: a role is not given to someone who left. They come back by being \

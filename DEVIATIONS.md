@@ -74,6 +74,8 @@ what it reads, and what it keeps for data written by 0.1.29 and before:
   node (fields 4 to 6), a grant has one quota (field 9), `register` sends
   no class, kind 8 is retired, tokens do not rotate, and what a host name
   resolved to is remembered ([Hosts](#hosts-spechostsmd)).
+- **D108, the local interface is a standard of its own.** References to
+  it point at `interface.md` now; nothing else changed.
 - **D109, reaching a contact again.** An invitation used between two
   people who are already each other's contacts reconciles their logs and
   the space their contact records name, sets each one's reach node as at
@@ -649,7 +651,7 @@ differs or was read:
   include neither that guardian nor their persona, the helper stops
   waiting for them; and on the person's word, `cardinal recover
   stop-waiting NAME|--all` (`recover-stop-waiting`, this implementation's
-  own request until `apps.md` has it), which says first that their devices
+  own request until `interface.md` has it), which says first that their devices
   will not answer this one until they learn of it some other way, and
   gives up nothing else. When nobody is left, the helper goes as before. A guardian's device carries its acts on a
   recovery only into that recovery's relationships, and catches up with
@@ -846,7 +848,7 @@ differs or was read:
   guardians, after DELAY. These guardians were new to this device when the
   recovery came. Check with NAME another way." For clients, the contact
   record carries `recovered_seen` (that time, in ms) and
-  `recovered_new_guardians` beside the text (`apps.md`, contact fields 15
+  `recovered_new_guardians` beside the text (`interface.md`, contact fields 15
   and 16).
 - **Reading: keeping a lost device's work after a recovery.** A recovery
   that kept none of the old keys leaves everything they wrote unwitnessed,
@@ -1960,7 +1962,7 @@ Not implemented yet (the next milestone):
   another version's. **Reading: a marker that cannot be read** (it is a
   directory, or may not be opened) says nothing, and the store may be one
   that works: nothing starts on it, `--store` says `unreadable` with the
-  reason in words, and `cardinald --clear` refuses it. `apps.md` gives
+  reason in words, and `cardinald --clear` refuses it. `interface.md` gives
   the service's program "data this version cannot read" to remove: here
   that is a store of another format with an identity, a space or an
   object in it, and never a directory that holds no store, whatever in
@@ -2013,7 +2015,7 @@ Not implemented yet (the next milestone):
   the specification). A phone and Windows have no `cardinal` command to
   say why the service did not start, or to clear a store. `cardinald
   --store` answers with one base-encoded record on standard output, numbered
-  as a reply is (`apps.md`, The local interface), and starts nothing: `store`
+  as a reply is (`interface.md`, The local interface), and starts nothing: `store`
   (`empty`, `current`, `other`), what the directory `holds` as `clear`
   counts it, and for another version's store `written_by` (`earlier`,
   `later`, `another`) and the `refusal` in the daemon's words. `cardinald
@@ -2403,7 +2405,7 @@ asks for around that is not built yet.
   ends it. Two people ringing each other at once each find the other busy.
 - **A message can read as `sent` with a very long backlog.** A reconcile that
   stops at its limit of wanted ids still counts as confirming.
-- **The local interface's messages** (`apps.md#the-local-interface`,
+- **The local interface's messages** (`interface.md`,
   `api/`, `transport.rs`). Each message is one base-encoded record on a
   `SOCK_SEQPACKET` socket (a named pipe in message mode on Windows), at most
   256 KiB. Readings and choices:
@@ -2578,7 +2580,7 @@ asks for around that is not built yet.
     converter and the client by name for the tests, with
     `inspect/by_name.rs`, `api/same_bytes.rs`, and `control::typed::beside`
     with what holds the clock still for it (`#[cfg(any(test,
-    debug_assertions))]`): removing them is deleting those. `apps.md`'s tables of numbers are generated
+    debug_assertions))]`): removing them is deleting those. `interface.md`'s tables of numbers are generated
     from `crates/interface/src/table.rs`
     (`CARDINAL_API_TABLES=<file> cargo test -p cardinal-interface --lib
     tables_for_the_specification`).
@@ -3222,7 +3224,7 @@ Readings chosen where the specification is silent, and what is not built:
     the entries whose lists the reach node held then, and stands while
     the node holds exactly those. `write_reach` names the hosts once a
     token is registered. `groups` gives `reach.waiting` too, so that a
-    window can still say so after a restart; `apps.md` gives it only in
+    window can still say so after a restart; `interface.md` gives it only in
     the replies.
   - **Reading: so that a no can be later than a kept yes,** a no writes
     an empty list even where the list is empty already. Without that

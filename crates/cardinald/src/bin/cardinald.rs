@@ -8,7 +8,7 @@
 //! not start on a store another version wrote, or to clear one. So two
 //! options answer, and start nothing, with one record in the base encoding
 //! on standard output and nothing after it, numbered as a reply is
-//! (`apps.md`, The local interface; [`cardinald::api::PROGRAM`]): key 0 is
+//! (`interface.md`, The local interface; [`cardinald::api::PROGRAM`]): key 0 is
 //! 0, or an error's number with why in key 1.
 //!
 //! - `cardinald --store` says which store the data directory holds

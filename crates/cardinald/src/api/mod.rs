@@ -1,4 +1,4 @@
-//! The local interface's messages (`apps.md#the-local-interface`): each one
+//! The local interface's messages (`interface.md`): each one
 //! record in the base encoding, with numbered fields.
 //!
 //! What the messages are is declared in the `cardinal-interface` crate,

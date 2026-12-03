@@ -1,5 +1,5 @@
 //! The tables themselves: every number given once, the paged requests
-//! paged alike, the markdown `apps.md` holds, and what the last release
+//! paged alike, the markdown `interface.md` holds, and what the last release
 //! lacked read back as an `Option`.
 
 use super::*;
@@ -138,7 +138,7 @@ fn a_paged_request_has_its_cursor_and_says_if_there_is_more() {
     }
 }
 
-/// The tables as `apps.md` gives them: `CARDINAL_API_TABLES=<file>`
+/// The tables as `interface.md` gives them: `CARDINAL_API_TABLES=<file>`
 /// writes them there.
 #[test]
 fn tables_for_the_specification() {

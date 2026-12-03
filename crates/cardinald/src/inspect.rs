@@ -297,7 +297,7 @@ impl Opts {
 }
 
 /// Where a page of entries or nodes starts, and how many are rendered for
-/// it (`apps.md`, Pages).
+/// it (`interface.md`, Pages).
 fn page_of(after: Option<u64>, limit: Option<u64>) -> (usize, usize) {
     let after = after.unwrap_or(0) as usize;
     let limit = limit.filter(|n| *n > 0);

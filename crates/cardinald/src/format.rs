@@ -150,7 +150,7 @@ pub fn says(paths: &Paths) -> serde_json::Value {
     out
 }
 
-/// [`says`] as the service's program writes it (`apps.md`, The local
+/// [`says`] as the service's program writes it (`interface.md`, The local
 /// interface): one record in the base encoding, numbered as the table
 /// [`crate::api::PROGRAM`] gives `--store`'s reply.
 pub fn report(paths: &Paths) -> Vec<u8> {

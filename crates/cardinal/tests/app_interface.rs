@@ -1,4 +1,4 @@
-//! The local interface a client uses (`apps.md#the-local-interface`), over
+//! The local interface a client uses (`interface.md`), over
 //! the socket as a client reaches it: news arrives by itself, a conversation
 //! says what can be said of each message, and read markers travel.
 //!
@@ -59,7 +59,7 @@ fn says_which_version_it_speaks() {
     assert_eq!(ask(&a, json!({"cmd": "hello"}))["api"], 4);
 }
 
-/// The messages themselves (`apps.md#the-local-interface`): one record
+/// The messages themselves (`interface.md`): one record
 /// each, a request by its number and its arguments by theirs, and a reply
 /// with its status in key 0. What is not a request is answered with an
 /// error, and the connection goes on.
@@ -386,7 +386,7 @@ fn lists_a_folder() {
 
 /// A conversation longer than one message holds comes in pages, back from
 /// the newest, each under the cap; the cursor is a message's id, and one
-/// taken back keeps its place (`apps.md`, Pages). The command line pages
+/// taken back keeps its place (`interface.md`, Pages). The command line pages
 /// through it all, as before.
 #[test]
 fn a_long_conversation_comes_in_pages() {

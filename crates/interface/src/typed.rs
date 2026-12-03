@@ -4,7 +4,7 @@
 //!
 //! A record is declared once, with [`typed!`](crate::typed) in
 //! [`table`](super::table): the declaration gives the struct, its table
-//! row (the numbers, names and types `apps.md` lists, which the comparison
+//! row (the numbers, names and types `interface.md` lists, which the comparison
 //! with the specification reads), and its encoding. Nothing else says
 //! what a typed record holds, so the two cannot drift.
 //!
@@ -1170,7 +1170,7 @@ impl<T: Wire> Wire for Box<T> {
     }
 }
 
-/// A `ref` (`apps.md`, Types): what a person typed, or the bytes of an id,
+/// A `ref` (`interface.md`, Types): what a person typed, or the bytes of an id,
 /// which only that id answers.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Reference {
@@ -1580,7 +1580,7 @@ pub trait Ask: Fields + Clone + Send + Sync + 'static {
     /// Every page joined: no `more` or `next` left.
     fn whole(_all: &mut Self::Reply) {}
     /// The same arguments asked past an item too large for a message on
-    /// its own, which error 4, `failed`, names (`apps.md`, Pages): with
+    /// its own, which error 4, `failed`, names (`interface.md`, Pages): with
     /// `after` one more than its place, or `before` its id. None for a
     /// request that does not page, for another error, or for one that names
     /// no item, or one before where this page began.
@@ -1644,7 +1644,7 @@ fn unread_request(msg: &[u8], e: Bad) -> Refused {
 }
 
 /// A message of a stream, typed: an event of `watch` or a frame of
-/// `call-media` (`apps.md`, The local interface), whose key 0 says which.
+/// `call-media` (`interface.md`, The local interface), whose key 0 says which.
 pub trait Streamed: Fields {
     /// Its row, in its stream's table ([`EVENTS`](crate::EVENTS) and the others).
     const KIND: &'static Request;
@@ -1852,7 +1852,7 @@ impl fmt::Display for Unreadable {
 
 impl std::error::Error for Unreadable {}
 
-/// Key 1 of an error's reply, why (`apps.md`, Replies): text, always.
+/// Key 1 of an error's reply, why (`interface.md`, Replies): text, always.
 pub static WHY_ROW: Field = Field {
     n: WHY,
     name: "why",
@@ -2075,7 +2075,7 @@ pub fn error_message(status: u64, why: &str, more: &crate::table::ErrorMore) -> 
 }
 
 /// An error that says which item of a paged answer was too large for a
-/// message on its own (`apps.md`, Errors).
+/// message on its own (`interface.md`, Errors).
 pub fn too_large_message(why: &str, at: u64, id: Option<&[u8]>) -> Vec<u8> {
     let more = crate::table::ErrorMore {
         at: Some(at),
@@ -2115,7 +2115,7 @@ pub fn too_large(spec: &Request, list: &str, at: usize, n: usize, id: Option<&[u
 }
 
 /// Cuts `items`, the one list of a reply paged by position, to the page
-/// asked for (`apps.md`, Pages): from `after` on, at most `limit` items,
+/// asked for (`interface.md`, Pages): from `after` on, at most `limit` items,
 /// and as many as fit in a message beside the reply's other fields, whose
 /// length is `base`. An item too large for a message alone is error 4,
 /// which says which, by its place and its `id` where it has one.

@@ -1,5 +1,5 @@
 //! The channel between a client and this service, which only that person may
-//! open (`apps.md#the-local-interface`). It carries messages, and marks where
+//! open (`interface.md`). It carries messages, and marks where
 //! each ends, so nothing in a message gives its length: on Unix a socket of
 //! type `SOCK_SEQPACKET` and mode 0600, on Windows a named pipe in message
 //! mode. Everything above this sends and receives whole messages and does not
@@ -7,7 +7,7 @@
 
 use std::path::Path;
 
-/// The largest message either side sends (`apps.md#the-local-interface`).
+/// The largest message either side sends (`interface.md`).
 pub use cardinal_interface::MAX_MESSAGE;
 
 /// What arrived on a connection.

@@ -1,4 +1,4 @@
-//! The local interface of a Cardinal node (`apps.md#the-local-interface`),
+//! The local interface of a Cardinal node (`interface.md`),
 //! as typed records: every request, its arguments and its reply, every
 //! record a reply holds, the events of `watch`, the frames of `call-media`
 //! and the messages of the Bluetooth bridge, declared once, with their encoding both ways in the base
@@ -97,7 +97,7 @@ pub mod __private {
 /// name they suggest in `watch`'s `new contact`.
 pub const VERSION: u64 = 4;
 
-/// The most a message may be, either way (`apps.md`, The local interface).
+/// The most a message may be, either way (`interface.md`, The local interface).
 pub const MAX_MESSAGE: usize = 256 * 1024;
 
 /// The oldest service a client of this interface works with, as `hello`'s
@@ -147,7 +147,7 @@ pub fn new_enough(version: &str) -> bool {
     }
 }
 
-/// A reply's key 0, and the numbers of the errors (`apps.md`, Errors).
+/// A reply's key 0, and the numbers of the errors (`interface.md`, Errors).
 pub mod status {
     /// The request was done.
     pub const OK: u64 = 0;
@@ -225,7 +225,7 @@ pub mod frame {
 /// A reply's key 1 in an error: why, in words.
 pub const WHY: u64 = 1;
 
-/// Where a message's parts are (`apps.md`, The local interface): a
+/// Where a message's parts are (`interface.md`, The local interface): a
 /// request's number in key 0 and its arguments from key 1; a reply's
 /// status in key 0, an error's why in key 1, and its fields from key 2; a
 /// stream's message's kind in key 0 and its fields from key 1.
@@ -260,7 +260,7 @@ impl Refused {
 /// How the service holds a `ref` that came as bytes: this mark, then the
 /// bytes in hex. A `ref` sent as text never begins with it (one that does
 /// is malformed), so an id given as bytes is never taken for a name or for
-/// the start of an id (`apps.md`, Types): [`reference`] tells the two
+/// the start of an id (`interface.md`, Types): [`reference`] tells the two
 /// apart, and a handler that reads it as text finds nothing by it.
 pub const EXACT: char = '\u{0}';
 

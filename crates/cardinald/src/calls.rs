@@ -1442,7 +1442,7 @@ pub async fn start_group(
     }
     let theirs = crate::groups::member_sessions(d, &space);
     // Ringing some is refused only as the specification says
-    // (`apps.md`, `call-start`): those not reachable now are looked for
+    // (`interface.md`, `call-start`): those not reachable now are looked for
     // once the request has been answered.
     if some.is_none() {
         anyhow::ensure!(
@@ -2283,7 +2283,7 @@ fn ring_now(
 /// device: a change to `watch`. Only while it rings here: on the device
 /// that made the call, and on one already on it, as one that joined
 /// without being rung, a ring for some from another member changes
-/// nothing (`apps.md`, `call`).
+/// nothing (`interface.md`, `call`).
 fn caller_known(d: &Daemon, id: &[u8; 16], caller: Option<[u8; 32]>) {
     let changed = {
         let mut call = lock(d);
@@ -3397,7 +3397,7 @@ async fn told_the_others(
 }
 
 /// Audio and the call's other formats for and from a client, one frame per
-/// message (`apps.md#the-local-interface`), after a reply that there is a
+/// message (`interface.md`), after a reply that there is a
 /// call to carry; until the client goes or the call does.
 pub async fn media(d: &Arc<Daemon>, r: Reader, w: Writer) {
     carry_media(d, r, w).await;
@@ -3461,7 +3461,7 @@ async fn carry_media(d: &Arc<Daemon>, mut r: Reader, mut w: Writer) {
                 if of != call {
                     continue;
                 }
-                // `apps.md`, Calls' media
+                // `interface.md`, Calls' media
                 let out = api::AudioFrame { audio: frame, from: voice };
                 if w.send(&out.message()).await.is_err() {
                     return;
@@ -4280,7 +4280,7 @@ pub async fn start_group_by_name(
     }
     let theirs = crate::groups::member_sessions(d, &space);
     // Ringing some is refused only as the specification says
-    // (`apps.md`, `call-start`): those not reachable now are looked for
+    // (`interface.md`, `call-start`): those not reachable now are looked for
     // once the request has been answered.
     if some.is_none() {
         anyhow::ensure!(

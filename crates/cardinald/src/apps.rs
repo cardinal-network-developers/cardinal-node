@@ -1573,7 +1573,7 @@ async fn watch(d: &Arc<Daemon>, conn: &Conn, mut r: Reader, mut w: Writer) {
     }
 }
 
-// ---- The person's side (`apps.md`, numbers 220 to 229) ----
+// ---- The person's side (`interface.md`, numbers 220 to 229) ----
 
 /// A question waiting for the person, as a program's connection leaves
 /// one: for tests, which have no program to ask.

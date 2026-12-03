@@ -1,6 +1,6 @@
 //! A client's side of the local interface: a request asked with its
 //! arguments' own type, and its reply read typed, page after page where it
-//! comes in pages (`apps.md`, Pages), with no tree of names between.
+//! comes in pages (`interface.md`, Pages), with no tree of names between.
 //!
 //! Nothing here does I/O. [`Pages`] is what is asked next and what is made
 //! of each reply, for a client that carries the messages itself (the
@@ -40,7 +40,7 @@
 //! request it asks.
 //!
 //! **An item too large for a message on its own** is error 4, which names
-//! it by its place (`at`) and its `id` (`apps.md`, Pages). [`ask`] stops
+//! it by its place (`at`) and its `id` (`interface.md`, Pages). [`ask`] stops
 //! there, and the reply is that failure. [`ask_past`] (or
 //! [`Pages::past_too_large`]) goes on past it, as a window does: it asks
 //! again from one more than its place, or before its id

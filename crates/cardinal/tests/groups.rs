@@ -1365,7 +1365,7 @@ fn a_member_who_left_is_added_back_by_someone_else() {
 }
 
 /// `group-rejoin` takes the group's id as bytes, as every request that
-/// names a group does (`apps.md`, Types): a window sends the id it was
+/// names a group does (`interface.md`, Types): a window sends the id it was
 /// given.
 #[test]
 fn a_group_is_rejoined_by_its_id_as_bytes() {
