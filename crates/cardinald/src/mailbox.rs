@@ -1195,20 +1195,27 @@ pub async fn take_out_host(
 /// to register a token), nothing is written: the list stays unset, and is
 /// set to the person's hosts once one can be named ([`write_reach`]). An
 /// empty list would be their no, which nothing fills in
-/// (`hosts.md#telling-others-where-to-reach-you`).
-pub async fn on_meeting(d: &Arc<Daemon>, space: &SpaceId) -> anyhow::Result<()> {
+/// (`hosts.md#telling-others-where-to-reach-you`). Gives the tokens
+/// registered for it, for [`unmeet`] should the space go unused.
+pub async fn on_meeting(d: &Arc<Daemon>, space: &SpaceId) -> anyhow::Result<Vec<Reach>> {
     let _one = d.mailbox.reaching.lock().await;
     let me = me(d)?;
     let given = reach_here(d, space, &[], Add::Every, true).await;
     if given.reach.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let set = relationship::set_reach(&me, &given.reach);
     if let Err(e) = d.write_and_push(space, vec![set]) {
         take_back(d, &given.new).await;
         return Err(e);
     }
-    Ok(())
+    Ok(given.new)
+}
+
+/// A space [`on_meeting`] named this person's hosts in went unused: the
+/// tokens registered for it are taken back.
+pub async fn unmeet(d: &Arc<Daemon>, new: &[Reach]) {
+    take_back(d, new).await;
 }
 
 /// What became of the person's saying that a space's members may have

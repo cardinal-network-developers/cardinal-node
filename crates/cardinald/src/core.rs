@@ -1364,6 +1364,26 @@ pub struct Core {
     pub synced: std::collections::HashSet<SpaceId>,
 }
 
+/// A relationship space taken from its genesis
+/// ([`Core::take_relationship_back`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TakenBack {
+    /// The space.
+    pub space: SpaceId,
+    /// It was held here already.
+    pub held: bool,
+    /// This person made it.
+    pub ours: bool,
+}
+
+impl TakenBack {
+    /// Whether it shows that this person had the other as a contact: the
+    /// space was here already, or this person made it.
+    pub fn had_them(&self) -> bool {
+        self.held || self.ours
+    }
+}
+
 /// The most a copy held for someone takes on this device: past it, nothing
 /// more of it is taken (D80: about the size of their account).
 pub const HELD_CAP: u64 = 64 << 20;
@@ -3162,20 +3182,41 @@ impl Core {
         inviter: &[u8; 32],
     ) -> anyhow::Result<SpaceId> {
         self.check_relationship(genesis, inviter, false)
-            .map(|(id, _)| id)
+            .map(|t| t.space)
     }
 
-    /// Takes back the relationship space this person shares with `other`,
-    /// which the other side's contact record names and whose genesis it
-    /// sent (`contact.md#reaching-a-contact-again`): checked as a new one
-    /// is, but made by either of the two, and perhaps held already. Gives
-    /// the space, and whether it was held.
+    /// Takes a relationship space with `other` from its sealed genesis, as
+    /// a side with no contact record for them does when an invitation
+    /// reaches them (`contact.md#reaching-a-contact-again`): checked as a
+    /// new one is, but made by either of the two, and perhaps held already,
+    /// since it may be the space the other side's record names.
     pub fn take_relationship_back(
         &mut self,
         genesis: &[u8],
         other: &[u8; 32],
-    ) -> anyhow::Result<(SpaceId, bool)> {
+    ) -> anyhow::Result<TakenBack> {
         self.check_relationship(genesis, other, true)
+    }
+
+    /// The space a sealed genesis begins, if this device can open it.
+    pub fn space_of_genesis(&self, genesis: &[u8]) -> Option<SpaceId> {
+        let ident = self.identity.as_ref()?;
+        let sealed = SealedEntry::decode(genesis).ok()?;
+        let space = Space::open_genesis(&sealed, &ident.key_refs(), None).ok()?;
+        Some(space.id())
+    }
+
+    /// Forgets a space this device made and nobody took up: the
+    /// relationship space an inviter made for someone who, it turned out,
+    /// has this person as a contact (`contact.md#reaching-a-contact-again`).
+    pub fn forget_space(&mut self, label: &SpaceId) {
+        self.synced.remove(label);
+        if self.spaces.remove(label).is_some() {
+            let dir = Holder::dir(&self.paths, label);
+            if let Err(e) = std::fs::remove_dir_all(&dir) {
+                tracing::warn!("cannot remove {}: {e}", dir.display());
+            }
+        }
     }
 
     fn check_relationship(
@@ -3183,7 +3224,7 @@ impl Core {
         genesis: &[u8],
         other: &[u8; 32],
         back: bool,
-    ) -> anyhow::Result<(SpaceId, bool)> {
+    ) -> anyhow::Result<TakenBack> {
         let ident = self
             .identity
             .as_ref()
@@ -3219,7 +3260,8 @@ impl Core {
         let mut the_two = [(ident.id(), WRITER), (*other, WRITER)];
         the_two.sort();
         let held = self.spaces.contains_key(&id);
-        let author_ok = space.creator() == *other || (back && space.creator() == ident.id());
+        let ours = space.creator() == ident.id();
+        let author_ok = space.creator() == *other || (back && ours);
         anyhow::ensure!(
             space.validity().is_valid(&id)
                 && author_ok
@@ -3231,7 +3273,11 @@ impl Core {
         if !held {
             self.ingest_space(id, &[genesis.to_vec()])?;
         }
-        Ok((id, held))
+        Ok(TakenBack {
+            space: id,
+            held,
+            ours,
+        })
     }
 
     fn build_identity(
