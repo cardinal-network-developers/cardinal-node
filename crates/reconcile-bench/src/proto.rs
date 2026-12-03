@@ -7,7 +7,7 @@
 use std::collections::{HashMap, HashSet};
 
 use cardinal_sync::riblt::{
-    self, in_stripe, pack, unpack, Decoder, Encoder, RibltMessage, Status, IDS_PER_MESSAGE,
+    self, in_stripe, pack, unpack, Decoder, Encoder, Kept, RibltMessage, Status, IDS_PER_MESSAGE,
     SYMBOLS_PER_MESSAGE,
 };
 use cardinal_sync::{
@@ -73,7 +73,16 @@ pub struct Config {
     /// carries little more. A RIBLT responder weighs a round trip against
     /// bytes.
     pub rtt_bytes: f64,
+    /// Whether RIBLT symbols are kept between reconciliations
+    /// ([`Kept`]), or coded from the set each time.
+    pub kept: bool,
+    /// The most a peer's fetcher has come or expected, in bytes, as the
+    /// daemon's `FETCH_BUDGET` (0: no limit but the window).
+    pub fetch_budget: usize,
 }
+
+/// What the daemon guesses an object's size to be before it has seen one.
+const FIRST_GUESS: usize = 4096;
 
 /// What travels on a stream.
 #[derive(Clone, Debug)]
@@ -126,10 +135,15 @@ enum Conv {
     /// Reading a summary, to answer it.
     SummaryIn { peer: PeerId, reader: SummaryReader },
     /// A `want` of ours, waiting for its objects and the end.
-    WantOut { peer: PeerId, ids: Vec<Id> },
+    WantOut {
+        peer: PeerId,
+        ids: Vec<Id>,
+        guess: usize,
+    },
     /// A RIBLT this side opened.
     RibltInit {
         peer: PeerId,
+        log_pos: usize,
         enc: Option<Box<Encoder>>,
         ids_in: Vec<Id>,
         lack_in: Vec<Id>,
@@ -138,6 +152,7 @@ enum Conv {
     /// A RIBLT the peer opened.
     RibltResp {
         peer: PeerId,
+        log_pos: usize,
         remote_count: u64,
         dec: Option<Box<Decoder>>,
         stripe: Option<(u32, u32)>,
@@ -185,6 +200,14 @@ pub struct Node {
     /// that another peer's push should bring.
     push_done: HashSet<PeerId>,
     deferred: Vec<(PeerId, Id)>,
+    /// Kept RIBLT symbols, and every id added since the start, so that the
+    /// set as it was when a reconciliation began can be had again.
+    kept: Option<Kept>,
+    added: Vec<Id>,
+    /// Objects seen and their bytes, for the fetcher's estimate, and the
+    /// bytes expected of each peer's batches in flight.
+    seen: (usize, usize),
+    expected: HashMap<PeerId, usize>,
     /// Counters.
     pub c: Counters,
 }
@@ -205,8 +228,31 @@ impl Node {
             peers: Vec::new(),
             push_done: HashSet::new(),
             deferred: Vec::new(),
+            kept: None,
+            added: Vec::new(),
+            seen: (0, 0),
+            expected: HashMap::new(),
             c: Counters::default(),
         }
+        .keeping()
+    }
+
+    /// With kept symbols, if the configuration says so: coded once here,
+    /// as a device would have them from before.
+    fn keeping(mut self) -> Node {
+        if self.cfg.kept {
+            self.kept = Some(Kept::of_set(&self.label, &self.set, Kept::DEFAULT_LEN));
+        }
+        self
+    }
+
+    /// The set as it was when `pos` ids had been added.
+    fn set_at(&self, pos: usize) -> MemSet {
+        let mut s = self.set.clone();
+        for id in &self.added[pos..] {
+            s.remove(id);
+        }
+        s
     }
 
     fn stream(&mut self) -> StreamId {
@@ -320,8 +366,12 @@ impl Node {
                         None
                     } else {
                         if shared.is_none() {
-                            let mut enc = Encoder::new(&self.label, &self.set);
-                            let syms = pack(&enc.produce_n(self.cfg.first_symbols.max(1)));
+                            let mut enc = match &self.kept {
+                                Some(k) => Encoder::from_kept(k),
+                                None => Encoder::new(&self.label, &self.set),
+                            };
+                            let n = self.cfg.first_symbols.max(1);
+                            let syms = pack(&enc.produce_n_with(n, &self.set));
                             shared = Some((enc, syms));
                         }
                         let (enc, syms) = shared.as_ref().unwrap();
@@ -333,6 +383,7 @@ impl Node {
                         st,
                         Conv::RibltInit {
                             peer: p,
+                            log_pos: self.added.len(),
                             enc,
                             ids_in: Vec::new(),
                             lack_in: Vec::new(),
@@ -376,6 +427,7 @@ impl Node {
             .collect()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn symbol_outs(
         &mut self,
         to: PeerId,
@@ -383,14 +435,20 @@ impl Node {
         enc: &mut Encoder,
         n: usize,
         stripe: Option<(u32, u32)>,
+        log_pos: usize,
     ) -> Vec<Out> {
         let mut out = Vec::new();
         let mut left = n.max(1);
         self.c.symbols += left as u64;
+        // Past the kept symbols, the set as it was when this began.
+        let then = enc.needs_set_for(left).then(|| self.set_at(log_pos));
         while left > 0 {
             let take = left.min(SYMBOLS_PER_MESSAGE);
             let first = enc.next_index();
-            let syms = enc.produce_n(take);
+            let syms = match &then {
+                Some(set) => enc.produce_n_with(take, set),
+                None => enc.produce_n(take),
+            };
             left -= take;
             let m = RibltMessage::Symbols {
                 label: self.label,
@@ -478,10 +536,20 @@ impl Node {
             if busy >= self.cfg.want_window {
                 break;
             }
+            let each = self.seen.1.checked_div(self.seen.0).unwrap_or(FIRST_GUESS);
+            let expected = self.expected.get(&peer).copied().unwrap_or(0);
+            if self.cfg.fetch_budget > 0
+                && busy > 0
+                && expected + each * MAX_WANT > self.cfg.fetch_budget
+            {
+                break;
+            }
             let batch = self.spread.take(&self.label, peer, MAX_WANT);
             if batch.is_empty() {
                 break;
             }
+            let guess = each * batch.len();
+            *self.expected.entry(peer).or_default() += guess;
             let st = self.stream();
             for m in want_messages(self.label, &batch) {
                 out.push(self.raw(peer, st, m.encode()));
@@ -489,7 +557,14 @@ impl Node {
             }
             out.push(Node::fin(peer, st));
             *self.outstanding.entry(peer).or_default() += 1;
-            self.convs.insert(st, Conv::WantOut { peer, ids: batch });
+            self.convs.insert(
+                st,
+                Conv::WantOut {
+                    peer,
+                    ids: batch,
+                    guess,
+                },
+            );
         }
         out
     }
@@ -510,7 +585,13 @@ impl Node {
     fn take(&mut self, ids: &[Id]) -> Vec<Id> {
         let mut new = Vec::new();
         for id in ids {
+            self.seen.0 += 1;
+            self.seen.1 += (self.size)(id);
             if self.set.insert(*id) {
+                if let Some(k) = &mut self.kept {
+                    k.insert(id);
+                }
+                self.added.push(*id);
                 self.c.new_objects += 1;
                 new.push(*id);
             } else {
@@ -523,7 +604,10 @@ impl Node {
     /// The peer ended `stream`.
     pub fn on_fin(&mut self, _from: PeerId, stream: StreamId) -> Vec<Out> {
         match self.convs.remove(&stream) {
-            Some(Conv::WantOut { peer, ids }) => {
+            Some(Conv::WantOut { peer, ids, guess }) => {
+                if let Some(e) = self.expected.get_mut(&peer) {
+                    *e -= guess;
+                }
                 let set = &self.set;
                 self.spread
                     .settle(&self.label, peer, &ids, |i| set.contains(i));
@@ -676,17 +760,20 @@ impl Node {
             ids_in: Vec::new(),
             answered: false,
             asked_ids: false,
+            log_pos: self.added.len(),
         });
         let Conv::RibltResp {
             dec,
             ids_in,
             answered,
             asked_ids,
+            log_pos,
             ..
         } = conv
         else {
             return out;
         };
+        let log_pos = *log_pos;
         if *answered || (*asked_ids && ids.is_none()) {
             return out;
         }
@@ -722,10 +809,31 @@ impl Node {
                     return out;
                 }
             }
-            *dec = Some(Box::new(Decoder::new(&self.label, &self.set)));
+            *dec = Some(Box::new(match &self.kept {
+                Some(k) => Decoder::with_kept(k),
+                None => Decoder::new(&self.label, &self.set),
+            }));
         }
+        let syms = unpack(&symbols).expect("symbols");
+        let then = dec
+            .as_ref()
+            .unwrap()
+            .needs_set_for(syms.len())
+            .then(|| self.set_at(log_pos));
+        let Some(Conv::RibltResp {
+            dec,
+            answered,
+            asked_ids,
+            ..
+        }) = self.convs.get_mut(&st)
+        else {
+            unreachable!()
+        };
         let d = dec.as_mut().unwrap();
-        d.add_batch(unpack(&symbols).expect("symbols"));
+        match &then {
+            Some(set) => d.add_batch_with(syms, set),
+            None => d.add_batch(syms),
+        }
         d.decode();
         if d.is_decoded() {
             *answered = true;
@@ -833,11 +941,13 @@ impl Node {
             ids_in,
             lack_in,
             push_in,
+            log_pos,
             ..
         }) = self.convs.get_mut(&st)
         else {
             return out;
         };
+        let log_pos = *log_pos;
         match status {
             Status::PushMe => {
                 push_in.extend(ids);
@@ -859,7 +969,7 @@ impl Node {
                 let mut e = enc.take().expect("an encoder");
                 let n = n as usize;
                 self.c.batches += 1;
-                out.extend(self.symbol_outs(from, st, &mut e, n, None));
+                out.extend(self.symbol_outs(from, st, &mut e, n, None, log_pos));
                 if let Some(Conv::RibltInit { enc, .. }) = self.convs.get_mut(&st) {
                     *enc = Some(e);
                 }

@@ -272,6 +272,12 @@ impl Encoder {
         self.next
     }
 
+    /// Whether the next `n` symbols go past the kept ones, so that
+    /// [`produce_n_with`](Encoder::produce_n_with) codes the set.
+    pub fn needs_set_for(&self, n: usize) -> bool {
+        self.window.is_none() && self.next as usize + n > self.prefix.len()
+    }
+
     /// The next symbol.
     pub fn produce(&mut self) -> Symbol {
         self.produce_n(1)[0]
@@ -365,6 +371,12 @@ impl Decoder {
             remote: Vec::new(),
             local: Vec::new(),
         }
+    }
+
+    /// Whether `n` more symbols go past the kept ones, so that
+    /// [`add_batch_with`](Decoder::add_batch_with) codes the set.
+    pub fn needs_set_for(&self, n: usize) -> bool {
+        self.mine.is_none() && self.cs.len() + n > self.mine_kept.len()
     }
 
     /// How many symbols have arrived.

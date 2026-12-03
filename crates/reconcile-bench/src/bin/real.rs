@@ -319,6 +319,8 @@ async fn main() {
         want_window: window,
         first_symbols: first,
         rtt_bytes: (p.rate * p.rtt).min(256.0 * 1024.0),
+        kept: args.iter().any(|a| a == "--kept"),
+        fetch_budget: 32 << 20,
     };
     let label = *blake3::hash(b"bench label").as_bytes();
     let link = Link {

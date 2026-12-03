@@ -132,6 +132,29 @@ const INITIAL_WINDOW: f64 = 32.0 * 1232.0;
 /// The link's fixed flow-control windows.
 const STREAM_WINDOW: u64 = 256 * 1024;
 const SESSION_WINDOW: u64 = 1024 * 1024;
+/// With windows that grow (branch `slow-links`): a window raised within
+/// two round trips of its last raise doubles, up to 16 MiB a session, and
+/// a device's sessions grow by 32 MiB at most together.
+const MAX_SESSION_WINDOW: u64 = 16 << 20;
+const WINDOW_BUDGET: u64 = 32 << 20;
+
+/// A stream's receive window, as it grows.
+#[derive(Clone, Copy)]
+struct StreamWin {
+    window: u64,
+    since: u64,
+    raised: Option<Ns>,
+}
+
+impl Default for StreamWin {
+    fn default() -> Self {
+        StreamWin {
+            window: STREAM_WINDOW,
+            since: 0,
+            raised: None,
+        }
+    }
+}
 
 /// One direction of a link.
 struct Dir {
@@ -162,6 +185,12 @@ struct Dir {
     in_flight: u64,
     stream_inflight: HashMap<StreamId, u64>,
     session_inflight: u64,
+    /// The receiver's windows, as they grow.
+    sess_window: u64,
+    sess_since: u64,
+    sess_raised: Option<Ns>,
+    str_window: u64,
+    streams_win: HashMap<StreamId, StreamWin>,
 }
 
 enum Ev {
@@ -240,6 +269,8 @@ pub struct Sim {
     count_cpu: bool,
     cc: bool,
     flow: bool,
+    grow: bool,
+    grown: Vec<u64>,
     rng: u64,
     target: usize,
     res: Result,
@@ -289,6 +320,11 @@ impl Sim {
                     in_flight: 0,
                     stream_inflight: HashMap::new(),
                     session_inflight: 0,
+                    sess_window: SESSION_WINDOW,
+                    sess_since: 0,
+                    sess_raised: None,
+                    str_window: STREAM_WINDOW,
+                    streams_win: HashMap::new(),
                 });
             }
         }
@@ -305,10 +341,20 @@ impl Sim {
             count_cpu,
             cc,
             flow,
+            grow: false,
+            grown: vec![0; n],
             rng: seed | 1,
             target,
             res: Result::default(),
         }
+    }
+
+    /// Flow-control windows that grow to the path, as on branch
+    /// `slow-links`, in place of the fixed ones.
+    pub fn with_window_growth(mut self) -> Sim {
+        self.flow = true;
+        self.grow = true;
+        self
     }
 
     fn at(&mut self, t: Ns, ev: Ev) {
@@ -412,7 +458,8 @@ impl Sim {
         for _ in 0..dir.rr.len() {
             let st = dir.rr.pop_front().unwrap();
             let used = dir.stream_inflight.get(&st).copied().unwrap_or(0);
-            if flow && (used >= STREAM_WINDOW || dir.session_inflight >= SESSION_WINDOW) {
+            let sw = dir.streams_win.get(&st).map_or(STREAM_WINDOW, |w| w.window);
+            if flow && (used >= sw || dir.session_inflight >= dir.sess_window) {
                 dir.rr.push_back(st);
                 continue;
             }
@@ -437,9 +484,10 @@ impl Sim {
         }
         if flow {
             let used = dir.stream_inflight.get(&st).copied().unwrap_or(0);
+            let sw = dir.streams_win.get(&st).map_or(STREAM_WINDOW, |w| w.window);
             room = room
-                .min((STREAM_WINDOW - used) as usize)
-                .min((SESSION_WINDOW - dir.session_inflight) as usize)
+                .min(sw.saturating_sub(used) as usize)
+                .min(dir.sess_window.saturating_sub(dir.session_inflight) as usize)
                 .max(1);
         }
         let q = dir.queues.get_mut(&st).unwrap();
@@ -554,6 +602,34 @@ impl Sim {
             }
         }
         dir.session_inflight -= bytes;
+        if self.grow {
+            // The receiver read `bytes`; its windows are raised at half,
+            // and doubled first when the last raise was under two round
+            // trips ago.
+            let (now, rtt) = (self.now, dir.rtt);
+            let lately = |r: Option<Ns>| r.is_some_and(|r| now - r < 2 * rtt);
+            dir.sess_since += bytes;
+            if dir.sess_since >= dir.sess_window / 2 {
+                if lately(dir.sess_raised) {
+                    let want = (dir.sess_window * 2).min(MAX_SESSION_WINDOW) - dir.sess_window;
+                    let got = want.min(WINDOW_BUDGET - self.grown[dir.to]);
+                    self.grown[dir.to] += got;
+                    dir.sess_window += got;
+                }
+                dir.sess_raised = Some(now);
+                dir.sess_since = 0;
+            }
+            let w = dir.streams_win.entry(stream).or_default();
+            w.since += bytes;
+            if w.since >= w.window / 2 {
+                if lately(w.raised) && dir.str_window < dir.sess_window {
+                    dir.str_window = (dir.str_window * 2).min(dir.sess_window);
+                }
+                w.raised = Some(now);
+                w.window = dir.str_window;
+                w.since = 0;
+            }
+        }
         if !dir.busy && (!dir.rr.is_empty() || !dir.retx.is_empty()) {
             dir.busy = true;
             self.free(d);

@@ -6,21 +6,29 @@ use cardinal_reconcile_bench::scenario::{id, size_small};
 use cardinal_reconcile_bench::sim::{ns, Sim, PROFILES};
 use cardinal_sync::{MemSet, SetStore};
 
-fn run(receiver: &MemSet, peer: &MemSet, peers: usize, method: Method, link: usize) {
+fn run(receiver: &MemSet, peer: &MemSet, peers: usize, method: Method, link: usize, after: bool) {
     let p = PROFILES[link];
     let union: MemSet = receiver.iter().chain(peer.iter()).copied().collect();
+    // Before: the daemon as on main. After: several wants in flight,
+    // windows that grow, kept symbols.
     let cfg = Config {
         method,
-        want_window: 1,
+        want_window: if after { 8 } else { 1 },
         first_symbols: 64,
         rtt_bytes: p.rate * p.rtt,
+        kept: after,
+        fetch_budget: 32 << 20,
     };
     let label = [9u8; 32];
     let mut nodes = vec![Node::new(0, label, cfg, receiver.clone(), size_small)];
     for j in 1..=peers {
         nodes.push(Node::new(j, label, cfg, peer.clone(), size_small));
     }
-    let r = Sim::new(nodes, p, union.len(), false, true, false, 7).run_all(ns(1e8));
+    let mut sim = Sim::new(nodes, p, union.len(), false, true, !after, 7);
+    if after {
+        sim = sim.with_window_growth();
+    }
+    let r = sim.run_all(ns(1e8));
     assert!(
         r.all_done.is_some(),
         "{} {} peers {}: {} vs {} (receiver)",
@@ -56,7 +64,9 @@ fn every_method_converges() {
         ] {
             for peers in [1, 3] {
                 for link in [0, 2, 4] {
-                    run(r, p, peers, m, link);
+                    for after in [false, true] {
+                        run(r, p, peers, m, link, after);
+                    }
                 }
             }
         }
