@@ -1042,3 +1042,131 @@ fn a_reset_below_what_arrived_closes_the_session() {
         p.b.close
     );
 }
+
+/// Sends `total` bytes from a to b over a path with `one_way` delay and
+/// `rate` bytes a second each way, b reading as data comes; returns how
+/// long it took, b's receive window at the end, and the most b received in
+/// any one round trip.
+fn bulk_over(
+    one_way: Duration,
+    rate: f64,
+    total: usize,
+    priority: Priority,
+) -> (Duration, u64, usize) {
+    let mut p = kept_alive();
+    p.a.reliable = false;
+    p.b.reliable = false;
+    // Everything, proofs and rekey included, crosses the path, so the
+    // round trips the controller sees are the path's.
+    let mut id = None;
+    let data = vec![7u8; total];
+    let (mut written, mut got) = (0usize, 0usize);
+    let mut open = false;
+    let (mut mark, mut at_mark, mut most) = (p.now, 0usize, 0usize);
+    let start = p.now;
+    let mut now = start;
+    // Packets on their way: (due, to b, bytes); each direction busy until.
+    let mut q: Vec<(Instant, bool, Vec<u8>)> = Vec::new();
+    let mut free = [now, now];
+    let w = std::task::Waker::noop();
+    let mut cx = Context::from_waker(w);
+    while got < total {
+        assert!(
+            now < start + Duration::from_secs(36_000),
+            "stalled at {got}"
+        );
+        if now >= mark + one_way * 2 {
+            most = most.max(got - at_mark);
+            (mark, at_mark) = (now, got);
+        }
+        if id.is_none() {
+            id = p.a.open_stream(Service::SYNC, priority);
+        }
+        if let (Some(id), true) = (id, written < total) {
+            if let Poll::Ready(Ok(n)) = p.a.stream_write(id, &mut cx, &data[written..]) {
+                written += n;
+            }
+        }
+        q.sort_by_key(|x| x.0);
+        while q.first().is_some_and(|x| x.0 <= now) {
+            let (_, to_b, mut v) = q.remove(0);
+            if to_b {
+                p.b.recv_packet(&mut v, &Path::Mem(2), now);
+            } else {
+                p.a.recv_packet(&mut v, &Path::Mem(1), now);
+            }
+        }
+        while let Some((sid, _, _)) = p.b.accept_stream() {
+            assert_eq!(Some(sid), id);
+            open = true;
+        }
+        if let (true, Some(id)) = (open, id) {
+            got += read_all(&mut p.b, id).len();
+        }
+        p.a.handle_timeout(now);
+        p.b.handle_timeout(now);
+        for (i, c) in [&mut p.a, &mut p.b].into_iter().enumerate() {
+            while let Some((_, pk)) = c.poll_transmit(now) {
+                let at = free[i].max(now) + Duration::from_secs_f64(pk.len() as f64 / rate);
+                free[i] = at;
+                q.push((at + one_way, i == 0, pk.to_vec()));
+            }
+        }
+        let next = q
+            .iter()
+            .map(|x| x.0)
+            .chain(p.a.poll_timeout())
+            .chain(p.b.poll_timeout())
+            .filter(|t| *t > now)
+            .min()
+            .unwrap_or(now + Duration::from_millis(10));
+        now = next
+            .min(now + Duration::from_millis(20))
+            .max(now + Duration::from_micros(100));
+    }
+    (now - start, p.b.stats().recv_window, most)
+}
+
+/// On a path whose round trip carries more than the initial windows, the
+/// receive windows grow, and a transfer is not held to 1 MiB a round trip.
+#[test]
+fn windows_grow_to_fill_a_long_path() {
+    // 1 Gbit/s at a 400 ms round trip: only congestion control and the
+    // windows hold a transfer back.
+    let one_way = Duration::from_millis(200);
+    let (took, window, most) = bulk_over(one_way, 125e6, 64 << 20, Priority::Background);
+    eprintln!(
+        "MEASURE 64 MiB over 400 ms: {took:?}, window {window}, at most {most} in a round trip"
+    );
+    assert!(window > SESSION_WINDOW, "window {window}");
+    assert!(window <= MAX_SESSION_WINDOW);
+    // The initial 1 MiB session window would hold every round trip to it.
+    assert!(
+        most as u64 > SESSION_WINDOW * 3 / 2,
+        "{most} in a round trip"
+    );
+}
+
+/// A short path needs no more than the initial window, and gets no more.
+#[test]
+fn windows_stay_small_on_a_short_path() {
+    let (_, window, _) = bulk_over(
+        Duration::from_micros(500),
+        5e6,
+        8 << 20,
+        Priority::Interactive,
+    );
+    assert_eq!(window, SESSION_WINDOW);
+}
+
+/// The process's budget for window growth is shared and never overdrawn.
+#[test]
+fn window_growth_has_a_budget() {
+    let grown = std::sync::atomic::AtomicU64::new(0);
+    assert_eq!(reserve_from(&grown, 10, 4), 4);
+    assert_eq!(reserve_from(&grown, 10, 4), 4);
+    assert_eq!(reserve_from(&grown, 10, 4), 2);
+    assert_eq!(reserve_from(&grown, 10, 4), 0);
+    grown.fetch_sub(6, std::sync::atomic::Ordering::AcqRel);
+    assert_eq!(reserve_from(&grown, 10, 8), 6);
+}

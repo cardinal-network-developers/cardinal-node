@@ -31,6 +31,47 @@ use crate::packet::{
 pub const STREAM_WINDOW: u64 = 256 * 1024;
 /// Initial per-session window.
 pub const SESSION_WINDOW: u64 = 1024 * 1024;
+/// The most a session's receive window grows to. Windows start at the
+/// initial sizes and double, as data is read, whenever the last raise was
+/// less than two round trips ago: so a window grows to about twice what the
+/// path carries in a round trip, and no further. 16 MiB covers 100 kbit/s
+/// at a 20-minute round trip, or 1 Gbit/s at 130 ms.
+pub const MAX_SESSION_WINDOW: u64 = 16 * 1024 * 1024;
+/// What the sessions of this process may grow their windows by, together,
+/// beyond the initial 1 MiB each: what unread data could take if no reader
+/// kept up. A phone holding forty sessions has 40 MiB in initial windows
+/// already; growth adds at most this much more, enough for two sessions on
+/// the longest paths, or many on ordinary ones, which need little.
+pub const WINDOW_BUDGET: u64 = 32 * 1024 * 1024;
+
+/// Window growth granted so far, over every session of this process.
+static WINDOW_GROWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Takes up to `want` bytes of window growth from the process's budget.
+fn reserve_window(want: u64) -> u64 {
+    reserve_from(&WINDOW_GROWN, WINDOW_BUDGET, want)
+}
+
+/// Takes up to `want` from what `grown` may still grow by under `budget`.
+fn reserve_from(grown: &std::sync::atomic::AtomicU64, budget: u64, want: u64) -> u64 {
+    use std::sync::atomic::Ordering;
+    let mut cur = grown.load(Ordering::Relaxed);
+    loop {
+        let got = want.min(budget.saturating_sub(cur));
+        if got == 0 {
+            return 0;
+        }
+        match grown.compare_exchange_weak(cur, cur + got, Ordering::AcqRel, Ordering::Relaxed) {
+            Ok(_) => return got,
+            Err(now) => cur = now,
+        }
+    }
+}
+
+/// Gives window growth back to the process's budget.
+fn release_window(n: u64) {
+    WINDOW_GROWN.fetch_sub(n, std::sync::atomic::Ordering::AcqRel);
+}
 /// A reader waiting for more than this is woken once this much is ready.
 const WAKE_LOWAT: usize = 32 * 1024;
 /// Bytes an application may buffer in one stream before writes wait.
@@ -142,6 +183,9 @@ pub struct SessionStats {
     pub srtt: Option<Duration>,
     /// The congestion window in bytes, unreliable carriers only.
     pub window: Option<u64>,
+    /// The session's receive window: its flow-control limit on what the
+    /// peer may have sent and this side not yet read.
+    pub recv_window: u64,
 }
 
 /// Why a session closed.
@@ -265,6 +309,10 @@ struct StreamState {
     recv_highest: u64,
     recv_ooo: BTreeMap<u64, Bytes>,
     recv_max: u64,
+    /// When the receive window was last raised, and to how much past what
+    /// had been read (0: the initial window).
+    recv_raised: Option<Instant>,
+    recv_window: u64,
     recv_fin: Option<u64>,
     read_waker: Option<Waker>,
     /// Bytes the reader asked for when it last had to wait.
@@ -411,6 +459,12 @@ pub(crate) struct Conn {
     session_recv_max: u64,
     session_recv_total: u64,
     session_consumed: u64,
+    /// The session's receive window, and when it was last raised.
+    session_window: u64,
+    session_raised: Option<Instant>,
+    /// The window a stream's receive side is raised to: grown, like the
+    /// session's, when one stream needs more, and at most the session's.
+    stream_window: u64,
 
     // Datagrams.
     channels: HashMap<[u8; 16], (Priority, mpsc::Sender<Bytes>)>,
@@ -438,6 +492,13 @@ pub(crate) struct Conn {
     ask_again: Instant,
     pub stats: SessionStats,
     scratch: Vec<u8>,
+}
+
+impl Drop for Conn {
+    fn drop(&mut self) {
+        // What the window grew by goes back to the process's budget.
+        release_window(self.session_window - SESSION_WINDOW);
+    }
 }
 
 impl Conn {
@@ -513,6 +574,9 @@ impl Conn {
             session_recv_max: SESSION_WINDOW,
             session_recv_total: 0,
             session_consumed: 0,
+            session_window: SESSION_WINDOW,
+            session_raised: None,
+            stream_window: STREAM_WINDOW,
             channels: HashMap::new(),
             dgram_out: Default::default(),
             path: p.path,
@@ -587,6 +651,7 @@ impl Conn {
         s.key_phase = self.send_key.phase;
         s.srtt = self.srtt;
         s.window = (!self.reliable).then(|| self.cc.window());
+        s.recv_window = self.session_window;
         s
     }
 
@@ -1540,11 +1605,33 @@ impl Conn {
     }
 
     fn update_session_window(&mut self) {
-        if self.session_recv_max - self.session_consumed < SESSION_WINDOW / 2 {
-            self.session_recv_max = self.session_consumed + SESSION_WINDOW;
+        if self.session_recv_max - self.session_consumed < self.session_window / 2 {
+            let now = self.last_recv;
+            if self.raised_lately(self.session_raised, now) {
+                self.grow_session_window();
+            }
+            self.session_raised = Some(now);
+            self.session_recv_max = self.session_consumed + self.session_window;
             self.pending_window.insert(0);
             self.signals.driver.notify_one();
         }
+    }
+
+    /// Whether a window last raised at `raised` is being used up faster
+    /// than once in two round trips, and so is smaller than the path.
+    fn raised_lately(&self, raised: Option<Instant>, now: Instant) -> bool {
+        match (raised, self.srtt) {
+            (Some(r), Some(srtt)) => now.saturating_duration_since(r) < srtt * 2,
+            _ => false,
+        }
+    }
+
+    /// Doubles the session's window, up to [`MAX_SESSION_WINDOW`] and as
+    /// far as the process's [`WINDOW_BUDGET`] allows.
+    fn grow_session_window(&mut self) {
+        let want = (self.session_window * 2).min(MAX_SESSION_WINDOW);
+        let got = reserve_window(want.saturating_sub(self.session_window));
+        self.session_window += got;
     }
 
     fn gc_streams(&mut self) {
@@ -1627,8 +1714,20 @@ impl Conn {
         }
         if n > 0 {
             s.recv_read += n;
-            if s.recv_fin.is_none() && s.recv_max - s.recv_read < STREAM_WINDOW / 2 {
-                s.recv_max = s.recv_read + STREAM_WINDOW;
+            if s.recv_fin.is_none()
+                && s.recv_max - s.recv_read < s.recv_window.max(STREAM_WINDOW) / 2
+            {
+                let now = self.last_recv;
+                let lately = match (s.recv_raised, self.srtt) {
+                    (Some(r), Some(srtt)) => now.saturating_duration_since(r) < srtt * 2,
+                    _ => false,
+                };
+                if lately && self.stream_window < self.session_window {
+                    self.stream_window = (self.stream_window * 2).min(self.session_window);
+                }
+                s.recv_raised = Some(now);
+                s.recv_window = self.stream_window;
+                s.recv_max = s.recv_read + self.stream_window;
                 self.pending_window.insert(id);
                 self.signals.driver.notify_one();
             }
@@ -1666,7 +1765,14 @@ impl Conn {
         if s.fin_requested {
             return Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()));
         }
-        let space = SEND_BUFFER.saturating_sub(s.send_buf.len());
+        // Unacknowledged data stays buffered, so the buffer bounds what is
+        // in flight on the stream: it may hold as much as the peer's window
+        // lets go out, when that is more than the usual 1 MiB.
+        let granted = s
+            .send_max
+            .saturating_sub(s.send_base)
+            .min(MAX_SESSION_WINDOW) as usize;
+        let space = SEND_BUFFER.max(granted).saturating_sub(s.send_buf.len());
         if space == 0 {
             s.write_waker = Some(cx.waker().clone());
             return Poll::Pending;

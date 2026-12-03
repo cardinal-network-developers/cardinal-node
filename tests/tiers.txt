@@ -52,6 +52,10 @@ blob/vectors                    quick   all,files       1
 sync/lib                        quick   all             1
 sync/converge                   quick   all             2
 sync/vectors                    quick   all             1
+reconcile-bench/lib             quick   all             0
+reconcile-bench/bin/sim         quick   all             0
+reconcile-bench/bin/real        quick   all             0
+reconcile-bench/converge        branch  all             30
 link/lib                        quick   all,reach       2
 link/attached                   quick   reach           1
 link/endpoint                   quick   reach           6
