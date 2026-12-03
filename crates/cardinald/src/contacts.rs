@@ -593,21 +593,33 @@ enum Course {
     Take(Vec<u8>),
     /// Two contacts reaching each other again, in the space they share.
     Again(SpaceId),
+    /// The inviter has this person as a contact and this person has lost
+    /// them: the space they share, by its genesis, checked, is taken back.
+    TakeBack(Vec<u8>),
+    /// This person has the inviter as a contact and the inviter has lost
+    /// them: the new genesis is left unused, and the inviter is sent the
+    /// genesis of the space this person's record names, to take back.
+    SendBack(SpaceId),
     /// Nothing is made, for this reason.
     Nothing(&'static str),
 }
 
 /// A genesis is taken only from someone who is no contact, and `done` in
 /// its place reaches a contact again, in the space this person's contact
-/// record names. Whichever side has the other as a contact never makes or
-/// takes a second relationship with them.
+/// record names. Where only one side has the other as a contact, that side
+/// sends the genesis of the space they share, and the other takes it back.
+/// Whichever side has the other as a contact never makes or takes a second
+/// relationship with them.
 fn course(answer: Option<ContactMessage>, shared: Option<SpaceId>) -> Course {
     match (answer, shared) {
         (Some(ContactMessage::Genesis(genesis)), None) => Course::Take(genesis),
-        (Some(ContactMessage::Genesis(_)), Some(_)) => Course::Nothing(
-            "they no longer have you as a contact, though you have them; nothing was made",
-        ),
+        (Some(ContactMessage::Shared(genesis)), None) => Course::TakeBack(genesis),
+        (Some(ContactMessage::Genesis(_)), Some(space)) => Course::SendBack(space),
+        // they thought this person had lost them: it is their space as
+        // much as this person's, and this person holds it
+        (Some(ContactMessage::Shared(_)), Some(space)) => Course::Again(space),
         (Some(ContactMessage::Done), Some(space)) => Course::Again(space),
+        // what software from before the space was taken back sends
         (Some(ContactMessage::Done), None) => Course::Nothing(
             "they already have you as a contact, though you do not have them; nothing was made",
         ),
@@ -632,18 +644,26 @@ async fn accept_exchange(
         "the device at that address is not the one who invited you"
     );
     let mut st = s.open_stream(Service::CONTACT, Priority::Interactive)?;
+    let known = known(d, &invitation.inviter);
     let hello = ContactMessage::Hello {
         identity: me,
         name: crate::names::my_name(d),
+        space: known.as_ref().map(|k| k.space),
     };
     send(&mut st, &hello).await?;
     let answer = receive(&mut st).await?;
-    let known = known(d, &invitation.inviter);
-    let genesis = match course(answer, known.as_ref().map(|k| k.space)) {
-        Course::Take(genesis) => genesis,
+    let (genesis, back) = match course(answer, known.as_ref().map(|k| k.space)) {
+        Course::Take(genesis) => (genesis, false),
+        Course::TakeBack(genesis) => (genesis, true),
         Course::Again(_) => {
             let known = known.expect("a contact");
             return again_as_invitee(d, s, st, &invitation.inviter, known)
+                .await
+                .map(Some);
+        }
+        Course::SendBack(_) => {
+            let known = known.expect("a contact");
+            return send_back_as_invitee(d, s, st, &invitation.inviter, known)
                 .await
                 .map(Some);
         }
@@ -657,11 +677,18 @@ async fn accept_exchange(
         proven_by_log(d, s, &invitation.inviter),
         "the device at that address is not the one who invited you"
     );
-    let space = d
-        .core()
-        .accept_relationship(&genesis, &invitation.inviter)?;
+    let (space, held) = match back {
+        false => (
+            d.core()
+                .accept_relationship(&genesis, &invitation.inviter)?,
+            false,
+        ),
+        true => d
+            .core()
+            .take_relationship_back(&genesis, &invitation.inviter)?,
+    };
     d.invited_to(s, space);
-    mailbox::on_meeting(d, &space).await?;
+    set_reach(d, &space, held).await?;
     net::reconcile(d, s, space).await?;
     let suggested = invitation.name.as_deref();
     record_contact(
@@ -674,7 +701,10 @@ async fn accept_exchange(
         Some(met),
         invitation.recovery_of.as_ref(),
     )?;
-    made_contact(d, &invitation.inviter, petname, suggested, None);
+    match back {
+        false => made_contact(d, &invitation.inviter, petname, suggested, None),
+        true => reached(d, &invitation.inviter, petname),
+    }
     mailbox::met(d, &space, &invitation.inviter);
     send(&mut st, &ContactMessage::Done).await?;
     st.shutdown().await?;
@@ -685,7 +715,27 @@ async fn accept_exchange(
         let _ = tokio::time::timeout(DONE_WITHIN, receive(&mut st)).await;
         s.abandon();
     }
-    Ok(None)
+    Ok(back.then(|| petname.to_owned()))
+}
+
+/// Sets this person's reach node in a relationship space this exchange
+/// made or took back: as two people who just met do, or, in one held
+/// already, as at any time (`contact.md`, step 5).
+async fn set_reach(d: &Arc<Daemon>, space: &SpaceId, held: bool) -> anyhow::Result<()> {
+    if !held {
+        return mailbox::on_meeting(d, space).await;
+    }
+    if let Err(e) = mailbox::write_reach(d, space).await {
+        tracing::debug!("setting the reach node in a space taken back: {e:#}");
+    }
+    Ok(())
+}
+
+/// The genesis of a space this device holds, as sent.
+fn genesis_of(d: &Daemon, space: &SpaceId) -> Option<Vec<u8>> {
+    let core = d.core();
+    let sp = core.spaces.get(space)?.space.as_ref()?;
+    sp.sealed(space).map(|g| g.encode())
 }
 
 /// What this person's contact record says of someone they already have as
@@ -746,10 +796,57 @@ async fn again_as_invitee(
     Ok(known.petname)
 }
 
+/// The invitee has the inviter as a contact, and the inviter, who sent a
+/// new genesis, has lost them (`contact.md#reaching-a-contact-again`): the
+/// new space is left unused, and the inviter is sent the genesis of the
+/// space this person's record names to take back, with this person's
+/// reach node there set first. Once they say `done`, the space is
+/// reconciled, as in [`again_as_invitee`]. Gives the name this person has for them.
+async fn send_back_as_invitee(
+    d: &Arc<Daemon>,
+    s: &Session,
+    mut st: Stream,
+    them: &[u8; 32],
+    known: Known,
+) -> anyhow::Result<String> {
+    let label = identity_log_label(them);
+    net::reconcile_as(d, s, label, Access::Other(*them)).await?;
+    anyhow::ensure!(
+        proven_by_log(d, s, them),
+        "the device at that address is not the one who invited you"
+    );
+    let genesis = genesis_of(d, &known.space).ok_or_else(|| {
+        anyhow::anyhow!("the space you share with them is not open here yet; nothing was made")
+    })?;
+    d.invited_to(s, known.space);
+    if let Err(e) = mailbox::write_reach(d, &known.space).await {
+        tracing::debug!("setting the reach node to reach a contact again: {e:#}");
+    }
+    send(&mut st, &ContactMessage::Shared(genesis)).await?;
+    let done = tokio::time::timeout(EXCHANGE_WITHIN, receive(&mut st)).await;
+    anyhow::ensure!(
+        matches!(done, Ok(Ok(Some(ContactMessage::Done)))),
+        "they no longer have you as a contact, and did not take back the space you share; \
+         nothing was made"
+    );
+    net::reconcile(d, s, known.space).await?;
+    let _ = st.shutdown().await;
+    remember(d, s);
+    d.identity_changed();
+    catch_up(d, &known.space);
+    reached(d, them, &known.petname);
+    if !known.connects {
+        s.abandon();
+    }
+    Ok(known.petname)
+}
+
 /// The inviter reaches a contact again: as [`again_as_invitee`], with
-/// `done` in place of a genesis, and the use counted once they say `done`
-/// too. If they do not, they have no contact in this person, and nothing
-/// is made.
+/// `first` in place of a new genesis, and the use counted once they say
+/// `done` too. `first` is `done` where they have this person as a contact
+/// too, and else the genesis of the space they share, for them to take
+/// back (`contact.md#reaching-a-contact-again`). If they do not say
+/// `done`, nothing is made.
 async fn again_as_inviter(
     d: &Arc<Daemon>,
     s: &Session,
@@ -757,12 +854,13 @@ async fn again_as_inviter(
     them: &[u8; 32],
     known: Known,
     using: Using<'_>,
+    first: ContactMessage,
 ) -> anyhow::Result<()> {
     d.invited_to(s, known.space);
     if let Err(e) = mailbox::write_reach(d, &known.space).await {
         tracing::debug!("setting the reach node to reach a contact again: {e:#}");
     }
-    send(&mut st, &ContactMessage::Done).await?;
+    send(&mut st, &first).await?;
     let done = tokio::time::timeout(EXCHANGE_WITHIN, receive(&mut st)).await;
     if !matches!(done, Ok(Ok(Some(ContactMessage::Done)))) {
         tracing::info!(
@@ -853,7 +951,12 @@ pub async fn serve(d: &Arc<Daemon>, s: &Session, mut st: Stream) -> anyhow::Resu
     };
     // A use is held only while something comes of it.
     let hello = tokio::time::timeout(EXCHANGE_WITHIN, receive(&mut st)).await;
-    let Ok(Ok(Some(ContactMessage::Hello { identity, name }))) = hello else {
+    let Ok(Ok(Some(ContactMessage::Hello {
+        identity,
+        name,
+        space: theirs,
+    }))) = hello
+    else {
         s.abandon();
         return Ok(());
     };
@@ -878,14 +981,79 @@ pub async fn serve(d: &Arc<Daemon>, s: &Session, mut st: Stream) -> anyhow::Resu
         return Ok(());
     }
     // Never a second relationship with someone this person already has.
+    // Where they have this person too, `done`; where they have lost this
+    // person, the genesis of the space the two share, to take back
+    // (`contact.md#reaching-a-contact-again`).
     if let Some(known) = known(d, &them) {
-        return again_as_inviter(d, s, st, &them, known, using).await;
+        let first = match theirs {
+            Some(_) => ContactMessage::Done,
+            None => match genesis_of(d, &known.space) {
+                Some(g) => ContactMessage::Shared(g),
+                None => ContactMessage::Done,
+            },
+        };
+        return again_as_inviter(d, s, st, &them, known, using, first).await;
     }
     let (space, genesis) = d.core().create_relationship(&them)?;
     d.invited_to(s, space);
     mailbox::on_meeting(d, &space).await?;
     send(&mut st, &ContactMessage::Genesis(genesis)).await?;
     let done = tokio::time::timeout(EXCHANGE_WITHIN, receive(&mut st)).await;
+    if let Ok(Ok(Some(ContactMessage::Shared(shared)))) = done {
+        // They have this person as a contact, and this person has lost
+        // them: the new space is left unused, and theirs taken back.
+        let (shared, held) = match d.core().take_relationship_back(&shared, &them) {
+            Ok(taken) => taken,
+            Err(e) => {
+                tracing::info!(
+                    "{name} ({}) sent a space to take back that is not one between the two: {e:#}",
+                    short(&them)
+                );
+                s.abandon();
+                return Ok(());
+            }
+        };
+        d.invited_to(s, shared);
+        set_reach(d, &shared, held).await?;
+        let made_by = record_of_session(d, s);
+        let met = made_by.as_ref().and_then(|r| r.met.clone());
+        let met = met.unwrap_or(account::Met {
+            how: account::MET_MY_INVITATION,
+            ..Default::default()
+        });
+        if let Err(e) = invitation_used(d, s, &them) {
+            tracing::debug!("counting an invitation's use: {e:#}");
+        }
+        let petname = made_by
+            .and_then(|r| r.meant_for)
+            .unwrap_or_else(|| name.clone());
+        record_contact(
+            d,
+            &them,
+            &petname,
+            Some(&name),
+            &shared,
+            regard,
+            Some(&met),
+            recovery_of.as_ref(),
+        )?;
+        drop(using);
+        send(&mut st, &ContactMessage::Done).await?;
+        if let Err(e) = net::reconcile(d, s, shared).await {
+            tracing::debug!("reconciling a relationship taken back: {e:#}");
+        }
+        mailbox::met(d, &shared, &them);
+        d.invitation_finished(s);
+        remember(d, s);
+        d.identity_changed();
+        catch_up(d, &shared);
+        reached(d, &them, &petname);
+        if !regard.trusted {
+            let _ = st.shutdown().await;
+            s.abandon();
+        }
+        return Ok(());
+    }
     if matches!(done, Ok(Ok(Some(ContactMessage::Done)))) {
         // They have recorded this person by now: whatever becomes of this
         // reconcile, they are recorded here too, or one side would know the
@@ -2799,17 +2967,18 @@ mod tests {
     }
 
     /// A genesis is taken only from someone who is no contact; `done` in
-    /// its place reaches a contact again; one side's contact alone makes
-    /// nothing (`contact.md#reaching-a-contact-again`).
+    /// its place reaches a contact again; where one side alone has the
+    /// other, the space they share is sent and taken back
+    /// (`contact.md#reaching-a-contact-again`).
     #[test]
     fn a_contact_is_reached_again_and_never_made_twice() {
         let shared = [7; 32];
         let genesis = || Some(ContactMessage::Genesis(vec![1, 2, 3]));
+        let back = || Some(ContactMessage::Shared(vec![4, 5, 6]));
         assert_eq!(course(genesis(), None), Course::Take(vec![1, 2, 3]));
-        assert!(matches!(
-            course(genesis(), Some(shared)),
-            Course::Nothing(w) if w.contains("no longer have you")
-        ));
+        assert_eq!(course(back(), None), Course::TakeBack(vec![4, 5, 6]));
+        assert_eq!(course(genesis(), Some(shared)), Course::SendBack(shared));
+        assert_eq!(course(back(), Some(shared)), Course::Again(shared));
         let done = || Some(ContactMessage::Done);
         assert_eq!(course(done(), Some(shared)), Course::Again(shared));
         assert!(matches!(
@@ -2901,6 +3070,167 @@ mod tests {
         let fresh = used.iter().find(|i| i.name.as_deref() == Some("Someone"));
         assert_eq!(fresh.unwrap().used, 1, "the use is counted as any use is");
         for x in d {
+            let _ = x.stopping.send(true);
+        }
+    }
+
+    /// Two daemons that have met by an invitation, Ana's, and the space
+    /// they share.
+    async fn met_once() -> (Vec<tempfile::TempDir>, Arc<Daemon>, Arc<Daemon>, SpaceId) {
+        let dirs = vec![tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+        let mut d = Vec::new();
+        for dir in &dirs {
+            let (paths, config) = crate::testing::set_up(dir.path());
+            let x = Daemon::start(paths, config).await.unwrap();
+            tokio::spawn(x.clone().run());
+            d.push(x);
+        }
+        let (ana, bo) = (d[0].clone(), d[1].clone());
+        let code = invite(&ana, None, Some("Ana"), Regard::default(), None)
+            .unwrap()
+            .code;
+        accept(
+            &bo,
+            &code,
+            None,
+            Regard::default(),
+            their_invitation(),
+            true,
+        )
+        .await
+        .unwrap();
+        let bo_id = bo.core().identity.as_ref().unwrap().id();
+        for _ in 0..100 {
+            if known(&ana, &bo_id).is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let shared = known(&ana, &bo_id).expect("ana lists bo").space;
+        (dirs, ana, bo, shared)
+    }
+
+    fn their_invitation() -> account::Met {
+        account::Met {
+            how: account::MET_THEIR_INVITATION,
+            ..Default::default()
+        }
+    }
+
+    /// Takes out `x`'s contact record for `who`, as a lost account would
+    /// have it.
+    fn take_out(x: &Arc<Daemon>, who: &[u8; 32]) {
+        let node = {
+            let contacts = x.core().contacts();
+            contacts.iter().find(|c| c.identity == *who).unwrap().node
+        };
+        let account = x.core().account_id().unwrap();
+        x.write_and_push(&account, vec![cardinal_space::SpaceOp::delete(node)])
+            .unwrap();
+        assert!(known(x, who).is_none());
+    }
+
+    /// D109, where only the inviter still has the other as a contact
+    /// (`contact.md#reaching-a-contact-again`): Ana's device sends the
+    /// genesis of the space they share, and Bo's, which still holds it,
+    /// takes it back with the name Bo gives, makes nothing new, and both
+    /// are told they reached each other again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_inviter_alone_has_the_contact_and_it_is_taken_back() {
+        let (_dirs, ana, bo, shared) = met_once().await;
+        let (ana_id, bo_id) = (
+            ana.core().identity.as_ref().unwrap().id(),
+            bo.core().identity.as_ref().unwrap().id(),
+        );
+        take_out(&bo, &ana_id);
+        let spaces = |x: &Arc<Daemon>| x.core().spaces.len();
+        let before = (spaces(&ana), spaces(&bo));
+        let (mut told_ana, mut told_bo) = (ana.notices.subscribe(), bo.notices.subscribe());
+        let code = invite(&ana, None, Some("Someone"), Regard::default(), None)
+            .unwrap()
+            .code;
+        let again = accept(
+            &bo,
+            &code,
+            Some("Ana again"),
+            Regard::default(),
+            their_invitation(),
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            (again.name.as_str(), again.again),
+            ("Ana again", Some(true))
+        );
+        let by_bo = tokio::time::timeout(Duration::from_secs(10), reached_by(&mut told_bo))
+            .await
+            .expect("bo is told");
+        assert_eq!((by_bo.identity, by_bo.name.as_str()), (ana_id, "Ana again"));
+        let by_ana = tokio::time::timeout(Duration::from_secs(10), reached_by(&mut told_ana))
+            .await
+            .expect("ana is told");
+        assert_eq!(by_ana.identity, bo_id);
+        let c = known(&bo, &ana_id).expect("bo has ana again");
+        assert_eq!((c.space, c.petname.as_str()), (shared, "Ana again"));
+        assert_eq!(known(&ana, &bo_id).unwrap().space, shared);
+        assert_eq!((spaces(&ana), spaces(&bo)), before, "no space was made");
+        let used = invitations(&ana).invitations;
+        let fresh = used.iter().find(|i| i.name.as_deref() == Some("Someone"));
+        assert_eq!(fresh.unwrap().used, 1);
+        for x in [ana, bo] {
+            let _ = x.stopping.send(true);
+        }
+    }
+
+    /// D109, where only the invitee still has the other as a contact: Ana's
+    /// device sends a new genesis, as to anyone it does not know; Bo's
+    /// leaves it unused and answers with the genesis of the space they
+    /// share, which Ana's device takes back, naming Bo as he suggests.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_invitee_alone_has_the_contact_and_it_is_taken_back() {
+        let (_dirs, ana, bo, shared) = met_once().await;
+        let (ana_id, bo_id) = (
+            ana.core().identity.as_ref().unwrap().id(),
+            bo.core().identity.as_ref().unwrap().id(),
+        );
+        take_out(&ana, &bo_id);
+        let bo_spaces = bo.core().spaces.len();
+        let (mut told_ana, mut told_bo) = (ana.notices.subscribe(), bo.notices.subscribe());
+        let code = invite(&ana, None, Some("Someone"), Regard::default(), None)
+            .unwrap()
+            .code;
+        let again = accept(
+            &bo,
+            &code,
+            Some("Other"),
+            Regard::default(),
+            their_invitation(),
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            (again.name.as_str(), again.again),
+            ("Ana", Some(true)),
+            "the name bo had for ana, and nothing asked"
+        );
+        let by_bo = tokio::time::timeout(Duration::from_secs(10), reached_by(&mut told_bo))
+            .await
+            .expect("bo is told");
+        assert_eq!((by_bo.identity, by_bo.name.as_str()), (ana_id, "Ana"));
+        let by_ana = tokio::time::timeout(Duration::from_secs(10), reached_by(&mut told_ana))
+            .await
+            .expect("ana is told");
+        assert_eq!((by_ana.identity, by_ana.name.as_str()), (bo_id, "Me"));
+        let c = known(&ana, &bo_id).expect("ana has bo again");
+        assert_eq!(c.space, shared, "the space they share, and not the new one");
+        assert_eq!(known(&bo, &ana_id).unwrap().space, shared);
+        assert_eq!(bo.core().spaces.len(), bo_spaces, "bo takes nothing new");
+        let used = invitations(&ana).invitations;
+        let fresh = used.iter().find(|i| i.name.as_deref() == Some("Someone"));
+        assert_eq!(fresh.unwrap().used, 1);
+        for x in [ana, bo] {
             let _ = x.stopping.send(true);
         }
     }

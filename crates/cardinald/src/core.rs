@@ -3161,13 +3161,36 @@ impl Core {
         genesis: &[u8],
         inviter: &[u8; 32],
     ) -> anyhow::Result<SpaceId> {
+        self.check_relationship(genesis, inviter, false)
+            .map(|(id, _)| id)
+    }
+
+    /// Takes back the relationship space this person shares with `other`,
+    /// which the other side's contact record names and whose genesis it
+    /// sent (`contact.md#reaching-a-contact-again`): checked as a new one
+    /// is, but made by either of the two, and perhaps held already. Gives
+    /// the space, and whether it was held.
+    pub fn take_relationship_back(
+        &mut self,
+        genesis: &[u8],
+        other: &[u8; 32],
+    ) -> anyhow::Result<(SpaceId, bool)> {
+        self.check_relationship(genesis, other, true)
+    }
+
+    fn check_relationship(
+        &mut self,
+        genesis: &[u8],
+        other: &[u8; 32],
+        back: bool,
+    ) -> anyhow::Result<(SpaceId, bool)> {
         let ident = self
             .identity
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("this device has no identity yet"))?;
         let their_log = &self
             .others
-            .get(inviter)
+            .get(other)
             .ok_or_else(|| anyhow::anyhow!("their identity log is not here"))?
             .log;
         let sealed = SealedEntry::decode(genesis)?;
@@ -3176,11 +3199,11 @@ impl Core {
         space.set_identities([ident.log.state(), their_log.state()]);
         // What the invitee must check before keeping it
         // (`contact.md#accepting`): a genesis that is valid by the
-        // inviter's log, with the relationship profile, a policy that is
-        // not public, and exactly two `add_member` ops, one naming each of
-        // these two identities as a writer; and a space it does not
-        // already hold. A public one would carry the key of everything
-        // the two say in the clear.
+        // inviter's log, with the relationship profile and exactly two
+        // `add_member` ops, one naming each of these two identities as a
+        // writer; and a space it does not already hold. One taken back
+        // (`#reaching-a-contact-again`) is valid by its author's log,
+        // either of the two, and may be held already.
         use cardinal_space::entry::WRITER;
         use cardinal_space::SpaceOpBody;
         let genesis_entry = space.entry(&id);
@@ -3193,18 +3216,22 @@ impl Core {
             })
             .collect();
         adds.sort();
-        let mut the_two = [(ident.id(), WRITER), (*inviter, WRITER)];
+        let mut the_two = [(ident.id(), WRITER), (*other, WRITER)];
         the_two.sort();
+        let held = self.spaces.contains_key(&id);
+        let author_ok = space.creator() == *other || (back && space.creator() == ident.id());
         anyhow::ensure!(
             space.validity().is_valid(&id)
-                && space.creator() == *inviter
+                && author_ok
                 && space.profile() == cardinal_space::Profile::RELATIONSHIP
                 && adds == the_two
-                && !self.spaces.contains_key(&id),
+                && (back || !held),
             "that is not a space between the two of you"
         );
-        self.ingest_space(id, &[genesis.to_vec()])?;
-        Ok(id)
+        if !held {
+            self.ingest_space(id, &[genesis.to_vec()])?;
+        }
+        Ok((id, held))
     }
 
     fn build_identity(

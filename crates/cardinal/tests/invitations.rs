@@ -616,6 +616,7 @@ fn one_code_makes_one_exchange() {
             let hello = ContactMessage::Hello {
                 identity: mal.id(),
                 name: "mal".into(),
+                space: None,
             };
             send_contact(&mut st, &hello).await;
             let genesis = recv_contact(&mut st).await;
@@ -833,6 +834,7 @@ fn a_suggested_name_takes_the_real_contacts_place() {
         let hello = ContactMessage::Hello {
             identity: mal.id(),
             name: "bo".into(),
+            space: None,
         };
         send_contact(&mut st, &hello).await;
         let Some(ContactMessage::Genesis(g)) = recv_contact(&mut st).await else {

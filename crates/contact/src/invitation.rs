@@ -150,15 +150,25 @@ pub fn base32_decode(s: &str) -> Option<Vec<u8>> {
 /// `contact` service messages (`contact.md`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ContactMessage {
-    /// `{0: 1, 1: identity id, 2: suggested name}`.
+    /// `{0: 1, 1: identity id, 2: suggested name, 3: space}`. Field 3, sent
+    /// only by someone who already has the other as a contact, is the
+    /// relationship space their contact record names
+    /// (`contact.md#reaching-a-contact-again`).
     Hello {
         /// Identity id.
         identity: [u8; 32],
         /// Suggested name.
         name: String,
+        /// The space the sender's contact record for the other names.
+        space: Option<[u8; 32]>,
     },
     /// `{0: 2, 1: sealed genesis entry of the relationship space}`.
     Genesis(Vec<u8>),
+    /// `{0: 2, 1: sealed genesis entry, 2: true}`: the genesis of the
+    /// relationship space the sender's contact record names, for the
+    /// other to take back (`contact.md#reaching-a-contact-again`). Software
+    /// that does not know field 2 reads a genesis.
+    Shared(Vec<u8>),
     /// `{0: 3}`.
     Done,
 }
@@ -167,11 +177,19 @@ impl ContactMessage {
     /// The record.
     pub fn to_record(&self) -> Record {
         match self {
-            ContactMessage::Hello { identity, name } => Record::new()
+            ContactMessage::Hello {
+                identity,
+                name,
+                space,
+            } => Record::new()
                 .with(0, 1u64)
                 .with(1, *identity)
-                .with(2, name.as_str()),
+                .with(2, name.as_str())
+                .with_opt(3, *space),
             ContactMessage::Genesis(g) => Record::new().with(0, 2u64).with(1, g.clone()),
+            ContactMessage::Shared(g) => {
+                Record::new().with(0, 2u64).with(1, g.clone()).with(2, true)
+            }
             ContactMessage::Done => Record::new().with(0, 3u64),
         }
     }
@@ -183,8 +201,15 @@ impl ContactMessage {
             1 => ContactMessage::Hello {
                 identity: r.bytes_n(1).map_err(bad)?,
                 name: r.opt_text(2).map_err(bad)?.unwrap_or_default().to_string(),
+                space: r.opt_bytes_n(3).map_err(bad)?,
             },
-            2 => ContactMessage::Genesis(r.bytes(1).map_err(bad)?.to_vec()),
+            2 => {
+                let g = r.bytes(1).map_err(bad)?.to_vec();
+                match r.opt_bool(2).map_err(bad)?.unwrap_or(false) {
+                    true => ContactMessage::Shared(g),
+                    false => ContactMessage::Genesis(g),
+                }
+            }
             3 => ContactMessage::Done,
             _ => return Err(ContactError::Malformed("contact op")),
         })
@@ -233,8 +258,15 @@ mod tests {
             ContactMessage::Hello {
                 identity: [4; 32],
                 name: "Ben".into(),
+                space: None,
+            },
+            ContactMessage::Hello {
+                identity: [4; 32],
+                name: "Ben".into(),
+                space: Some([5; 32]),
             },
             ContactMessage::Genesis(vec![1, 2, 3]),
+            ContactMessage::Shared(vec![1, 2, 3]),
             ContactMessage::Done,
         ] {
             assert_eq!(ContactMessage::from_record(&m.to_record()).unwrap(), m);

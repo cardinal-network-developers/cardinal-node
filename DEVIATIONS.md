@@ -80,8 +80,10 @@ what it reads, and what it keeps for data written by 0.1.29 and before:
   people who are already each other's contacts reconciles their logs and
   the space their contact records name, sets each one's reach node as at
   any time, and ends with `done`: nothing is made, nobody is asked for a
-  name, and the use is counted. `accept` says `again`, and `watch` tells
-  `reached` ([Accepting an
+  name, and the use is counted. Where only one side has the other, that
+  side sends the genesis of the space they share and the other takes it
+  back, with a name from its person. `accept` says `again`, and `watch`
+  tells `reached` ([Accepting an
   invitation](#accepting-an-invitation-contactmdaccepting)).
 - **D110, whom an invitation was meant for.** `invite` takes `meant_for`
   (`cardinal invite --for NAME`), kept in field 3 of the invitation node
@@ -2333,7 +2335,8 @@ asks for around that is not built yet.
 
 - **Reaching a contact again (D109).** The inviter's device answers the
   `hello` of someone its person already has as a contact, trusted or
-  through hosts only, with `done` in place of `genesis`, once it has their
+  through hosts only, and who has this person too (below), with `done` in
+  place of `genesis`, once it has their
   log and has set its reach node in the space the contact record names
   (`write_reach`, as at any time). The invitee's device, having them as a
   contact too, takes their log, sets its reach node, reconciles the space
@@ -2345,18 +2348,36 @@ asks for around that is not built yet.
   person's. The invitee's `--name` is not used, and neither record
   changes. A refused identity is shut out at the handshake, as before.
   Through hosts only, the session ends afterwards, as a new one does.
-- **Reading: only one side has the other as a contact.** `contact.md`
-  says the session "then ends with `done` and nothing made". Where the
-  inviter has them and the invitee does not, the inviter's `done` in place
-  of a genesis ends it: the invitee's device sends nothing back, counts
-  nothing, and says "they already have you as a contact, though you do not
-  have them; nothing was made". Where the invitee has them and the inviter
-  does not, the invitee's device takes no genesis and ends the session
-  without `done`, since `done` after a genesis tells the inviter the
-  contact was recorded, and the inviter would record one. The inviter's
-  new space stays unused, as when any check of step 4 fails. The invitee's
-  person reads "they no longer have you as a contact, though you have
-  them; nothing was made".
+- **Only one side has the other as a contact** (D109, "Also decided",
+  `contact.md#reaching-a-contact-again`). The side with the contact sends
+  the genesis of the space its contact record names, and the other takes
+  it back: checked as step 4 checks a genesis, but made by either of the
+  two and perhaps held already (`Core::take_relationship_back`); its reach
+  node set (as two who just met set it where the space is new here, as at
+  any time where it was held), the space reconciled, the contact recorded
+  by the name its person gives, `done`, and each tells its person
+  "Reached Ana again" (`reached`; `accept` says `again`). Where the
+  inviter has the contact, it sends that genesis in place of `done`;
+  where the invitee has it, the inviter's new genesis of step 4 is left
+  unused, held as any space this device made, and the invitee answers
+  with the shared one, which the inviter takes back, naming them by the
+  name the invitation was meant for or else the one they suggest, and
+  counts the use; the invitee sets its reach node before it sends it, and
+  reconciles once the inviter says `done`
+  (`the_inviter_alone_has_the_contact_and_it_is_taken_back`,
+  `the_invitee_alone_has_the_contact_and_it_is_taken_back`).
+- **Reading: how the inviter tells which case it is in.** It cannot see the
+  invitee's account, and both contacts are to send no genesis, so the
+  invitee's `hello` carries field 3, the space its contact record for the
+  inviter names, only where it has one. An inviter with the contact sends
+  `done` where `hello` has field 3, and the shared genesis where it has
+  none. The shared genesis is the `genesis` message with field 2 true,
+  so that the side taking it back knows it may hold it already, and tells
+  its person "reached again" in place of "a new contact"; software that
+  does not know field 2 reads a genesis. Both fields are this
+  implementation's: `contact.md` gives the messages' names and not their
+  fields. Software from before this sends `done` to an invitee who has
+  lost them, which ends the exchange with nothing made, as before.
 - **Whom an invitation was meant for (D110).** Field 3 of the invitation
   node holds the name, trimmed; an empty one is not written. Whoever invites
   is still not asked for a petname (below): their device records the name
