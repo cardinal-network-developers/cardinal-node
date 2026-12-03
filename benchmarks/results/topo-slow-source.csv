@@ -1,0 +1,19 @@
+scenario,variant,base,new,fast,all_done_s,slow_sent_object_bytes,copies,slow_sent_wire_bytes,slow_pushed,dups_at_peers
+slow-source,main (drill-down),10000,100,internet,1.575,342228,3.01,734574,0,0
+slow-source,D113, wants as on main,10000,100,internet,0.924,342354,3.01,399744,0,0
+slow-source,D113, wants as on main, slow device pushes,10000,100,internet,0.883,342480,3.01,398430,42,0
+slow-source,this branch,10000,100,internet,1.033,257563,2.26,312587,0,63
+slow-source,this branch, slow device pushes,10000,100,internet,1.007,267111,2.35,321117,42,52
+slow-source,main with this branch's fetcher,10000,100,internet,1.762,313547,2.76,705715,0,7
+slow-source,main (drill-down),10000,1000,internet,9.776,3530946,3.01,5296278,0,0
+slow-source,D113, wants as on main,10000,1000,internet,7.390,3530940,3.01,3975873,0,0
+slow-source,D113, wants as on main, slow device pushes,10000,1000,internet,7.388,3531066,3.01,3974571,42,0
+slow-source,this branch,10000,1000,internet,4.880,1923659,1.64,2308998,0,495
+slow-source,this branch, slow device pushes,10000,1000,internet,4.834,1842086,1.57,2222923,42,501
+slow-source,main with this branch's fetcher,10000,1000,internet,7.343,1785976,1.52,3485312,0,40
+slow-source,main (drill-down),10000,10000,internet,75.045,35053896,3.01,41208516,0,0
+slow-source,D113, wants as on main,10000,10000,internet,74.409,35053776,3.01,38663868,0,0
+slow-source,D113, wants as on main, slow device pushes,10000,10000,internet,74.322,35053896,3.01,38662212,36,0
+slow-source,this branch,10000,10000,internet,36.404,12924721,1.11,15678993,0,3846
+slow-source,this branch, slow device pushes,10000,10000,internet,36.307,12841555,1.10,15590495,36,3605
+slow-source,main with this branch's fetcher,10000,10000,internet,39.352,12884318,1.11,18180814,0,152

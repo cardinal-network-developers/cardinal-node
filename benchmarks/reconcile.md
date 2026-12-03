@@ -574,3 +574,119 @@ of the summary's in `net.rs` (300 lines).
   parts of the set; peers that go away mid-reconciliation.
 - Adversaries: a peer that sends symbols that never decode, or pushes junk.
 - Notices: untouched, and not compared.
+
+## Slow and mixed links, as D113 was built (node branch `simplify`)
+
+Measured 2026-12-03 with `crates/reconcile-bench/src/bin/topo.rs`, after D113
+was built into the daemon. The simulation now links devices to each other,
+not only to one receiver, with a profile per link; every device opens an
+exchange (or a drill-down) with every other at once, as `sync_all` does on
+each side of a session; and a device that takes new objects tells its other
+peers its newest (`heads`), which a peer lacking it fetches from that device
+and reconciles with it for the rest, as the daemon does for missing parents.
+RIBLT runs the daemon's own exchange (`cardinal_sync::exchange`) with the
+daemon's choices (stripes capped at a round trip with several peers, `push
+me` only with one, a listed id waiting for any push of its stripe to end).
+"Main" is node main's daemon (92b8398): the drill-down, the same Spread, 8
+want batches in flight. The slow link is 1.5 Mbit/s each way with an 80 ms
+round trip; fast links are the internet profile (20 Mbit/s, 80 ms) unless
+said. Objects are entries of 300 B to 2 KiB. Raw rows are in
+`benchmarks/results/topo-*.csv`.
+
+"This branch" is D113 with the fetcher this branch also changed
+(`cardinald/src/exchange.rs`, `Flow`): each device asks for what it lacks in
+an order of its own (as its blob fetches already did), leaves out of a batch
+what it came to hold meanwhile, and asks a peer one batch of 8 ids at first,
+doubling the batch to 256 and then the window to 8 while each answer comes
+within 250 ms beyond two round trips, or at least half as fast as the best
+peer's; an answer that does neither halves the batch and leaves one in
+flight. "D113, wants as on main" is D113 with main's fetcher, to tell the
+two changes apart.
+
+### One slow device holds what three peers lack
+
+A device on the slow link holds N new entries that three peers lack; the
+three hold the other 10,000 and are linked to each other by fast links.
+Copies: the bytes of objects the slow device sent, over the bytes of the N
+entries.
+
+| N | variant | slow device sent (copies) | all done |
+|---|---|---|---|
+| 100 | main (drill-down) | 3.01 | 1.6 s |
+| 100 | D113, wants as on main | 3.01 | 0.9 s |
+| 100 | this branch | 2.26 | 1.0 s |
+| 1,000 | main (drill-down) | 3.01 | 9.8 s |
+| 1,000 | D113, wants as on main | 3.01 | 7.4 s |
+| 1,000 | this branch | 1.64 | 4.9 s |
+| 10,000 | main (drill-down) | 3.01 | 75.0 s |
+| 10,000 | D113, wants as on main | 3.01 | 74.4 s |
+| 10,000 | this branch | 1.11 | 36.4 s |
+
+With LAN links between the three: 1.33 copies for 1,000, 1.06 for 10,000.
+
+- **D113 alone sends no more than main, and no less: every entry once per
+  peer.** The slow device pushes nothing (it does not help others), so each
+  peer fetches the whole difference with `want`; and each asks it for the
+  same ids, ascending, 8 batches of 256 at once, before any of them holds
+  anything to pass on. Its wire bytes are lower than main's (4.0 MB against
+  5.3 MB for 1,000 entries): the exchange costs less than the drill-down.
+- **The fetcher makes the "about once" true.** Asked in different orders,
+  and a little at a time, the slow device sends each peer different entries
+  first; the peers pass them on to each other over their fast links, and
+  their next batches to the slow device leave out what they hold by then.
+  10,000 entries: 1.11 copies, in half the time. A small difference
+  arrives at all three at once and is still sent about twice (2.26 copies
+  for 100 entries, 110 KB): there is no time for anything to pass between
+  the peers first.
+- Letting the slow device push its stripe changes little (1.10 against
+  1.11 copies for 10,000): with three peers the cap is a round trip of the
+  slow link, a few entries. Main with this branch's fetcher sends about as
+  little (1.11), but its drill-down costs more on the wire (18.2 MB
+  against 15.7 MB).
+
+### A new device, one fast peer and one slow
+
+A new device (holding nothing) and two peers that hold the same 20,000
+entries (about 22 MB), one on the internet profile and one on the slow
+link. Done: when the new device holds everything. The slow link alone
+would take about two minutes.
+
+| variant | fast peer alone | fast and slow peer |
+|---|---|---|
+| main (drill-down) | 10.7 s | 16.4 s |
+| D113, wants as on main | 10.4 s | 21.9 s |
+| D113, wants as on main, stripes uncapped | 10.4 s | 21.9 s |
+| this branch | 10.4 s | 12.6 s |
+| this branch, stripes uncapped | 10.4 s | 13.1 s |
+
+- With the cap, a slow peer's push is a small head start, and it does not
+  hold back the stripe it was named: the bulk goes by `want`.
+- But with main's fetcher the slow peer still sets the pace, by `want`:
+  eight batches of 256 are asked of it at once and take it about 12 s, and
+  the last of them arrive after the fast peer has sent everything else.
+  The adaptive fetcher asks it for a little at a time, so it sends what it
+  can (2.1 MB of 22) and the fast peer the rest: 12.6 s, against 10.4 s
+  for the fast peer alone.
+- With one peer, the exchange the new device answers (the peer's own)
+  lists everything the exchange it opened is pushing; read as waiting for
+  that push, it is fetched once (before that reading, everything came
+  twice: 48.6 MB for 22).
+
+### What the fetcher costs elsewhere
+
+The matrix's star (one receiver, peers on equal links), RIBLT with push,
+windows that grow, symbols kept: with this branch's fetcher against main's.
+
+| link | case | 1 peer | 3 peers, main's fetcher | 3 peers, this branch's |
+|---|---|---|---|---|
+| internet | new | 50.1 s (both) | 18.5 s | 19.1 s |
+| internet | one-10000 | 5.6 s (both) | 2.93 s | 3.21 s |
+| mobile | new | 606 s (both) | 224 s | 256 s |
+| mobile | one-10000 | 64.0 s (both) | 34.0 s | 30.2 s |
+| lan | new | 1.00 s (both) | 0.367 s | 0.376 s |
+| lan, internet, mobile | one-1, one-100 | the same | the same | the same |
+
+With one peer nothing changes (a single peer pushes the whole difference).
+With three equal peers a large difference takes up to 14% longer, from
+the first batches being small; a mobile one with 10,000 missing is 11%
+faster.

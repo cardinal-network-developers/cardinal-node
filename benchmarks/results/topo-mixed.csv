@@ -1,0 +1,11 @@
+scenario,variant,size,peers,receiver_done_s,down_bytes_per_peer,dup
+mixed,main (drill-down),20000,fast alone,10.733,25715245,0
+mixed,main (drill-down),20000,fast+slow,16.411,23691323;3450319,0
+mixed,D113, wants as on main,20000,fast alone,10.412,25014398,0
+mixed,D113, wants as on main,20000,fast+slow,21.870,23224523;3939614,0
+mixed,D113, wants as on main, stripes uncapped,20000,fast alone,10.412,25014398,0
+mixed,D113, wants as on main, stripes uncapped,20000,fast+slow,21.869,22869665;3939564,0
+mixed,this branch,20000,fast alone,10.412,25014398,0
+mixed,this branch,20000,fast+slow,12.615,25113453;2051821,0
+mixed,this branch, stripes uncapped,20000,fast alone,10.412,25014398,0
+mixed,this branch, stripes uncapped,20000,fast+slow,13.096,24643157;2167114,0
