@@ -1630,6 +1630,8 @@ async fn invitations_are_made_and_taken_up_the_same() {
         json!({"cmd": "invite", "address": "203.0.113.9:7171", "name": "Dan"}),
         json!({"cmd": "invite", "hosts_only": true, "no_introductions": false}),
         json!({"cmd": "invite", "hosts_only": false, "no_introductions": true, "name": ""}),
+        json!({"cmd": "invite", "meant_for": "Bob"}),
+        json!({"cmd": "invite", "meant_for": " "}),
     ] {
         let (_, msg) = encode_request(&req).unwrap();
         let old = crate::control::by_name(&t.old, &msg).await;
@@ -1701,7 +1703,7 @@ async fn invitations_are_made_and_taken_up_the_same() {
             inviters.push(inviter);
         }
         let code = |inviter: &Arc<Daemon>, name: &str| {
-            crate::contacts::invite(inviter, None, Some(name), Default::default())
+            crate::contacts::invite(inviter, None, Some(name), Default::default(), None)
                 .unwrap()
                 .code
         };
@@ -1753,7 +1755,7 @@ async fn befriended(t: &mut Twins, dir: &std::path::Path, name: &str) -> [Arc<Da
         let (paths, config) = crate::testing::set_up(&dir.join(format!("{name}-{twin}")));
         let x = Daemon::start(paths, config).await.unwrap();
         tokio::spawn(x.clone().run());
-        let code = crate::contacts::invite(&x, None, None, Default::default())
+        let code = crate::contacts::invite(&x, None, None, Default::default(), None)
             .unwrap()
             .code;
         let met = cardinal_space::account::Met {
@@ -2459,6 +2461,8 @@ async fn listings_are_the_bytes_they_were() {
                 trusted: !hosts_only,
                 introductions: true,
             },
+            // one meant for someone (D110)
+            name.filter(|n| !n.is_empty()).map(|_| "Bob"),
         )
         .unwrap();
     }
@@ -2683,7 +2687,7 @@ async fn the_rest_are_answered_the_same() {
 
     // ---- cancel-invitation ----
     let made = |d: &Arc<Daemon>| {
-        crate::contacts::invite(d, None, Some("Ann"), Default::default()).unwrap();
+        crate::contacts::invite(d, None, Some("Ann"), Default::default(), None).unwrap();
         let list = crate::contacts::invitations(d).invitations;
         list.last().unwrap().id
     };

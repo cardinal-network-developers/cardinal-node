@@ -58,14 +58,16 @@ pub(crate) fn identity(d: &Daemon) -> anyhow::Result<[u8; 32]> {
 /// Makes an invitation. With `address`, it is to this device there. Without,
 /// it is to this person's host if they have one, which is always on and which
 /// anyone can reach, and to this device on its local network if not. It is
-/// kept in the account space, so every device of this person answers it.
+/// kept in the account space, so every device of this person answers it,
+/// with whom it is `meant_for`, by the name this person gives them (D110).
 pub fn invite(
     d: &Arc<Daemon>,
     address: Option<&str>,
     name: Option<&str>,
     regard: Regard,
+    meant_for: Option<&str>,
 ) -> anyhow::Result<crate::api::InviteReply> {
-    let invitation = invite_for(d, address, name, regard, None, None)?;
+    let invitation = invite_with(d, address, name, regard, None, None, None, meant_for)?;
     Ok(crate::api::InviteReply {
         code: invitation.to_text(),
     })
@@ -81,7 +83,7 @@ pub(crate) fn invite_for(
     for_identity: Option<[u8; 32]>,
     met: Option<&account::Met>,
 ) -> anyhow::Result<Invitation> {
-    invite_with(d, address, name, regard, for_identity, met, None)
+    invite_with(d, address, name, regard, for_identity, met, None, None)
 }
 
 /// An invitation between a recovery helper and a guardian of
@@ -97,9 +99,19 @@ pub(crate) fn invite_recovery(
         trusted: true,
         introductions: false,
     };
-    invite_with(d, address, None, regard, None, None, Some(recovery_of))
+    invite_with(
+        d,
+        address,
+        None,
+        regard,
+        None,
+        None,
+        Some(recovery_of),
+        None,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn invite_with(
     d: &Arc<Daemon>,
     address: Option<&str>,
@@ -108,6 +120,7 @@ fn invite_with(
     for_identity: Option<[u8; 32]>,
     met: Option<&account::Met>,
     recovery_of: Option<[u8; 32]>,
+    meant_for: Option<&str>,
 ) -> anyhow::Result<Invitation> {
     let me = identity(d)?;
     let here = *d.keys.link.public_key().x25519();
@@ -147,7 +160,7 @@ fn invite_with(
         .core()
         .account_id()
         .ok_or_else(|| anyhow::anyhow!("the account space is not here yet"))?;
-    let op = account::create_invitation_met(invitation.to_record(), regard, met);
+    let op = account::create_invitation_met(invitation.to_record(), regard, met, meant_for);
     d.write_and_push(&account, vec![op])?;
     admit_invitations(d);
     Ok(invitation)
@@ -228,6 +241,7 @@ pub fn invitations(d: &Daemon) -> crate::api::InvitationsReply {
             hosts_only: !m.record.regard.trusted,
             id: m.record.node,
             made: m.at,
+            meant_for: m.record.meant_for.clone(),
             name: m.invitation.name.clone(),
             outstanding: m.outstanding(),
             used: m.record.used as u64,
@@ -660,6 +674,7 @@ async fn accept_exchange(
         Some(met),
         invitation.recovery_of.as_ref(),
     )?;
+    made_contact(d, &invitation.inviter, petname, suggested, None);
     mailbox::met(d, &space, &invitation.inviter);
     send(&mut st, &ContactMessage::Done).await?;
     st.shutdown().await?;
@@ -879,7 +894,10 @@ pub async fn serve(d: &Arc<Daemon>, s: &Session, mut st: Stream) -> anyhow::Resu
         if let Err(e) = net::reconcile(d, s, space).await {
             tracing::debug!("reconciling a new relationship: {e:#}");
         }
-        let met = met_by_invitation(d, s).unwrap_or(account::Met {
+        // Read before the use is counted, which may end the invitation.
+        let made_by = record_of_session(d, s);
+        let met = made_by.as_ref().and_then(|r| r.met.clone());
+        let met = met.unwrap_or(account::Met {
             how: account::MET_MY_INVITATION,
             ..Default::default()
         });
@@ -887,7 +905,10 @@ pub async fn serve(d: &Arc<Daemon>, s: &Session, mut st: Stream) -> anyhow::Resu
         if let Err(e) = invitation_used(d, s, &them) {
             tracing::debug!("counting an invitation's use: {e:#}");
         }
-        let petname = name.clone();
+        // The name it was meant for, where there was one (D110); else
+        // the one they suggest.
+        let meant_for = made_by.and_then(|r| r.meant_for);
+        let petname = meant_for.clone().unwrap_or_else(|| name.clone());
         record_contact(
             d,
             &them,
@@ -898,6 +919,7 @@ pub async fn serve(d: &Arc<Daemon>, s: &Session, mut st: Stream) -> anyhow::Resu
             Some(&met),
             recovery_of.as_ref(),
         )?;
+        made_contact(d, &them, &petname, Some(&name), meant_for);
         // The account counts it now.
         drop(using);
         mailbox::met(d, &space, &them);
@@ -919,17 +941,32 @@ fn is_refused(d: &Daemon, who: &[u8; 32]) -> bool {
     contacts.iter().any(|c| c.identity == *who && c.refused)
 }
 
-/// How whoever used the invitation that let `s` in met this person, if the
-/// invitation says: one made for an introduction does.
-fn met_by_invitation(d: &Daemon, s: &Session) -> Option<account::Met> {
+/// The node of this person's invitation that let `s` in.
+fn record_of_session(d: &Daemon, s: &Session) -> Option<account::InvitationRecord> {
     let inv = invitation_of_session(d, s)?;
     let core = d.core();
     let space = core.account().and_then(|a| a.space.as_ref())?;
     let made = account::invitations(space.state());
-    let found = made
-        .into_iter()
-        .find(|i| Invitation::from_record(&i.invitation).is_ok_and(|x| x.secret == inv.secret));
-    found?.met
+    made.into_iter()
+        .find(|i| Invitation::from_record(&i.invitation).is_ok_and(|x| x.secret == inv.secret))
+}
+
+/// Tells whoever watches on this device that an invitation made `who` a
+/// contact (`new contact`), by the name recorded, with the name they suggest
+/// and, on the inviter's device, whom it was meant for (D110).
+fn made_contact(
+    d: &Daemon,
+    who: &[u8; 32],
+    name: &str,
+    suggested: Option<&str>,
+    meant_for: Option<String>,
+) {
+    d.tell(crate::api::Event::NewContact(crate::api::NewContact {
+        identity: *who,
+        name: name.to_owned(),
+        suggested: suggested.map(str::to_owned),
+        meant_for,
+    }));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2706,6 +2743,7 @@ mod tests {
                 regard: Regard::default(),
                 cancelled,
                 used,
+                meant_for: None,
             },
             invitation,
             at,
@@ -2799,7 +2837,7 @@ mod tests {
             how: account::MET_THEIR_INVITATION,
             ..Default::default()
         };
-        let code = invite(ana, None, Some("Ana"), Regard::default())
+        let code = invite(ana, None, Some("Ana"), Regard::default(), None)
             .unwrap()
             .code;
         let first = accept(bo, &code, None, Regard::default(), met(), true)
@@ -2820,7 +2858,7 @@ mod tests {
         let before = (spaces(ana), spaces(bo));
 
         let (mut told_ana, mut told_bo) = (ana.notices.subscribe(), bo.notices.subscribe());
-        let code = invite(ana, None, Some("Someone"), Regard::default())
+        let code = invite(ana, None, Some("Someone"), Regard::default(), None)
             .unwrap()
             .code;
         let again = accept(bo, &code, Some("Other"), Regard::default(), met(), true)
@@ -2850,6 +2888,66 @@ mod tests {
         let used = invitations(ana).invitations;
         let fresh = used.iter().find(|i| i.name.as_deref() == Some("Someone"));
         assert_eq!(fresh.unwrap().used, 1, "the use is counted as any use is");
+        for x in d {
+            let _ = x.stopping.send(true);
+        }
+    }
+
+    /// An invitation meant for someone (D110): the inviter's device keeps
+    /// whom, records them by that name when it is used, and tells the name
+    /// they suggest beside it. The invitee is not told.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_invitation_meant_for_someone_names_them_so() {
+        let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+        let mut d = Vec::new();
+        for dir in &dirs {
+            let (paths, config) = crate::testing::set_up(dir.path());
+            let x = Daemon::start(paths, config).await.unwrap();
+            tokio::spawn(x.clone().run());
+            d.push(x);
+        }
+        let (ana, bo) = (&d[0], &d[1]);
+        let code = invite(ana, None, Some("Ana"), Regard::default(), Some("Bob"))
+            .unwrap()
+            .code;
+        // never sent: the code is what it would be without
+        let sent = Invitation::from_text(&code).unwrap().to_record().encode();
+        assert!(!sent.windows(3).any(|w| w == b"Bob"));
+        let listed = invitations(ana).invitations;
+        assert_eq!(listed[0].meant_for.as_deref(), Some("Bob"));
+
+        let mut told = ana.notices.subscribe();
+        let met = account::Met {
+            how: account::MET_THEIR_INVITATION,
+            ..Default::default()
+        };
+        accept(bo, &code, None, Regard::default(), met, true)
+            .await
+            .unwrap();
+        let heard = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Ok(crate::api::Event::NewContact(c)) = told.recv().await {
+                    return c;
+                }
+            }
+        })
+        .await
+        .expect("ana is told");
+        let bo_id = bo.core().identity.as_ref().unwrap().id();
+        assert_eq!(heard.identity, bo_id);
+        assert_eq!(heard.name, "Bob");
+        assert_eq!(heard.meant_for.as_deref(), Some("Bob"));
+        assert_eq!(
+            heard.suggested.as_deref(),
+            Some("Me"),
+            "what bo calls itself"
+        );
+        let c = known(ana, &bo_id).expect("ana lists bo");
+        assert_eq!(c.petname, "Bob");
+        let record = ana.core().contacts();
+        let record = record.iter().find(|c| c.identity == bo_id).unwrap();
+        assert!(record.own);
+        assert_eq!(record.suggested.as_deref(), Some("Me"));
         for x in d {
             let _ = x.stopping.send(true);
         }
@@ -3051,8 +3149,9 @@ pub fn invite_by_name(
     address: Option<&str>,
     name: Option<&str>,
     regard: Regard,
+    meant_for: Option<&str>,
 ) -> anyhow::Result<Json> {
-    let invitation = invite_for(d, address, name, regard, None, None)?;
+    let invitation = invite_with(d, address, name, regard, None, None, None, meant_for)?;
     Ok(json!({"code": invitation.to_text()}))
 }
 
@@ -3565,6 +3664,7 @@ pub fn invitations_by_name(d: &Daemon) -> Json {
         .map(|m| {
             json!({
                 "id": hex::encode(m.record.node),
+                "meant_for": m.record.meant_for,
                 "name": m.invitation.name,
                 "made": m.at,
                 "used": m.record.used,

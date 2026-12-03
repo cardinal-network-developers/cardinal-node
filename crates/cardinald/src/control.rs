@@ -1365,7 +1365,14 @@ pub mod typed {
     impl Answer for InviteArgs {
         async fn answer(d: &Arc<Daemon>, a: &Self) -> anyhow::Result<InviteReply> {
             let regard = regard(a.hosts_only, a.no_introductions);
-            crate::contacts::invite(d, a.address.as_deref(), a.name.as_deref(), regard)
+            let meant_for = a.meant_for.as_deref();
+            crate::contacts::invite(
+                d,
+                a.address.as_deref(),
+                a.name.as_deref(),
+                regard,
+                meant_for,
+            )
         }
     }
 
@@ -2371,7 +2378,8 @@ async fn handle(d: &Arc<Daemon>, req: &Value) -> anyhow::Result<Value> {
         "invite" => {
             let address = req.get("address").and_then(|v| v.as_str());
             let name = req.get("name").and_then(|v| v.as_str());
-            crate::contacts::invite_by_name(d, address, name, regard(req))
+            let meant_for = req.get("meant_for").and_then(|v| v.as_str());
+            crate::contacts::invite_by_name(d, address, name, regard(req), meant_for)
         }
         #[cfg(any(test, debug_assertions, feature = "by-name"))]
         "accept" => {

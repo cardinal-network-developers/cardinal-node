@@ -91,6 +91,9 @@ pub fn read_up_to_ops(
 
 /// An invitation's field: the inviter cancelled it.
 pub const CANCELLED: u64 = 2;
+/// Invitation field: the petname this person gave whoever they meant it
+/// for, never sent (D110).
+pub const MEANT_FOR: u64 = 3;
 
 /// A contact's field: what this person calls them.
 pub const PETNAME: u64 = 2;
@@ -822,18 +825,26 @@ fn last(n: &crate::state::Node, key: u64) -> Option<&Value> {
 /// `create` of an invitation node: the invitation record, and how its person
 /// will regard whoever uses it, in the fields a contact keeps that in.
 pub fn create_invitation(invitation: Record, regard: Regard) -> SpaceOp {
-    create_invitation_met(invitation, regard, None)
+    create_invitation_met(invitation, regard, None, None)
 }
 
 /// `create` of an invitation node that says how whoever uses it will have
-/// met this person: through an introduction, for one made for that.
-pub fn create_invitation_met(invitation: Record, regard: Regard, met: Option<&Met>) -> SpaceOp {
+/// met this person: through an introduction, for one made for that; and
+/// whom this person meant it for, by the petname they gave them (field 3,
+/// kept here and never sent).
+pub fn create_invitation_met(
+    invitation: Record,
+    regard: Regard,
+    met: Option<&Met>,
+    meant_for: Option<&str>,
+) -> SpaceOp {
     SpaceOp::create(
         NodeKind::Uint(INVITATION),
         ROOT,
         "invitation",
         Record::new()
             .with(1, Value::Record(invitation))
+            .with_opt(MEANT_FOR, meant_for.filter(|m| !m.trim().is_empty()))
             .with(INTRODUCTIONS, regard.introductions)
             .with(TRUSTED, regard.trusted)
             .with_opt(MET, met.map(|m| Value::Record(m.to_record()))),
@@ -872,6 +883,8 @@ pub struct InvitationRecord {
     pub cancelled: bool,
     /// How many times it has been used, on any device.
     pub used: usize,
+    /// The petname this person gave whoever they meant it for (field 3).
+    pub meant_for: Option<String>,
 }
 
 /// Invitation nodes that are not deleted.
@@ -897,6 +910,11 @@ pub fn invitations(state: &State) -> Vec<InvitationRecord> {
             met: last(n, MET)
                 .and_then(Value::as_record)
                 .and_then(Met::from_record),
+            meant_for: last(n, MEANT_FOR)
+                .and_then(Value::as_text)
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(str::to_owned),
         })
     })
     .collect()

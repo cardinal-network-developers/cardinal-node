@@ -77,6 +77,12 @@ what it reads, and what it keeps for data written by 0.1.29 and before:
   name, and the use is counted. `accept` says `again`, and `watch` tells
   `reached` ([Accepting an
   invitation](#accepting-an-invitation-contactmdaccepting)).
+- **D110, whom an invitation was meant for.** `invite` takes `meant_for`
+  (`cardinal invite --for NAME`), kept in field 3 of the invitation node
+  and never sent. When the invitation makes a contact, the inviter's
+  device records them by that name, with the name they suggest in field
+  12, and `watch` tells `new contact` with both. `invitations` shows it
+  ([Accepting an invitation](#accepting-an-invitation-contactmdaccepting)).
 
 ## Encoding (`spec/encoding.md`)
 
@@ -2293,6 +2299,17 @@ asks for around that is not built yet.
   new space stays unused, as when any check of step 4 fails. The invitee's
   person reads "they no longer have you as a contact, though you have
   them; nothing was made".
+- **Whom an invitation was meant for (D110).** Field 3 of the invitation
+  node holds the name, trimmed; an empty one is not written. Whoever invites
+  is still not asked for a petname (below): their device records the name
+  the invitation was meant for, where it has one, and otherwise the name
+  the other suggests. Field 12 is what they suggest, either way. `watch`
+  tells event 3, `new contact`, on each device that ran the exchange, with
+  the name recorded, `suggested`, and on the inviter's `meant_for`; a
+  window shows "You meant this for Bob. They call themselves Thunder."
+  where the two differ. Nothing keeps that event either: `contacts`, with
+  `own` and `suggested`, is what lasts, and it does not say that the name
+  came from the invitation. A contact reached again (D109) keeps its name.
 - **Telling the person "Reached Ana again".** `watch` carries event 2,
   `reached`, with the contact's identity and the name this person sees
   them by, when it happens: a window not watching then does not hear it,
@@ -2768,8 +2785,9 @@ asks for around that is not built yet.
 - **An invitation node also says how its user will be regarded**, in fields 6
   and 7 as a contact node does, which `profiles.md#account` does not list.
 - **Whoever invites is not asked for a petname.** `contact.md#accepting` has
-  each device ask its person. The inviter's device records the name the other
-  person gave in `hello`, from their self node, as the petname and as field
+  each device ask its person. The inviter's device records the name the
+  invitation was meant for (D110), or else the name the other person gave in
+  `hello`, from their self node, as the petname, and the latter as field
   12, and its person can change or clear it afterwards with `contact`. The
   one accepting takes the invitation's suggested name as the petname unless
   they give another (`cardinal accept --name`), so a contact starts with a

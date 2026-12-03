@@ -171,6 +171,10 @@ enum Cmd {
         /// they write.
         #[arg(long)]
         no_introductions: bool,
+        /// Whom you mean it for, by the name you give them: kept with the
+        /// invitation, never sent, and their name once they use it.
+        #[arg(long = "for", value_name = "NAME")]
+        meant_for: Option<String>,
     },
     /// Use an invitation someone gave you.
     Accept {
@@ -3363,12 +3367,14 @@ async fn client(cmd: Cmd) -> anyhow::Result<()> {
             name,
             hosts_only,
             no_introductions,
+            meant_for,
         } => {
             let args = api::InviteArgs {
                 address,
                 name,
                 hosts_only: Some(hosts_only),
                 no_introductions: Some(no_introductions),
+                meant_for,
             };
             let v = ask(&paths, args).await?;
             println!("{}", v.code);
@@ -3593,7 +3599,11 @@ async fn client(cmd: Cmd) -> anyhow::Result<()> {
                     } else {
                         ""
                     };
-                    println!("{}  {name}  {standing}{only}", hex::encode(i.id));
+                    let meant = match &i.meant_for {
+                        Some(m) => format!("  meant for {m}"),
+                        None => String::new(),
+                    };
+                    println!("{}  {name}  {standing}{only}{meant}", hex::encode(i.id));
                 }
                 Ok(())
             }

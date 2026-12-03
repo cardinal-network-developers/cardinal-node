@@ -503,3 +503,56 @@ fn contacts_reach_each_other_again_by_an_invitation() {
         ana.cli(&["messages", "bo"]).contains("still here")
     });
 }
+
+/// An invitation meant for someone (D110): the inviter's device names them
+/// by the name it was meant for, and tells the name they suggest beside it.
+#[test]
+fn an_invitation_meant_for_bob_names_thunder_bob() {
+    if !fuse_available() {
+        eprintln!("skipping: /dev/fuse or fusermount3 is not available");
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let ana = person(root.path(), "ana");
+    let bo = person(root.path(), "bo");
+    bo.cli(&["me", "Thunder"]);
+    let at = format!("127.0.0.1:{}", ana.port);
+    let code = ana
+        .cli(&["invite", "--address", &at, "--name", "Ana", "--for", "Bob"])
+        .trim()
+        .to_owned();
+    let listed = ana.cli(&["invitations"]);
+    assert!(
+        listed.contains("Ana  can be used  meant for Bob"),
+        "{listed}"
+    );
+
+    let mut ana_hears = watching(&ana);
+    let said = bo.cli(&["accept", &code]);
+    assert!(said.contains("Connected to Ana."), "{said}");
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let heard = loop {
+        assert!(std::time::Instant::now() < until, "{}", ana.log());
+        match ana_hears.event() {
+            Ok(Some(e)) if e["event"] == "new contact" => break e,
+            Ok(None) => panic!("the watch ended"),
+            _ => {}
+        }
+    };
+    assert_eq!(heard["name"], "Bob", "{heard}");
+    assert_eq!(heard["meant_for"], "Bob", "{heard}");
+    assert_eq!(heard["suggested"], "Thunder", "{heard}");
+
+    // Listed as Bob, their own name beside it.
+    let all = ask(&ana, &serde_json::json!({"cmd": "contacts"}));
+    let list = all["contacts"].as_array().unwrap();
+    assert_eq!(list.len(), 1, "{all}");
+    assert_eq!(list[0]["name"], "Bob", "{all}");
+    assert_eq!(list[0]["suggested"], "Thunder", "{all}");
+    assert_eq!(list[0]["own"], true, "{all}");
+    assert!(ana.cli(&["contacts"]).contains("Bob"));
+    // Nothing of it reached bo.
+    assert!(!bo.log().contains("Bob"));
+    let listed = ana.cli(&["invitations"]);
+    assert!(listed.contains("Ana  used  meant for Bob"), "{listed}");
+}

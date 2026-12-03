@@ -1581,6 +1581,8 @@ typed!(
         7 outstanding: bool,
         8 used: u64,
         9 uses: u64,
+        /// Whom this person meant it for, by the name they gave them (D110).
+        10 meant_for: Option<String>,
     }
 );
 typed!(
@@ -2670,6 +2672,10 @@ typed!(fields InviteArgs {
     2 name: Option<String>,
     3 hosts_only: Option<bool>,
     4 no_introductions: Option<bool>,
+    /// The name this person gives whoever they mean it for: kept with the
+    /// invitation, never sent, and offered as the petname when it is used
+    /// (D110).
+    5 meant_for: Option<String>,
 });
 typed!(fields InviteReply {
     2 code: String,
@@ -4525,11 +4531,30 @@ typed!(
         2 name: String,
     }
 );
+typed!(
+    fields
+    /// An invitation made someone a contact of this person's, on this
+    /// device. On the inviter's, where the invitation was meant for
+    /// someone (D110) and `suggested` differs, a window shows both: "You
+    /// meant this for Bob. They call themselves Thunder." Only a window
+    /// watching at that moment hears it; `contacts` lists them anyway.
+    NewContact {
+        1 identity: [u8; 32],
+        /// The petname recorded: the name it was meant for, where there
+        /// was one, or the one they suggest, or the one given.
+        2 name: String,
+        /// The name they suggest for themselves.
+        3 suggested: Option<String>,
+        /// Whom the invitation was meant for, on the inviter's device.
+        4 meant_for: Option<String>,
+    }
+);
 streams! {
     /// The events of a `watch` connection: key 0 says which.
     EVENTS Event {
         1 "changed" Changed(Changed) as EVENT_CHANGED,
         2 "reached" Reached(Reached) as EVENT_REACHED,
+        3 "new contact" NewContact(NewContact) as EVENT_NEW_CONTACT,
     }
 }
 

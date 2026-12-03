@@ -91,7 +91,10 @@ pub mod __private {
 /// `app-answer` names (`space`), and approvals cover one space (`space`). A
 /// service that says 3 asks `family`, and ignores what it does not know.
 /// An invitation used by someone already a contact reaches them again
-/// (D109): `accept` says `again`, and `watch` tells `reached`.
+/// (D109): `accept` says `again`, and `watch` tells `reached`. An
+/// invitation may say whom it is meant for (D110): `invite`'s `meant_for`,
+/// shown in `invitations`, offered as the petname, and told beside the
+/// name they suggest in `watch`'s `new contact`.
 pub const VERSION: u64 = 4;
 
 /// The most a message may be, either way (`apps.md`, The local interface).
