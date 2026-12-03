@@ -123,16 +123,14 @@ impl Window {
     }
 }
 
-/// Codes a set into symbols, as many as asked for.
-#[derive(Clone)]
-pub struct Encoder {
-    window: Window,
-}
-
-impl Encoder {
-    /// An encoder of the ids `set` holds, checks keyed with `key`.
-    pub fn new(key: &[u8; 32], set: &impl SetStore) -> Encoder {
-        let mut window = Window::default();
+impl Window {
+    /// The ids of `set`, each mapping moved on to its first index at or
+    /// past `at`: a window applied from symbol `at` on.
+    fn of_set_from(key: &[u8; 32], set: &impl SetStore, at: u64) -> Window {
+        let mut window = Window {
+            next: at,
+            ..Window::default()
+        };
         let n = set.len();
         window.ids.reserve(n);
         window.maps.reserve(n);
@@ -141,11 +139,106 @@ impl Encoder {
             let end = n.min(pos + 4096);
             for id in set.ids(pos, end) {
                 let check = check_of(key, &id);
-                window.add_at(id, check, Mapping::new(check));
+                let mut map = Mapping::new(check);
+                while map.last < at {
+                    map.next();
+                }
+                window.add_at(id, check, map);
             }
             pos = end;
         }
-        Encoder { window }
+        window
+    }
+}
+
+/// A set's first symbols, kept from one reconciliation to the next and
+/// changed as the set changes: an id added or removed touches the symbols
+/// it maps to among them, about `2 ln(len)`. Coding then costs nothing for
+/// the indices kept, and a pass over the set only past them.
+///
+/// Memory is `len` × 48 bytes: the default 4,096 symbols are 192 KiB a
+/// set, and decode a difference of up to about 2,800 ids.
+#[derive(Clone)]
+pub struct Kept {
+    key: [u8; 32],
+    syms: Vec<Symbol>,
+}
+
+impl Kept {
+    /// Symbols kept for a set unless the device chooses otherwise.
+    pub const DEFAULT_LEN: usize = 4096;
+
+    /// No ids: `len` empty symbols.
+    pub fn new(key: &[u8; 32], len: usize) -> Kept {
+        Kept {
+            key: *key,
+            syms: vec![Symbol::default(); len],
+        }
+    }
+
+    /// The first `len` symbols of `set`, coded once.
+    pub fn of_set(key: &[u8; 32], set: &impl SetStore, len: usize) -> Kept {
+        let mut syms = vec![Symbol::default(); len];
+        Window::of_set_from(key, set, 0).apply(&mut syms, 1);
+        Kept { key: *key, syms }
+    }
+
+    fn change(&mut self, id: &Id, dir: i64) {
+        let check = check_of(&self.key, id);
+        let mut map = Mapping::new(check);
+        let n = self.syms.len() as u64;
+        let mut at = 0u64;
+        while at < n {
+            self.syms[at as usize].apply(id, check, dir);
+            at = map.next();
+        }
+    }
+
+    /// The set gained `id`.
+    pub fn insert(&mut self, id: &Id) {
+        self.change(id, 1);
+    }
+
+    /// The set lost `id`.
+    pub fn remove(&mut self, id: &Id) {
+        self.change(id, -1);
+    }
+
+    /// How many symbols are kept.
+    pub fn len(&self) -> usize {
+        self.syms.len()
+    }
+
+    /// Whether none are.
+    pub fn is_empty(&self) -> bool {
+        self.syms.is_empty()
+    }
+
+    /// The symbols.
+    pub fn symbols(&self) -> &[Symbol] {
+        &self.syms
+    }
+}
+
+/// Codes a set into symbols, as many as asked for: from kept symbols while
+/// they last, then from the set.
+#[derive(Clone)]
+pub struct Encoder {
+    key: [u8; 32],
+    prefix: Vec<Symbol>,
+    window: Option<Window>,
+    next: u64,
+}
+
+impl Encoder {
+    /// An encoder of the ids `set` holds, checks keyed with `key`.
+    pub fn new(key: &[u8; 32], set: &impl SetStore) -> Encoder {
+        Encoder {
+            key: *key,
+            prefix: Vec::new(),
+            window: Some(Window::of_set_from(key, set, 0)),
+            next: 0,
+        }
     }
 
     /// An encoder of the given ids.
@@ -155,12 +248,28 @@ impl Encoder {
             let check = check_of(key, &id);
             window.add_at(id, check, Mapping::new(check));
         }
-        Encoder { window }
+        Encoder {
+            key: *key,
+            prefix: Vec::new(),
+            window: Some(window),
+            next: 0,
+        }
+    }
+
+    /// An encoder that gives `kept`'s symbols first, and codes the set
+    /// only for symbols past them ([`produce_n_with`](Encoder::produce_n_with)).
+    pub fn from_kept(kept: &Kept) -> Encoder {
+        Encoder {
+            key: kept.key,
+            prefix: kept.syms.clone(),
+            window: None,
+            next: 0,
+        }
     }
 
     /// The index of the next symbol.
     pub fn next_index(&self) -> u64 {
-        self.window.next
+        self.next
     }
 
     /// The next symbol.
@@ -168,10 +277,37 @@ impl Encoder {
         self.produce_n(1)[0]
     }
 
-    /// The next `n` symbols.
+    /// The next `n` symbols. An encoder made from kept symbols needs the set
+    /// past them: see [`produce_n_with`](Encoder::produce_n_with).
     pub fn produce_n(&mut self, n: usize) -> Vec<Symbol> {
-        let mut out = vec![Symbol::default(); n];
-        self.window.apply(&mut out, 1);
+        self.produce_inner(n, None::<&crate::EmptySet>)
+    }
+
+    /// The next `n` symbols, coding `set` (the set the kept symbols are of)
+    /// for any past the kept ones.
+    pub fn produce_n_with(&mut self, n: usize, set: &impl SetStore) -> Vec<Symbol> {
+        self.produce_inner(n, Some(set))
+    }
+
+    fn produce_inner<S: SetStore>(&mut self, n: usize, set: Option<&S>) -> Vec<Symbol> {
+        let mut out = Vec::with_capacity(n);
+        while out.len() < n && (self.next as usize) < self.prefix.len() {
+            out.push(self.prefix[self.next as usize]);
+            self.next += 1;
+        }
+        let rest = n - out.len();
+        if rest > 0 {
+            if self.window.is_none() {
+                let set = set.expect("the set, past the kept symbols");
+                self.window = Some(Window::of_set_from(&self.key, set, self.next));
+            }
+            let w = self.window.as_mut().expect("a window");
+            debug_assert_eq!(w.next, self.next);
+            let mut more = vec![Symbol::default(); rest];
+            w.apply(&mut more, 1);
+            out.extend(more);
+            self.next += rest as u64;
+        }
         out
     }
 }
@@ -180,8 +316,10 @@ impl Encoder {
 /// arrive in order, and this side's.
 pub struct Decoder {
     key: [u8; 32],
-    /// This side's ids, subtracted from each symbol as it arrives.
-    mine: Window,
+    /// This side's kept symbols, subtracted from those that arrive while
+    /// they last; past them, this side's ids, coded as needed.
+    mine_kept: Vec<Symbol>,
+    mine: Option<Window>,
     /// Ids found only remotely, subtracted from later symbols.
     found_remote: Window,
     /// Ids found only here, added back to later symbols.
@@ -198,10 +336,27 @@ pub struct Decoder {
 impl Decoder {
     /// A decoder against this side's ids, `set`.
     pub fn new(key: &[u8; 32], set: &impl SetStore) -> Decoder {
-        let Encoder { window } = Encoder::new(key, set);
         Decoder {
             key: *key,
-            mine: window,
+            mine_kept: Vec::new(),
+            mine: Some(Window::of_set_from(key, set, 0)),
+            found_remote: Window::default(),
+            found_local: Window::default(),
+            cs: Vec::new(),
+            raw_nonempty: Vec::new(),
+            queue: Vec::new(),
+            remote: Vec::new(),
+            local: Vec::new(),
+        }
+    }
+
+    /// A decoder against this side's kept symbols, which codes its set only
+    /// for symbols past them ([`add_batch_with`](Decoder::add_batch_with)).
+    pub fn with_kept(kept: &Kept) -> Decoder {
+        Decoder {
+            key: kept.key,
+            mine_kept: kept.syms.clone(),
+            mine: None,
             found_remote: Window::default(),
             found_local: Window::default(),
             cs: Vec::new(),
@@ -227,8 +382,40 @@ impl Decoder {
     }
 
     /// Takes the remote side's next symbols, in order.
-    pub fn add_batch(&mut self, mut syms: Vec<Symbol>) {
-        self.mine.apply(&mut syms, -1);
+    pub fn add_batch(&mut self, syms: Vec<Symbol>) {
+        self.add_inner(syms, None::<&crate::EmptySet>);
+    }
+
+    /// Takes the remote side's next symbols, coding `set` (this side's, the
+    /// set its kept symbols are of) for any past the kept ones.
+    pub fn add_batch_with(&mut self, syms: Vec<Symbol>, set: &impl SetStore) {
+        self.add_inner(syms, Some(set));
+    }
+
+    fn add_inner<S: SetStore>(&mut self, mut syms: Vec<Symbol>, set: Option<&S>) {
+        let first = self.cs.len();
+        let kept = self.mine_kept.len().saturating_sub(first).min(syms.len());
+        let rest = self.mine_kept.get(first..).unwrap_or(&[]);
+        for (s, k) in syms[..kept].iter_mut().zip(rest) {
+            for (a, b) in s.sum.iter_mut().zip(&k.sum) {
+                *a ^= b;
+            }
+            s.check ^= k.check;
+            s.count -= k.count;
+        }
+        if kept < syms.len() {
+            if self.mine.is_none() {
+                let set = set.expect("the set, past the kept symbols");
+                self.mine = Some(Window::of_set_from(&self.key, set, (first + kept) as u64));
+            }
+            let w = self.mine.as_mut().expect("a window");
+            if w.next < (first + kept) as u64 {
+                // Symbols the kept ones covered: move the window past them.
+                let mut skip = vec![Symbol::default(); first + kept - w.next as usize];
+                w.apply(&mut skip, 0);
+            }
+            w.apply(&mut syms[kept..], -1);
+        }
         self.raw_nonempty.extend(syms.iter().map(|s| !s.is_empty()));
         self.found_remote.apply(&mut syms, -1);
         self.found_local.apply(&mut syms, 1);
@@ -686,6 +873,49 @@ mod tests {
                 e > d as f64 * 0.5 && e < d as f64 * 2.0,
                 "d {d}: estimate {e}"
             );
+        }
+    }
+
+    #[test]
+    fn kept_symbols_follow_the_set() {
+        let mut set: MemSet = (0..3000).map(id).collect();
+        let mut kept = Kept::of_set(&KEY, &set, 512);
+        assert_eq!(kept.symbols(), &Encoder::new(&KEY, &set).produce_n(512)[..]);
+        // Changed one id at a time, they stay what coding the set gives.
+        for n in 3000..3100 {
+            set.insert(id(n));
+            kept.insert(&id(n));
+        }
+        for n in 0..50 {
+            set.remove(&id(n));
+            kept.remove(&id(n));
+        }
+        assert_eq!(kept.symbols(), &Encoder::new(&KEY, &set).produce_n(512)[..]);
+        // An encoder from them goes on past them from the set.
+        let mut a = Encoder::from_kept(&kept);
+        let mut b = Encoder::new(&KEY, &set);
+        assert_eq!(a.produce_n_with(700, &set), b.produce_n(700));
+        assert_eq!(a.produce_n_with(10, &set), b.produce_n(10));
+    }
+
+    #[test]
+    fn a_decoder_with_kept_symbols_finds_the_same() {
+        let a: MemSet = (0..10_000).map(id).collect();
+        let b: MemSet = (300..10_200).map(id).collect();
+        // 64 kept: most of what decoding takes lies past them.
+        for len in [64usize, 4096] {
+            let kept = Kept::of_set(&KEY, &b, len);
+            let mut enc = Encoder::from_kept(&Kept::of_set(&KEY, &a, len));
+            let mut dec = Decoder::with_kept(&kept);
+            while !dec.is_decoded() {
+                dec.add_batch_with(enc.produce_n_with(100, &a), &b);
+                dec.decode();
+                assert!(dec.received() < 5000);
+            }
+            let mut r = dec.remote().to_vec();
+            r.sort();
+            assert_eq!(r, diff(&a, &b), "kept {len}");
+            assert_eq!(dec.local().len(), 200);
         }
     }
 
