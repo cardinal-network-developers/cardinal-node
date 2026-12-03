@@ -170,18 +170,27 @@ impl Space {
         if !g.is_genesis() {
             return Err(Error::Malformed("not a genesis entry"));
         }
-        let (profile, succession) = g
+        let (profile, protocol, succession) = g
             .ops()
             .iter()
             .find_map(|o| match o.body() {
                 SpaceOpBody::Start {
                     profile,
+                    protocol,
                     succession,
-                    ..
-                } => Some((*profile, succession)),
+                } => Some((*profile, protocol, succession)),
                 _ => None,
             })
             .ok_or(Error::Malformed("genesis without start"))?;
+        // A space speaks the base its genesis names, or this
+        // specification's where it names none, for as long as it lasts
+        // (D112). One this software does not know is not accepted, nor read
+        // in part (`evolution.md#a-base-a-device-does-not-know`).
+        if let Some(base) = protocol.as_ref().and_then(|p| p.bytes_n::<32>(1).ok()) {
+            if !cardinal_identity::known_base(&base) {
+                return Err(Error::UnknownBase(base));
+            }
+        }
         let succession = succession
             .succeeds
             .is_some()

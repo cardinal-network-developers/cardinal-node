@@ -30,6 +30,9 @@ pub enum Error {
     NotAllowed(&'static str),
     /// From the identity crate.
     Identity(cardinal_identity::Error),
+    /// The space's genesis names a base this software does not know, so it
+    /// cannot check the space (`evolution.md#a-base-a-device-does-not-know`).
+    UnknownBase([u8; 32]),
 }
 
 impl fmt::Display for Error {
@@ -47,6 +50,9 @@ impl fmt::Display for Error {
             Error::UnknownAuthor => f.write_str("unknown author"),
             Error::NotAllowed(why) => write!(f, "not allowed: {why}"),
             Error::Identity(e) => write!(f, "identity: {e}"),
+            Error::UnknownBase(_) => {
+                f.write_str("it speaks a newer protocol than this software: update to check it")
+            }
         }
     }
 }

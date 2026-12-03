@@ -104,8 +104,6 @@ enum Class {
     App,
     /// The author's own reach node: any role.
     Reach,
-    /// `set_protocol`: the owner only.
-    OwnerOnly,
     /// A control op this implementation does not define, an op whose key 0
     /// is not an integer (D104: no extensions), or a malformed op: no role.
     Invalid,
@@ -123,7 +121,6 @@ fn class(e: &SpaceEntry, op: &SpaceOpBody) -> Class {
         SpaceOpBody::Leave => Class::Leave,
         SpaceOpBody::Succeed { .. } => Class::Succeed,
         SpaceOpBody::Keep { .. } => Class::Keep,
-        SpaceOpBody::SetProtocol => Class::OwnerOnly,
         SpaceOpBody::Unknown { number } if number.is_none_or(|n| n < 32) => Class::Invalid,
         SpaceOpBody::Set { node, .. } if *node == reach_node_id(&e.author()) => Class::Reach,
         _ => Class::App,
@@ -137,7 +134,6 @@ fn least_role(class: Class, op: &SpaceOpBody, has_owner: bool) -> Option<u64> {
         Class::Leave | Class::Keep | Class::Reach => Some(READER),
         Class::App => Some(WRITER),
         // only a genesis names an owner
-        Class::OwnerOnly => Some(OWNER),
         Class::Add => match op {
             SpaceOpBody::AddMember { role, .. } if *role <= ADMIN => Some(ADMIN),
             _ => None,
@@ -1310,7 +1306,6 @@ pub fn by_rules(dag: &Dag<SpaceEntry>, logs: &[&IdentityLog]) -> Result<ByRules,
                     successor: sym(&mut w, successor),
                 },
                 (Class::Leave, _) => Op::Leave,
-                (Class::OwnerOnly, _) => Op::OwnerOnly,
                 // an op that changes nothing, which any member may write
                 (Class::Reach, _) => Op::Reach,
                 (Class::Invalid, _) => Op::Invalid,

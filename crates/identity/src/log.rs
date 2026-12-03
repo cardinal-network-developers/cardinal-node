@@ -133,12 +133,37 @@ pub struct IdentityState {
     /// Guardian decisions in effect: policies and recoveries. They are
     /// judged only as decisions, so they are not in `valid`.
     pub in_effect: HashSet<EntryId>,
+    /// A base this software does not know, which the log's genesis or a
+    /// valid `set_protocol` names (`evolution.md#a-base-a-device-does-not-know`).
+    /// Then nothing of the log is relied on: no entry is valid, and no key,
+    /// root or encryption key is in effect, until the software is updated.
+    pub unknown_base: Option<[u8; 32]>,
     effective_at: HashSet<(KeyId, EntryId)>,
     removed: HashSet<KeyId>,
     removed_at: HashSet<(KeyId, EntryId)>,
 }
 
 impl IdentityState {
+    /// The state of a log this software cannot check, which names `base`:
+    /// the identity, and nothing else (`evolution.md#a-base-a-device-does-not-know`).
+    fn unchecked(identity: EntryId, base: [u8; 32]) -> IdentityState {
+        IdentityState {
+            identity,
+            frozen: false,
+            contested: false,
+            valid: HashSet::new(),
+            keys: BTreeMap::new(),
+            roots: BTreeMap::new(),
+            encryption_key: None,
+            current_policies: Vec::new(),
+            in_effect: HashSet::new(),
+            unknown_base: Some(base),
+            effective_at: HashSet::new(),
+            removed: HashSet::new(),
+            removed_at: HashSet::new(),
+        }
+    }
+
     /// Whether entry `e` is valid.
     pub fn is_valid(&self, e: &EntryId) -> bool {
         self.valid.contains(e)
@@ -249,9 +274,8 @@ fn check_genesis(g: &IdentityEntry) -> Result<KeyId, Error> {
     {
         return Err(Error::BadGenesis("set_recovery"));
     }
-    if g.protocol().is_none() {
-        return Err(Error::BadGenesis("protocol record"));
-    }
+    // No protocol record is this specification's base (D112): a genesis
+    // need not carry one.
     Ok(*key)
 }
 
@@ -286,10 +310,23 @@ impl IdentityLog {
     }
 
     /// [`create`](Self::create) with a given phrase and encryption key.
+    /// Its genesis names the draft base, as 0.1.29 requires of a genesis,
+    /// though one with no record speaks it too (D112).
     pub fn create_with(
         phrase: RecoveryPhrase,
         device: &DeviceKeys,
         encryption: HybridKeyPair,
+    ) -> Result<Created, Error> {
+        Self::create_speaking(phrase, device, encryption, Some(Protocol::draft()))
+    }
+
+    /// [`create_with`](Self::create_with), with the genesis's protocol
+    /// record, or none.
+    pub fn create_speaking(
+        phrase: RecoveryPhrase,
+        device: &DeviceKeys,
+        encryption: HybridKeyPair,
+        protocol: Option<Protocol>,
     ) -> Result<Created, Error> {
         let root = phrase.root_signing_key();
         let root_key = root.public_key();
@@ -314,7 +351,11 @@ impl IdentityLog {
             &encryption.secret_bytes()[..],
             &context(RECOVERY_WRAP_CONTEXT, &binding),
         );
-        let genesis = EntryBuilder::genesis(Protocol::draft())
+        let genesis = match protocol {
+            Some(p) => EntryBuilder::genesis(p),
+            None => EntryBuilder::genesis_of_this_base(),
+        };
+        let genesis = genesis
             .op(IdentityOp::add_key(
                 root_key,
                 Power::Root,
@@ -1309,7 +1350,7 @@ impl<'a> Conversion<'a> {
             })
         });
         let _ = &self.logs;
-        IdentityState {
+        let st = IdentityState {
             identity: log.id,
             frozen: r.frozen,
             contested: r.contested,
@@ -1330,8 +1371,38 @@ impl<'a> Conversion<'a> {
             effective_at: r.rel("effective_at").filter_map(pair).collect(),
             removed: r.unary("removed").iter().map(|s| self.id_of(*s)).collect(),
             removed_at: r.rel("removed_at").filter_map(pair).collect(),
+            unknown_base: None,
+        };
+        match unknown_base(log, &st) {
+            Some(base) => IdentityState::unchecked(log.id, base),
+            None => st,
         }
     }
+}
+
+/// The first base this software does not know that `log` names: in its
+/// genesis, or in a `set_protocol` of an entry that is valid or in effect
+/// by the rules (`evolution.md#a-base-a-device-does-not-know`). Such a log
+/// is not read in part, so one record is enough. Two concurrent
+/// `set_protocol`s naming different bases always name one of them here,
+/// since this software knows one base: the identity is not checked from the
+/// first, and a later one that settles them does not change that.
+fn unknown_base(log: &IdentityLog, st: &IdentityState) -> Option<[u8; 32]> {
+    let named = log.entries().filter_map(|e| {
+        let counts = e.is_genesis() || st.valid.contains(&e.id()) || st.in_effect.contains(&e.id());
+        counts.then(|| {
+            let ops = e.ops().iter().filter_map(|o| match o.body() {
+                OpBody::SetProtocol { protocol } => Some(protocol.base),
+                _ => None,
+            });
+            e.protocol()
+                .map(|p| p.base)
+                .into_iter()
+                .chain(ops)
+                .collect::<Vec<_>>()
+        })
+    });
+    named.flatten().find(|b| !crate::entry::known_base(b))
 }
 
 fn convert(
@@ -1728,6 +1799,64 @@ mod tests {
         assert_eq!(sek.body(), &OpBody::Malformed);
         let e = log.append(&d1.signing, vec![sek]).unwrap();
         assert!(!log.state().is_valid(&e.id()));
+    }
+
+    /// D112 (`evolution.md#a-base-a-device-does-not-know`): a genesis with
+    /// no protocol record speaks this base. A log that names a base this
+    /// software does not know, in its genesis or in a valid `set_protocol`,
+    /// is not checked: nothing of it is relied on, from the start. One a
+    /// device key writes is invalid, and changes nothing.
+    #[test]
+    fn a_base_this_software_does_not_know() {
+        let d1 = DeviceKeys::generate();
+        let unknown = Protocol { base: [9; 32] };
+        // no record
+        let Created { mut log, .. } =
+            IdentityLog::create_speaking(phrase(11), &d1, HybridKeyPair::generate(), None).unwrap();
+        assert!(log.get(&log.id()).unwrap().protocol().is_none());
+        let st = log.state();
+        assert_eq!(st.unknown_base, None);
+        assert_eq!(st.power(&d1.key()), Some(Power::Admin));
+        assert!(st.encryption_key.is_some());
+        // the draft base, named again, changes nothing
+        let same = log
+            .append(
+                &d1.signing,
+                vec![IdentityOp::set_protocol(&Protocol::draft())],
+            )
+            .unwrap();
+        assert!(log.state().is_valid(&same.id()));
+        assert_eq!(log.state().unknown_base, None);
+        // a device key may not move it
+        let device = DeviceKeys::generate();
+        log.add_key(&d1.signing, &device.request(&log.id(), Power::Device), None)
+            .unwrap();
+        let by_device = log
+            .append(&device.signing, vec![IdentityOp::set_protocol(&unknown)])
+            .unwrap();
+        let st = log.state();
+        assert!(!st.is_valid(&by_device.id()));
+        assert_eq!(st.unknown_base, None);
+        assert_eq!(st.power(&device.key()), Some(Power::Device));
+        // an admin key moves it to a base this software does not know:
+        // nothing of the log is relied on, not even what came before
+        let moved = log
+            .append(&d1.signing, vec![IdentityOp::set_protocol(&unknown)])
+            .unwrap();
+        let st = log.state();
+        assert_eq!(st.unknown_base, Some([9; 32]));
+        assert!(st.valid.is_empty() && !st.is_valid(&moved.id()));
+        assert!(st.keys.is_empty() && st.roots.is_empty());
+        assert!(st.encryption_key.is_none());
+        assert!(!st.is_effective_at(&d1.key(), &log.id()));
+        assert!(log.entries().any(|e| e.id() == moved.id()), "held");
+        // a genesis that names it
+        let Created { log, .. } =
+            IdentityLog::create_speaking(phrase(12), &d1, HybridKeyPair::generate(), Some(unknown))
+                .unwrap();
+        let st = log.state();
+        assert_eq!(st.unknown_base, Some([9; 32]));
+        assert_eq!(st.power(&d1.key()), None);
     }
 
     /// D104 (`evolution.md#anything-new-is-named-by-hash`): there are no

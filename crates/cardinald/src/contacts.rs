@@ -1358,19 +1358,31 @@ pub fn list(d: &Daemon, all: bool) -> crate::api::ContactsReply {
     }
 }
 
-/// What is said of the first of a contact's devices that sent what this
-/// device cannot read, or could not read it (`unreadable.rs`), if one did.
+/// That this software cannot check a contact's identity, where it cannot
+/// (D112); else what is said of the first of a contact's devices that sent
+/// what this device cannot read, or could not read it (`unreadable.rs`),
+/// if one did.
 fn unreadable(d: &Daemon, c: &ContactRecord) -> Option<String> {
     let keys: Vec<[u8; 32]> = {
         let core = d.core();
         let o = core.others.get(&c.identity)?;
         let st = o.log.state();
+        // A log this software cannot check (D112): said so, by name.
+        if st.unknown_base.is_some() {
+            return Some(cannot_check(&c.petname));
+        }
         st.keys.values().map(|k| k.key).collect()
     };
     let name = format!("One of {}'s devices", c.petname);
     keys.iter()
         .find_map(|k| d.unreadable.of(k, &name))
         .map(|u| u.says)
+}
+
+/// What is said of a contact whose identity log names a base this software
+/// does not know (`evolution.md#a-base-a-device-does-not-know`).
+pub(crate) fn cannot_check(name: &str) -> String {
+    format!("Update to check {name}'s identity")
 }
 
 /// What a contact's software says of someone recovered by guardians
@@ -3022,6 +3034,10 @@ fn unreadable_by_name(d: &Daemon, c: &ContactRecord) -> Option<String> {
         let core = d.core();
         let o = core.others.get(&c.identity)?;
         let st = o.log.state();
+        // A log this software cannot check (D112): said so, by name.
+        if st.unknown_base.is_some() {
+            return Some(cannot_check(&c.petname));
+        }
         st.keys.values().map(|k| k.key).collect()
     };
     let name = format!("One of {}'s devices", c.petname);

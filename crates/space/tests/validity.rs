@@ -1221,6 +1221,7 @@ fn a_genesis_names_one_owner_its_author_or_none() {
         // `set_policy` and `set_protocol` are retired (D111, D112)
         (OWNER, vec![retired(6)], false),
         (WRITER, vec![retired(6)], false),
+        (OWNER, vec![retired(9)], false),
         (OWNER, succeed(7), false),
         (OWNER, vec![SpaceOp::start(group::GROUP)], false),
     ] {
@@ -1642,7 +1643,8 @@ fn a_form_signed_again_is_told_from_those_kept_by_looking_it_up() {
 /// D104: there are no extensions. An op whose key 0 is 32 bytes is an op
 /// nobody defined, allowed to no role, before or after a protocol record of
 /// the owner's that names one in its retired field 2; and the record
-/// itself, `set_protocol`, is the owner's alone.
+/// itself, `set_protocol`, is retired (D112): allowed to no role, the
+/// owner's included.
 #[test]
 fn there_are_no_extension_ops_in_a_space_either() {
     let ext = || {
@@ -1671,7 +1673,7 @@ fn there_are_no_extension_ops_in_a_space_either() {
     s.write("after", BEN, P, app(), None);
     assert_eq!(
         s.valid(&["before", "declared", "theirs", "owner", "writer", "reader", "after"]),
-        [false, true, false, false, false, false, true]
+        [false, false, false, false, false, false, true]
     );
     let logs: Vec<&IdentityLog> = s.people.iter().map(|p| &p.log).collect();
     compare(&s.judge, &s.dag, &logs, "no extension ops");

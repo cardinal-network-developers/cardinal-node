@@ -26,7 +26,9 @@ pub mod model;
 pub mod testutil;
 
 pub use dag::{Dag, Inserted};
-pub use entry::{EntryBuilder, EntryId, IdentityEntry, IdentityOp, KeyId, OpBody, Power, Protocol};
+pub use entry::{
+    known_base, EntryBuilder, EntryId, IdentityEntry, IdentityOp, KeyId, OpBody, Power, Protocol,
+};
 pub use error::Error;
 pub use guardians::{GuardianRecord, Policy, Recovery};
 pub use log::{

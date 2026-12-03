@@ -1126,9 +1126,7 @@ impl Holder {
         keys: &Keys,
         ops: Vec<SpaceOp>,
     ) -> anyhow::Result<(EntryId, Vec<u8>)> {
-        if identity.state().power(&keys.key()).is_none() {
-            anyhow::bail!("this device was removed");
-        }
+        may_sign(identity, keys)?;
         let rotate = self.rotation_due(identity);
         let space = self
             .space
@@ -1181,9 +1179,7 @@ impl Holder {
         keys: &Keys,
         ops: Vec<SpaceOp>,
     ) -> anyhow::Result<Vec<u8>> {
-        if identity.state().power(&keys.key()).is_none() {
-            anyhow::bail!("this device was removed");
-        }
+        may_sign(identity, keys)?;
         let space = self
             .space
             .as_mut()
@@ -1259,9 +1255,7 @@ impl Holder {
         exclude: &[EntryId],
         ops: Vec<SpaceOp>,
     ) -> anyhow::Result<(EntryId, Vec<u8>)> {
-        if identity.state().power(&keys.key()).is_none() {
-            anyhow::bail!("this device was removed");
-        }
+        may_sign(identity, keys)?;
         if self.rotation_due(identity) {
             anyhow::bail!("an epoch rotation is due");
         }
@@ -1296,6 +1290,20 @@ impl Holder {
         }
         Ok(out)
     }
+}
+
+/// Whether this device may sign for its person: it is in their log, and
+/// that log is one this software can check (D112: a log naming a base it
+/// does not know relies on no key, this device's included).
+fn may_sign(identity: &Identity, keys: &Keys) -> anyhow::Result<()> {
+    let st = identity.state();
+    if st.unknown_base.is_some() {
+        anyhow::bail!("Update to check your identity: another of your devices moved it on");
+    }
+    if st.power(&keys.key()).is_none() {
+        anyhow::bail!("this device was removed");
+    }
+    Ok(())
 }
 
 /// [`Holder::keep_foreign`], on the list alone.
@@ -3607,11 +3615,13 @@ impl Core {
         Vec::new()
     }
 
-    /// Whether this device has heard that it was removed.
+    /// Whether this device has heard that it was removed. A log this
+    /// software cannot check (D112) says nothing either way.
     pub fn removed(&self) -> bool {
-        self.identity
-            .as_ref()
-            .is_some_and(|i| i.state().power(&self.keys.key()).is_none())
+        self.identity.as_ref().is_some_and(|i| {
+            let st = i.state();
+            st.unknown_base.is_none() && st.power(&self.keys.key()).is_none()
+        })
     }
 
     /// How many entries by the removed `key`, in all spaces, do not count.
@@ -4469,6 +4479,45 @@ mod tests {
             let all = relationship::messages(self.space(space));
             all.into_iter().map(|m| m.text).collect()
         }
+    }
+
+    /// D112 (`evolution.md#a-base-a-device-does-not-know`): once Bo's log
+    /// names a base this software does not know, Ana's device relies on
+    /// nothing of it: no key of his counts, what he writes in their space
+    /// waits as if his log were not here, and her contacts list says to
+    /// update. His own device cannot sign either, and does not call itself
+    /// removed.
+    #[test]
+    fn an_identity_of_a_base_this_software_does_not_know() {
+        use cardinal_identity::{IdentityOp, Protocol};
+        let (mut ana, mut bo) = (Person::new(), Person::new());
+        ana.meets(&bo);
+        bo.meets(&ana);
+        let (id, genesis) = ana.core.create_relationship(&bo.id()).unwrap();
+        bo.core.accept_relationship(&genesis, &ana.id()).unwrap();
+        let before = bo.says(&id, "before");
+        ana.core.ingest_space(id, &[before]).unwrap();
+        assert_eq!(ana.said(&id), ["before"]);
+        let moved = {
+            let keys = bo.core.keys.clone();
+            let log = &mut bo.core.identity.as_mut().unwrap().log;
+            let op = IdentityOp::set_protocol(&Protocol { base: [9; 32] });
+            log.append(&keys.device.signing, vec![op]).unwrap().encode()
+        };
+        ana.core.ingest_other(bo.id(), &[moved]).unwrap();
+        let st = ana.core.others[&bo.id()].log.state();
+        assert_eq!(st.unknown_base, Some([9; 32]));
+        assert!(st.keys.is_empty());
+        // what he wrote, before the move included, no longer counts
+        ana.core.identity_updated();
+        assert!(ana.said(&id).is_empty(), "{:?}", ana.said(&id));
+        assert_eq!(
+            crate::contacts::cannot_check("Bo"),
+            "Update to check Bo's identity"
+        );
+        // his own device holds its log unchecked too
+        assert!(!bo.core.removed());
+        assert!(bo.core.write_entry(&id, vec![]).is_err());
     }
 
     #[test]
@@ -7690,6 +7739,46 @@ mod tests {
         bo.core.write_entry(&acc, gone).unwrap();
         bo.core.follow(&store);
         assert!(bo.core.is_joined(&s));
+    }
+
+    /// D112 (`spaces.md#following`): a successor whose genesis names a
+    /// base this software does not know is not followed. The member keeps
+    /// the old group, and is told to update, by its name.
+    #[test]
+    fn a_successor_of_a_base_this_software_does_not_know_is_not_followed() {
+        use cardinal_space::{EpochKey, SealedEntry, SpaceEntryBuilder};
+        let ([ana, mut bo, _cy], g) = family();
+        let store = cardinal_blob::MemStore::new();
+        let ident = ana.core.identity.as_ref().unwrap();
+        let signing = &ana.core.keys.device.signing;
+        let start = Record::new()
+            .with(0, 1u32)
+            .with(1, 4u32)
+            .with(3, g)
+            .with(5, Record::new().with(1, [9u8; 32]));
+        let epoch = EpochKey::generate();
+        let wraps = vec![epoch.wrap(&ana.enc()), epoch.wrap(&bo.enc())];
+        let head = cardinal_space::space::author_head(&ident.log, &signing.public_key());
+        let genesis = SpaceEntryBuilder::genesis(ana.id(), head, epoch.id())
+            .op(SpaceOp::from_record(start))
+            .op(SpaceOp::add_member(ana.id(), OWNER))
+            .op(SpaceOp::add_member(bo.id(), WRITER))
+            .wraps(&wraps)
+            .sign(signing)
+            .unwrap();
+        let s = genesis.id();
+        let sealed = SealedEntry::seal(&genesis, &epoch, Some(wraps)).unwrap();
+        let mut ana = ana;
+        let (_, end) = ana.core.write_entry(&g, vec![SpaceOp::succeed(s)]).unwrap();
+        let mut all = ana.all_of(&g);
+        all.push(end);
+        all.push(sealed.encode());
+        bo.takes(&g, &all);
+        bo.core.follow(&store);
+        assert!(!bo.holds(&s));
+        assert!(bo.holds(&g));
+        let (ended, _) = bo.core.succession_news(&g);
+        assert_eq!(ended.as_deref(), Some("Update to follow Family"));
     }
 
     #[test]

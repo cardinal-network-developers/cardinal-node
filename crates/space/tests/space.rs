@@ -1314,6 +1314,55 @@ fn history_is_always_shared() {
     assert!(!a.validity().is_valid(&set));
 }
 
+/// D112 (`spaces.md#control-operations`, `evolution.md#a-base-a-device-does-not-know`):
+/// a space speaks the base its genesis names, or this specification's
+/// where it names none. One naming a base this software does not know is
+/// not accepted: it does not open, by its wraps or by keys learned
+/// elsewhere.
+#[test]
+fn a_space_of_a_base_this_software_does_not_know() {
+    use cardinal_space::{EpochKey, Keyring, SpaceEntryBuilder};
+    let p = person(41, 0);
+    let dev = &p.devices[0];
+    let genesis = |base: Option<[u8; 32]>| {
+        let mut start = Record::new().with(0, 1u32).with(1, 4u32);
+        if let Some(b) = base {
+            start.insert(5, Record::new().with(1, b));
+        }
+        let epoch = EpochKey::generate();
+        let wraps = vec![epoch.wrap(p.enc.public_key())];
+        let g = SpaceEntryBuilder::genesis(
+            p.log.id(),
+            cardinal_space::space::author_head(&p.log, &dev.key()),
+            epoch.id(),
+        )
+        .op(SpaceOp::from_record(start))
+        .op(SpaceOp::add_member(
+            p.log.id(),
+            cardinal_space::group::OWNER,
+        ))
+        .wraps(&wraps)
+        .sign(&dev.signing)
+        .unwrap();
+        (SealedEntry::seal(&g, &epoch, Some(wraps)).unwrap(), epoch)
+    };
+    for base in [None, Some([0; 32])] {
+        let (g, _) = genesis(base);
+        let sp = Space::open_genesis(&g, &[&p.enc], Some(p.log.state())).unwrap();
+        assert!(sp.validity().is_valid(&sp.id()), "{base:?}");
+    }
+    let (g, epoch) = genesis(Some([9; 32]));
+    let refused = Space::open_genesis(&g, &[&p.enc], Some(p.log.state()));
+    assert!(matches!(refused, Err(cardinal_space::Error::UnknownBase(b)) if b == [9; 32]));
+    let mut ring = Keyring::new();
+    ring.add(epoch);
+    let refused = Space::open_genesis_with(&g, ring, None);
+    assert!(matches!(
+        refused,
+        Err(cardinal_space::Error::UnknownBase(_))
+    ));
+}
+
 /// D70 (`profiles.md#reach`). Two of a person's devices are both hosts,
 /// and each sets the reach list again at the same moment, with a new token
 /// for itself and the token it had read for the other. The node then

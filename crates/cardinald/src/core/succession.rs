@@ -964,20 +964,27 @@ impl Core {
         let held = self.spaces.get(&s).map(|x| x.pending()).unwrap_or(&[]);
         let mut opened: Vec<([u8; 32], Option<SpaceId>)> = Vec::new();
         let mut found = None;
+        let mut unknown_base = false;
         for f in h.foreign.iter().chain(held) {
             let sid = f.sealed_id();
             let id = match h.foreign_opened.get(&sid) {
                 Some(id) => *id,
                 None => {
-                    let id = Space::open_genesis(f, &keys, None).ok().map(|o| o.id());
+                    // its id, read without accepting it
+                    let ring = cardinal_space::Keyring::new();
+                    let id = f.open(&ring, &keys).ok().map(|(g, _)| g.id());
                     opened.push((sid, id));
                     id
                 }
             };
             if id == Some(s) {
-                found = Space::open_genesis(f, &keys, None)
-                    .ok()
-                    .map(|o| (f.clone(), o));
+                match Space::open_genesis(f, &keys, None) {
+                    Ok(o) => found = Some((f.clone(), o)),
+                    // A base this software does not know: not followed
+                    // (`spaces.md#following`, D112).
+                    Err(cardinal_space::Error::UnknownBase(_)) => unknown_base = true,
+                    Err(_) => {}
+                }
                 break;
             }
         }
@@ -985,6 +992,13 @@ impl Core {
         h.foreign_opened.extend(opened);
         let h = self.spaces.get(old).expect("held");
         let sp = h.space.as_ref().expect("open");
+        if unknown_base {
+            let name = cardinal_space::group::name(sp);
+            let v = format!("Update to follow {name}");
+            self.note_verdict(old, Some(v));
+            self.spaces.get_mut(old).expect("held").follow_checked = Some(key);
+            return Ok(None);
+        }
         let Some((sealed, mut new)) = found else {
             // A member who can open no wrap of it has been left out,
             // whatever the `succeed` says; one it names as left out is.

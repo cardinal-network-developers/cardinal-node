@@ -445,6 +445,37 @@ what it reads, and what it keeps for data written by 0.1.29 and before:
   rules read. Nothing is evaluated twice, nothing stalls, and no history
   freezes for want of settling records (`there_are_no_extension_ops`).
   `inspect-identity` sends `stalled` always empty.
+- **A base this software does not know** (D112,
+  `evolution.md#a-base-a-device-does-not-know`). This software knows one
+  base, the draft's, 32 zero bytes. A genesis with no protocol record
+  speaks it, and is valid now; a genesis written here still names it,
+  since 0.1.29 refuses a genesis without one. A log whose genesis, or a
+  `set_protocol` in an entry that is valid or in effect by the rules,
+  names any other base is evaluated to nothing: no entry valid, no key,
+  root or encryption key in effect (`IdentityState::unknown_base`). Its
+  entries are kept and served as before, and an entry its keys signed in
+  a space waits, as for an author whose log is not here. No session opens
+  with its devices. `contacts` gives such a contact's `unreadable` as
+  "Update to check Ben's identity", by this person's name for them, in
+  place of what their devices sent. Where it is this person's own log, the
+  device writes nothing ("Update to check your identity"), and `status`
+  does not call it removed (`a_base_this_software_does_not_know`,
+  `an_identity_of_a_base_this_software_does_not_know`).
+- **Reading: which `set_protocol` counts, and the concurrent ones.** Only
+  one in an entry the rules hold valid, or in effect (a root replacement
+  is judged with the others), counts: one a device key signs is invalid,
+  and changes nothing. One that names another base takes the whole log,
+  the entries before it included, since a log is never read in part.
+  With one base known, two concurrent `set_protocol`s naming different
+  bases always name one this software does not know, so the log is held
+  unchecked by the first, and a later one that settles them on this base
+  does not bring it back: what was written under the other base between
+  them cannot be checked here. Nothing tells the person which of their
+  own devices did it.
+- **Not built: a guardian's log on an unknown base.** A guarded log is
+  evaluated together with its guardians' logs, and a confirmation from a
+  guardian whose log names an unknown base still counts there; only the
+  guardian's own state is held unchecked.
 - **Not checked: wrap completeness.** "`set_encryption_key` MUST include a
   wrap for every device and admin key effective in the entry's causal past"
   is not a validity rule in `model/rules.md`; it is not enforced on
@@ -1052,8 +1083,7 @@ differs or was read:
 - **Reading: which fields an op must have** (`spaces.md#control-operations`,
   "An op is what its table says only if it is written as the table says").
   The tables do not mark them. Here an op must have: `start` its profile;
-  `add_member` the identity and the role; `set_protocol` the protocol
-  record; `keep` the key; `succeed` the
+  `add_member` the identity and the role; `keep` the key; `succeed` the
   successor; `create` the kind and the parent; `set` the node and the key;
   `move`, `delete` and `restore` the node. A name that is absent is the
   empty name, a bool that is absent is false, and a list that is absent
@@ -1068,8 +1098,10 @@ differs or was read:
   field. (What 0.1.13 wrote as `remove_member` reads this way.)
 - **Model mapping of space ops.** `rotate` and every profile op (32 and up,
   known or not) but the author's own reach node count as `app` (writers and
-  up); `set_protocol` is the owner's alone, in a genesis too; control ops this implementation does not define, ops whose key 0 is
-  not an integer (D104), and malformed ops are allowed to no role. An `add_member` outside a genesis
+  up); control ops this implementation does not define, `set_policy`
+  and `set_protocol` among them (retired, D111 and D112), ops whose key 0
+  is not an integer (D104), and malformed ops are allowed to no role. An
+  `add_member` outside a genesis
   with a role above admin is allowed to no role, whether it names an owner
   or a role there is not (`rules.md` says so only of an owner; `world.py`
   of both).
@@ -1103,8 +1135,15 @@ differs or was read:
   record` is a field of the base, under the key it had
   (`relationship::NO_RECORD`, 31084432587055983); the key 0.1.17 and
   before wrote, from `no-record`, is still read.
-- **Not applied: `set_protocol`.** It is judged, and the protocol a space
-  speaks is still the one its genesis gave it.
+- **A space's base** (D112, `spaces.md#control-operations`). `set_protocol`
+  (op 9) is an op nobody defined, allowed to no role, however it is
+  written; nothing wrote one. A space whose genesis names a base this
+  software does not know, in `start` field 5, is not accepted:
+  `Space::open_genesis` refuses it (`Error::UnknownBase`), so it is held
+  as sealed entries that do not open, as an invitation's genesis is
+  refused, until the software is updated
+  (`a_space_of_a_base_this_software_does_not_know`). Nothing here writes
+  field 5.
 
 ## Succession (`spec/spaces.md#succession`)
 

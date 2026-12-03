@@ -68,6 +68,13 @@ impl Protocol {
         Protocol { base: [0; 32] }
     }
 
+    /// Whether this software knows the base the record names: the base
+    /// this specification defines, whose drafts are 32 zero bytes, and no
+    /// other (`evolution.md#a-base-a-device-does-not-know`).
+    pub fn is_known(&self) -> bool {
+        known_base(&self.base)
+    }
+
     /// The record form.
     pub fn to_record(&self) -> Record {
         Record::new().with(1, self.base)
@@ -79,6 +86,13 @@ impl Protocol {
             base: r.bytes_n(1)?,
         })
     }
+}
+
+/// Whether this software knows `base`: the base this specification
+/// defines, whose drafts are 32 zero bytes, and no other. A genesis with no
+/// protocol record speaks it (D112).
+pub fn known_base(base: &[u8; 32]) -> bool {
+    *base == [0; 32]
 }
 
 /// A wrap `{1: target signing key, 2: fingerprint of the encryption key,
@@ -701,6 +715,12 @@ impl EntryBuilder {
             protocol: Some(protocol),
             ..EntryBuilder::default()
         }
+    }
+
+    /// A genesis entry with no protocol record, which speaks this
+    /// specification's base (D112).
+    pub fn genesis_of_this_base() -> EntryBuilder {
+        EntryBuilder::default()
     }
 
     /// An entry of `identity` following `parents`.

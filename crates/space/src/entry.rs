@@ -172,8 +172,6 @@ pub enum SpaceOpBody {
         /// the successor's public address, is retired (D102).
         left_out: Vec<IdentityId>,
     },
-    /// 9 `set_protocol`.
-    SetProtocol,
     /// 32 `create`.
     Create {
         /// The node kind.
@@ -371,13 +369,6 @@ impl SpaceOp {
                 successor: r.bytes_n(1)?,
                 left_out: ids(r, 2, "left out")?,
             },
-            9 => {
-                // its one field, which it must have: the protocol record,
-                // written as its table says
-                cardinal_identity::Protocol::from_record(r.record(1)?)
-                    .map_err(|_| Error::Malformed("protocol record"))?;
-                SpaceOpBody::SetProtocol
-            }
             32 => SpaceOpBody::Create {
                 kind: r
                     .get(1)
@@ -1333,17 +1324,17 @@ mod tests {
         let start = || op(1).with(1, 2u32);
         not_that_op(start().with(5, 7u32), 1, "start, protocol");
         not_that_op(op(1), 1, "start with no profile");
-        not_that_op(op(9), 9, "set_protocol with no record");
-        not_that_op(op(9).with(1, "a protocol"), 9, "set_protocol");
-        // field 2 of a protocol record, the extensions, is retired (D104):
-        // whatever it holds, the record is its base
-        let old = Record::new()
-            .with(1, [0u8; 32])
-            .with(2, Value::list([[3u8; 32]]));
-        assert!(matches!(
-            SpaceOp::from_record(op(9).with(1, old)).body(),
-            SpaceOpBody::SetProtocol
-        ));
+        // `set_policy` (6) and `set_protocol` (9) are retired (D111, D112):
+        // ops nobody defined, however they are written
+        for n in [6u32, 9] {
+            let record = Record::new().with(1, [0u8; 32]);
+            for r in [op(n), op(n).with(1, record)] {
+                assert!(matches!(
+                    SpaceOp::from_record(r).body(),
+                    SpaceOpBody::Unknown { number: Some(x) } if *x == u64::from(n)
+                ));
+            }
+        }
         assert!(matches!(
             SpaceOp::from_record(Record::new().with(0, [3u8; 32])).body(),
             SpaceOpBody::Unknown { number: None }
@@ -1360,11 +1351,7 @@ mod tests {
         assert!(is(add()) && is(add().with(3, who)) && is(add().with(20, "more")));
         assert!(is(succeed()) && is(succeed().with(2, Value::list([who]))));
         assert!(is(set()) && is(set().with(4, true)) && is(set().with(3, "v").with(9, 1u32)));
-        assert!(
-            is(start())
-                && is(op(9).with(1, Record::new().with(1, [0u8; 32])))
-                && is(op(4).with(1, "x"))
-        );
+        assert!(is(start()) && is(op(4).with(1, "x")));
         // An entry is malformed, and rejected, if a parent is listed twice
         // or an item of its op list is not a record.
         let key = SigningKey::from_seed(&[7; 32]);

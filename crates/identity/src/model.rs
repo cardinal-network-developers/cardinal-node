@@ -109,9 +109,6 @@ pub enum Op {
     App,
     /// A member's own reach node; anyone.
     Reach,
-    /// An op only the owner may write (`set_policy`, `set_protocol`; not in
-    /// the model).
-    OwnerOnly,
 }
 
 impl Op {
@@ -136,7 +133,6 @@ impl Op {
             Op::Keep { .. } => "keep",
             Op::App => "app",
             Op::Reach => "reach",
-            Op::OwnerOnly => "owner",
         }
     }
 }
@@ -171,7 +167,7 @@ fn role_allows(role: i64, name: &str) -> bool {
     match role {
         3 => matches!(
             name,
-            "add_member" | "succeed" | "leave" | "keep" | "app" | "reach" | "owner"
+            "add_member" | "succeed" | "leave" | "keep" | "app" | "reach"
         ),
         2 => matches!(name, "add_member" | "leave" | "keep" | "app" | "reach"),
         1 => matches!(name, "leave" | "keep" | "app" | "reach"),
