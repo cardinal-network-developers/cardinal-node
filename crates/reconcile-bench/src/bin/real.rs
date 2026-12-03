@@ -405,6 +405,18 @@ async fn main() {
     let sent0: Vec<u64> = (1..=peers).map(|j| from_r[&j].stats().bytes_sent).collect();
     let sentj: Vec<u64> = to_r.iter().map(|s| s.stats().bytes_sent).collect();
 
+    // The devices first, kept symbols and all: a device has them from
+    // before; the clock starts after.
+    let mut nodes: Vec<Node> = (0..=peers)
+        .map(|n| {
+            let set = if n == 0 {
+                c.receiver.clone()
+            } else {
+                c.peer.clone()
+            };
+            Node::new(n, label, cfg, set, size)
+        })
+        .collect();
     let shared = Arc::new(Shared {
         lens: (0..=peers).map(|_| AtomicUsize::new(0)).collect(),
         first_ns: AtomicU64::new(0),
@@ -414,13 +426,8 @@ async fn main() {
     let rt = tokio::runtime::Handle::current();
     let mut threads = Vec::new();
     for n in 0..=peers {
-        let set = if n == 0 {
-            c.receiver.clone()
-        } else {
-            c.peer.clone()
-        };
-        shared.lens[n].store(set.len(), Ordering::Release);
-        let node = Node::new(n, label, cfg, set, size);
+        let node = nodes.remove(0);
+        shared.lens[n].store(node.set.len(), Ordering::Release);
         let (tx, rx) = std::sync::mpsc::channel();
         let sessions: HashMap<PeerId, Session> = if n == 0 {
             from_r.clone()
