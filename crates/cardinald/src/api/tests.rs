@@ -135,6 +135,16 @@ fn events_and_frames() {
         decode_event(&e).unwrap().unwrap(),
         json!({"event": "changed", "seq": 7})
     );
+    let r = Event::Reached(Reached {
+        identity: [1; 32],
+        name: "Ana".into(),
+    })
+    .message();
+    let r = decode_event(&r).unwrap().unwrap();
+    assert_eq!(
+        (&r["event"], &r["name"]),
+        (&json!("reached"), &json!("Ana"))
+    );
     let a = frame_message(&json!({"audio": "0102", "from": "ff"})).unwrap();
     assert_eq!(
         a,

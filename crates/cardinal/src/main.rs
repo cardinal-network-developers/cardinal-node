@@ -3396,6 +3396,8 @@ async fn client(cmd: Cmd) -> anyhow::Result<()> {
                      and check the fingerprint with them before you endorse.",
                     v.name
                 );
+            } else if v.again == Some(true) {
+                println!("Reached {} again.", v.name);
             } else {
                 println!("Connected to {}.", v.name);
             }

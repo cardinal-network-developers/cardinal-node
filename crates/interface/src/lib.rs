@@ -90,6 +90,8 @@ pub mod __private {
 /// space, which `app-questions` lists the choices for (`spaces`) and
 /// `app-answer` names (`space`), and approvals cover one space (`space`). A
 /// service that says 3 asks `family`, and ignores what it does not know.
+/// An invitation used by someone already a contact reaches them again
+/// (D109): `accept` says `again`, and `watch` tells `reached`.
 pub const VERSION: u64 = 4;
 
 /// The most a message may be, either way (`apps.md`, The local interface).

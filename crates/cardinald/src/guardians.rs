@@ -2256,6 +2256,7 @@ async fn accept_recovery_now(
     })
     .await?;
     Ok(crate::api::AcceptReply {
+        again: None,
         name: helper_petname(d, who),
         recovery_of: Some(*who),
     })

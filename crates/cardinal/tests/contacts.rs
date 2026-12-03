@@ -431,3 +431,75 @@ fn a_cancelled_invitation_lets_nobody_in() {
     let listed = ana.cli(&["invitations"]);
     assert!(listed.contains("Ana  used"), "{listed}");
 }
+
+/// A watch on `d`'s service.
+fn watching(d: &Dev) -> Client {
+    let mut w = d.connect();
+    w.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
+    let r = w.ask(&serde_json::json!({"cmd": "watch"})).unwrap();
+    assert_eq!(r["ok"], true, "{r}");
+    w
+}
+
+/// The `reached` event a watch hears within `secs`.
+fn reached(w: &mut Client, d: &Dev, secs: u64) -> serde_json::Value {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    while std::time::Instant::now() < until {
+        match w.event() {
+            Ok(Some(e)) if e["event"] == "reached" => return e,
+            Ok(Some(_)) | Err(_) => {}
+            Ok(None) => panic!("the watch ended"),
+        }
+    }
+    panic!("{} heard no reached event\n{}", d.name, d.log());
+}
+
+/// Two people who are already each other's contacts reach each other again
+/// by a fresh invitation (D109): no second relationship, no name asked, and
+/// each is told.
+#[test]
+fn contacts_reach_each_other_again_by_an_invitation() {
+    if !fuse_available() {
+        eprintln!("skipping: /dev/fuse or fusermount3 is not available");
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let ana = person(root.path(), "ana");
+    let bo = person(root.path(), "bo");
+    let code = invitation(&ana, "Ana");
+    bo.cli(&["accept", &code]);
+    wait("they connect", 20, || {
+        connected(&ana, "bo") && connected(&bo, "Ana")
+    });
+    let spaces = |d: &Dev| std::fs::read_dir(d.home.join("spaces")).unwrap().count();
+    let before = (spaces(&ana), spaces(&bo));
+
+    let (mut ana_hears, mut bo_hears) = (watching(&ana), watching(&bo));
+    let code = invitation(&ana, "Ana");
+    let said = bo.cli(&["accept", &code, "--name", "Somebody"]);
+    assert!(said.contains("Reached Ana again."), "{said}");
+    let heard = reached(&mut ana_hears, &ana, 20);
+    assert_eq!(heard["name"], "bo", "{heard}");
+    let heard = reached(&mut bo_hears, &bo, 20);
+    assert_eq!(heard["name"], "Ana", "{heard}");
+
+    // One contact each, as before, and no space made.
+    assert_eq!(ana.cli(&["contacts", "--all"]).lines().count(), 1);
+    assert_eq!(bo.cli(&["contacts", "--all"]).lines().count(), 1);
+    assert!(!bo.cli(&["contacts"]).contains("Somebody"));
+    assert_eq!((spaces(&ana), spaces(&bo)), before);
+    // The use is counted as any use is.
+    wait("ana counts the use", 20, || {
+        ana.cli(&["invitations"])
+            .lines()
+            .filter(|l| l.ends_with("  used"))
+            .count()
+            == 2
+    });
+    // And they still talk.
+    bo.cli(&["say", "Ana", "still here"]);
+    wait("ana reads it", 20, || {
+        ana.cli(&["messages", "bo"]).contains("still here")
+    });
+}

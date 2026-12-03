@@ -277,6 +277,9 @@ pub struct Daemon {
     pub(crate) connecting: Mutex<HashSet<KeyId>>,
     /// Bumped on every change to the identity or a space.
     pub changed: watch::Sender<u64>,
+    /// What a `watch` tells beside `changed`, as it happens: only a window
+    /// watching then hears it ([`Daemon::tell`]).
+    pub notices: tokio::sync::broadcast::Sender<crate::api::Event>,
     /// News waiting to be passed on.
     pub news: Mutex<crate::news::Waiting>,
     /// Static keys of restore sessions that proved the root key.
@@ -595,6 +598,7 @@ impl Daemon {
             unreadable: Default::default(),
             connecting: Mutex::new(HashSet::new()),
             changed: watch::channel(0).0,
+            notices: tokio::sync::broadcast::channel(16).0,
             pairing: Mutex::new(PairState::Idle),
             call: Mutex::new(None),
             call_ended: Mutex::new(None),
@@ -1446,6 +1450,13 @@ impl Daemon {
     }
 
     /// After the identity log changed.
+    /// Tells the windows watching now (`watch`) of something that happened,
+    /// such as a contact reached again (`reached`).
+    pub fn tell(&self, event: crate::api::Event) {
+        // none watching: nobody to tell
+        let _ = self.notices.send(event);
+    }
+
     pub fn identity_changed(&self) {
         self.core().identity_updated();
         self.peers_changed();

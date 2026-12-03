@@ -2120,8 +2120,12 @@ fn capitalized(cmd: &str, e: anyhow::Error) -> anyhow::Error {
 /// Tells a client each time something changed, until it goes. An event says
 /// only that there is news, and the client asks for what it shows, so one that
 /// is missed, or two that come as one, lose nothing.
+///
+/// What happened (`reached`, [`Daemon::tell`]) is told as it happens, to a
+/// client watching then.
 async fn watch(d: &Daemon, mut r: Reader, mut w: Writer) {
     let mut changed = d.changed.subscribe();
+    let mut notices = d.notices.subscribe();
     let mut stopping = d.stopping.subscribe();
     loop {
         let seq = *changed.borrow_and_update();
@@ -2132,6 +2136,15 @@ async fn watch(d: &Daemon, mut r: Reader, mut w: Writer) {
             tokio::select! {
                 c = changed.changed() => match c {
                     Ok(()) => break,
+                    Err(_) => return,
+                },
+                n = notices.recv() => match n {
+                    Ok(event) => {
+                        if w.send(&event.message()).await.is_err() {
+                            return;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
                     Err(_) => return,
                 },
                 _ = stopping.changed() => return,

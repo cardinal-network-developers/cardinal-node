@@ -70,6 +70,13 @@ what it reads, and what it keeps for data written by 0.1.29 and before:
   unknown where 0.1.29 wrote them; nothing is posted again on its own, and
   what a successor did not carry is counted for its author to send again
   ([Succession](#succession-specspacesmdsuccession)).
+- **D109, reaching a contact again.** An invitation used between two
+  people who are already each other's contacts reconciles their logs and
+  the space their contact records name, sets each one's reach node as at
+  any time, and ends with `done`: nothing is made, nobody is asked for a
+  name, and the use is counted. `accept` says `again`, and `watch` tells
+  `reached` ([Accepting an
+  invitation](#accepting-an-invitation-contactmdaccepting)).
 
 ## Encoding (`spec/encoding.md`)
 
@@ -2260,6 +2267,39 @@ asks for around that is not built yet.
 
 ### Accepting an invitation (`contact.md#accepting`)
 
+- **Reaching a contact again (D109).** The inviter's device answers the
+  `hello` of someone its person already has as a contact, trusted or
+  through hosts only, with `done` in place of `genesis`, once it has their
+  log and has set its reach node in the space the contact record names
+  (`write_reach`, as at any time). The invitee's device, having them as a
+  contact too, takes their log, sets its reach node, reconciles the space
+  and sends `done`; the inviter then reconciles the space and counts the
+  use. Each tells its person. The session reaches that space and their
+  log, and nothing else. A trusted contact's device that their log already
+  names opens what is a contact's session from the start: the `contact`
+  service takes it all the same, when it came with an invitation of this
+  person's. The invitee's `--name` is not used, and neither record
+  changes. A refused identity is shut out at the handshake, as before.
+  Through hosts only, the session ends afterwards, as a new one does.
+- **Reading: only one side has the other as a contact.** `contact.md`
+  says the session "then ends with `done` and nothing made". Where the
+  inviter has them and the invitee does not, the inviter's `done` in place
+  of a genesis ends it: the invitee's device sends nothing back, counts
+  nothing, and says "they already have you as a contact, though you do not
+  have them; nothing was made". Where the invitee has them and the inviter
+  does not, the invitee's device takes no genesis and ends the session
+  without `done`, since `done` after a genesis tells the inviter the
+  contact was recorded, and the inviter would record one. The inviter's
+  new space stays unused, as when any check of step 4 fails. The invitee's
+  person reads "they no longer have you as a contact, though you have
+  them; nothing was made".
+- **Telling the person "Reached Ana again".** `watch` carries event 2,
+  `reached`, with the contact's identity and the name this person sees
+  them by, when it happens: a window not watching then does not hear it,
+  and nothing keeps it. `accept`'s reply says `again` true, with that
+  name, and `cardinal accept` prints "Reached Ana again.". The inviter's
+  command line is not running then; the service's log says "reached bo
+  (...) again".
 - **Who records whom first.** The one who accepts records the contact,
   then says it is done; the inviter records them once it hears that,
   after reconciling the new relationship, a moment later. **Fixed on the

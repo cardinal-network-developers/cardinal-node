@@ -2690,6 +2690,10 @@ typed!(
     AcceptReply {
         2 name: String,
         3 recovery_of: Option<[u8; 32]>,
+        /// True when the invitation was from someone already a contact,
+        /// and put the two back in touch: nothing new was made, and `name`
+        /// is the one this person already had for them (D109).
+        4 again: Option<bool>,
     }
 );
 asks!(ACCEPT: 43 "accept" AcceptArgs -> AcceptReply, writes);
@@ -4509,10 +4513,23 @@ typed!(
         1 seq: u64,
     }
 );
+typed!(
+    fields
+    /// An invitation session put this person back in touch with a contact
+    /// they already had (`contact.md#reaching-a-contact-again`, D109): no
+    /// new relationship, and nothing to ask. A window says "Reached `name`
+    /// again". Only a window watching at that moment hears it.
+    Reached {
+        1 identity: [u8; 32],
+        /// The contact's name, as this person sees them.
+        2 name: String,
+    }
+);
 streams! {
     /// The events of a `watch` connection: key 0 says which.
     EVENTS Event {
         1 "changed" Changed(Changed) as EVENT_CHANGED,
+        2 "reached" Reached(Reached) as EVENT_REACHED,
     }
 }
 
