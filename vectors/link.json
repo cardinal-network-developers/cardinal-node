@@ -1,13 +1,4 @@
 {
-  "cookie": {
-    "cookie": "59ef51a7b60a7d8ff7747e10801bbf3c",
-    "cookie_reply": "03000000040302014b787610d29e119838525ec93141aca70678175ebf4532af136f5ee9044b0e0d2366c7ae3a0c1e4a7f9d91cec6ee69957a408c875454c6ce",
-    "initiation_mac2": "15110331d241e993dd93414fdefc8128",
-    "nonce": "4b787610d29e119838525ec93141aca70678175ebf4532af",
-    "rotating_secret": "f4e10d4e5daa625d89afdb22307efce143cbc9ef312ba72314f5bf970f64379e",
-    "source": "192.0.2.7:51820",
-    "source_bytes": "c00002076cca"
-  },
   "data_packet": {
     "description": "The initiator's first data packet of the first handshake: one device proof frame, counter 0, phase 0, receiver index = responder's index.",
     "device_signing_seed": "fdb04946850d7a373bab98b113672f5b6356976d6f9f58ecc26c3151c6645d0d",
@@ -15,7 +6,7 @@
     "packet": "040000000d0c0b0a0000000000000000e4f978b5504d6c2dd7416d1ed3ef209e3c420b1920266c1b40aa9f3842230503ed7f60e61a709a44555484a2185e37942f2f7a2a6ba4f310470247fdc0c69524fccca0a76aa33d573e49b09a82042fdeeaa5f75cf91b1d63894de0514294704de4b12ee8db6a357b894d920931029f2d8cc01e3379778aed5c91ac0febfd1d4915e61b3de8c705b66e56c61fc07ab23b141788078fbc80cf9daf603d",
     "plaintext": "250070018202c53fa437b72d4c3bb90a4cbb2d490ccb95c4547298cd648d8cb003e2a092c409028202dd3a9db673f27f05f9f865027cfdb02e33d073e7f22903dd1ab4d20de678f9ce038204536641ef9e59869b971f8bade953d37dd96f2737528951932f2cdb4f4d837caa9b0625b03ec182c214fecb2caddbf2e08edf13a599ca246be137ae80b6ce7e03"
   },
-  "description": "Link handshake (link.md#handshake) with fixed randomness. Static link keys are HybridKeyPair::from_seed(seed) (crypto.md#hybrid-public-keys). Ephemeral X25519 private keys are given; ML-KEM encapsulations use ML-KEM.Encaps_internal with the given m. Packets are hex. The hint is masked with first3(keyed_hash(ck, \"hint\")) when a secret is used, else the given random bytes. Integers are little-endian. mac2 is zero in handshakes; the cookie section shows a cookie reply (type 3, 3 zero bytes, receiver index, 24-byte nonce, XChaCha20-Poly1305 of the 16-byte cookie under H(\"cardinal 1 cookie\" || responder static) with the initiation's mac1 as associated data) and the mac2 of the first initiation under that cookie (the cookie zero-padded to a 32-byte BLAKE3 key).",
+  "description": "Link handshake (link.md#handshake) with fixed randomness. Static link keys are HybridKeyPair::from_seed(seed) (crypto.md#hybrid-public-keys). Ephemeral X25519 private keys are given; ML-KEM encapsulations use ML-KEM.Encaps_internal with the given m. Packets are hex. The hint is masked with first3(keyed_hash(ck, \"hint\")) when a secret is used, else the given random bytes. Integers are little-endian. mac2 is 16 zero bytes in every handshake packet (link.md#silence).",
   "handshakes": [
     {
       "ck": "a0b5220d6901585483c2b6b198a67c4148078afb28266d45129868bf8a0e9fc2",

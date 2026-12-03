@@ -1,5 +1,5 @@
 //! Generates and checks `vectors/link.json`: handshakes with fixed
-//! randomness, a data packet, a rekey, and a cookie reply.
+//! randomness, a data packet and a rekey.
 //!
 //! Run `CARDINAL_WRITE_VECTORS=1 cargo test -p cardinal-link vectors` to
 //! rewrite the file after an intentional change.
@@ -198,26 +198,12 @@ fn link_vectors() {
     let rekey_frame = encode_frames(&[Frame::Rekey(pk.clone())]);
     let reply_frame = encode_frames(&[Frame::RekeyReply(ct.to_vec())]);
 
-    // A cookie reply and the retransmitted initiation's mac2.
-    let initiation = hex::decode(handshakes[0]["initiation"].as_str().unwrap()).unwrap();
-    let cookie_secret = fixed32("link cookie rotating secret");
-    let source: std::net::SocketAddr = "192.0.2.7:51820".parse().unwrap();
-    let cookie = packet::make_cookie(&cookie_secret, &source);
-    let nonce: [u8; 24] = fixed("link cookie nonce", 24).try_into().unwrap();
-    let reply = packet::cookie_reply(
-        r.public_key().x25519(),
-        0x0102_0304,
-        &initiation[init::MAC1..init::MAC2],
-        &cookie,
-        &nonce,
-    );
-    let mac2 = packet::mac2(&cookie, &initiation[..init::MAC2]);
     let _ = resp::MAC1;
 
     check_or_write(
         "link.json",
         json!({
-            "description": "Link handshake (link.md#handshake) with fixed randomness. Static link keys are HybridKeyPair::from_seed(seed) (crypto.md#hybrid-public-keys). Ephemeral X25519 private keys are given; ML-KEM encapsulations use ML-KEM.Encaps_internal with the given m. Packets are hex. The hint is masked with first3(keyed_hash(ck, \"hint\")) when a secret is used, else the given random bytes. Integers are little-endian. mac2 is zero in handshakes; the cookie section shows a cookie reply (type 3, 3 zero bytes, receiver index, 24-byte nonce, XChaCha20-Poly1305 of the 16-byte cookie under H(\"cardinal 1 cookie\" || responder static) with the initiation's mac1 as associated data) and the mac2 of the first initiation under that cookie (the cookie zero-padded to a 32-byte BLAKE3 key).",
+            "description": "Link handshake (link.md#handshake) with fixed randomness. Static link keys are HybridKeyPair::from_seed(seed) (crypto.md#hybrid-public-keys). Ephemeral X25519 private keys are given; ML-KEM encapsulations use ML-KEM.Encaps_internal with the given m. Packets are hex. The hint is masked with first3(keyed_hash(ck, \"hint\")) when a secret is used, else the given random bytes. Integers are little-endian. mac2 is 16 zero bytes in every handshake packet (link.md#silence).",
             "initiator_static_seed": hx(fixed32("link initiator static seed")),
             "responder_static_seed": hx(fixed32("link responder static seed")),
             "initiator_link_key": hx(i.public_key().encode()),
@@ -241,15 +227,6 @@ fn link_vectors() {
                 "initiator_to_responder_key": hx(*i2r),
                 "responder_to_initiator_key": hx(*r2i),
                 "new_ck": hx(*ck2),
-            },
-            "cookie": {
-                "rotating_secret": hx(cookie_secret),
-                "source": source.to_string(),
-                "source_bytes": hx([192u8, 0, 2, 7, 0x6c, 0xca]),
-                "cookie": hx(cookie),
-                "nonce": hx(nonce),
-                "cookie_reply": hx(reply),
-                "initiation_mac2": hx(mac2),
             },
         }),
     );

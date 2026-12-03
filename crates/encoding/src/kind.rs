@@ -69,8 +69,8 @@ pub const ENVELOPE_PAYLOAD: u64 = 7;
 pub const JOIN_REQUEST: u64 = 8;
 /// Host grant (`hosts.md#grants`).
 pub const HOST_GRANT: u64 = 9;
-/// Public address (`contact.md#following`).
-pub const PUBLIC_ADDRESS: u64 = 10;
+/// Retired: the public address (D103). Never given to anything else.
+pub const RETIRED_PUBLIC_ADDRESS: u64 = 10;
 /// Envelope (`hosts.md#envelopes`).
 pub const ENVELOPE: u64 = 11;
 /// Bundle (`sync.md#sneakernet-and-delay-tolerant-carriage`).
@@ -93,7 +93,6 @@ pub fn core_kind_name(n: u64) -> Option<&'static str> {
         ENVELOPE_PAYLOAD => "envelope payload",
         JOIN_REQUEST => "join request",
         HOST_GRANT => "host grant",
-        PUBLIC_ADDRESS => "public address",
         ENVELOPE => "envelope",
         BUNDLE => "bundle",
         CANONICAL_STATE => "canonical state",

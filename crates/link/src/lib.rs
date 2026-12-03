@@ -16,8 +16,9 @@
 //! # What is implemented
 //!
 //! - Packets exactly as `link.md` lays them out: initiation (1216 bytes),
-//!   response (1180), cookie reply (64), data (32–1200, see below), relayed
-//!   header; random 32-bit indexes; `mac1`, `mac2`, rotating cookies.
+//!   response (1180), data (32–1200, see below), relayed header; random
+//!   32-bit indexes; `mac1`, and `mac2` as 16 zero bytes (D103: no cookie
+//!   replies; a handshake packet with anything else there is dropped).
 //! - The handshake key schedule (Noise IK with ML-KEM-768 and an optional
 //!   secret), the masked secret hint, the zero-ciphertext invitation case,
 //!   and the confirmed-counter rule (a counter is confirmed only by the
@@ -64,9 +65,7 @@ pub use conn::{
     Admission, CloseReason, Role, SessionConfig, SessionStats, SESSION_WINDOW, STREAM_WINDOW,
 };
 pub use directory::{ExpectedPeer, LocalIdentity, MemoryDirectory, PeerDirectory, PeerIdentity};
-pub use endpoint::{
-    Attached, Bind, CookiePolicy, Endpoint, EndpointConfig, EndpointEvent, SecretEntry, Target,
-};
+pub use endpoint::{Attached, Bind, Endpoint, EndpointConfig, EndpointEvent, SecretEntry, Target};
 pub use frame::{Priority, Service};
 pub use session::{Channel, Session, Stream, DEFAULT_MAX_MESSAGE};
 

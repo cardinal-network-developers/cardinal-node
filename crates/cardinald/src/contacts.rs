@@ -1337,7 +1337,8 @@ fn met_of(
         account::MET_THEIR_INVITATION => "their invitation",
         account::MET_MY_INVITATION => "your invitation",
         account::MET_INTRODUCED => "introduced",
-        _ => "their front door",
+        // 4, their front door, is retired (D103)
+        _ => "unknown",
     };
     let by = m.introducer.map(|i| {
         let c = contacts.iter().find(|c| c.identity == i);
@@ -2674,7 +2675,8 @@ fn met_json_by_name(
         account::MET_THEIR_INVITATION => "their invitation",
         account::MET_MY_INVITATION => "your invitation",
         account::MET_INTRODUCED => "introduced",
-        _ => "their front door",
+        // 4, their front door, is retired (D103)
+        _ => "unknown",
     };
     let by = m.introducer.map(|i| {
         let c = contacts.iter().find(|c| c.identity == i);

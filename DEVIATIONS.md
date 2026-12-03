@@ -54,6 +54,10 @@ what it reads, and what it keeps for data written by 0.1.29 and before:
 
 - **D102, no public spaces.** Nothing is public, and nothing written before
   was: what 0.1.29 wrote reads as it did ([Spaces](#spaces-specspacesmd)).
+- **D103, nothing for strangers.** No cookie replies, mac2 zero and
+  checked, core kind 10 retired, no front door; restore is the only
+  handshake a host takes from an unknown key without a secret
+  ([Link](#link-speclinkmd)).
 
 ## Encoding (`spec/encoding.md`)
 
@@ -1473,7 +1477,7 @@ Deviations:
   the following `rekey` travel in different packets, since together they
   exceed a packet). An empty proof is explicit, keeps "device proof first"
   true for every session, and is accepted only in sessions opened with a
-  secret (or the public case) whose expectation names no identity.
+  secret (or the restore case) whose expectation names no identity.
 - **Stricter reading: application data waits for the first rekey.** The
   spec forbids frames other than proofs, rekey, ack, and padding until both
   proofs are verified. This implementation also holds streams and
@@ -1489,15 +1493,15 @@ Readings of ambiguous text:
 - **mac1 of a response.** `m1` is defined with `R.x25519`. Read as "the
   static key of the packet's receiver", as in WireGuard: a response's mac1
   is keyed with `H("cardinal 1 mac1" || I.x25519)`.
-- **mac2 key.** `keyed_hash(cookie, ...)` needs a 32-byte key and the
-  cookie is 16 bytes: the cookie is followed by 16 zero bytes.
-- **Cookie layout and input.** A cookie reply is WireGuard's: type 3 and
-  three zero bytes, the initiation's sender index, a 24-byte random nonce,
-  and the encrypted 16-byte cookie (32 bytes). The source address hashed
-  into the cookie is its 4 or 16 IP bytes followed by the port as a
-  little-endian u16. The rotating secret changes every two minutes; the
-  previous one is still accepted. The initiator retransmits the same
-  initiation with mac2 set.
+- **No cookies** (D103, `link.md#silence`). mac2 is written as 16 zero
+  bytes, and an initiation or a response with anything else there is
+  dropped before anything else is looked at, from a key this device knows
+  as from any other. A packet of type 3, the cookie reply, is dropped as
+  any packet of a type nobody defined. Nothing counts initiations or
+  answers them under load (`tests/endpoint.rs`,
+  `a_handshake_with_a_mac2_is_dropped`). 0.1.29 sent a cookie reply only
+  past 200 initiations a second, and never to its own person's devices in
+  practice, so the two still meet.
 - **Data nonce.** "4 zero bytes ∥ counter": the counter is little-endian.
 - **Low-order points.** Any all-zero X25519 result in the handshake aborts
   it (contributory behaviour).
@@ -1590,8 +1594,10 @@ Not implemented yet (the next milestone):
 - Multiple simultaneous paths, choosing the path by smoothed RTT, and
   duplicating real-time traffic across paths. A session uses one validated
   path at a time.
-- Delivery tokens as a secret source, and the public and restore cases
-  beyond the `allow_public` switch (`prove` is not implemented at this layer).
+- Delivery tokens as a secret source, and the restore case beyond the
+  `allow_restore` switch (`prove` is not implemented at this layer). With
+  no public service (D103), restore is the one case where a host takes a
+  handshake from an unknown key with no secret (`Admission::Restore`).
 - Local radio carriers.
 
 ## Contact (`spec/contact.md`, `spec/hosts.md#local-discovery`)
@@ -2709,7 +2715,8 @@ asks for around that is not built yet.
   invitation to a host carry a token and send the invitee on to an inviter
   device through rendezvous. Here the host is an inviter device itself, so the
   invitation names it as one, with no token. With no host, it names the device
-  that made it. Join requests, front doors and `for` are not implemented, and
+  that made it. Front doors are gone (D103), and contact field 10's how = 4
+  is shown as `unknown`. Join requests and `for` are not implemented, and
   `uses` is always 1. An invitation lasts 30 days, by the clock of the device
   that made it, which is this software's local policy.
 - **An invitation node also says how its user will be regarded**, in fields 6
@@ -3324,8 +3331,9 @@ Readings chosen where the specification is silent, and what is not built:
   the addresses in a grant, but never a name in one: names are for the
   recovery sheet. A device that reaches none of its own devices, because they
   have all moved, waits to meet one on a local network.
-- **Storage ops.** Only `prove` (op 5). `drop`, `list`, `allow` and `public`
-  are answered with error 3, unknown.
+- **Storage ops.** Only `prove` (op 5). `drop` and `list` are answered
+  with error 3, unknown, and so are ops 3 and 4, retired (D103). A host
+  serves its sets and chunks to its owner's devices only.
 - **Restore step 5 differs.** A restoring device does not list labels and
   open sets itself. Once it has added itself to the log it reconnects as one
   of the person's devices, and the host's ordinary sync brings every set.

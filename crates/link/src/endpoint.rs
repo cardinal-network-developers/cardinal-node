@@ -1,7 +1,7 @@
 //! The endpoint: binds carriers, answers handshakes (or stays silent),
 //! opens sessions, and routes packets to sessions by index.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, Weak};
@@ -21,21 +21,9 @@ use crate::conn::{
 };
 use crate::directory::{ExpectedPeer, LocalIdentity, PeerDirectory, PeerIdentity};
 use crate::handshake::{self, InitiationParams, PendingInitiation};
-use crate::packet::{self, init, resp, COOKIE_REPLY_LEN, INITIATION_LEN, RESPONSE_LEN};
+use crate::packet::{self, init, resp, INITIATION_LEN, RESPONSE_LEN};
 use crate::session::{drive, Session, SessionInner};
 use crate::LinkError;
-
-/// When to answer initiations with a cookie reply instead of a response.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CookiePolicy {
-    /// Never (mac2 is ignored).
-    Never,
-    /// Always require mac2 (for tests).
-    Always,
-    /// Require mac2 when more than this many initiations arrived in the
-    /// last second.
-    UnderLoad(u32),
-}
 
 /// Endpoint configuration.
 #[derive(Clone)]
@@ -48,12 +36,10 @@ pub struct EndpointConfig {
     pub identity: Option<LocalIdentity>,
     /// Session timing.
     pub session: SessionConfig,
-    /// Cookie policy.
-    pub cookies: CookiePolicy,
-    /// Accept handshakes from unknown keys without a secret (hosts with a
-    /// public label, and restore; `hosts.md`). Such sessions report
-    /// [`Admission::Public`].
-    pub allow_public: bool,
+    /// Accept handshakes from unknown keys without a secret: a host, for a
+    /// restore (`hosts.md#restore`). Such sessions report
+    /// [`Admission::Restore`].
+    pub allow_restore: bool,
     /// For tests: a simulated NAT to send all UDP through.
     pub udp_gateway: Option<SocketAddr>,
     /// How often an unanswered initiation is resent over UDP.
@@ -70,8 +56,7 @@ impl EndpointConfig {
             directory,
             identity: None,
             session: SessionConfig::default(),
-            cookies: CookiePolicy::UnderLoad(200),
-            allow_public: false,
+            allow_restore: false,
             udp_gateway: None,
             handshake_retry: Duration::from_secs(1),
             connect_timeout: Duration::from_secs(10),
@@ -111,9 +96,9 @@ pub struct Target {
     pub through: Option<(Session, u32)>,
     /// Stop trying when this turns true.
     pub give_up: Option<watch::Receiver<bool>>,
-    /// A public-service or restore session: nothing but the address and
-    /// X25519 key is known of the peer, and this device has no secret.
-    pub public: bool,
+    /// A restore session: nothing but the address and X25519 key is known
+    /// of the peer, and this device has no secret.
+    pub restore: bool,
     /// Do not say which identity this device belongs to.
     pub anonymous: bool,
 }
@@ -149,15 +134,14 @@ impl Target {
             within: None,
             through: None,
             give_up: None,
-            public: false,
+            restore: false,
             anonymous: false,
         }
     }
 
-    /// A public-service or restore session (`hosts.md`): only the X25519
-    /// key, and no secret. The first rekey is what gives it post-quantum
-    /// protection.
-    pub fn public(addr: SocketAddr, carrier: CarrierKind, peer_x25519: [u8; 32]) -> Target {
+    /// A restore session (`hosts.md#restore`): only the X25519 key, and no
+    /// secret. The first rekey is what gives it post-quantum protection.
+    pub fn restore(addr: SocketAddr, carrier: CarrierKind, peer_x25519: [u8; 32]) -> Target {
         Target {
             addr,
             carrier,
@@ -168,7 +152,7 @@ impl Target {
             within: None,
             through: None,
             give_up: None,
-            public: true,
+            restore: true,
             anonymous: false,
         }
     }
@@ -190,7 +174,7 @@ impl Target {
             within: None,
             through: None,
             give_up: None,
-            public: false,
+            restore: false,
             anonymous: false,
         }
     }
@@ -268,7 +252,6 @@ struct Attempt {
     target: Target,
     path: Path,
     tx: Mutex<Option<oneshot::Sender<Arc<SessionInner>>>>,
-    cookie: Mutex<Option<[u8; 16]>>,
     resend: Notify,
 }
 
@@ -285,22 +268,14 @@ struct State {
     next_secret_id: u64,
     confirmed: HashMap<[u8; 32], u64>,
     last_counter: u64,
-    recent_initiations: VecDeque<Instant>,
-}
-
-struct CookieSecret {
-    current: [u8; 32],
-    previous: [u8; 32],
-    rotated: Instant,
 }
 
 pub(crate) struct EndpointInner {
     config: EndpointConfig,
-    allow_public: AtomicBool,
+    allow_restore: AtomicBool,
     identity: RwLock<Option<LocalIdentity>>,
     mac1_key: [u8; 32],
     state: Mutex<State>,
-    cookie: Mutex<CookieSecret>,
     accept_tx: mpsc::UnboundedSender<Session>,
     accept_rx: tokio::sync::Mutex<mpsc::UnboundedReceiver<Session>>,
     events: broadcast::Sender<EndpointEvent>,
@@ -458,18 +433,13 @@ impl Endpoint {
         let mac1_key = packet::mac1_key(config.link_key.public_key().x25519());
         let identity = RwLock::new(config.identity.clone());
         let inner = Arc::new_cyclic(|weak| EndpointInner {
-            allow_public: AtomicBool::new(config.allow_public),
+            allow_restore: AtomicBool::new(config.allow_restore),
             config,
             identity,
             mac1_key,
             state: Mutex::new(State {
                 next_secret_id: 1,
                 ..Default::default()
-            }),
-            cookie: Mutex::new(CookieSecret {
-                current: random_bytes(),
-                previous: random_bytes(),
-                rotated: Instant::now(),
             }),
             accept_tx,
             accept_rx: tokio::sync::Mutex::new(accept_rx),
@@ -547,9 +517,10 @@ impl Endpoint {
             .unwrap_or_else(|e| e.into_inner()) = identity;
     }
 
-    /// Sets [`EndpointConfig::allow_public`]. Sessions open now stay open.
-    pub fn set_allow_public(&self, allow: bool) {
-        self.inner.allow_public.store(allow, Ordering::Relaxed);
+    /// Sets [`EndpointConfig::allow_restore`]. Sessions open now stay
+    /// open.
+    pub fn set_allow_restore(&self, allow: bool) {
+        self.inner.allow_restore.store(allow, Ordering::Relaxed);
     }
 
     /// Registers a secret (invitation, pairing key, token secret).
@@ -745,7 +716,6 @@ impl Endpoint {
             target,
             path: path.clone(),
             tx: Mutex::new(Some(tx)),
-            cookie: Mutex::new(None),
             resend: Notify::new(),
         });
         let mut indexes = Vec::new();
@@ -920,11 +890,8 @@ impl EndpointInner {
             sender_index: index,
         };
         let e = Zeroizing::new(random_bytes::<32>());
-        let mut init = handshake::initiate(&params, &e, random_bytes(), |k| k.encapsulate())
+        let init = handshake::initiate(&params, &e, random_bytes(), |k| k.encapsulate())
             .map_err(|_| LinkError::Rejected)?;
-        if let Some(c) = *lock(&attempt.cookie) {
-            init.apply_cookie(&c);
-        }
         let pkt = Box::new(*init.packet());
         s.pending.insert(
             index,
@@ -962,7 +929,6 @@ impl EndpointInner {
             }
             packet::TYPE_INITIATION => self.on_initiation(pkt, path),
             packet::TYPE_RESPONSE => self.on_response(pkt, path),
-            packet::TYPE_COOKIE_REPLY => self.on_cookie_reply(pkt),
             packet::TYPE_PROBE | packet::TYPE_PROBE_ANSWER => {
                 // Over UDP only: never relayed, never over TCP.
                 if let Path::Udp { addr, .. } = path {
@@ -996,60 +962,14 @@ impl EndpointInner {
         }
     }
 
-    fn under_load(&self, now: Instant) -> bool {
-        let mut s = lock(&self.state);
-        s.recent_initiations.push_back(now);
-        while s
-            .recent_initiations
-            .front()
-            .is_some_and(|t| now.duration_since(*t) > Duration::from_secs(1))
-        {
-            s.recent_initiations.pop_front();
-        }
-        match self.config.cookies {
-            CookiePolicy::Never => false,
-            CookiePolicy::Always => true,
-            CookiePolicy::UnderLoad(n) => s.recent_initiations.len() > n as usize,
-        }
-    }
-
-    fn cookie_secrets(&self, now: Instant) -> ([u8; 32], [u8; 32]) {
-        let mut c = lock(&self.cookie);
-        if now.duration_since(c.rotated) > Duration::from_secs(120) {
-            c.previous = c.current;
-            c.current = random_bytes();
-            c.rotated = now;
-        }
-        (c.current, c.previous)
-    }
-
     fn on_initiation(&self, pkt: &mut [u8], path: &Path) {
-        if pkt.len() != INITIATION_LEN || !packet::check_mac1(pkt, init::MAC1, &self.mac1_key) {
+        if pkt.len() != INITIATION_LEN
+            || !packet::check_mac1(pkt, init::MAC1, &self.mac1_key)
+            || !packet::mac2_is_zero(pkt, init::MAC1)
+        {
             return; // Silence.
         }
         let now = Instant::now();
-        if self.under_load(now) {
-            let source = path
-                .remote_addr()
-                .unwrap_or(SocketAddr::from(([0, 0, 0, 0], 0)));
-            let (cur, prev) = self.cookie_secrets(now);
-            let ok = [cur, prev]
-                .iter()
-                .any(|sec| packet::check_mac2(pkt, init::MAC1, &packet::make_cookie(sec, &source)));
-            if !ok {
-                let cookie = packet::make_cookie(&cur, &source);
-                let reply = packet::cookie_reply(
-                    self.config.link_key.public_key().x25519(),
-                    packet::read_u32(pkt, init::SENDER),
-                    &pkt[init::MAC1..init::MAC2],
-                    &cookie,
-                    &random_bytes(),
-                );
-                debug_assert_eq!(reply.len(), COOKIE_REPLY_LEN);
-                path.try_send(bytes::Bytes::copy_from_slice(&reply));
-                return;
-            }
-        }
         // Candidate secrets.
         let secrets: Vec<(u64, SecretEntry)> = lock(&self.state)
             .secrets
@@ -1058,13 +978,13 @@ impl EndpointInner {
             .collect();
         let secret_bytes: Vec<&[u8]> = secrets.iter().map(|(_, e)| &e.secret[..]).collect();
         let dir = &self.config.directory;
-        let allow_public = self.allow_public.load(Ordering::Relaxed);
+        let allow_restore = self.allow_restore.load(Ordering::Relaxed);
         let Ok(recv) = handshake::receive_initiation(
             &self.config.link_key,
             pkt,
-            |k| allow_public || dir.link_key(k).is_some(),
+            |k| allow_restore || dir.link_key(k).is_some(),
             &secret_bytes,
-            allow_public,
+            allow_restore,
         ) else {
             return; // Silence.
         };
@@ -1087,7 +1007,7 @@ impl EndpointInner {
                 )
             }
             None if known.is_some() && recv.initiation_kem => (Admission::Known, known),
-            None => (Admission::Public, known),
+            None => (Admission::Restore, known),
         };
         // The counter must exceed the confirmed counter.
         let mut st = lock(&self.state);
@@ -1146,7 +1066,10 @@ impl EndpointInner {
     }
 
     fn on_response(&self, pkt: &mut [u8], path: &Path) {
-        if pkt.len() != RESPONSE_LEN || !packet::check_mac1(pkt, resp::MAC1, &self.mac1_key) {
+        if pkt.len() != RESPONSE_LEN
+            || !packet::check_mac1(pkt, resp::MAC1, &self.mac1_key)
+            || !packet::mac2_is_zero(pkt, resp::MAC1)
+        {
             return;
         }
         let idx = packet::read_u32(pkt, resp::RECEIVER);
@@ -1171,8 +1094,8 @@ impl EndpointInner {
                 id: 0,
                 expected: t.expected.clone(),
             }
-        } else if t.public {
-            Admission::Public
+        } else if t.restore {
+            Admission::Restore
         } else {
             Admission::Known
         };
@@ -1220,21 +1143,6 @@ impl EndpointInner {
         let tx = lock(&attempt.tx).take();
         if let Some(tx) = tx {
             let _ = tx.send(inner);
-        }
-    }
-
-    fn on_cookie_reply(&self, pkt: &mut [u8]) {
-        if pkt.len() != COOKIE_REPLY_LEN {
-            return;
-        }
-        let idx = packet::read_u32(pkt, packet::cookie::RECEIVER);
-        let s = lock(&self.state);
-        let Some(e) = s.pending.get(&idx) else {
-            return;
-        };
-        if let Some(c) = packet::open_cookie_reply(pkt, e.init.remote_x25519(), &e.init.mac1()) {
-            *lock(&e.attempt.cookie) = Some(c);
-            e.attempt.resend.notify_one();
         }
     }
 

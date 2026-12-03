@@ -324,7 +324,8 @@ pub fn self_node(state: &State) -> Option<(NodeId, String)> {
 /// can be found.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Met {
-    /// 1 their invitation, 2 this person's, 3 an introduction, 4 their front door.
+    /// 1 their invitation, 2 this person's, 3 an introduction (4, their
+    /// front door, is retired: D103).
     pub how: u64,
     /// Who introduced them.
     pub introducer: Option<IdentityId>,

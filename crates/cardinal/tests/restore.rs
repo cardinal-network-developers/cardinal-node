@@ -204,7 +204,9 @@ async fn stranger_session(host: &Dev, key: &str) -> (Endpoint, Result<Session, L
     .unwrap();
     let addr = format!("127.0.0.1:{}", host.port).parse().unwrap();
     let key = cardinald::host::read_sheet_key(key).unwrap();
-    let s = e.connect(Target::public(addr, CarrierKind::Tcp, key)).await;
+    let s = e
+        .connect(Target::restore(addr, CarrierKind::Tcp, key))
+        .await;
     (e, s)
 }
 

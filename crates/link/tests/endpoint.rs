@@ -6,9 +6,8 @@ use std::time::{Duration, Instant};
 
 use cardinal_crypto::{HybridKeyPair, SigningKey};
 use cardinal_link::{
-    Admission, Bind, CarrierKind, CloseReason, CookiePolicy, Endpoint, EndpointConfig,
-    ExpectedPeer, LocalIdentity, MemoryDirectory, Priority, SecretEntry, Service, SessionConfig,
-    Target,
+    Admission, Bind, CarrierKind, CloseReason, Endpoint, EndpointConfig, ExpectedPeer,
+    LocalIdentity, MemoryDirectory, Priority, SecretEntry, Service, SessionConfig, Target,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
@@ -83,7 +82,7 @@ async fn restore_session_needs_only_the_hosts_x25519_key() {
     let eh = endpoint_with(&host, dir, |_| {}).await;
     let es = endpoint_with(&stranger, MemoryDirectory::new(), |c| c.identity = None).await;
     let target = || {
-        Target::public(
+        Target::restore(
             eh.tcp_addr().unwrap(),
             CarrierKind::Tcp,
             *host.key.public_key().x25519(),
@@ -92,11 +91,11 @@ async fn restore_session_needs_only_the_hosts_x25519_key() {
 
     // Refused in silence until the host allows it.
     assert!(es.connect(target()).await.is_err());
-    eh.set_allow_public(true);
+    eh.set_allow_restore(true);
     let (sn, sh) = tokio::join!(es.connect(target()), eh.accept());
     let (sn, sh) = (sn.unwrap(), sh.unwrap());
-    assert_eq!(sh.admission(), Admission::Public);
-    assert_eq!(sn.admission(), Admission::Public);
+    assert_eq!(sh.admission(), Admission::Restore);
+    assert_eq!(sn.admission(), Admission::Restore);
     assert_eq!(sn.handshake_hash(), sh.handshake_hash());
     assert!(
         sn.stats().rekeys >= 1,
@@ -106,7 +105,7 @@ async fn restore_session_needs_only_the_hosts_x25519_key() {
     assert_eq!(sn.peer_identity().unwrap().identity, [0xaa; 32]);
 
     // The wrong key gets nothing, not even an error from the host.
-    let wrong = Target::public(eh.tcp_addr().unwrap(), CarrierKind::Tcp, [9; 32]);
+    let wrong = Target::restore(eh.tcp_addr().unwrap(), CarrierKind::Tcp, [9; 32]);
     assert!(es.connect(wrong).await.is_err());
 }
 
@@ -367,19 +366,48 @@ async fn invitation_without_kem_uses_secret() {
     assert!(ee.connect(t).await.is_err());
 }
 
+/// D103 (`link.md#silence`): mac2 is 16 zero bytes, and an initiation
+/// with anything else there is dropped, from a peer the device knows as
+/// from any other; and a cookie reply (type 3) is answered by nothing.
 #[tokio::test]
-async fn cookie_reply_then_mac2() {
-    let (ea, eb, _a, b) = two(|c| c.cookies = CookiePolicy::Always).await;
-    for carrier in [CarrierKind::Udp, CarrierKind::Tcp] {
-        let addr = match carrier {
-            CarrierKind::Udp => eb.udp_addr().unwrap(),
-            _ => eb.tcp_addr().unwrap(),
+async fn a_handshake_with_a_mac2_is_dropped() {
+    let (_ea, eb, a, b) = two(|_| {}).await;
+    let init = |counter: u64| {
+        let p = cardinal_link::handshake::InitiationParams {
+            local: &a.key,
+            remote_x25519: *b.key.public_key().x25519(),
+            remote_kem: Some(b.key.public_key().kem()),
+            secret: None,
+            counter,
+            sender_index: 7,
         };
-        let target = Target::new(addr, carrier, b.key.public_key());
-        let (sa, sb) = tokio::join!(ea.connect(target), eb.accept());
-        sa.unwrap();
-        sb.unwrap();
+        cardinal_link::handshake::initiate(&p, &[1; 32], [0; 3], |k| k.encapsulate())
+            .unwrap()
+            .packet()
+            .to_vec()
+    };
+    let udp = UdpSocket::bind(loopback()).await.unwrap();
+    let mut buf = [0u8; 2048];
+    let mut with_mac2 = init(u64::MAX >> 5);
+    assert_eq!(&with_mac2[cardinal_link::packet::init::MAC2..], &[0u8; 16]);
+    with_mac2[cardinal_link::packet::init::MAC2] = 1;
+    let mut cookie_reply = vec![0u8; 64];
+    cookie_reply[0] = 3;
+    for pkt in [&with_mac2, &cookie_reply] {
+        udp.send_to(pkt, eb.udp_addr().unwrap()).await.unwrap();
+        let r = tokio::time::timeout(Duration::from_millis(500), udp.recv_from(&mut buf)).await;
+        assert!(r.is_err(), "no reply");
     }
+    // the same initiation with mac2 zero is answered
+    udp.send_to(&init(u64::MAX >> 4), eb.udp_addr().unwrap())
+        .await
+        .unwrap();
+    let (n, _) = tokio::time::timeout(Duration::from_secs(2), udp.recv_from(&mut buf))
+        .await
+        .expect("a response")
+        .unwrap();
+    assert_eq!(n, cardinal_link::packet::RESPONSE_LEN);
+    assert_eq!(&buf[cardinal_link::packet::resp::MAC2..n], &[0u8; 16]);
 }
 
 #[tokio::test]

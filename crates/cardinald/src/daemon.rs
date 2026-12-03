@@ -521,7 +521,7 @@ impl Daemon {
             signing_key: keys.signing.clone(),
         });
         ec.connect_timeout = Duration::from_secs(5);
-        ec.allow_public = config.host;
+        ec.allow_restore = config.host;
         ec.session = SessionConfig {
             keepalive: Some(KEEPALIVE),
             software: Some(format!("cardinal {}", cardinal_update::VERSION)),
@@ -685,7 +685,7 @@ impl Daemon {
     pub fn classify(&self, s: &Session) -> PeerKind {
         let ps = s.peer_static();
         if s.role() == cardinal_link::Role::Responder
-            && s.admission() == cardinal_link::Admission::Public
+            && s.admission() == cardinal_link::Admission::Restore
         {
             return if self.is_proven(&ps) {
                 PeerKind::Proven

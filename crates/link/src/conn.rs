@@ -115,9 +115,8 @@ pub enum Admission {
         /// Who may complete it.
         expected: ExpectedPeer,
     },
-    /// A public-service or restore session without a secret
-    /// (`hosts.md`).
-    Public,
+    /// A restore session without a secret (`hosts.md#restore`).
+    Restore,
 }
 
 /// Session counters.
@@ -892,7 +891,7 @@ impl Conn {
         }
         let expected = match &self.admission {
             Admission::Secret { expected, .. } => Some(expected.clone()),
-            Admission::Public => Some(ExpectedPeer::default()),
+            Admission::Restore => Some(ExpectedPeer::default()),
             Admission::Known => None,
         };
         let ok = match p {

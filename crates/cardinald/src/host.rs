@@ -96,7 +96,7 @@ pub fn read_sheet_key(s: &str) -> Option<[u8; 32]> {
 /// not proved anything: it may do nothing but `prove`.
 pub fn is_unproven(d: &Daemon, s: &Session) -> bool {
     s.role() == Role::Responder
-        && s.admission() == Admission::Public
+        && s.admission() == Admission::Restore
         && !d.is_proven(&s.peer_static())
 }
 
@@ -164,7 +164,7 @@ fn enable_at(d: &Arc<Daemon>, endpoints: Vec<Endpoint>) -> anyhow::Result<crate:
         c.retention = "full".into();
     }
     d.save_config()?;
-    d.endpoint.set_allow_public(true);
+    d.endpoint.set_allow_restore(true);
     crate::mailbox::open(d);
     d.housekeeping();
     Ok(crate::api::HostReply {
@@ -355,7 +355,7 @@ pub fn disable(d: &Arc<Daemon>) -> anyhow::Result<crate::api::HostsReply> {
     d.write_and_push(&space, ops)?;
     d.config().host = false;
     d.save_config()?;
-    d.endpoint.set_allow_public(false);
+    d.endpoint.set_allow_restore(false);
     crate::mailbox::close(d);
     // Nor is it named as a device that named itself (D72) where it was
     // named as the person's host: that starts again, with the next address
@@ -673,7 +673,7 @@ pub(crate) async fn open_restore(
     let mut failed = anyhow::anyhow!("cannot find {at}");
     let mut found = None;
     for addr in addrs {
-        match d.dial(|c| Target::public(addr, c, host)).await {
+        match d.dial(|c| Target::restore(addr, c, host)).await {
             Ok(s) => {
                 found = Some((s, addr));
                 break;
@@ -746,7 +746,7 @@ fn enable_at_by_name(d: &Arc<Daemon>, endpoints: Vec<Endpoint>) -> anyhow::Resul
         c.retention = "full".into();
     }
     d.save_config()?;
-    d.endpoint.set_allow_public(true);
+    d.endpoint.set_allow_restore(true);
     crate::mailbox::open(d);
     d.housekeeping();
     let mut out = sheet(d)?;
@@ -762,7 +762,7 @@ pub fn disable_by_name(d: &Arc<Daemon>) -> anyhow::Result<Json> {
     d.write_and_push(&space, ops)?;
     d.config().host = false;
     d.save_config()?;
-    d.endpoint.set_allow_public(false);
+    d.endpoint.set_allow_restore(false);
     crate::mailbox::close(d);
     // Nor is it named as a device that named itself (D72) where it was
     // named as the person's host: that starts again, with the next address

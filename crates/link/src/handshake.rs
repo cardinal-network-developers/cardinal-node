@@ -168,7 +168,7 @@ pub struct PendingInitiation {
 }
 
 impl PendingInitiation {
-    /// The initiation packet (mac2 zero unless a cookie was applied).
+    /// The initiation packet (mac2 is zero).
     pub fn packet(&self) -> &[u8; INITIATION_LEN] {
         &self.packet
     }
@@ -181,19 +181,6 @@ impl PendingInitiation {
     /// The responder's static key.
     pub fn remote_x25519(&self) -> &[u8; 32] {
         &self.remote_x25519
-    }
-
-    /// The initiation's mac1, the associated data of a cookie reply.
-    pub fn mac1(&self) -> [u8; 16] {
-        self.packet[init::MAC1..init::MAC2]
-            .try_into()
-            .expect("16 bytes")
-    }
-
-    /// Recomputes mac2 with a cookie received in a cookie reply.
-    pub fn apply_cookie(&mut self, cookie: &[u8; 16]) {
-        let m = packet::mac2(cookie, &self.packet[..init::MAC2]);
-        self.packet[init::MAC2..].copy_from_slice(&m);
     }
 }
 
@@ -251,7 +238,6 @@ pub fn initiate(
         &mut pkt[..],
         init::MAC1,
         &packet::mac1_key(&p.remote_x25519),
-        None,
     );
     Ok(PendingInitiation {
         state: s,
@@ -338,14 +324,14 @@ pub struct ReceivedInitiation {
 /// `accept` says whether a static key is acceptable without a secret.
 /// `secrets` are the candidate secrets (invitations, tokens); only those
 /// whose hint matches are tried. A zero ML-KEM ciphertext requires a
-/// secret unless `allow_public` is set (the public and restore cases of
-/// `hosts.md`).
+/// secret unless `allow_restore` is set (the restore case of
+/// `hosts.md#restore`).
 pub fn receive_initiation(
     local: &HybridKeyPair,
     packet: &[u8],
     accept: impl Fn(&[u8; 32]) -> bool,
     secrets: &[&[u8]],
-    allow_public: bool,
+    allow_restore: bool,
 ) -> Result<ReceivedInitiation, HandshakeError> {
     if packet.len() != INITIATION_LEN || packet[0] != packet::TYPE_INITIATION {
         return Err(HandshakeError::Malformed);
@@ -376,7 +362,7 @@ pub fn receive_initiation(
         let mut t = s.clone();
         if let Ok(st) = t.decrypt(enc_static) {
             let st: [u8; 32] = st[..].try_into().map_err(|_| HandshakeError::Malformed)?;
-            if (initiation_kem || allow_public) && accept(&st) {
+            if (initiation_kem || allow_restore) && accept(&st) {
                 found = Some((t, st, None));
             } else {
                 return Err(HandshakeError::Rejected);
@@ -448,7 +434,6 @@ pub fn respond(
         &mut pkt[..],
         resp::MAC1,
         &packet::mac1_key(&r.initiator_static),
-        None,
     );
     Ok((s.split(), pkt))
 }
