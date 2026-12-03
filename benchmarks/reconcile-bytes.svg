@@ -1,0 +1,221 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1254 306" width="1254" height="306" role="img">
+<title>The reconciliation's own bytes (all but objects and their packets), both ways</title>
+<style>
+.bg{fill:#ffffff}
+.ink{fill:#191919}
+.ink2{fill:#666666}
+.grid{stroke:#e6e6e6}
+.axis{stroke:#999999}
+.s0{stroke:#257de0} .f0{fill:#257de0}
+.s1{stroke:#f47230} .f1{fill:#f47230}
+.s2{stroke:#00b894} .f2{fill:#00b894}
+.s3{stroke:#f2a600} .f3{fill:#f2a600}
+@media (prefers-color-scheme: dark){.bg{fill:#191919}.ink{fill:#efefef}.ink2{fill:#9c9c9c}.grid{stroke:#333333}.axis{stroke:#666666}
+.s0{stroke:#338ced} .f0{fill:#338ced}
+.s1{stroke:#e76624} .f1{fill:#e76624}
+.s2{stroke:#00a888} .f2{fill:#00a888}
+.s3{stroke:#d28e05} .f3{fill:#d28e05}
+}
+text{font-family:system-ui,-apple-system,Segoe UI,sans-serif;font-size:11px}
+</style>
+<rect class="bg" x="0" y="0" width="1254" height="306"/>
+<text class="ink" x="54" y="20" style="font-size:13px;font-weight:600">The reconciliation's own bytes (all but objects and their packets), both ways</text>
+<line class="s0" x1="54" y1="40" x2="72" y2="40" stroke-width="2"/>
+<circle class="f0" cx="63" cy="40" r="4"/>
+<text class="ink" x="78" y="44">drill</text>
+<line class="s1" x1="147" y1="40" x2="165" y2="40" stroke-width="2"/>
+<circle class="f1" cx="156" cy="40" r="4"/>
+<text class="ink" x="171" y="44">summary</text>
+<line class="s2" x1="258" y1="40" x2="276" y2="40" stroke-width="2"/>
+<circle class="f2" cx="267" cy="40" r="4"/>
+<text class="ink" x="282" y="44">riblt</text>
+<line class="s3" x1="351" y1="40" x2="369" y2="40" stroke-width="2"/>
+<circle class="f3" cx="360" cy="40" r="4"/>
+<text class="ink" x="375" y="44">riblt+push</text>
+<text class="ink" x="54" y="76" style="font-weight:600">lan</text>
+<line class="grid" x1="54" y1="254.0" x2="254" y2="254.0"/>
+<text class="ink2" x="48" y="258.0" text-anchor="end">1 KB</text>
+<line class="grid" x1="54" y1="211.5" x2="254" y2="211.5"/>
+<text class="ink2" x="48" y="215.5" text-anchor="end">10 KB</text>
+<line class="grid" x1="54" y1="169.0" x2="254" y2="169.0"/>
+<text class="ink2" x="48" y="173.0" text-anchor="end">100 KB</text>
+<line class="grid" x1="54" y1="126.5" x2="254" y2="126.5"/>
+<text class="ink2" x="48" y="130.5" text-anchor="end">1 MB</text>
+<line class="grid" x1="54" y1="84.0" x2="254" y2="84.0"/>
+<text class="ink2" x="48" y="88.0" text-anchor="end">10 MB</text>
+<line class="axis" x1="54" y1="254" x2="254" y2="254"/>
+<text class="ink2" x="62.0" y="270" text-anchor="middle">1</text>
+<text class="ink2" x="108.0" y="270" text-anchor="middle">10</text>
+<text class="ink2" x="154.0" y="270" text-anchor="middle">100</text>
+<text class="ink2" x="200.0" y="270" text-anchor="middle">1k</text>
+<text class="ink2" x="246.0" y="270" text-anchor="middle">10k</text>
+<path class="s0" d="M62.0,224.9 L108.0,190.8 L154.0,155.3 L200.0,122.8 L246.0,98.7" fill="none" stroke-width="2"/>
+<circle class="f0" cx="62.0" cy="224.9" r="4" stroke="none"><title>lan, drill, lacks 1: 5 KB</title></circle>
+<circle class="f0" cx="108.0" cy="190.8" r="4" stroke="none"><title>lan, drill, lacks 10: 31 KB</title></circle>
+<circle class="f0" cx="154.0" cy="155.3" r="4" stroke="none"><title>lan, drill, lacks 100: 210 KB</title></circle>
+<circle class="f0" cx="200.0" cy="122.8" r="4" stroke="none"><title>lan, drill, lacks 1000: 1223 KB</title></circle>
+<circle class="f0" cx="246.0" cy="98.7" r="4" stroke="none"><title>lan, drill, lacks 10000: 4505 KB</title></circle>
+<path class="s1" d="M62.0,127.3 L108.0,127.3 L154.0,127.3 L200.0,127.5 L246.0,129.3" fill="none" stroke-width="2"/>
+<circle class="f1" cx="62.0" cy="127.3" r="4" stroke="none"><title>lan, summary, lacks 1: 957 KB</title></circle>
+<circle class="f1" cx="108.0" cy="127.3" r="4" stroke="none"><title>lan, summary, lacks 10: 957 KB</title></circle>
+<circle class="f1" cx="154.0" cy="127.3" r="4" stroke="none"><title>lan, summary, lacks 100: 956 KB</title></circle>
+<circle class="f1" cx="200.0" cy="127.5" r="4" stroke="none"><title>lan, summary, lacks 1000: 947 KB</title></circle>
+<circle class="f1" cx="246.0" cy="129.3" r="4" stroke="none"><title>lan, summary, lacks 10000: 861 KB</title></circle>
+<path class="s2" d="M62.0,202.2 L108.0,201.5 L154.0,195.6 L200.0,162.9 L246.0,120.8" fill="none" stroke-width="2"/>
+<circle class="f2" cx="62.0" cy="202.2" r="4" stroke="none"><title>lan, riblt, lacks 1: 17 KB</title></circle>
+<circle class="f2" cx="108.0" cy="201.5" r="4" stroke="none"><title>lan, riblt, lacks 10: 17 KB</title></circle>
+<circle class="f2" cx="154.0" cy="195.6" r="4" stroke="none"><title>lan, riblt, lacks 100: 24 KB</title></circle>
+<circle class="f2" cx="200.0" cy="162.9" r="4" stroke="none"><title>lan, riblt, lacks 1000: 139 KB</title></circle>
+<circle class="f2" cx="246.0" cy="120.8" r="4" stroke="none"><title>lan, riblt, lacks 10000: 1363 KB</title></circle>
+<path class="s3" d="M62.0,202.4 L108.0,202.4 L154.0,202.3 L200.0,176.6 L246.0,134.8" fill="none" stroke-width="2"/>
+<circle class="f3" cx="62.0" cy="202.4" r="4" stroke="none"><title>lan, riblt+push, lacks 1: 16 KB</title></circle>
+<circle class="f3" cx="108.0" cy="202.4" r="4" stroke="none"><title>lan, riblt+push, lacks 10: 16 KB</title></circle>
+<circle class="f3" cx="154.0" cy="202.3" r="4" stroke="none"><title>lan, riblt+push, lacks 100: 16 KB</title></circle>
+<circle class="f3" cx="200.0" cy="176.6" r="4" stroke="none"><title>lan, riblt+push, lacks 1000: 66 KB</title></circle>
+<circle class="f3" cx="246.0" cy="134.8" r="4" stroke="none"><title>lan, riblt+push, lacks 10000: 636 KB</title></circle>
+<text class="ink" x="280" y="76" style="font-weight:600">internet</text>
+<line class="grid" x1="280" y1="254.0" x2="480" y2="254.0"/>
+<line class="grid" x1="280" y1="211.5" x2="480" y2="211.5"/>
+<line class="grid" x1="280" y1="169.0" x2="480" y2="169.0"/>
+<line class="grid" x1="280" y1="126.5" x2="480" y2="126.5"/>
+<line class="grid" x1="280" y1="84.0" x2="480" y2="84.0"/>
+<line class="axis" x1="280" y1="254" x2="480" y2="254"/>
+<text class="ink2" x="288.0" y="270" text-anchor="middle">1</text>
+<text class="ink2" x="334.0" y="270" text-anchor="middle">10</text>
+<text class="ink2" x="380.0" y="270" text-anchor="middle">100</text>
+<text class="ink2" x="426.0" y="270" text-anchor="middle">1k</text>
+<text class="ink2" x="472.0" y="270" text-anchor="middle">10k</text>
+<path class="s0" d="M288.0,224.9 L334.0,190.8 L380.0,155.3 L426.0,122.8 L472.0,98.7" fill="none" stroke-width="2"/>
+<circle class="f0" cx="288.0" cy="224.9" r="4" stroke="none"><title>internet, drill, lacks 1: 5 KB</title></circle>
+<circle class="f0" cx="334.0" cy="190.8" r="4" stroke="none"><title>internet, drill, lacks 10: 31 KB</title></circle>
+<circle class="f0" cx="380.0" cy="155.3" r="4" stroke="none"><title>internet, drill, lacks 100: 210 KB</title></circle>
+<circle class="f0" cx="426.0" cy="122.8" r="4" stroke="none"><title>internet, drill, lacks 1000: 1223 KB</title></circle>
+<circle class="f0" cx="472.0" cy="98.7" r="4" stroke="none"><title>internet, drill, lacks 10000: 4505 KB</title></circle>
+<path class="s1" d="M288.0,127.3 L334.0,127.3 L380.0,127.3 L426.0,127.5 L472.0,129.3" fill="none" stroke-width="2"/>
+<circle class="f1" cx="288.0" cy="127.3" r="4" stroke="none"><title>internet, summary, lacks 1: 957 KB</title></circle>
+<circle class="f1" cx="334.0" cy="127.3" r="4" stroke="none"><title>internet, summary, lacks 10: 957 KB</title></circle>
+<circle class="f1" cx="380.0" cy="127.3" r="4" stroke="none"><title>internet, summary, lacks 100: 956 KB</title></circle>
+<circle class="f1" cx="426.0" cy="127.5" r="4" stroke="none"><title>internet, summary, lacks 1000: 947 KB</title></circle>
+<circle class="f1" cx="472.0" cy="129.3" r="4" stroke="none"><title>internet, summary, lacks 10000: 861 KB</title></circle>
+<path class="s2" d="M288.0,193.7 L334.0,193.2 L380.0,189.3 L426.0,161.7 L472.0,120.8" fill="none" stroke-width="2"/>
+<circle class="f2" cx="288.0" cy="193.7" r="4" stroke="none"><title>internet, riblt, lacks 1: 26 KB</title></circle>
+<circle class="f2" cx="334.0" cy="193.2" r="4" stroke="none"><title>internet, riblt, lacks 10: 27 KB</title></circle>
+<circle class="f2" cx="380.0" cy="189.3" r="4" stroke="none"><title>internet, riblt, lacks 100: 33 KB</title></circle>
+<circle class="f2" cx="426.0" cy="161.7" r="4" stroke="none"><title>internet, riblt, lacks 1000: 148 KB</title></circle>
+<circle class="f2" cx="472.0" cy="120.8" r="4" stroke="none"><title>internet, riblt, lacks 10000: 1363 KB</title></circle>
+<path class="s3" d="M288.0,193.8 L334.0,193.8 L380.0,193.8 L426.0,174.1 L472.0,134.8" fill="none" stroke-width="2"/>
+<circle class="f3" cx="288.0" cy="193.8" r="4" stroke="none"><title>internet, riblt+push, lacks 1: 26 KB</title></circle>
+<circle class="f3" cx="334.0" cy="193.8" r="4" stroke="none"><title>internet, riblt+push, lacks 10: 26 KB</title></circle>
+<circle class="f3" cx="380.0" cy="193.8" r="4" stroke="none"><title>internet, riblt+push, lacks 100: 26 KB</title></circle>
+<circle class="f3" cx="426.0" cy="174.1" r="4" stroke="none"><title>internet, riblt+push, lacks 1000: 76 KB</title></circle>
+<circle class="f3" cx="472.0" cy="134.8" r="4" stroke="none"><title>internet, riblt+push, lacks 10000: 636 KB</title></circle>
+<text class="ink" x="506" y="76" style="font-weight:600">mobile</text>
+<line class="grid" x1="506" y1="254.0" x2="706" y2="254.0"/>
+<line class="grid" x1="506" y1="211.5" x2="706" y2="211.5"/>
+<line class="grid" x1="506" y1="169.0" x2="706" y2="169.0"/>
+<line class="grid" x1="506" y1="126.5" x2="706" y2="126.5"/>
+<line class="grid" x1="506" y1="84.0" x2="706" y2="84.0"/>
+<line class="axis" x1="506" y1="254" x2="706" y2="254"/>
+<text class="ink2" x="514.0" y="270" text-anchor="middle">1</text>
+<text class="ink2" x="560.0" y="270" text-anchor="middle">10</text>
+<text class="ink2" x="606.0" y="270" text-anchor="middle">100</text>
+<text class="ink2" x="652.0" y="270" text-anchor="middle">1k</text>
+<text class="ink2" x="698.0" y="270" text-anchor="middle">10k</text>
+<path class="s0" d="M514.0,220.8 L560.0,190.1 L606.0,154.8 L652.0,122.3 L698.0,98.0" fill="none" stroke-width="2"/>
+<circle class="f0" cx="514.0" cy="220.8" r="4" stroke="none"><title>mobile, drill, lacks 1: 6 KB</title></circle>
+<circle class="f0" cx="560.0" cy="190.1" r="4" stroke="none"><title>mobile, drill, lacks 10: 32 KB</title></circle>
+<circle class="f0" cx="606.0" cy="154.8" r="4" stroke="none"><title>mobile, drill, lacks 100: 216 KB</title></circle>
+<circle class="f0" cx="652.0" cy="122.3" r="4" stroke="none"><title>mobile, drill, lacks 1000: 1254 KB</title></circle>
+<circle class="f0" cx="698.0" cy="98.0" r="4" stroke="none"><title>mobile, drill, lacks 10000: 4691 KB</title></circle>
+<path class="s1" d="M514.0,127.1 L560.0,127.1 L606.0,127.0 L652.0,126.9 L698.0,126.3" fill="none" stroke-width="2"/>
+<circle class="f1" cx="514.0" cy="127.1" r="4" stroke="none"><title>mobile, summary, lacks 1: 969 KB</title></circle>
+<circle class="f1" cx="560.0" cy="127.1" r="4" stroke="none"><title>mobile, summary, lacks 10: 970 KB</title></circle>
+<circle class="f1" cx="606.0" cy="127.0" r="4" stroke="none"><title>mobile, summary, lacks 100: 972 KB</title></circle>
+<circle class="f1" cx="652.0" cy="126.9" r="4" stroke="none"><title>mobile, summary, lacks 1000: 976 KB</title></circle>
+<circle class="f1" cx="698.0" cy="126.3" r="4" stroke="none"><title>mobile, summary, lacks 10000: 1011 KB</title></circle>
+<path class="s2" d="M514.0,209.3 L560.0,208.3 L606.0,200.3 L652.0,160.3 L698.0,118.8" fill="none" stroke-width="2"/>
+<circle class="f2" cx="514.0" cy="209.3" r="4" stroke="none"><title>mobile, riblt, lacks 1: 11 KB</title></circle>
+<circle class="f2" cx="560.0" cy="208.3" r="4" stroke="none"><title>mobile, riblt, lacks 10: 12 KB</title></circle>
+<circle class="f2" cx="606.0" cy="200.3" r="4" stroke="none"><title>mobile, riblt, lacks 100: 18 KB</title></circle>
+<circle class="f2" cx="652.0" cy="160.3" r="4" stroke="none"><title>mobile, riblt, lacks 1000: 161 KB</title></circle>
+<circle class="f2" cx="698.0" cy="118.8" r="4" stroke="none"><title>mobile, riblt, lacks 10000: 1516 KB</title></circle>
+<path class="s3" d="M514.0,209.6 L560.0,209.6 L606.0,209.5 L652.0,171.6 L698.0,130.9" fill="none" stroke-width="2"/>
+<circle class="f3" cx="514.0" cy="209.6" r="4" stroke="none"><title>mobile, riblt+push, lacks 1: 11 KB</title></circle>
+<circle class="f3" cx="560.0" cy="209.6" r="4" stroke="none"><title>mobile, riblt+push, lacks 10: 11 KB</title></circle>
+<circle class="f3" cx="606.0" cy="209.5" r="4" stroke="none"><title>mobile, riblt+push, lacks 100: 11 KB</title></circle>
+<circle class="f3" cx="652.0" cy="171.6" r="4" stroke="none"><title>mobile, riblt+push, lacks 1000: 87 KB</title></circle>
+<circle class="f3" cx="698.0" cy="130.9" r="4" stroke="none"><title>mobile, riblt+push, lacks 10000: 786 KB</title></circle>
+<text class="ink" x="732" y="76" style="font-weight:600">moon</text>
+<line class="grid" x1="732" y1="254.0" x2="932" y2="254.0"/>
+<line class="grid" x1="732" y1="211.5" x2="932" y2="211.5"/>
+<line class="grid" x1="732" y1="169.0" x2="932" y2="169.0"/>
+<line class="grid" x1="732" y1="126.5" x2="932" y2="126.5"/>
+<line class="grid" x1="732" y1="84.0" x2="932" y2="84.0"/>
+<line class="axis" x1="732" y1="254" x2="932" y2="254"/>
+<text class="ink2" x="740.0" y="270" text-anchor="middle">1</text>
+<text class="ink2" x="786.0" y="270" text-anchor="middle">10</text>
+<text class="ink2" x="832.0" y="270" text-anchor="middle">100</text>
+<text class="ink2" x="878.0" y="270" text-anchor="middle">1k</text>
+<text class="ink2" x="924.0" y="270" text-anchor="middle">10k</text>
+<path class="s0" d="M740.0,224.9 L786.0,190.8 L832.0,155.3 L878.0,122.8 L924.0,98.7" fill="none" stroke-width="2"/>
+<circle class="f0" cx="740.0" cy="224.9" r="4" stroke="none"><title>moon, drill, lacks 1: 5 KB</title></circle>
+<circle class="f0" cx="786.0" cy="190.8" r="4" stroke="none"><title>moon, drill, lacks 10: 31 KB</title></circle>
+<circle class="f0" cx="832.0" cy="155.3" r="4" stroke="none"><title>moon, drill, lacks 100: 210 KB</title></circle>
+<circle class="f0" cx="878.0" cy="122.8" r="4" stroke="none"><title>moon, drill, lacks 1000: 1223 KB</title></circle>
+<circle class="f0" cx="924.0" cy="98.7" r="4" stroke="none"><title>moon, drill, lacks 10000: 4505 KB</title></circle>
+<path class="s1" d="M740.0,127.3 L786.0,127.3 L832.0,127.3 L878.0,127.5 L924.0,129.3" fill="none" stroke-width="2"/>
+<circle class="f1" cx="740.0" cy="127.3" r="4" stroke="none"><title>moon, summary, lacks 1: 957 KB</title></circle>
+<circle class="f1" cx="786.0" cy="127.3" r="4" stroke="none"><title>moon, summary, lacks 10: 957 KB</title></circle>
+<circle class="f1" cx="832.0" cy="127.3" r="4" stroke="none"><title>moon, summary, lacks 100: 956 KB</title></circle>
+<circle class="f1" cx="878.0" cy="127.5" r="4" stroke="none"><title>moon, summary, lacks 1000: 947 KB</title></circle>
+<circle class="f1" cx="924.0" cy="129.3" r="4" stroke="none"><title>moon, summary, lacks 10000: 861 KB</title></circle>
+<path class="s2" d="M740.0,190.6 L786.0,190.2 L832.0,186.8 L878.0,162.9 L924.0,120.8" fill="none" stroke-width="2"/>
+<circle class="f2" cx="740.0" cy="190.6" r="4" stroke="none"><title>moon, riblt, lacks 1: 31 KB</title></circle>
+<circle class="f2" cx="786.0" cy="190.2" r="4" stroke="none"><title>moon, riblt, lacks 10: 32 KB</title></circle>
+<circle class="f2" cx="832.0" cy="186.8" r="4" stroke="none"><title>moon, riblt, lacks 100: 38 KB</title></circle>
+<circle class="f2" cx="878.0" cy="162.9" r="4" stroke="none"><title>moon, riblt, lacks 1000: 139 KB</title></circle>
+<circle class="f2" cx="924.0" cy="120.8" r="4" stroke="none"><title>moon, riblt, lacks 10000: 1363 KB</title></circle>
+<path class="s3" d="M740.0,190.7 L786.0,190.7 L832.0,190.7 L878.0,176.6 L924.0,134.8" fill="none" stroke-width="2"/>
+<circle class="f3" cx="740.0" cy="190.7" r="4" stroke="none"><title>moon, riblt+push, lacks 1: 31 KB</title></circle>
+<circle class="f3" cx="786.0" cy="190.7" r="4" stroke="none"><title>moon, riblt+push, lacks 10: 31 KB</title></circle>
+<circle class="f3" cx="832.0" cy="190.7" r="4" stroke="none"><title>moon, riblt+push, lacks 100: 31 KB</title></circle>
+<circle class="f3" cx="878.0" cy="176.6" r="4" stroke="none"><title>moon, riblt+push, lacks 1000: 66 KB</title></circle>
+<circle class="f3" cx="924.0" cy="134.8" r="4" stroke="none"><title>moon, riblt+push, lacks 10000: 636 KB</title></circle>
+<text class="ink" x="958" y="76" style="font-weight:600">mars</text>
+<line class="grid" x1="958" y1="254.0" x2="1158" y2="254.0"/>
+<line class="grid" x1="958" y1="211.5" x2="1158" y2="211.5"/>
+<line class="grid" x1="958" y1="169.0" x2="1158" y2="169.0"/>
+<line class="grid" x1="958" y1="126.5" x2="1158" y2="126.5"/>
+<line class="grid" x1="958" y1="84.0" x2="1158" y2="84.0"/>
+<line class="axis" x1="958" y1="254" x2="1158" y2="254"/>
+<text class="ink2" x="966.0" y="270" text-anchor="middle">1</text>
+<text class="ink2" x="1012.0" y="270" text-anchor="middle">10</text>
+<text class="ink2" x="1058.0" y="270" text-anchor="middle">100</text>
+<text class="ink2" x="1104.0" y="270" text-anchor="middle">1k</text>
+<text class="ink2" x="1150.0" y="270" text-anchor="middle">10k</text>
+<path class="s0" d="M966.0,224.9 L1012.0,190.8 L1058.0,155.3 L1104.0,122.8 L1150.0,98.7" fill="none" stroke-width="2"/>
+<circle class="f0" cx="966.0" cy="224.9" r="4" stroke="none"><title>mars, drill, lacks 1: 5 KB</title></circle>
+<circle class="f0" cx="1012.0" cy="190.8" r="4" stroke="none"><title>mars, drill, lacks 10: 31 KB</title></circle>
+<circle class="f0" cx="1058.0" cy="155.3" r="4" stroke="none"><title>mars, drill, lacks 100: 210 KB</title></circle>
+<circle class="f0" cx="1104.0" cy="122.8" r="4" stroke="none"><title>mars, drill, lacks 1000: 1223 KB</title></circle>
+<circle class="f0" cx="1150.0" cy="98.7" r="4" stroke="none"><title>mars, drill, lacks 10000: 4505 KB</title></circle>
+<path class="s1" d="M966.0,127.3 L1012.0,127.3 L1058.0,127.3 L1104.0,127.5 L1150.0,129.3" fill="none" stroke-width="2"/>
+<circle class="f1" cx="966.0" cy="127.3" r="4" stroke="none"><title>mars, summary, lacks 1: 957 KB</title></circle>
+<circle class="f1" cx="1012.0" cy="127.3" r="4" stroke="none"><title>mars, summary, lacks 10: 957 KB</title></circle>
+<circle class="f1" cx="1058.0" cy="127.3" r="4" stroke="none"><title>mars, summary, lacks 100: 956 KB</title></circle>
+<circle class="f1" cx="1104.0" cy="127.5" r="4" stroke="none"><title>mars, summary, lacks 1000: 947 KB</title></circle>
+<circle class="f1" cx="1150.0" cy="129.3" r="4" stroke="none"><title>mars, summary, lacks 10000: 861 KB</title></circle>
+<path class="s2" d="M966.0,190.6 L1012.0,190.2 L1058.0,186.8 L1104.0,162.9 L1150.0,120.8" fill="none" stroke-width="2"/>
+<circle class="f2" cx="966.0" cy="190.6" r="4" stroke="none"><title>mars, riblt, lacks 1: 31 KB</title></circle>
+<circle class="f2" cx="1012.0" cy="190.2" r="4" stroke="none"><title>mars, riblt, lacks 10: 32 KB</title></circle>
+<circle class="f2" cx="1058.0" cy="186.8" r="4" stroke="none"><title>mars, riblt, lacks 100: 38 KB</title></circle>
+<circle class="f2" cx="1104.0" cy="162.9" r="4" stroke="none"><title>mars, riblt, lacks 1000: 139 KB</title></circle>
+<circle class="f2" cx="1150.0" cy="120.8" r="4" stroke="none"><title>mars, riblt, lacks 10000: 1363 KB</title></circle>
+<path class="s3" d="M966.0,190.7 L1012.0,190.7 L1058.0,190.7 L1104.0,176.6 L1150.0,134.8" fill="none" stroke-width="2"/>
+<circle class="f3" cx="966.0" cy="190.7" r="4" stroke="none"><title>mars, riblt+push, lacks 1: 31 KB</title></circle>
+<circle class="f3" cx="1012.0" cy="190.7" r="4" stroke="none"><title>mars, riblt+push, lacks 10: 31 KB</title></circle>
+<circle class="f3" cx="1058.0" cy="190.7" r="4" stroke="none"><title>mars, riblt+push, lacks 100: 31 KB</title></circle>
+<circle class="f3" cx="1104.0" cy="176.6" r="4" stroke="none"><title>mars, riblt+push, lacks 1000: 66 KB</title></circle>
+<circle class="f3" cx="1150.0" cy="134.8" r="4" stroke="none"><title>mars, riblt+push, lacks 10000: 636 KB</title></circle>
+<text class="ink2" x="54" y="296">x: ids the receiver lacks, of 100k (one peer, entries of 300 B to 2 KiB). y: bytes, log scale. Hover a point for its value.</text>
+</svg>
