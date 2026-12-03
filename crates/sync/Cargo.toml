@@ -16,3 +16,8 @@ blake3.workspace = true
 proptest.workspace = true
 serde_json.workspace = true
 hex.workspace = true
+
+[features]
+# Experimental rateless IBLT reconciliation, for benchmarks/reconcile.md
+# only: nothing in the daemon uses it.
+riblt = []

@@ -43,6 +43,8 @@ mod fetch;
 mod fingerprint;
 mod message;
 mod reconcile;
+#[cfg(feature = "riblt")]
+pub mod riblt;
 mod set;
 mod spread;
 mod summary;
