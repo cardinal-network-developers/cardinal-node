@@ -1030,7 +1030,6 @@ async fn name(d: &Arc<Daemon>, h: &MyHost, s: &Session) -> bool {
             let named = core.reach_of(&space, &me);
             let skip = !t.joined
                 || t.left
-                || t.public
                 || !t.who.is_empty()
                 || !t.trusted_only
                 || t.said_no

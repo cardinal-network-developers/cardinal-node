@@ -3739,16 +3739,12 @@ async fn client(cmd: Cmd) -> anyhow::Result<()> {
                 } else {
                     String::new()
                 };
-                let public = match g.public {
-                    true => ", public",
-                    false => "",
-                };
                 let for_call = match g.for_call == Some(true) {
                     true => ", made for a call",
                     false => "",
                 };
                 println!(
-                    "{}  ({} members{unread}{public}{for_call})  {}",
+                    "{}  ({} members{unread}{for_call})  {}",
                     printable(&g.name),
                     g.members,
                     &hex::encode(g.group)[..16]
@@ -3768,11 +3764,6 @@ async fn client(cmd: Cmd) -> anyhow::Result<()> {
                     &hex::encode(o.group)[..16]
                 );
                 tell_last_call(o.last_call.as_ref());
-                if o.public {
-                    println!(
-                        "    It is public: anyone who gets what is written in it can read it."
-                    );
-                }
                 if o.reach.ask {
                     println!(
                         "    Not contacts of yours in it: {}. Joining with --share-host tells \

@@ -684,8 +684,8 @@ fn space(d: &Daemon, req: &Json) -> anyhow::Result<Json> {
     let root_children = st.children(&ROOT).len();
     let genesis = sp.entry(&sp.id());
     let policy = sp.policy();
-    out["policy"] = json!({"history_shared": policy.history_shared, "public": sp.is_public(),
-        "rotate_after": policy.rotate_after});
+    out["policy"] = json!({"history_shared": policy.history_shared, "public": false,
+        "rotate_after": 0});
     out["owner"] = json!(sp.owner().map(|o| h(&o)));
     out["creator"] = json!(h(&sp.creator()));
     out["created"] = json!(genesis.and_then(SpaceEntry::time));
@@ -758,7 +758,7 @@ fn entries(d: &Daemon, req: &Json) -> anyhow::Result<Json> {
                     "bytes": bytes.len(),
                     "epoch": s.as_ref().map(|s| h(&s.epoch())),
                     "wraps": s.as_ref().and_then(|s| s.wraps()).map(|w| w.len()),
-                    "open_key": s.as_ref().is_some_and(|s| s.open_key().is_some()),
+                    "open_key": false,
                     "entry": entry.map(|x| h(x)),
                     "position": entry.and_then(|x| sp.and_then(|sp| sp.dag().position(x))),
                     "weigh": weigh(&bytes, sp, e),

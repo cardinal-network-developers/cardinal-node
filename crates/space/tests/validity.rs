@@ -217,7 +217,7 @@ fn history(seed: u64, steps: usize) -> History {
         .wraps(&wraps)
         .sign(&people[ANA].keys[signer])
         .unwrap();
-    let genesis = SealedEntry::seal(&g, &epoch, Some(wraps), false).unwrap();
+    let genesis = SealedEntry::seal(&g, &epoch, Some(wraps)).unwrap();
     let space = g.id();
 
     let mut dag: Dag<SpaceEntry> = Dag::new();
@@ -646,7 +646,7 @@ fn run_space(seed: u64, steps: usize) -> (u64, u64) {
     let mut rng = Rng(seed.rotate_left(29) | 1);
     let sealed: Vec<SealedEntry> = h.entries[1..]
         .iter()
-        .map(|e| SealedEntry::seal(e, &h.epoch, None, false).unwrap())
+        .map(|e| SealedEntry::seal(e, &h.epoch, None).unwrap())
         .collect();
     // Identity logs come late and change, as they do on a device.
     let ana = rng.chance(60).then(|| h.people[ANA].log.state());
@@ -1569,7 +1569,7 @@ fn an_entry_signed_twice_has_two_sealed_forms_and_is_judged_once() {
         obj.add_signature(ObjectSignature::new(ana.keys[A].public_key(), signature));
         let again = SpaceEntry::from_signed(obj).unwrap();
         assert_eq!(again.id(), id);
-        SealedEntry::seal(&again, &epoch, None, false).unwrap()
+        SealedEntry::seal(&again, &epoch, None).unwrap()
     };
     // two plaintexts, two nonces, two sealed ids; sealing either again
     // gives the same bytes
@@ -1639,7 +1639,7 @@ fn a_form_signed_again_is_told_from_those_kept_by_looking_it_up() {
             let signature = ana.keys[A].sign_salted(&obj.signing_message(), &salt);
             obj.add_signature(ObjectSignature::new(ana.keys[A].public_key(), signature));
             let e = SpaceEntry::from_signed(obj).unwrap();
-            SealedEntry::seal(&e, &epoch, None, false).unwrap()
+            SealedEntry::seal(&e, &epoch, None).unwrap()
         })
         .collect();
     let mut b = Space::open_genesis(&genesis, &[enc], Some(ana.log.state())).unwrap();

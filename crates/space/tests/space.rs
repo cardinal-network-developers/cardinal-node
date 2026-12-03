@@ -1194,124 +1194,53 @@ fn written_beside_supersedes_and_deletes_nothing() {
 }
 
 #[test]
-fn the_epoch_key_is_in_the_clear_in_a_public_space_and_in_no_other() {
-    // `spaces.md#entries-and-sealed-entries`: a member rejects a sealed entry
-    // that carries the epoch key where the space is not public, and one that
-    // does not where it is.
+fn no_space_is_public() {
+    // D102: policy fields 2 (public) and 3 (rotate after so many entries)
+    // are retired. A policy that carries them, as one written before did,
+    // means what it would without them; no entry carries its epoch key in
+    // the clear, and one that does is rejected by any holder.
     let p = person(22, 0);
     let d0 = &p.devices[0];
-    for public in [false, true] {
-        let policy = Policy {
-            public,
-            ..Policy::default()
-        };
-        let (mut a, genesis) = Space::create(
-            Profile::FILES,
-            policy,
-            &p.log,
-            &d0.signing,
-            &[p.enc.public_key()],
-            None,
-        )
-        .unwrap();
-        assert_eq!(genesis.open_key().is_some(), public);
-        let (id, sealed) = a
-            .write_entry(
-                &p.log,
-                &d0.signing,
-                vec![files::create_folder(ROOT, "x")],
-                None,
-            )
-            .unwrap();
-        assert_eq!(sealed.open_key().is_some(), public);
-        let epoch = a.keyring().get(&sealed.epoch()).unwrap().clone();
-        let entry = a.entry(&id).unwrap();
-        let other = SealedEntry::seal(entry, &epoch, None, !public).unwrap();
-        let other_genesis = {
-            let g = a.entry(&a.id()).unwrap();
-            let wraps = genesis.wraps().map(|w| w.to_vec());
-            SealedEntry::seal(g, &epoch, wraps, !public).unwrap()
-        };
-        // the genesis says what the space is, and is held to it
-        assert!(Space::open_genesis(&other_genesis, &[&p.enc], Some(p.log.state())).is_err());
-        let mut b = Space::open_genesis(&genesis, &[&p.enc], Some(p.log.state())).unwrap();
-        assert!(b.receive(other, &[&p.enc]).is_err());
-        assert!(!b.dag().contains(&id));
-        b.receive(sealed, &[&p.enc]).unwrap();
-        assert!(b.validity().is_valid(&id));
-        assert_eq!((a.is_public(), b.is_public()), (public, public));
-
-        // Public is the genesis's to say, for good. The owner's
-        // `set_policy` saying otherwise is valid, and changes nothing
-        // about it: not what the space is, not what its entries carry,
-        // and not what a member takes.
-        let said = Policy {
-            public: !public,
-            ..Policy::default()
-        };
-        let (set, sealed_set) = a
-            .write_entry(&p.log, &d0.signing, vec![SpaceOp::set_policy(&said)], None)
-            .unwrap();
-        assert!(a.validity().is_valid(&set));
-        assert_eq!(sealed_set.open_key().is_some(), public);
-        b.receive(sealed_set, &[&p.enc]).unwrap();
-        assert!(b.validity().is_valid(&set));
-        let (after, sealed_after) = a
-            .write_entry(
-                &p.log,
-                &d0.signing,
-                vec![files::create_folder(ROOT, "y")],
-                None,
-            )
-            .unwrap();
-        assert_eq!(sealed_after.open_key().is_some(), public);
-        // one sealed as the `set_policy` would have it is refused
-        let as_said = SealedEntry::seal(a.entry(&after).unwrap(), &epoch, None, !public).unwrap();
-        assert!(b.receive(as_said, &[&p.enc]).is_err());
-        assert!(!b.dag().contains(&after));
-        b.receive(sealed_after, &[&p.enc]).unwrap();
-        assert!(b.validity().is_valid(&after));
-        assert_eq!((a.is_public(), b.is_public()), (public, public));
-        // a device that opens the space afresh, with everything at once
-        // and the `set_policy` among it, reads the same from the genesis
-        let mut c = Space::open_genesis(&genesis, &[&p.enc], Some(p.log.state())).unwrap();
-        let later: Vec<_> = a.dag().log_order().iter().rev().copied().collect();
-        for x in later.iter().filter(|x| **x != a.id()) {
-            c.receive(a.sealed(x).unwrap().clone(), &[&p.enc]).unwrap();
+    let old = Record::new().with(1, false).with(2, true).with(3, 5u32);
+    let read = Policy::from_record(&old).unwrap();
+    assert_eq!(
+        read,
+        Policy {
+            history_shared: false
         }
-        assert_eq!(c.is_public(), public);
-        assert!(c.validity().is_valid(&after));
-
-        // A `set_policy` in the genesis itself, beside the `start`, says
-        // no more than one written after: field 2 is read from the `start`
-        // and from nothing else.
-        let policy = Policy {
-            public,
-            ..Policy::default()
-        };
-        let (mut g, sealed_genesis) = Space::create_with(
-            Profile::FILES,
-            policy,
+    );
+    assert_eq!(Policy::default().to_record(), Record::new().with(1, true));
+    let (mut a, genesis) = Space::create(
+        Profile::FILES,
+        Policy::default(),
+        &p.log,
+        &d0.signing,
+        &[p.enc.public_key()],
+        None,
+    )
+    .unwrap();
+    assert!(!Record::decode(&genesis.encode()).unwrap().contains(5));
+    // the owner's `set_policy` with the retired fields is valid, and says
+    // only what field 1 says
+    let (set, sealed_set) = a
+        .write_entry(
             &p.log,
             &d0.signing,
-            &[p.enc.public_key()],
-            vec![
-                SpaceOp::add_member(p.log.id(), cardinal_space::entry::OWNER),
-                SpaceOp::set_policy(&said),
-            ],
+            vec![SpaceOp::from_record(
+                Record::new().with(0, 6u32).with(1, old),
+            )],
             None,
         )
         .unwrap();
-        assert!(g.validity().is_valid(&g.id()));
-        assert_eq!(g.entry(&g.id()).unwrap().ops().len(), 3);
-        assert_eq!(g.is_public(), public);
-        assert_eq!(sealed_genesis.open_key().is_some(), public);
-        let opened = Space::open_genesis(&sealed_genesis, &[&p.enc], Some(p.log.state()));
-        assert_eq!(opened.unwrap().is_public(), public);
-        let folder = vec![files::create_folder(ROOT, "z")];
-        let (_, next) = g.write_entry(&p.log, &d0.signing, folder, None).unwrap();
-        assert_eq!(next.open_key().is_some(), public);
-    }
+    assert!(a.validity().is_valid(&set));
+    assert!(!Record::decode(&sealed_set.encode()).unwrap().contains(5));
+    let mut with_key = Record::decode(&sealed_set.encode()).unwrap();
+    let epoch = a.keyring().get(&sealed_set.epoch()).unwrap().clone();
+    with_key.insert(5, *epoch.bytes());
+    assert!(SealedEntry::decode(&with_key.encode()).is_err());
+    let mut b = Space::open_genesis(&genesis, &[&p.enc], Some(p.log.state())).unwrap();
+    b.receive(sealed_set, &[&p.enc]).unwrap();
+    assert!(b.validity().is_valid(&set));
 }
 
 /// D70 (`profiles.md#reach`). Two of a person's devices are both hosts,

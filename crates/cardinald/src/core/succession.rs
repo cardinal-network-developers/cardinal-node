@@ -620,7 +620,7 @@ impl Core {
         let new_entries = vec![genesis_bytes.clone()];
         let ident = self.identity.as_ref().expect("checked above");
         let h = self.spaces.get_mut(space).expect("held");
-        let succeed = SpaceOp::succeed_with(new_id, &left_out, None);
+        let succeed = SpaceOp::succeed_with(new_id, &left_out);
         let (_, written) = h.write_plain(ident, &self.keys, vec![succeed])?;
         h.keep_in_trail(&genesis)?;
         self.settle(space);
@@ -1025,7 +1025,6 @@ impl Core {
             Verdict::FrozenOwner => Some(
                 "it was moved by an owner whose identity is frozen, and is not followed".to_owned(),
             ),
-            Verdict::MadePublic => Some("its owner made it public".to_owned()),
             Verdict::NotWhatItSays(w) => Some(format!(
                 "it has ended, and what was put in its place does not match it: {w}"
             )),

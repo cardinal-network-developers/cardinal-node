@@ -46,7 +46,8 @@ pub fn derived_id(entry: &EntryId, index: usize) -> [u8; 16] {
 /// A profile: a core profile number or a 32-byte schema hash.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Profile {
-    /// A core profile (1 account, 2 files, 3 relationship, 4 group, 5 public).
+    /// A core profile (1 account, 2 files, 3 relationship, 4 group; 5, public,
+    /// is retired).
     Core(u64),
     /// An application profile, named by the hash of its schema.
     Named([u8; 32]),
@@ -103,23 +104,20 @@ impl NodeKind {
     }
 }
 
-/// The space policy record (`spaces.md#control-operations`).
+/// The space policy record (`spaces.md#control-operations`). Fields 2
+/// (public) and 3 (rotate after so many entries) are retired (D102): a
+/// policy that carries them, as one written before did, means what it
+/// would without them, and they are never written.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Policy {
     /// History shared with new members.
     pub history_shared: bool,
-    /// Epoch keys are published.
-    pub public: bool,
-    /// Rotate after this many entries in one epoch.
-    pub rotate_after: u64,
 }
 
 impl Default for Policy {
     fn default() -> Policy {
         Policy {
             history_shared: true,
-            public: false,
-            rotate_after: 10000,
         }
     }
 }
@@ -127,19 +125,15 @@ impl Default for Policy {
 impl Policy {
     /// The record form.
     pub fn to_record(&self) -> Record {
-        Record::new()
-            .with(1, self.history_shared)
-            .with(2, self.public)
-            .with(3, self.rotate_after as u32)
+        Record::new().with(1, self.history_shared)
     }
 
-    /// Reads the record form; absent fields take their defaults.
+    /// Reads the record form; absent fields take their defaults, and the
+    /// retired ones are read as any unknown field is.
     pub fn from_record(r: &Record) -> Result<Policy, Error> {
         let d = Policy::default();
         Ok(Policy {
             history_shared: r.opt_bool(1)?.unwrap_or(d.history_shared),
-            public: r.opt_bool(2)?.unwrap_or(d.public),
-            rotate_after: r.opt_uint(3)?.unwrap_or(d.rotate_after),
         })
     }
 }
@@ -211,10 +205,9 @@ pub enum SpaceOpBody {
     Succeed {
         /// The successor space.
         successor: SpaceId,
-        /// The members the successor does not name; display only.
+        /// The members the successor does not name; display only. Field 3,
+        /// the successor's public address, is retired (D102).
         left_out: Vec<IdentityId>,
-        /// The successor's public address, when the space is public.
-        address: Option<Record>,
     },
     /// 9 `set_protocol`.
     SetProtocol,
@@ -444,7 +437,6 @@ impl SpaceOp {
             8 => SpaceOpBody::Succeed {
                 successor: r.bytes_n(1)?,
                 left_out: ids(r, 2, "left out")?,
-                address: r.opt_record(3)?.cloned(),
             },
             9 => {
                 // its one field, which it must have: the protocol record,
@@ -609,22 +601,16 @@ impl SpaceOp {
 
     /// `succeed`.
     pub fn succeed(successor: SpaceId) -> SpaceOp {
-        SpaceOp::succeed_with(successor, &[], None)
+        SpaceOp::succeed_with(successor, &[])
     }
 
-    /// `succeed`, saying who the successor leaves out and, for a public
-    /// space, the successor's public address.
-    pub fn succeed_with(
-        successor: SpaceId,
-        left_out: &[IdentityId],
-        address: Option<Record>,
-    ) -> SpaceOp {
+    /// `succeed`, saying who the successor leaves out.
+    pub fn succeed_with(successor: SpaceId, left_out: &[IdentityId]) -> SpaceOp {
         SpaceOp::from_record(
             Record::new()
                 .with(0, 8u32)
                 .with(1, successor)
-                .with_opt(2, (!left_out.is_empty()).then(|| id_list(left_out)))
-                .with_opt(3, address),
+                .with_opt(2, (!left_out.is_empty()).then(|| id_list(left_out))),
         )
     }
 
@@ -1040,7 +1026,6 @@ pub struct SealedEntry {
     nonce: [u8; 24],
     ciphertext: Vec<u8>,
     wraps: Option<Vec<Sealed>>,
-    open_key: Option<[u8; 32]>,
 }
 
 fn aad(epoch: &EpochId, nonce: &[u8; 24]) -> Vec<u8> {
@@ -1069,12 +1054,11 @@ fn carried_wraps_hash(r: &Record) -> Option<[u8; 32]> {
 
 impl SealedEntry {
     /// Seals a signed entry under `epoch`, carrying `wraps` (which the
-    /// entry must bind in field 8) and, for public spaces, the epoch key.
+    /// entry must bind in field 8).
     pub fn seal(
         entry: &SpaceEntry,
         epoch: &EpochKey,
         wraps: Option<Vec<Sealed>>,
-        public: bool,
     ) -> Result<SealedEntry, Error> {
         if entry.epoch() != epoch.id() {
             return Err(Error::Mismatch("epoch"));
@@ -1087,7 +1071,6 @@ impl SealedEntry {
         let nonce = nonce_for(&k, &plaintext);
         let ciphertext =
             xchacha20poly1305_encrypt(&k, &nonce, &aad(&epoch.id(), &nonce), &plaintext);
-        let open_key = public.then(|| *epoch.bytes());
         let record = Record::new()
             .with(0, SEALED_ENTRY as u32)
             .with(1, epoch.id())
@@ -1098,15 +1081,13 @@ impl SealedEntry {
                 wraps
                     .as_ref()
                     .map(|w| Value::list(w.iter().map(Sealed::to_record))),
-            )
-            .with_opt(5, open_key);
+            );
         let s = SealedEntry {
             record,
             epoch: epoch.id(),
             nonce,
             ciphertext,
             wraps,
-            open_key,
         };
         if s.encode().len() > MAX_SEALED_SIZE {
             return Err(Error::TooLarge);
@@ -1115,9 +1096,10 @@ impl SealedEntry {
     }
 
     /// Decodes a sealed entry, as any holder does, whether or not it can
-    /// open it. A sealed entry holds only the fields of its table: nothing
-    /// would bind another, so one that has any is rejected. So is an open
-    /// key that is not the key of the epoch the entry names.
+    /// open it. A sealed entry holds only fields 0 to 4 of its table:
+    /// nothing would bind another, so one that has any is rejected. Field
+    /// 5, the epoch key in the clear of a public space, is retired (D102),
+    /// and a sealed entry that has one is rejected as one with any other.
     pub fn decode(bytes: &[u8]) -> Result<SealedEntry, Error> {
         if bytes.len() > MAX_SEALED_SIZE {
             return Err(Error::TooLarge);
@@ -1126,14 +1108,12 @@ impl SealedEntry {
         if r.kind()? != Kind::Core(SEALED_ENTRY) {
             return Err(Error::Malformed("not a sealed entry"));
         }
-        if r.keys().any(|k| k > 5) {
-            return Err(Error::Malformed("a sealed entry holds only its six fields"));
+        if r.keys().any(|k| k > 4) {
+            return Err(Error::Malformed(
+                "a sealed entry holds only its five fields",
+            ));
         }
         let epoch: EpochId = r.bytes_n(1)?;
-        let open_key: Option<[u8; 32]> = r.opt_bytes_n(5)?;
-        if open_key.is_some_and(|k| EpochKey::from_bytes(k).id() != epoch) {
-            return Err(Error::Mismatch("open key"));
-        }
         let wraps = match r.opt_list(4)? {
             Some(ws) => Some(
                 ws.iter()
@@ -1151,7 +1131,6 @@ impl SealedEntry {
             nonce: r.bytes_n(2)?,
             ciphertext: r.bytes(3)?.to_vec(),
             wraps,
-            open_key,
             record: r,
         })
     }
@@ -1176,19 +1155,11 @@ impl SealedEntry {
         self.wraps.as_deref()
     }
 
-    /// The epoch key in the clear: on every entry of a public space, and
-    /// on no other.
-    pub fn open_key(&self) -> Option<EpochKey> {
-        self.open_key.map(EpochKey::from_bytes)
-    }
-
     /// Opens with `key`, as a member does, and rejects what a member must:
     /// a nonce that is not the one derived from what the entry opens to, a
     /// signature that does not verify, an inner epoch that differs from the
     /// sealed one, wraps without their hash in the entry or the reverse,
-    /// and wraps that are not the ones the entry binds. Whether an open key
-    /// belongs here is for whoever knows the space's policy
-    /// ([`Space::receive`](crate::Space::receive)).
+    /// and wraps that are not the ones the entry binds.
     pub fn open_with(&self, key: &EpochKey) -> Result<SpaceEntry, Error> {
         if key.id() != self.epoch {
             return Err(Error::NoEpochKey);
@@ -1215,7 +1186,7 @@ impl SealedEntry {
         Ok(entry)
     }
 
-    /// Opens with a key from `keyring`, the open key, or a wrap that one of
+    /// Opens with a key from `keyring`, or a wrap that one of
     /// `identity_keys` opens. Returns the entry and the epoch key used.
     pub fn open(
         &self,
@@ -1225,7 +1196,6 @@ impl SealedEntry {
         let key = keyring
             .get(&self.epoch)
             .cloned()
-            .or_else(|| self.open_key())
             .or_else(|| {
                 self.wraps
                     .as_deref()
@@ -1254,13 +1224,13 @@ mod tests {
             .extra_field(20, "future")
             .sign(&device)
             .unwrap();
-        let s = SealedEntry::seal(&e, &epoch, Some(wraps.clone()), false).unwrap();
+        let s = SealedEntry::seal(&e, &epoch, Some(wraps.clone())).unwrap();
         let bytes = s.encode();
         let back = SealedEntry::decode(&bytes).unwrap();
         assert_eq!(back, s);
         // deterministic: re-sealing gives the same bytes
         assert_eq!(
-            SealedEntry::seal(&e, &epoch, Some(wraps.clone()), false)
+            SealedEntry::seal(&e, &epoch, Some(wraps.clone()))
                 .unwrap()
                 .encode(),
             bytes
@@ -1309,7 +1279,7 @@ mod tests {
             .op(SpaceOp::start(Profile::FILES, &Policy::default()))
             .sign(&device)
             .unwrap();
-        let bare = SealedEntry::seal(&bare, &epoch, None, false).unwrap();
+        let bare = SealedEntry::seal(&bare, &epoch, None).unwrap();
         let mut r = Record::decode(&bare.encode()).unwrap();
         r.insert(4, Value::list([wraps[0].to_record()]));
         let given = SealedEntry::decode(&r.encode()).unwrap();
@@ -1324,32 +1294,37 @@ mod tests {
     fn what_any_holder_rejects() {
         // A holder that cannot open an entry still refuses one that holds a
         // field its table does not define, since nothing would bind it, and
-        // an open key that is not the key of the epoch the entry names.
+        // field 5, the open key of a public space, now retired (D102).
         let device = SigningKey::from_seed(&[1; 32]);
         let epoch = EpochKey::from_bytes([7; 32]);
         let e = SpaceEntryBuilder::genesis([2; 32], [3; 32], epoch.id())
             .op(SpaceOp::start(Profile::FILES, &Policy::default()))
             .sign(&device)
             .unwrap();
-        let public = SealedEntry::seal(&e, &epoch, None, true).unwrap();
-        assert_eq!(public.open_key(), Some(epoch.clone()));
-        let bytes = public.encode();
+        let sealed = SealedEntry::seal(&e, &epoch, None).unwrap();
+        let bytes = sealed.encode();
         SealedEntry::decode(&bytes).unwrap();
         let mut r = Record::decode(&bytes).unwrap();
         r.insert(6, "nothing binds this");
         assert_eq!(
             SealedEntry::decode(&r.encode()),
-            Err(Error::Malformed("a sealed entry holds only its six fields"))
+            Err(Error::Malformed(
+                "a sealed entry holds only its five fields"
+            ))
         );
-        let mut r = Record::decode(&bytes).unwrap();
-        r.insert(5, [8u8; 32]);
-        assert_eq!(
-            SealedEntry::decode(&r.encode()),
-            Err(Error::Mismatch("open key"))
-        );
-        // anyone opens a public entry with the key it carries
-        let (opened, _) = public.open(&Keyring::new(), &[]).unwrap();
-        assert_eq!(opened, e);
+        // the key in the clear, even the right one, as a public space had it
+        for key in [*epoch.bytes(), [8u8; 32]] {
+            let mut r = Record::decode(&bytes).unwrap();
+            r.insert(5, key);
+            assert_eq!(
+                SealedEntry::decode(&r.encode()),
+                Err(Error::Malformed(
+                    "a sealed entry holds only its five fields"
+                ))
+            );
+        }
+        // and nobody opens an entry without its key
+        assert_eq!(sealed.open(&Keyring::new(), &[]), Err(Error::NoEpochKey));
     }
 
     #[test]
@@ -1381,7 +1356,7 @@ mod tests {
             SpaceEntry::from_signed(obj).unwrap()
         };
         assert_eq!(again.id(), by_a.id());
-        let seal = |e: &SpaceEntry| SealedEntry::seal(e, &epoch, None, false).unwrap();
+        let seal = |e: &SpaceEntry| SealedEntry::seal(e, &epoch, None).unwrap();
         let nonce = |s: &SealedEntry| s.record.bytes_n::<24>(2).unwrap();
         let (sa, sb, sagain) = (seal(&by_a), seal(&by_b), seal(&again));
         assert!(nonce(&sa) != nonce(&sb) && nonce(&sa) != nonce(&sagain));
@@ -1426,7 +1401,11 @@ mod tests {
             8,
             "succeed, left out",
         );
-        not_that_op(succeed().with(3, 5u32), 8, "succeed, address");
+        // field 3, the public address, is retired (D102): read as unknown
+        assert!(matches!(
+            SpaceOp::from_record(succeed().with(3, 5u32)).body(),
+            SpaceOpBody::Succeed { .. }
+        ));
         let set = || op(33).with(1, reach).with(2, 1u32);
         not_that_op(op(33).with(1, reach).with(2, "key"), 33, "set, key");
         not_that_op(op(33).with(1, reach), 33, "set with no key");
@@ -1561,7 +1540,7 @@ mod tests {
             SpaceOp::add_agent([7; 32], READER, [8; 32]),
             SpaceOp::set_policy(&Policy::default()),
             SpaceOp::succeed([9; 32]),
-            SpaceOp::succeed_with([9; 32], &[[7; 32]], Some(Record::new().with(0, 10u32))),
+            SpaceOp::succeed_with([9; 32], &[[7; 32]]),
             SpaceOp::start(Profile::RELATIONSHIP, &Policy::default()),
             SpaceOp::create_was(NodeKind::Uint(2), [0; 16], "b", Record::new(), &[[3; 16]]),
             SpaceOp::set_beside([1; 16], 1, Some(Value::from("x"))),
@@ -1633,14 +1612,12 @@ mod tests {
                 agent_of: Some([2; 32]),
             }
         );
-        let address = Record::new().with(0, 10u32).with(1, [3u8; 32]);
-        let end = SpaceOp::succeed_with([4; 32], &[[5; 32], [6; 32]], Some(address.clone()));
+        let end = SpaceOp::succeed_with([4; 32], &[[5; 32], [6; 32]]);
         assert_eq!(
             *end.body(),
             SpaceOpBody::Succeed {
                 successor: [4; 32],
                 left_out: vec![[5; 32], [6; 32]],
-                address: Some(address),
             }
         );
         let again = SpaceOp::create_was(NodeKind::Uint(2), [0; 16], "a", Record::new(), &[[7; 16]]);

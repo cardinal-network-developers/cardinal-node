@@ -213,7 +213,7 @@ fn succeed_as(
     a.write(
         &t.ana.log,
         &t.ana.device.signing,
-        vec![SpaceOp::succeed_with(s.id(), &left, None)],
+        vec![SpaceOp::succeed_with(s.id(), &left)],
         Some(3),
     )
     .unwrap();

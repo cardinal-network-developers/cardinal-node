@@ -416,9 +416,8 @@ pub struct Telling {
     /// Whether this device is a host of theirs because it named itself,
     /// having an address outside (D72), and not by the person's act.
     pub own_self_named: bool,
-    /// Whether every other member is a trusted contact, none refused, and
-    /// the space is not public: where a device that named itself names
-    /// itself unasked (D72).
+    /// Whether every other member is a trusted contact, none refused:
+    /// where a device that named itself names itself unasked (D72).
     pub trusted_only: bool,
     /// Whether the person's account records "no hosts here" for the space
     /// (D75): no host names itself there.
@@ -431,9 +430,6 @@ pub struct Telling {
     pub joined: bool,
     /// Whether they have left it.
     pub left: bool,
-    /// Whether the space is public: then whoever is in it now, anyone at
-    /// all reads it, and nothing is ever set there unasked.
-    pub public: bool,
     /// Whether the space is the relationship with a contact, whose devices
     /// have a host of the person's from it already: there the list is kept
     /// at the person's hosts, a new one included.
@@ -450,9 +446,9 @@ pub struct Telling {
 
 impl Telling {
     /// Whether everyone else there has a host of the person's already:
-    /// they are all contacts, and nobody else reads the space.
+    /// they are all contacts.
     fn among_contacts(&self) -> bool {
-        self.who.is_empty() && !self.public
+        self.who.is_empty()
     }
 
     /// Whether the person must be asked before software names their hosts
@@ -462,8 +458,7 @@ impl Telling {
     /// the space with a list set, empty or not, that is their answer, and
     /// only they change it.
     pub fn ask(&self) -> bool {
-        // in a public space that is anyone at all, whoever is in it now
-        let learns = self.public || !self.who.is_empty();
+        let learns = !self.who.is_empty();
         self.hosted && learns && (!self.joined || !self.set)
     }
 
@@ -1659,18 +1654,14 @@ impl Core {
     }
 
     /// Whether every other member of a space who has not left is a
-    /// trusted contact of this person's, refused by none, and the space is
-    /// not public: where a device that named itself as a host names itself
-    /// unasked (D72). The other members' trust is not asked: only the
+    /// trusted contact of this person's, refused by none: where a device
+    /// that named itself as a host names itself unasked (D72). The other members' trust is not asked: only the
     /// person's.
     pub fn among_trusted(&self, space: &SpaceId) -> bool {
         let me = self.identity.as_ref().map(|i| i.id());
         let Some(sp) = self.spaces.get(space).and_then(|h| h.space.as_ref()) else {
             return false;
         };
-        if sp.is_public() {
-            return false;
-        }
         let contacts = self.contacts();
         let trusted = |who: &[u8; 32]| contacts.iter().any(|c| c.identity == *who && c.connects());
         let mut others = sp.present().into_iter().filter(|m| Some(*m) != me);
@@ -1722,7 +1713,6 @@ impl Core {
             trusted_only: self.among_trusted(space),
             joined,
             left: sp.has_left(&me),
-            public: sp.is_public(),
             relationship: sp.profile() == Profile::RELATIONSHIP,
             late: who.iter().filter(due).copied().collect(),
             who,
@@ -2852,7 +2842,6 @@ impl Core {
             group::GROUP,
             cardinal_space::Policy {
                 history_shared: history,
-                ..cardinal_space::Policy::default()
             },
             &ident.log,
             &self.keys.device.signing,
@@ -3152,7 +3141,6 @@ impl Core {
             space.validity().is_valid(&id)
                 && space.creator() == *inviter
                 && space.profile() == cardinal_space::Profile::RELATIONSHIP
-                && !space.is_public()
                 && adds == the_two
                 && !self.spaces.contains_key(&id),
             "that is not a space between the two of you"
@@ -4586,15 +4574,7 @@ mod tests {
         let rel = Profile::RELATIONSHIP;
         // Anyone can seal a genesis to a public key. Each of these is a
         // space Ana could make, and none is a relationship with Bo.
-        let public = Policy {
-            public: true,
-            ..Policy::default()
-        };
-        let not_theirs: [(&str, Vec<u8>); 11] = [
-            (
-                "a policy that makes it public",
-                ana.genesis_with(rel, public, &[(a, WRITER), (b, WRITER)], &bo),
-            ),
+        let not_theirs: [(&str, Vec<u8>); 10] = [
             (
                 "an owner",
                 ana.genesis(rel, &[(a, OWNER), (b, WRITER)], &bo),
@@ -5906,50 +5886,6 @@ mod tests {
         assert_eq!(bo.core.telling(&g).added(), [cy.id()]);
     }
 
-    /// P11 (`hosts.md#telling-others-where-to-reach-you`). A public space
-    /// is read by anyone at all, so software never sets a reach node there
-    /// unasked, whoever its members are: it asks first.
-    #[test]
-    fn nothing_is_set_unasked_in_a_public_space() {
-        let (mut ana, mut bo) = (Person::new(), Person::new());
-        ana.meets(&bo);
-        bo.meets(&ana);
-        bo.knows(&ana, "Ana");
-        bo.hosts_at("203.0.113.5:7171");
-        let roles = [(ana.id(), OWNER), (bo.id(), WRITER)];
-        let made = [false, true].map(|public| {
-            let policy = Policy {
-                public,
-                ..Policy::default()
-            };
-            ana.genesis_with(cardinal_space::group::GROUP, policy, &roles, &bo)
-        });
-        let mut tellings = Vec::new();
-        for (public, genesis) in [false, true].into_iter().zip(made) {
-            let id = bo.space_of(&genesis);
-            bo.core.ingest_space(id, &[genesis]).unwrap();
-            assert_eq!(bo.space(&id).is_public(), public);
-            // Everyone there is his contact, and he has a host.
-            let offered = bo.core.telling(&id);
-            assert!(offered.who.is_empty() && offered.hosted);
-            bo.says_reach(&id, false);
-            tellings.push((offered, bo.core.telling(&id)));
-        }
-        let (offered, joined) = &tellings[0];
-        assert!(!offered.ask() && offered.joins_sharing(None));
-        assert!(!joined.sets_unasked() && !joined.ask());
-        let (offered, joined) = &tellings[1];
-        assert!(offered.ask(), "joining a public group does not ask");
-        assert!(!offered.joins_sharing(None));
-        assert!(
-            !joined.sets_unasked(),
-            "his host is named to anyone at all, unasked"
-        );
-        // He joined with an empty list: that is his answer, and only he
-        // changes it.
-        assert!(!joined.ask());
-    }
-
     /// P13 (`spaces.md#holding-a-space`). An offer is shown as coming from
     /// whoever added the person, not from whoever made the space: "Bo
     /// added you", under the name this person has for Bo.
@@ -6106,45 +6042,6 @@ mod tests {
         ana.core.add_to_group(&g, &cy_shown).unwrap();
         cy.takes(&g, &ana.all_of(&g));
         assert!(relationship::reach_of(cy.space(&g), &bo.id()).is_empty());
-    }
-
-    /// An offer of a group says so if the group is public
-    /// (`profiles.md#group`).
-    #[test]
-    fn an_offer_says_if_the_group_is_public() {
-        let (ana, mut bo) = (Person::new(), Person::new());
-        let mut ana = ana;
-        ana.meets(&bo);
-        bo.meets(&ana);
-        let offered = |bo: &Person| crate::groups::list_of_by_name(&bo.core)["offers"].clone();
-        for public in [false, true] {
-            let policy = Policy {
-                public,
-                ..Policy::default()
-            };
-            let ident = ana.core.identity.as_ref().unwrap();
-            let mut ops = group::genesis_ops(ana.id(), "Notices");
-            ops.push(SpaceOp::add_member(bo.id(), WRITER));
-            ops.push(group::create_member(&ana.id(), "Ana", true));
-            ops.push(group::create_member(&bo.id(), "Bo", true));
-            let (space, sealed) = Space::create_with(
-                group::GROUP,
-                policy,
-                &ident.log,
-                &ana.core.keys.device.signing,
-                &[&ana.enc(), &bo.enc()],
-                ops,
-                Some(now_ms()),
-            )
-            .unwrap();
-            bo.takes(&space.id(), &[sealed.encode()]);
-            let all = offered(&bo);
-            let id = hex::encode(space.id());
-            let offer = all.as_array().unwrap().iter().find(|o| o["group"] == id);
-            let offer = offer.unwrap_or_else(|| panic!("no offer in {all}"));
-            assert_eq!(offer["public"], public, "{offer}");
-            assert_eq!(offer["name"], "Notices");
-        }
     }
 
     impl Person {

@@ -1356,6 +1356,8 @@ typed!(
         10 moved: Option<GroupChange>,
         11 name: String,
         12 not_posted: u64,
+        /// No longer used (D102: no space is public): always false, and
+        /// sent only so that windows made for api 3 read the reply.
         13 public: bool,
         14 reach: GroupReach,
         15 role: Option<Cow<'static, str>>,
@@ -1386,6 +1388,8 @@ typed!(
     GROUP_REACH "group reach" GroupReach {
         1 added: Vec<String>,
         2 ask: bool,
+        /// No longer used (D102: no space is public): always false, and
+        /// sent only so that windows made for api 3 read the reply.
         3 public: bool,
         4 said_no: bool,
         5 set: bool,
@@ -1696,6 +1700,8 @@ typed!(
         2 group: [u8; 32],
         3 members: u64,
         4 name: String,
+        /// No longer used (D102: no space is public): always false, and
+        /// sent only so that windows made for api 3 read the reply.
         5 public: bool,
         6 reach: GroupReach,
         7 for_call: Option<bool>,
@@ -2285,7 +2291,9 @@ typed!(OTHER_LOG "other log" OtherLog {
 });
 typed!(POLICY "policy" PolicyShown {
     1 history_shared: bool,
+    /// No longer used (D102): always false, sent for windows made before.
     2 public: bool,
+    /// No longer used (D102): always 0, sent for windows made before.
     3 rotate_after: u64,
 });
 typed!(REACH_NODE "reach node" ReachNode {

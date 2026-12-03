@@ -943,7 +943,7 @@ fn telling_of(core: &Core, id: &SpaceId, me: &[u8; 32]) -> api::GroupReach {
         ask: t.ask(),
         who: names(&t.who),
         added: names(t.added()),
-        public: t.public,
+        public: false,
         waiting: t.waiting,
         said_no: t.said_no,
         set: t.set,
@@ -988,16 +988,6 @@ pub fn naming_hosts_to_by_name(core: &Core, who: &[u8; 32]) -> Json {
 fn question(reach: &api::GroupReach, name: &str) -> String {
     let who = &reach.who;
     let what = reach.what.join(", ");
-    // A public space is read by anyone at all, whoever is in it now, and
-    // the question says so.
-    if reach.public {
-        return format!(
-            "{name} is public: anyone at all can read it, and would learn where your host is \
-             ({what}), now and whoever joins it later. Say whether to share it there: with \
-             it the members can leave you messages while you are away, and without it they reach you only through someone \
-             in touch with both"
-        );
-    }
     format!(
         "{} in {name} {} not a contact of yours, and would learn where your host is ({what}), \
          as would anyone added later. Say whether to share it there: with it they can leave you messages while you \
@@ -1547,8 +1537,7 @@ pub fn list(d: &Daemon) -> api::GroupsReply {
 }
 
 /// [`list`], from what a device holds: each group and each offer says
-/// whether the group is public, and what this person's reach node tells
-/// there and whom.
+/// what this person's reach node tells there and whom.
 pub fn list_of(core: &Core) -> api::GroupsReply {
     let mut out = api::GroupsReply {
         groups: Vec::new(),
@@ -1585,7 +1574,7 @@ pub fn list_of(core: &Core) -> api::GroupsReply {
                     group: *id,
                     from: name_of(&me, &contacts, &members, &from),
                     members: how_many,
-                    public: sp.is_public(),
+                    public: false,
                     reach: telling_of(core, id, &me),
                     for_call: Some(group::for_call(sp)),
                     last_call: core.last_call_typed(id),
@@ -1650,7 +1639,7 @@ pub fn list_of(core: &Core) -> api::GroupsReply {
             group: *id,
             name,
             members: how_many,
-            public: sp.is_public(),
+            public: false,
             reach: telling_of(core, id, &me),
             admin: may_manage(sp, &me),
             role: sp.role_of(&me).map(|r| role_name(r).into()),
@@ -2669,7 +2658,7 @@ fn telling_json_by_name(core: &Core, id: &SpaceId, me: &[u8; 32]) -> Json {
         "who": names(&t.who),
         "what": t.what,
         "added": names(t.added()),
-        "public": t.public,
+        "public": false,
         "waiting": t.waiting,
         "said_no": t.said_no,
         "set": t.set,
@@ -3204,16 +3193,6 @@ fn question_by_name(reach: &Json, name: &str) -> String {
     };
     let who = list(&reach["who"]);
     let what = list(&reach["what"]).join(", ");
-    // A public space is read by anyone at all, whoever is in it now, and
-    // the question says so.
-    if reach["public"] == true {
-        return format!(
-            "{name} is public: anyone at all can read it, and would learn where your host is \
-             ({what}), now and whoever joins it later. Say whether to share it there: with \
-             it the members can leave you messages while you are away, and without it they reach you only through someone \
-             in touch with both"
-        );
-    }
     format!(
         "{} in {name} {} not a contact of yours, and would learn where your host is ({what}), \
          as would anyone added later. Say whether to share it there: with it they can leave you messages while you \
@@ -3780,7 +3759,7 @@ pub fn list_of_by_name(core: &Core) -> Json {
                     "name": name,
                     "from": name_of(&me, &contacts, &members, &from),
                     "members": how_many,
-                    "public": sp.is_public(),
+                    "public": false,
                     "reach": telling_json_by_name(core, id, &me),
                     "for_call": group::for_call(sp),
                     "last_call": core.last_call(id),
@@ -3846,7 +3825,7 @@ pub fn list_of_by_name(core: &Core) -> Json {
             "group": hex::encode(id),
             "name": name,
             "members": how_many,
-            "public": sp.is_public(),
+            "public": false,
             "reach": telling_json_by_name(core, id, &me),
             "admin": may_manage(sp, &me),
             "role": sp.role_of(&me).map(role_name),

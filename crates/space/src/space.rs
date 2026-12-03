@@ -31,10 +31,6 @@ pub struct Space {
     id: SpaceId,
     profile: Profile,
     policy: Policy,
-    /// Whether the space is public: field 2 of the policy its genesis gave
-    /// it, read once and never again. A `set_policy` does not change it,
-    /// whatever it carries there (`spaces.md#control-operations`).
-    public: bool,
     creator: IdentityId,
     dag: Dag<SpaceEntry>,
     sealed: HashMap<EntryId, SealedEntry>,
@@ -120,7 +116,7 @@ impl Space {
         let start = SpaceOp::start_with(profile, &policy, None, from);
         let initial = Some(Arc::new(initial));
         let made = (start, epoch, initial);
-        Space::create_full(made, policy, author, device, recipients, ops, time)
+        Space::create_full(made, author, device, recipients, ops, time)
     }
 
     /// Creates a space whose genesis entry holds `start` and then `ops`:
@@ -137,12 +133,11 @@ impl Space {
         time: Option<u64>,
     ) -> Result<(Space, SealedEntry), Error> {
         let made = (SpaceOp::start(profile, &policy), EpochKey::generate(), None);
-        Space::create_full(made, policy, author, device, recipients, ops, time)
+        Space::create_full(made, author, device, recipients, ops, time)
     }
 
     fn create_full(
         (start, epoch, initial): (SpaceOp, EpochKey, Option<Arc<State>>),
-        policy: Policy,
         author: &IdentityLog,
         device: &SigningKey,
         recipients: &[&HybridPublicKey],
@@ -162,7 +157,7 @@ impl Space {
             b = b.time(t);
         }
         let g = b.sign(device)?;
-        let sealed = SealedEntry::seal(&g, &epoch, Some(wraps), policy.public)?;
+        let sealed = SealedEntry::seal(&g, &epoch, Some(wraps))?;
         let mut keyring = Keyring::new();
         keyring.add(epoch);
         let mut space = Space::from_genesis(g, keyring, Some(author.state()), initial)?;
@@ -205,7 +200,6 @@ impl Space {
         let mut space = Space {
             id: g.id(),
             profile,
-            public: policy.public,
             policy,
             creator: g.author(),
             dag: Dag::new(),
@@ -242,7 +236,6 @@ impl Space {
         let mut keyring = Keyring::new();
         keyring.add(key);
         let mut space = Space::from_genesis(g, keyring, author, None)?;
-        space.open_key_belongs(sealed)?;
         space.sealed.insert(space.id, sealed.clone());
         Ok(space)
     }
@@ -261,7 +254,6 @@ impl Space {
             .ok_or(Error::NoEpochKey)?;
         let g = sealed.open_with(&key)?;
         let mut space = Space::from_genesis(g, keyring, author, None)?;
-        space.open_key_belongs(sealed)?;
         space.sealed.insert(space.id, sealed.clone());
         Ok(space)
     }
@@ -318,16 +310,6 @@ impl Space {
     /// The policy from genesis.
     pub fn policy(&self) -> &Policy {
         &self.policy
-    }
-
-    /// Whether the space is public: each entry carries its epoch key in
-    /// the clear. Public is the genesis's to say, for good: this is field
-    /// 2 of the policy in the genesis's `start`, and nothing written later
-    /// changes it (`spaces.md#control-operations`). So whether an entry
-    /// must show its key never depends on which entries have arrived or
-    /// which are valid.
-    pub fn is_public(&self) -> bool {
-        self.public
     }
 
     /// The identity that wrote the genesis. It owns the space only if the
@@ -726,7 +708,6 @@ impl Space {
         if e.space() != self.id {
             return Err(Error::WrongSpace);
         }
-        self.open_key_belongs(&sealed)?;
         self.keyring.add(key);
         self.learn_keys(&e);
         let id = e.id();
@@ -745,18 +726,6 @@ impl Space {
         }
         self.sealed.insert(id, sealed);
         Ok(self.insert_entry(e))
-    }
-
-    /// A member rejects a sealed entry that carries the epoch key in the
-    /// clear where the space is not public, or does not where it is
-    /// (`spaces.md#entries-and-sealed-entries`). Public is what the
-    /// genesis said, whatever a `set_policy` has said since.
-    fn open_key_belongs(&self, sealed: &SealedEntry) -> Result<(), Error> {
-        if sealed.open_key().is_some() == self.public {
-            Ok(())
-        } else {
-            Err(Error::Mismatch("open key"))
-        }
     }
 
     fn learn_keys(&mut self, e: &SpaceEntry) {
@@ -985,7 +954,7 @@ impl Space {
         .ops(ops)
         .sign(device)?;
         let id = e.id();
-        let sealed = SealedEntry::seal(&e, &key, None, self.public)?;
+        let sealed = SealedEntry::seal(&e, &key, None)?;
         self.sealed.insert(id, sealed.clone());
         self.insert_entry(e);
         Ok((id, sealed))
@@ -1099,7 +1068,7 @@ impl Space {
         }
         let e = b.sign(device)?;
         let id = e.id();
-        let sealed = SealedEntry::seal(&e, &key, None, self.public)?;
+        let sealed = SealedEntry::seal(&e, &key, None)?;
         self.sealed.insert(id, sealed.clone());
         self.insert_entry(e);
         Ok((id, sealed))
@@ -1146,7 +1115,7 @@ impl Space {
             b = b.time(t);
         }
         let e = b.sign(device)?;
-        let sealed = SealedEntry::seal(&e, &key, Some(wraps), self.public)?;
+        let sealed = SealedEntry::seal(&e, &key, Some(wraps))?;
         self.sealed.insert(e.id(), sealed.clone());
         self.insert_entry(e);
         Ok(sealed)
@@ -1222,7 +1191,7 @@ impl Space {
         }
         let e = b.sign(device)?;
         let id = e.id();
-        let sealed = SealedEntry::seal(&e, &new, Some(wraps), self.public)?;
+        let sealed = SealedEntry::seal(&e, &new, Some(wraps))?;
         self.keyring.add(new.clone());
         self.sealed.insert(id, sealed.clone());
         self.insert_entry(e);

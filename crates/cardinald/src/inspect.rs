@@ -1008,8 +1008,9 @@ fn space(
     let policy = sp.policy();
     out.policy = Some(PolicyShown {
         history_shared: policy.history_shared,
-        public: sp.is_public(),
-        rotate_after: policy.rotate_after,
+        // no longer used (D102), sent for windows made before
+        public: false,
+        rotate_after: 0,
     });
     out.owner = sp.owner();
     out.creator = Some(sp.creator());
@@ -1110,7 +1111,8 @@ fn entries(
                 out.bytes = Some(bytes.len() as u64);
                 out.epoch = s.as_ref().map(|s| s.epoch());
                 out.wraps = s.as_ref().and_then(|s| s.wraps()).map(|w| w.len() as u64);
-                out.open_key = Some(s.as_ref().is_some_and(|s| s.open_key().is_some()));
+                // no sealed entry carries its key in the clear (D102)
+                out.open_key = Some(false);
                 out.entry = entry.copied();
                 out.position = entry
                     .and_then(|x| sp.and_then(|sp| sp.dag().position(x)))

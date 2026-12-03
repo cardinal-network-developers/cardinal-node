@@ -46,6 +46,15 @@ never created, and when to rotate. This implementation follows those
 answers now, and the readings it had to choose in doing so are recorded
 below, each under its section.
 
+## The simplified specification (D102 to D110)
+
+`../core` simplified the specification on its branch `simplify` (decisions
+D102 to D110). This implementation follows it as each section below says;
+what it reads, and what it keeps for data written by 0.1.29 and before:
+
+- **D102, no public spaces.** Nothing is public, and nothing written before
+  was: what 0.1.29 wrote reads as it did ([Spaces](#spaces-specspacesmd)).
+
 ## Encoding (`spec/encoding.md`)
 
 - **Spec ambiguity: how nesting depth is counted.** "Nesting depth MUST NOT
@@ -973,17 +982,18 @@ differs or was read:
 - **What only a member can reject, a member keeps**
   (`spaces.md#entries-and-sealed-entries`). Any holder refuses what any
   holder can check, which is never stored. What only a member can check
-  (the nonce, the signature, the wraps hash, the open key) is stored and
+  (the nonce, the signature, the wraps hash) is stored and
   reconciled like any object, and is no entry: it is not in the graph, is
   never judged, and nothing can name it. The wraps hash is taken over
   field 4 as it came, so a wrap someone added a key to fails it, and a
   field 4 that lists no wraps is still a field 4.
-- **Public is the genesis's to say** (`spaces.md#control-operations`,
-  `Space::is_public`). Field 2 of the policy is read once, from the
-  `start` of the genesis, and kept apart from the rest of the policy:
-  nothing written later reaches it, a valid `set_policy` of the owner's
-  included (`tests/space.rs`), and one in the genesis itself beside the
-  `start`. A genesis is held to it like any entry.
+- **No space is public** (D102). A sealed entry with a field 5, the epoch
+  key in the clear, is rejected by any holder as one with any other field
+  its table does not give (`SealedEntry::decode`). Policy fields 2 and 3
+  are read as unknown fields, so a policy written before, which carried
+  `public = 0` and `rotate after = 10000`, means what field 1 says; they
+  are never written, and nothing rotates by count (`tests/space.rs`,
+  `no_space_is_public`). `succeed` field 3 is read as unknown too.
 - **A reader's one op.** A `set` whose node is `reach_node_id(author)`
   (`validity.rs`, `class`), of any field, in any profile, an account space
   included.
@@ -1063,8 +1073,7 @@ differs or was read:
   opaque entry witnesses nothing, keeps nothing and names no successor,
   valid or not, so what this device cannot read vouches for nothing.
 - **Not applied: `set_policy` and `set_protocol`.** They are judged, and the
-  policy a space runs under is still the one its genesis gave it. Whether
-  it is public would be the genesis's to say even if they were applied.
+  policy a space runs under is still the one its genesis gave it.
 
 ## Succession (`spec/spaces.md#succession`)
 
@@ -1104,14 +1113,12 @@ What is not built:
   successor follows nothing, and notes "its members proposed to start it
   afresh"; a proposal by the other member alone is not shown at all
   (`spaces.md#following`, "No owner").
-- **Offers.** A successor handed on, made public, written by an owner
+- **Offers.** A successor handed on, written by an owner
   this device knows to be frozen, or that does not match the space it
   ends is not followed, as the specification says, and is shown only as
   the group's `ended` reason: not as an offer that can be accepted.
-- **Fresh starts and public spaces.** Nothing writes a successor marked
-  a fresh start (one that arrives is followed, and nothing is posted
-  again into it), nor fills in a `succeed`'s public address (field 3);
-  public spaces' readers follow nothing.
+- **Fresh starts.** Nothing writes a successor marked a fresh start (one
+  that arrives is followed, and nothing is posted again into it).
 - **History** (`spaces.md#what-comes-across`, "History"). The old space
   is kept as any space is; nothing keeps it until every member named has
   written in the successor, or drops it after, and the old history is not
@@ -1202,8 +1209,8 @@ Readings:
   with the lower role for whoever is lowered. A member who had left is
   not named, and is among those field 2 of the `succeed` lists as left
   out: the next key would not have been theirs either.
-- **What else the genesis says.** The policy of the old space's genesis,
-  public or not as it was; no protocol record; `start` field 7 with the
+- **What else the genesis says.** The policy of the old space's genesis
+  (field 1 only); no protocol record; `start` field 7 with the
   key of the old space's current epoch, where history is shared.
 - **Not sent until the space is known to be open**
   (`spaces.md#ending-a-space`). The space is reconciled with every peer
@@ -1218,11 +1225,10 @@ Readings:
   in a notice, without the genesis, which is too long for one, makes the
   device reconcile the old space with its peers. The trail's `keep` ops
   are not written (above).
-- **Following** checks conditions 1 to 5 in this order: the genesis names
+- **Following** checks conditions 1 to 4 in this order: the genesis names
   the old space and its cut is behind every valid `succeed` naming it;
   its writer is the old owner and it names them as owner; that owner is
-  not known here to be frozen; it is not public where the old space was
-  not; it names this member; its initial state is the state at the cut. A
+  not known here to be frozen; it names this member; its initial state is the state at the cut. A
   member that can open no wrap of the genesis is left out whatever the
   `succeed` says, but is told so only when field 2 names it: otherwise it
   cannot tell a genesis it cannot open from one that has not come.
@@ -2749,12 +2755,14 @@ asks for around that is not built yet.
   members end together. Only a relationship is checked, by whoever is
   invited into it (`contact.md#accepting`, step 4;
   `Core::accept_relationship`): the genesis is valid by the inviter's log
-  and written by the inviter, its profile is the relationship's, it is
-  not public, its `add_member` ops are exactly two, one for each of the
+  and written by the inviter, its profile is the relationship's, its
+  `add_member` ops are exactly two, one for each of the
   two as a writer, and the space is not held already. Other ops in the
   genesis are not looked at: the conversation is one, and nothing says
-  there may be no others. An offer of a group says if the group is
-  public (`public` in `groups`, on each group and each offer).
+  there may be no others. `public` in `groups`, on each group, each
+  offer and each `reach`, is always false (D102): the field is no longer
+  used, and is sent only because windows made for api 3 read it as one
+  always sent (`released-always.txt`). It goes when they are updated.
 - **Leaving a group** (`spaces.md#members-and-roles`). `group-leave` writes
   `leave`, and in the same entry sets this person's reach node to an empty
   list (`relationship::leave_ops`). From then on the device finds no such

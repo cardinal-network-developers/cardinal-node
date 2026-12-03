@@ -129,7 +129,7 @@ pub fn genesis_members(space: &Space) -> Vec<(IdentityId, u64)> {
 /// (`spaces.md#following`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Verdict {
-    /// Conditions 1, 2, 4 and 5 hold. It follows once its initial state is
+    /// Conditions 1, 2 and 4 hold. It follows once its initial state is
     /// the state at the cut, as the device works it out (condition 3).
     Follow,
     /// The genesis does not name this member: it has been removed.
@@ -140,8 +140,6 @@ pub enum Verdict {
     /// Written by an owner this device knows to be frozen: shown as a
     /// space handed on.
     FrozenOwner,
-    /// Public where the old space was not: shown as an offer.
-    MadePublic,
     /// It does not name the old space, or its cut is not behind every
     /// `succeed` that names it: the device tells its person, and follows
     /// nothing.
@@ -183,9 +181,6 @@ pub fn verdict(old: &Space, new: &Space, me: &IdentityId, frozen: bool) -> Verdi
     }
     if frozen {
         return Verdict::FrozenOwner;
-    }
-    if new.is_public() && !old.is_public() {
-        return Verdict::MadePublic;
     }
     if !members.iter().any(|(w, _)| w == me) {
         return Verdict::LeftOut;
