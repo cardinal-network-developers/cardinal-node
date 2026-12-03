@@ -1206,8 +1206,8 @@ What is not built:
 - **Carried over** is not shown: what a member who holds no space before
   sees of a successor's initial state is shown as anything else is.
 - **What is not counted is not shown.** An addition the cut did not
-  carry is not shown to whoever made it, nor a `rotate`, `keep` or change
-  of protocol left in the old space; and when a key is removed, nothing
+  carry is not shown to whoever made it, nor a `rotate` or `keep` left in
+  the old space; and when a key is removed, nothing
   shows the person what that device wrote that a successor carried, or
   offers to delete it there.
 
