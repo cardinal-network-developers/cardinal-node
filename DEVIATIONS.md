@@ -1534,6 +1534,16 @@ Readings of ambiguous text:
 - **Session window.** The session limit counts, as QUIC's MAX_DATA, the sum
   over streams of the highest offset received. Windows are raised when
   half of the window has been consumed.
+- **Windows that grow** (`link.md` gives only the initial windows). A
+  receive window raised less than two round trips after its last raise is
+  doubled first, as QUIC implementations tune theirs: so a window settles
+  at about twice what the path carries in a round trip. The session's
+  grows to 16 MiB at most, and all sessions of a device together grow by
+  32 MiB at most, beyond their initial 1 MiB each; a stream's grows with
+  them, up to the session's. A stream's send buffer, which holds what is
+  not yet acknowledged, may hold as much as the peer's window lets go out.
+  Without a measured round trip (over TCP) windows keep their initial
+  size.
 - **Identity binding when the peer's log is not known yet.** In sessions
   opened with a secret (invitations, pairing), a device proof whose
   signature verifies but whose identity log is not held is accepted
