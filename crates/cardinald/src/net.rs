@@ -1730,7 +1730,7 @@ mod tests {
         assert_eq!(wants_in_flight(PeerKind::Stranger), WANTS_IN_FLIGHT_OTHERS);
         // With the reconciliation's own stream, inside what a session
         // opened with a token is served at once.
-        assert!(WANTS_IN_FLIGHT_OTHERS < crate::mailbox::TOKEN_STREAMS);
+        const { assert!(WANTS_IN_FLIGHT_OTHERS < crate::mailbox::TOKEN_STREAMS) };
     }
 
     #[test]
@@ -1748,7 +1748,7 @@ mod tests {
         }
         assert_eq!(n, FETCH_BUDGET / batch);
         // Ordinary entries: the whole window fits.
-        assert!(FETCH_BUDGET / (1200 * cardinal_sync::MAX_WANT) >= WANTS_IN_FLIGHT);
+        const { assert!(FETCH_BUDGET / (1200 * cardinal_sync::MAX_WANT) >= WANTS_IN_FLIGHT) };
         // The largest entries: one batch at a time, but always one.
         let big = 256 * 1024;
         assert_eq!(room_for_a_batch(0, 0, 10, 10 * big), Some(big));
