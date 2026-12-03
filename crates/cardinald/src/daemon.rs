@@ -1176,6 +1176,19 @@ impl Daemon {
 
     /// Takes on a new session: serves it and syncs everything.
     pub fn on_session(self: &Arc<Self>, s: Session) {
+        // A newer session with a device closes the one before, and may come
+        // here before that one's close does, which then finds it in its
+        // place and ends nothing. It ends first: what it did is kept by the
+        // device's key (its one exchange, the space its invitation was for)
+        // and would otherwise pass to this one, which would then refuse
+        // its own exchange as begun.
+        let ended = lock(&self.sessions)
+            .get(&s.peer_static())
+            .filter(|c| c.session.is_closed())
+            .map(|c| c.gen);
+        if let Some(gen) = ended {
+            self.session_closed(&s.peer_static(), gen);
+        }
         self.rendezvous.opened(&s.peer_static());
         let kind = self.classify(&s);
         if kind == PeerKind::Stranger {
