@@ -1,0 +1,512 @@
+//! A discrete-event simulation of devices reconciling over links with a
+//! round trip, a rate and random loss.
+//!
+//! What runs is the real sync code ([`crate::proto`] over
+//! `cardinal-sync`): every message is encoded, and its exact length is what
+//! the link carries. The link is modelled, not run:
+//!
+//! - each direction sends one unit at a time at its rate, round-robin over
+//!   the streams that have something to send (as the link schedules
+//!   streams of one priority); a unit is up to 16 packets, at most about a
+//!   millisecond of the link;
+//! - a packet carries up to `MAX_PLAINTEXT` (1168) bytes of frames: a
+//!   stream frame header, then stream bytes; each packet costs the data
+//!   header and tag (32 bytes) and, for the rate only, IPv4 and UDP (28);
+//! - a lost packet is sent again a round trip (plus the 10 ms ack delay)
+//!   after it was first sent, and a stream delivers in order, so what
+//!   follows it on that stream waits;
+//! - acknowledgements are counted, one of about 50 bytes per two packets,
+//!   in the other direction, but take no time;
+//! - congestion control and flow-control windows are not modelled: a
+//!   sender may use the whole rate at once.
+//!
+//! Each node handles one message at a time. The CPU time its handler takes
+//! (measured) is added to the simulated clock, unless turned off.
+
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap, HashMap, VecDeque};
+use std::time::Instant;
+
+use cardinal_sync::SetStore;
+
+use crate::proto::{Node, Out, PeerId, StreamId};
+
+/// Nanoseconds.
+pub type Ns = u64;
+
+/// Seconds to nanoseconds.
+pub fn ns(secs: f64) -> Ns {
+    (secs * 1e9).round() as Ns
+}
+
+/// A link profile.
+#[derive(Clone, Copy, Debug)]
+pub struct Profile {
+    /// Name.
+    pub name: &'static str,
+    /// Round trip, seconds.
+    pub rtt: f64,
+    /// Bytes per second, each way.
+    pub rate: f64,
+    /// Packet loss, 0 to 1.
+    pub loss: f64,
+}
+
+/// The profiles of the matrix.
+pub const PROFILES: [Profile; 5] = [
+    Profile {
+        name: "lan",
+        rtt: 0.001,
+        rate: 1e9 / 8.0,
+        loss: 0.0,
+    },
+    Profile {
+        name: "internet",
+        rtt: 0.080,
+        rate: 20e6 / 8.0,
+        loss: 0.0,
+    },
+    Profile {
+        name: "mobile",
+        rtt: 0.300,
+        rate: 2e6 / 8.0,
+        loss: 0.01,
+    },
+    Profile {
+        name: "moon",
+        rtt: 2.6,
+        rate: 1e6 / 8.0,
+        loss: 0.0,
+    },
+    Profile {
+        name: "mars",
+        rtt: 1200.0,
+        rate: 100e3 / 8.0,
+        loss: 0.0,
+    },
+];
+
+/// Plaintext per packet.
+const PLAINTEXT: usize = 1168;
+/// A stream frame's header, about: type, id, offset, length.
+const FRAME_HEADER: usize = 14;
+/// Stream bytes per packet.
+const PAYLOAD: usize = PLAINTEXT - FRAME_HEADER;
+/// Data header and tag.
+const PACKET_OVERHEAD: usize = 32;
+/// IPv4 and UDP, counted against the rate only.
+const IP_UDP: usize = 28;
+/// An acknowledgement packet, per two data packets.
+const ACK: u64 = 50;
+
+#[derive(Default)]
+struct StreamQ {
+    items: VecDeque<Item>,
+}
+
+struct Item {
+    left: usize,
+    out: Out,
+}
+
+/// What one unit carries: the items it completes, in order.
+struct Unit {
+    stream: StreamId,
+    seq: u64,
+    done: Vec<Out>,
+    packets: u64,
+}
+
+/// One direction of a link.
+struct Dir {
+    from: PeerId,
+    to: PeerId,
+    rate: f64,
+    delay: Ns,
+    rtt: Ns,
+    loss: f64,
+    busy: bool,
+    rr: VecDeque<StreamId>,
+    queues: HashMap<StreamId, StreamQ>,
+    retx: VecDeque<Unit>,
+    next_seq: HashMap<StreamId, u64>,
+    /// Receiver side: next unit to deliver per stream, and what waits.
+    deliver_seq: HashMap<StreamId, u64>,
+    waiting: HashMap<StreamId, BTreeMap<u64, Vec<Out>>>,
+    /// Counters.
+    wire: u64,
+    stream_bytes: u64,
+    object_bytes: u64,
+    packets: u64,
+    lost: u64,
+    acks: u64,
+}
+
+enum Ev {
+    Free(usize),
+    Arrive {
+        dir: usize,
+        unit: Unit,
+    },
+    Retx {
+        dir: usize,
+        unit: Unit,
+    },
+    Handle {
+        node: PeerId,
+        from: PeerId,
+        out: Out,
+    },
+    Send {
+        from: PeerId,
+        outs: Vec<Out>,
+    },
+}
+
+/// What a run measured.
+#[derive(Clone, Debug, Default)]
+pub struct Result {
+    /// First object new to the receiver (node 0), seconds.
+    pub first: Option<f64>,
+    /// The receiver holds everything, seconds.
+    pub receiver_done: Option<f64>,
+    /// Every node holds everything, seconds.
+    pub all_done: Option<f64>,
+    /// Wire bytes from the receiver to each peer.
+    pub up: Vec<u64>,
+    /// Wire bytes from each peer to the receiver.
+    pub down: Vec<u64>,
+    /// Of those, stream bytes of objects messages.
+    pub up_objects: Vec<u64>,
+    /// Likewise.
+    pub down_objects: Vec<u64>,
+    /// CPU seconds of each node's handlers.
+    pub cpu: Vec<f64>,
+    /// Objects the receiver got twice.
+    pub dup: u64,
+    /// Counters of the receiver, and summed over peers.
+    pub turns: (u64, u64),
+    /// RIBLT batches, likewise.
+    pub batches: (u64, u64),
+    /// Symbols sent, likewise.
+    pub symbols: (u64, u64),
+    /// Want messages, likewise.
+    pub wants: (u64, u64),
+    /// Events handled.
+    pub events: u64,
+    /// Packets lost.
+    pub lost: u64,
+}
+
+/// The simulation of node 0 (the receiver) with peers 1..n.
+pub struct Sim {
+    nodes: Vec<Node>,
+    dirs: Vec<Dir>,
+    dir_of: HashMap<(PeerId, PeerId), usize>,
+    queue: BinaryHeap<Reverse<(Ns, u64)>>,
+    events: HashMap<u64, Ev>,
+    seq: u64,
+    now: Ns,
+    busy_until: Vec<Ns>,
+    cpu: Vec<f64>,
+    count_cpu: bool,
+    rng: u64,
+    target: usize,
+    res: Result,
+}
+
+impl Sim {
+    /// Node 0 and peers `1..nodes.len()`, each linked to node 0 by
+    /// `profile`. `target` is the size of the union.
+    pub fn new(
+        nodes: Vec<Node>,
+        profile: Profile,
+        target: usize,
+        count_cpu: bool,
+        seed: u64,
+    ) -> Sim {
+        let n = nodes.len();
+        let mut dirs = Vec::new();
+        let mut dir_of = HashMap::new();
+        for p in 1..n {
+            for (a, b) in [(0, p), (p, 0)] {
+                dir_of.insert((a, b), dirs.len());
+                dirs.push(Dir {
+                    from: a,
+                    to: b,
+                    rate: profile.rate,
+                    delay: ns(profile.rtt / 2.0),
+                    rtt: ns(profile.rtt),
+                    loss: profile.loss,
+                    busy: false,
+                    rr: VecDeque::new(),
+                    queues: HashMap::new(),
+                    retx: VecDeque::new(),
+                    next_seq: HashMap::new(),
+                    deliver_seq: HashMap::new(),
+                    waiting: HashMap::new(),
+                    wire: 0,
+                    stream_bytes: 0,
+                    object_bytes: 0,
+                    packets: 0,
+                    lost: 0,
+                    acks: 0,
+                });
+            }
+        }
+        Sim {
+            busy_until: vec![0; n],
+            cpu: vec![0.0; n],
+            nodes,
+            dirs,
+            dir_of,
+            queue: BinaryHeap::new(),
+            events: HashMap::new(),
+            seq: 0,
+            now: 0,
+            count_cpu,
+            rng: seed | 1,
+            target,
+            res: Result::default(),
+        }
+    }
+
+    fn at(&mut self, t: Ns, ev: Ev) {
+        self.seq += 1;
+        self.queue.push(Reverse((t, self.seq)));
+        self.events.insert(self.seq, ev);
+    }
+
+    fn random(&mut self) -> f64 {
+        // xorshift64*
+        let mut x = self.rng;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.rng = x;
+        (x.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 11) as f64 / (1u64 << 53) as f64
+    }
+
+    /// Runs node 0's handler (or any node's) with its CPU time measured.
+    fn run<F: FnOnce(&mut Node) -> Vec<Out>>(&mut self, node: PeerId, t: Ns, f: F) {
+        let start = t.max(self.busy_until[node]);
+        let c0 = Instant::now();
+        let outs = f(&mut self.nodes[node]);
+        let dt = c0.elapsed().as_secs_f64();
+        self.cpu[node] += dt;
+        let end = if self.count_cpu {
+            start + ns(dt)
+        } else {
+            start
+        };
+        self.busy_until[node] = end;
+        self.check(end);
+        if !outs.is_empty() {
+            self.at(end, Ev::Send { from: node, outs });
+        }
+    }
+
+    fn check(&mut self, t: Ns) {
+        let secs = t as f64 / 1e9;
+        if self.res.first.is_none() && self.nodes[0].c.new_objects > 0 {
+            self.res.first = Some(secs);
+        }
+        if self.res.receiver_done.is_none() && self.nodes[0].set.len() >= self.target {
+            self.res.receiver_done = Some(secs);
+        }
+        if self.res.all_done.is_none() && self.nodes.iter().all(|n| n.set.len() >= self.target) {
+            self.res.all_done = Some(secs);
+        }
+    }
+
+    fn enqueue(&mut self, from: PeerId, out: Out) {
+        let d = self.dir_of[&(from, out.to)];
+        let dir = &mut self.dirs[d];
+        let st = out.stream;
+        let q = dir.queues.entry(st).or_default();
+        if q.items.is_empty() {
+            dir.rr.push_back(st);
+        }
+        q.items.push_back(Item { left: out.len, out });
+        if !dir.busy {
+            dir.busy = true;
+            let now = self.now;
+            self.at(now, Ev::Free(d));
+        }
+    }
+
+    /// The link is free: send the next unit.
+    fn free(&mut self, d: usize) {
+        let now = self.now;
+        let dir = &mut self.dirs[d];
+        let cap_packets = ((dir.rate * 0.001 / 1200.0).floor() as u64).clamp(1, 16);
+        if let Some(mut unit) = dir.retx.pop_front() {
+            let bytes = unit.packets as usize * (PLAINTEXT + PACKET_OVERHEAD);
+            let t = bytes as f64 + (unit.packets as usize * IP_UDP) as f64;
+            let end = now + ns(t / dir.rate);
+            dir.wire += bytes as u64;
+            dir.packets += unit.packets;
+            let mut lost = 0;
+            let (p, delay, rtt) = (dir.loss, dir.delay, dir.rtt);
+            for _ in 0..unit.packets {
+                if p > 0.0 && self.random() < p {
+                    lost += 1;
+                }
+            }
+            if lost > 0 {
+                self.dirs[d].lost += lost;
+                unit.packets = lost;
+                self.at(end + rtt + ns(0.010), Ev::Retx { dir: d, unit });
+            } else {
+                self.at(end + delay, Ev::Arrive { dir: d, unit });
+            }
+            self.at(end, Ev::Free(d));
+            return;
+        }
+        let Some(st) = dir.rr.pop_front() else {
+            dir.busy = false;
+            return;
+        };
+        let q = dir.queues.get_mut(&st).unwrap();
+        let mut room = cap_packets as usize * PAYLOAD;
+        let mut bytes = 0usize;
+        let mut obj = 0usize;
+        let mut done = Vec::new();
+        while room > 0 {
+            let Some(item) = q.items.front_mut() else {
+                break;
+            };
+            let take = item.left.min(room);
+            item.left -= take;
+            room -= take;
+            bytes += take;
+            if item.out.objects {
+                obj += take;
+            }
+            if item.left == 0 {
+                done.push(q.items.pop_front().unwrap().out);
+            } else {
+                break;
+            }
+        }
+        if !q.items.is_empty() {
+            dir.rr.push_back(st);
+        } else {
+            dir.queues.remove(&st);
+        }
+        let packets = bytes.div_ceil(PAYLOAD).max(1) as u64;
+        let wire = bytes + packets as usize * (FRAME_HEADER + PACKET_OVERHEAD);
+        let t = (wire + packets as usize * IP_UDP) as f64;
+        let end = now + ns(t / dir.rate);
+        dir.wire += wire as u64;
+        dir.stream_bytes += bytes as u64;
+        dir.object_bytes += obj as u64;
+        dir.packets += packets;
+        dir.acks += packets;
+        let seq = {
+            let s = dir.next_seq.entry(st).or_default();
+            *s += 1;
+            *s - 1
+        };
+        let (p, delay, rtt) = (dir.loss, dir.delay, dir.rtt);
+        let mut lost = 0;
+        for _ in 0..packets {
+            if p > 0.0 && self.random() < p {
+                lost += 1;
+            }
+        }
+        let unit = Unit {
+            stream: st,
+            seq,
+            done,
+            packets: lost,
+        };
+        if lost > 0 {
+            self.dirs[d].lost += lost;
+            self.at(end + rtt + ns(0.010), Ev::Retx { dir: d, unit });
+        } else {
+            self.at(end + delay, Ev::Arrive { dir: d, unit });
+        }
+        self.at(end, Ev::Free(d));
+    }
+
+    fn arrive(&mut self, d: usize, unit: Unit) {
+        let dir = &mut self.dirs[d];
+        let w = dir.waiting.entry(unit.stream).or_default();
+        w.insert(unit.seq, unit.done);
+        let next = dir.deliver_seq.entry(unit.stream).or_default();
+        let mut ready = Vec::new();
+        while let Some(outs) = w.remove(next) {
+            ready.extend(outs);
+            *next += 1;
+        }
+        let (from, to) = (dir.from, dir.to);
+        let now = self.now;
+        for out in ready {
+            self.at(
+                now,
+                Ev::Handle {
+                    node: to,
+                    from,
+                    out,
+                },
+            );
+        }
+    }
+
+    /// Starts node 0's reconciliation with every peer and runs to the end.
+    pub fn run_all(mut self, limit: Ns) -> Result {
+        let peers: Vec<PeerId> = (1..self.nodes.len()).collect();
+        self.run(0, 0, |n| n.start(&peers));
+        while let Some(Reverse((t, seq))) = self.queue.pop() {
+            if t > limit {
+                break;
+            }
+            self.now = t;
+            self.res.events += 1;
+            let ev = self.events.remove(&seq).unwrap();
+            match ev {
+                Ev::Free(d) => self.free(d),
+                Ev::Arrive { dir, unit } => self.arrive(dir, unit),
+                Ev::Retx { dir, unit } => {
+                    self.dirs[dir].retx.push_back(unit);
+                    if !self.dirs[dir].busy {
+                        self.dirs[dir].busy = true;
+                        self.free(dir);
+                    }
+                }
+                Ev::Handle { node, from, out } => {
+                    let st = out.stream;
+                    self.run(node, t, |n| n.on_message(from, st, &out.payload));
+                }
+                Ev::Send { from, outs } => {
+                    for o in outs {
+                        self.enqueue(from, o);
+                    }
+                }
+            }
+        }
+        let n = self.nodes.len();
+        for p in 1..n {
+            let up = &self.dirs[self.dir_of[&(0, p)]];
+            let down = &self.dirs[self.dir_of[&(p, 0)]];
+            // Acks for what one side sent travel the other way.
+            self.res.up.push(up.wire + down.acks / 2 * ACK);
+            self.res.down.push(down.wire + up.acks / 2 * ACK);
+            self.res.up_objects.push(up.object_bytes);
+            self.res.down_objects.push(down.object_bytes);
+            self.res.lost += up.lost + down.lost;
+        }
+        self.res.cpu = self.cpu.clone();
+        let r = &self.nodes[0].c;
+        self.res.dup = r.dup_objects;
+        let sum = |f: fn(&crate::proto::Counters) -> u64| -> u64 {
+            self.nodes[1..].iter().map(|x| f(&x.c)).sum()
+        };
+        self.res.turns = (r.turns, sum(|c| c.turns));
+        self.res.batches = (r.batches, sum(|c| c.batches));
+        self.res.symbols = (r.symbols, sum(|c| c.symbols));
+        self.res.wants = (r.wants, sum(|c| c.wants));
+        self.res
+    }
+}

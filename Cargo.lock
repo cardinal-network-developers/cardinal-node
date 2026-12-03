@@ -378,6 +378,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "cardinal-reconcile-bench"
+version = "0.1.29"
+dependencies = [
+ "blake3",
+ "cardinal-crypto",
+ "cardinal-encoding",
+ "cardinal-link",
+ "cardinal-sync",
+ "tokio",
+]
+
+[[package]]
 name = "cardinal-space"
 version = "0.1.29"
 dependencies = [

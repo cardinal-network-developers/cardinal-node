@@ -23,9 +23,6 @@
 //! `ceil((last + 1.5) * (2^32 / sqrt(r + 1) - 1))`, which uses floating
 //! point. A specification would want an integer form of it.
 
-use std::cmp::Reverse;
-use std::collections::BinaryHeap;
-
 use cardinal_encoding::{read_varint, write_varint, Record, SchemaError, Value};
 
 use crate::{Id, Label, SetStore, SyncError};
@@ -93,50 +90,41 @@ impl Mapping {
     }
 }
 
-/// Ids being coded, each waiting for its next index.
-#[derive(Default)]
+/// Ids being coded, each with its mapping at the next index it goes to.
+#[derive(Clone, Default)]
 struct Window {
     ids: Vec<(Id, u64)>,
     maps: Vec<Mapping>,
-    /// (next index, position in `ids`).
-    heap: BinaryHeap<Reverse<(u64, u32)>>,
     /// The index of the next symbol this window is applied to.
     next: u64,
 }
 
 impl Window {
-    /// Adds an id whose mapping is at index `at` (at least `self.next`).
-    fn add_at(&mut self, id: Id, check: u64, map: Mapping, at: u64) {
-        let pos = self.ids.len() as u32;
+    /// Adds an id whose mapping is at its next index (at least `self.next`).
+    fn add_at(&mut self, id: Id, check: u64, map: Mapping) {
+        debug_assert!(map.last >= self.next);
         self.ids.push((id, check));
         self.maps.push(map);
-        self.heap.push(Reverse((at, pos)));
     }
 
-    fn add(&mut self, id: Id, check: u64) {
-        debug_assert_eq!(self.next, 0, "ids are added before coding starts");
-        self.add_at(id, check, Mapping::new(check), 0);
-    }
-
-    /// Applies every id mapped to the next index to `s`, `dir` times.
-    fn apply(&mut self, s: &mut Symbol, dir: i64) {
-        let idx = self.next;
-        while let Some(Reverse((at, pos))) = self.heap.peek().copied() {
-            if at != idx {
-                debug_assert!(at > idx);
-                break;
+    /// Applies every id to the symbols `syms`, which are the next
+    /// `syms.len()` indices, `dir` times. One pass over the ids, however
+    /// many symbols: each id costs a step per index it goes to.
+    fn apply(&mut self, syms: &mut [Symbol], dir: i64) {
+        let start = self.next;
+        let end = start + syms.len() as u64;
+        for ((id, check), m) in self.ids.iter().zip(self.maps.iter_mut()) {
+            while m.last < end {
+                syms[(m.last - start) as usize].apply(id, *check, dir);
+                m.next();
             }
-            let (id, check) = self.ids[pos as usize];
-            s.apply(&id, check, dir);
-            let next = self.maps[pos as usize].next();
-            self.heap.pop();
-            self.heap.push(Reverse((next, pos)));
         }
-        self.next += 1;
+        self.next = end;
     }
 }
 
 /// Codes a set into symbols, as many as asked for.
+#[derive(Clone)]
 pub struct Encoder {
     window: Window,
 }
@@ -148,21 +136,15 @@ impl Encoder {
         let n = set.len();
         window.ids.reserve(n);
         window.maps.reserve(n);
-        let mut heap = Vec::with_capacity(n);
         let mut pos = 0;
         while pos < n {
             let end = n.min(pos + 4096);
             for id in set.ids(pos, end) {
                 let check = check_of(key, &id);
-                let p = window.ids.len() as u32;
-                window.ids.push((id, check));
-                window.maps.push(Mapping::new(check));
-                heap.push(Reverse((0, p)));
+                window.add_at(id, check, Mapping::new(check));
             }
             pos = end;
         }
-        // Every id starts at index 0: a heap of equal keys is a heap.
-        window.heap = BinaryHeap::from(heap);
         Encoder { window }
     }
 
@@ -170,7 +152,8 @@ impl Encoder {
     pub fn from_ids(key: &[u8; 32], ids: impl IntoIterator<Item = Id>) -> Encoder {
         let mut window = Window::default();
         for id in ids {
-            window.add(id, check_of(key, &id));
+            let check = check_of(key, &id);
+            window.add_at(id, check, Mapping::new(check));
         }
         Encoder { window }
     }
@@ -182,14 +165,14 @@ impl Encoder {
 
     /// The next symbol.
     pub fn produce(&mut self) -> Symbol {
-        let mut s = Symbol::default();
-        self.window.apply(&mut s, 1);
-        s
+        self.produce_n(1)[0]
     }
 
     /// The next `n` symbols.
     pub fn produce_n(&mut self, n: usize) -> Vec<Symbol> {
-        (0..n).map(|_| self.produce()).collect()
+        let mut out = vec![Symbol::default(); n];
+        self.window.apply(&mut out, 1);
+        out
     }
 }
 
@@ -239,15 +222,22 @@ impl Decoder {
     }
 
     /// Takes the remote side's next symbol.
-    pub fn add(&mut self, mut s: Symbol) {
-        self.mine.apply(&mut s, -1);
-        self.raw_nonempty.push(!s.is_empty());
-        self.found_remote.apply(&mut s, -1);
-        self.found_local.apply(&mut s, 1);
-        let i = self.cs.len();
-        self.cs.push(s);
-        if self.pure(&s) {
-            self.queue.push(i);
+    pub fn add(&mut self, s: Symbol) {
+        self.add_batch(vec![s]);
+    }
+
+    /// Takes the remote side's next symbols, in order.
+    pub fn add_batch(&mut self, mut syms: Vec<Symbol>) {
+        self.mine.apply(&mut syms, -1);
+        self.raw_nonempty.extend(syms.iter().map(|s| !s.is_empty()));
+        self.found_remote.apply(&mut syms, -1);
+        self.found_local.apply(&mut syms, 1);
+        for s in syms {
+            let i = self.cs.len();
+            self.cs.push(s);
+            if self.pure(&s) {
+                self.queue.push(i);
+            }
         }
     }
 
@@ -273,12 +263,13 @@ impl Decoder {
                 at = map.next();
             }
             // And out of every symbol still to come.
+            debug_assert_eq!(map.last, at);
             if dir == 1 {
                 self.remote.push(id);
-                self.found_remote.add_at(id, check, map, at);
+                self.found_remote.add_at(id, check, map);
             } else {
                 self.local.push(id);
-                self.found_local.add_at(id, check, map, at);
+                self.found_local.add_at(id, check, map);
             }
         }
     }
@@ -376,6 +367,9 @@ pub enum Status {
     MyIds,
     /// 3: send every id you hold instead of symbols.
     YourIds,
+    /// 4: `ids` are what the sender lacks and the receiver holds: push
+    /// them.
+    PushMe,
 }
 
 /// The experimental messages, ops 6 and 7 of the `sync` service.
@@ -466,6 +460,7 @@ impl RibltMessage {
                     Status::More(n) => (1, Some(*n)),
                     Status::MyIds => (2, None),
                     Status::YourIds => (3, None),
+                    Status::PushMe => (4, None),
                 };
                 Record::new()
                     .with(0, 7u64)
@@ -510,6 +505,7 @@ impl RibltMessage {
                     1 => Status::More(r.uint(3)?),
                     2 => Status::MyIds,
                     3 => Status::YourIds,
+                    4 => Status::PushMe,
                     _ => return Err(SchemaError::Invalid("unknown status").into()),
                 };
                 let ids = match r.opt_list(4)? {

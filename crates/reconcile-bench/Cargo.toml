@@ -1,0 +1,17 @@
+[package]
+name = "cardinal-reconcile-bench"
+description = "Measurements of set reconciliation methods (benchmarks/reconcile.md); not shipped"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish = false
+
+[dependencies]
+cardinal-encoding.workspace = true
+cardinal-crypto.workspace = true
+cardinal-sync = { workspace = true, features = ["riblt"] }
+cardinal-link.workspace = true
+blake3.workspace = true
+tokio.workspace = true
