@@ -22,16 +22,33 @@ struct Wanted<P> {
 struct Set<P> {
     ids: HashMap<Id, Wanted<P>>,
     /// For each peer, the ids it holds that nobody is being asked for, so
-    /// that taking a batch does not look through every id.
-    free: HashMap<P, BTreeSet<Id>>,
+    /// that taking a batch does not look through every id: in the order
+    /// they are taken, by rank.
+    free: HashMap<P, BTreeSet<(u64, Id)>>,
+    /// The order ids are taken in: see [`Spread::in_own_order`].
+    order: Option<[u8; 32]>,
+}
+
+/// Where `id` comes in the order: ascending, or by a hash keyed with the
+/// device's own key.
+fn rank(order: &Option<[u8; 32]>, id: &Id) -> u64 {
+    match order {
+        None => u64::from_be_bytes(id[..8].try_into().unwrap()),
+        Some(k) => u64::from_le_bytes(
+            blake3::keyed_hash(k, id).as_bytes()[..8]
+                .try_into()
+                .unwrap(),
+        ),
+    }
 }
 
 impl<P: Copy + Eq + Hash> Set<P> {
     /// `id`, no longer asked of anyone, goes back to each holder.
     fn release(&mut self, id: &Id) {
         if let Some(w) = self.ids.get(id) {
+            let r = rank(&self.order, id);
             for h in &w.holders {
-                self.free.entry(*h).or_default().insert(*id);
+                self.free.entry(*h).or_default().insert((r, *id));
             }
         }
     }
@@ -43,6 +60,7 @@ pub struct Spread<P> {
     /// Reconciliations under way, by set and peer: two with one peer at
     /// once (each side opened one) share what they learn.
     active: HashMap<(Label, P), usize>,
+    order: Option<[u8; 32]>,
 }
 
 impl<P> Default for Spread<P> {
@@ -50,6 +68,7 @@ impl<P> Default for Spread<P> {
         Spread {
             sets: HashMap::new(),
             active: HashMap::new(),
+            order: None,
         }
     }
 }
@@ -60,6 +79,15 @@ impl<P: Copy + Eq + Hash> Spread<P> {
         Spread::default()
     }
 
+    /// Ids taken in an order of this device's own, keyed with `key`, not
+    /// ascending: devices that lack the same ids, and fetch them from the
+    /// same holder, ask it for different ones first, and can pass them on
+    /// to each other.
+    pub fn in_own_order(mut self, key: [u8; 32]) -> Spread<P> {
+        self.order = Some(key);
+        self
+    }
+
     /// A reconciliation of `label` with `peer` begins; it ends with
     /// [`leave`](Spread::leave).
     pub fn join(&mut self, label: Label, peer: P) {
@@ -68,9 +96,11 @@ impl<P: Copy + Eq + Hash> Spread<P> {
 
     /// `peer` holds `ids` of `label`, which this device lacks.
     pub fn learn(&mut self, label: Label, peer: P, ids: impl IntoIterator<Item = Id>) {
+        let order = self.order;
         let set = self.sets.entry(label).or_insert_with(|| Set {
             ids: HashMap::new(),
             free: HashMap::new(),
+            order,
         });
         for id in ids {
             let w = set.ids.entry(id).or_insert_with(|| Wanted {
@@ -79,13 +109,17 @@ impl<P: Copy + Eq + Hash> Spread<P> {
             });
             w.holders.insert(peer);
             if w.asked.is_none() {
-                set.free.entry(peer).or_default().insert(id);
+                set.free
+                    .entry(peer)
+                    .or_default()
+                    .insert((rank(&order, &id), id));
             }
         }
     }
 
     /// Up to `max` ids of `label` that `peer` holds and nobody is being
-    /// asked for, now asked of `peer`, ascending.
+    /// asked for, now asked of `peer`: ascending, or in this device's own
+    /// order. The batch itself is ascending.
     pub fn take(&mut self, label: &Label, peer: P, max: usize) -> Vec<Id> {
         let Some(set) = self.sets.get_mut(label) else {
             return Vec::new();
@@ -95,15 +129,19 @@ impl<P: Copy + Eq + Hash> Spread<P> {
         };
         let mut out = Vec::new();
         while out.len() < max {
-            let Some(id) = free.pop_first() else { break };
+            let Some((_, id)) = free.pop_first() else {
+                break;
+            };
             out.push(id);
         }
+        out.sort_unstable();
         for id in &out {
             if let Some(w) = set.ids.get_mut(id) {
                 w.asked = Some(peer);
+                let r = rank(&set.order, id);
                 for h in &w.holders {
                     if let Some(f) = set.free.get_mut(h) {
-                        f.remove(id);
+                        f.remove(&(r, *id));
                     }
                 }
             }
@@ -121,9 +159,10 @@ impl<P: Copy + Eq + Hash> Spread<P> {
         for id in ids {
             if held(id) {
                 if let Some(w) = set.ids.remove(id) {
+                    let r = rank(&set.order, id);
                     for h in &w.holders {
                         if let Some(f) = set.free.get_mut(h) {
-                            f.remove(id);
+                            f.remove(&(r, *id));
                         }
                     }
                 }
@@ -238,6 +277,27 @@ mod tests {
         assert_eq!(s.take(&l, 'b', 10), vec![id(2), id(3)]);
         s.leave(&l, 'b');
         assert_eq!(s.len(&l), 0);
+    }
+
+    #[test]
+    fn each_device_in_its_own_order() {
+        let l = [0; 32];
+        let ids: Vec<Id> = (0..200u8).map(id).collect();
+        let first = |key: Option<[u8; 32]>| {
+            let mut s = match key {
+                Some(k) => Spread::new().in_own_order(k),
+                None => Spread::new(),
+            };
+            s.learn(l, 'a', ids.iter().copied());
+            let b = s.take(&l, 'a', 20);
+            assert!(b.windows(2).all(|w| w[0] < w[1]), "a batch ascends");
+            b
+        };
+        assert_eq!(first(None), ids[..20].to_vec());
+        let (x, y) = (first(Some([1; 32])), first(Some([2; 32])));
+        assert_ne!(x, y);
+        assert_ne!(x, ids[..20].to_vec());
+        assert_eq!(x, first(Some([1; 32])), "the same key, the same order");
     }
 
     #[test]

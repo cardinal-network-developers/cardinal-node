@@ -47,10 +47,10 @@ never created, and when to rotate. This implementation follows those
 answers now, and the readings it had to choose in doing so are recorded
 below, each under its section.
 
-## The simplified specification (D102 to D112)
+## The simplified specification (D102 to D113)
 
 `../core` simplified the specification on its branch `simplify` (decisions
-D102 to D112). This implementation follows it as each section below says;
+D102 to D113). This implementation follows it as each section below says;
 what it reads, and what it keeps for data written by 0.1.29 and before:
 
 - **D102, no public spaces.** Nothing is public, and nothing written before
@@ -94,6 +94,11 @@ what it reads, and what it keeps for data written by 0.1.29 and before:
   device records them by that name, with the name they suggest in field
   12, and `watch` tells `new contact` with both. `invitations` shows it
   ([Accepting an invitation](#accepting-an-invitation-contactmdaccepting)).
+- **D113, rateless reconciliation with push.** Sync ops 6 and 7 are the
+  one way to reconcile; ops 1 and 5 are retired, ignored without ending the
+  stream, and their sender noted as running older software (`devices`
+  says `old_software`). 0.1.29 and this branch reconcile nothing with each
+  other, as D113's Cost says ([Sync](#sync-specsyncmd)).
 
 ## Encoding (`spec/encoding.md`)
 
@@ -263,80 +268,92 @@ what it reads, and what it keeps for data written by 0.1.29 and before:
 
 ## Sync (`spec/sync.md`)
 
-- **Turns (D83).** A turn is one or more reconcile messages, the last with
-  field 3 true. Field 3 is written only when true, and absent reads as
-  false (`encoding.md`: an absent field is omitted). A side answers a turn
-  once it has ended, but learns from each message as it comes, and fetches
-  what it learns at once. Each message is checked: its ranges ascend, go on
-  past where the turn's previous message stopped, and the last is
-  open-ended exactly when the message ends the turn; otherwise the stream
-  ends. **Reading: how much a turn says.** At most about 1 MiB (sixteen
-  64 KiB messages). Past that, the old coarse answer (formerly at 64 KiB):
-  the remaining ranges are answered with this side's own fingerprint of
-  the same range, unsplit, or, with no room even for that, everything to
-  the end becomes one range, so a turn still covers every id. A "you lack"
-  list is sent as several "you lack" ranges, each ending where the next
-  begins, so each fits a message. A side whose turn limit is one message
-  interoperates with one that sends sixteen (tested both ways). 10,000 ids
-  differing by half now take 4 round trips, where one-message turns took
-  many more.
+- **Exchanges (D113).** `cardinal_sync::exchange` holds both sides of an
+  exchange as state machines and checks every rule of "Malformed
+  exchanges" it can see; the daemon (`cardinald/src/exchange.rs`) drives
+  them and makes the choices. The node reproduces sync.md's vectors
+  exactly (`crates/sync/tests/vectors.rs`; `vectors/sync.json` holds them
+  as data). **Reading: what one message breaks.** A `first` index is
+  required with symbols; fields 5 of op 7 and 6 of op 6 must be 1 where
+  present (0 is malformed, as "true, or left out" allows nothing else); a
+  `push me` message names at least one id; a message with neither symbols
+  nor ids, or with both, is malformed. Unknown fields are ignored, as
+  everywhere. **Reading: what else is malformed.** An id `decoded` lists
+  that the same exchange pushed; a pushed object the opener held when the
+  exchange began; a pushed object whose id cannot be had (not an entry of
+  the set). An exchange's stream whose first message is op 7 is reset.
+- **Reading: how much is sent and asked for.** The opener's first turn is
+  an eighth of a round trip of the link (its congestion window, 16 to
+  256 KiB) in symbols, 128 at least, or its ids where they cost less (34
+  bytes an id against 43 a symbol). The responder weighs `more` (the
+  symbols it needs by its estimate of the difference, at least half as
+  many again as it has, at least 64, plus a round trip) against `my ids`
+  and `your ids`, and asks for a list once it has taken four times the two
+  sets' counts in symbols. The opener sends at most 4 × its count +
+  4,096 symbols in all (or 2^20); asked for more, it resets.
+- **Reading: symbols are not kept.** The daemon codes a set's symbols for
+  each exchange (`implementing.md` allows keeping them; the bench keeps
+  them, `--kept`). On a LAN with large sets that costs the time D113's
+  measurements saved by keeping them.
+- **Reading: stripes and caps** (`sync.md#push`). An opener names stripe
+  `i` of `k`, where `k` is the open sessions it shares the set with and `i`
+  this peer's place among them by key. With several, the cap (field 9) is
+  the session's congestion window, 16 KiB to 8 MiB: about a round trip.
+  With one, stripe 0 of 1 and the cap is what this side takes unasked from
+  that peer, 256 MiB from someone else's device and 4 GiB from its own; so
+  field 9 is always given, a push past it is malformed, and "reset and
+  open another exchange naming no stripe" never arises.
+- **Reading: a slow or costly link** (`sync.md#push`). A device pushes
+  nothing, of a stripe or for `push me`, while it does not help others
+  (`conditions.rs`, hosts.md's "Devices that help": not plugged in, or on a
+  metered network). The link's rate is not measured for sending, so it is
+  not used; a phone, which says nothing until its app does, pushes
+  nothing.
+- **Reading: what is asked to be pushed.** `push me` names what this side
+  lacks, at most 16,384 ids, only where the other is the only peer it
+  shares the set with; with several, what it lacks goes by `want`, spread.
+  What was asked for and did not come is fetched with `want` once the
+  other's half has ended.
+- **Reading: which ids wait for a push.** "An id one peer listed, whose
+  stripe another peer is pushing": read as any exchange's push to this
+  device, including the other exchange with the same peer (both sides
+  open one), so what one exchange lists is not fetched while the other is
+  pushing it. Without this a device with one peer was sent everything
+  twice. Listed ids wait at most the patience below.
+- **Reading: light holders.** This node holds nothing by id only; what it
+  pushes is what it can read back, and anything else is listed.
+- **Reading: how long a side waits.** For each message, the larger of 120
+  seconds and four round trips: in proportion to the round trip on a long
+  link, with a floor for a busy device.
+- **Retired ops** (`sync.md#messages`). A stream whose first message is op
+  1, 5 or another unknown op is read on, its messages ignored, until the
+  peer ends it or is quiet for that patience; an unknown op within an
+  exchange is skipped. A peer that sends op 1 or 5 is noted as running
+  software from before D113.
 - **Reading: spreading `want`s** (`sync.md#fetching-objects`). The daemon
-  keeps, per set, each id it lacks, which peers' reconciliations showed it
+  keeps, per set, each id it lacks, which peers' exchanges showed it
   held there, and which peer is being asked (`cardinal_sync::Spread`).
-  Each reconciliation has a worker that takes up to 256 ids nobody is
-  being asked for and that its peer holds, asks, and takes the answer in.
-  What a peer did not give goes back for another holder. When its
-  reconciliation ends, a worker stays while another peer is asked for
-  something its own peer also holds, so a reconcile still returns with
-  what that peer could give, and leaves after. What only a departed peer
-  held is forgotten for the next reconcile. **Reading: when objects are
-  taken in.** Taking in rebuilds a space, so a worker takes in what came
-  once nothing more is to be asked just then, or 16 MiB has come, not
+  Each exchange has a worker that takes ids nobody is being asked for and
+  that its peer holds, asks, and takes the answer in. What a peer did not
+  give goes back for another holder. When its exchange ends, a worker
+  stays while another peer is asked for something its own peer also
+  holds, and leaves after. What only a departed peer held is forgotten
+  for the next exchange. **Reading: the order, and how much.** Each device
+  takes ids in an order of its own (BLAKE3 keyed with a hash of its
+  signing key), not ascending, as its blob fetches already do; ids it has
+  come to hold meanwhile are left out of a batch. A peer is asked one
+  batch of 8 ids at first; while each answer comes within 250 ms beyond
+  two round trips, or at least half as fast as the best peer's lately,
+  the batch doubles to 256 and then the window doubles to 8 (4 for a
+  token's or a stranger's session); an answer that does neither halves
+  the batch and leaves one in flight. So "the load follows who answers"
+  across devices too: peers fetching the same new entries from one slow
+  device ask it for different ones first, and get the rest from each
+  other as notices and exchanges show them held. **Reading: when objects
+  are taken in.** Taking in rebuilds a space, so a worker takes in what
+  came once nothing more is to be asked just then, or 16 MiB has come, not
   after every `want`; it reconciles again for missing parents only once
-  its reconciliation has ended.
-- **Reading: when a link is long** (`sync.md#long-delays`). When the
-  session's smoothed round trip is above 2 seconds. Only unreliable
-  carriers (UDP) measure one; a link without a measure is not long.
-  `CARDINAL_TEST_SUMMARY_RTT_MS` sets the limit for tests, 0 making every
-  link long. On a long link a device waits four round trips for each
-  message, where it otherwise waits 120 seconds.
-- **Reading: the length of short ids.** The sender cannot know how many
-  ids the other holds, so it assumes up to 2^32 and keeps `E` at most
-  2^-20 against that: `b` is the bit length of its own count plus 52,
-  rounded up to a multiple of 8. 56 bits for a few ids, 72 for 50,000, 80
-  for ten million. A device that holds nothing sends count 0, 56 bits, no
-  short ids. **Spec error:** sync.md's last paragraph says a sender keeps
-  `E` below 1 and that "32 bits serve two sides of 50,000 ids each, 48
-  bits two of ten million"; at those lengths `E` is about 0.58 and 0.36,
-  far above the 2^-20 at which the responder sends everything, so a
-  sender following the example always gets the whole set. Read as: keep
-  `E` at most 2^-20, so `b` ≥ log2(n_mine × n_theirs) + 20 (56 bits for
-  50,000 a side, 72 for ten million).
-- **Reading: where a summary's answer goes.** On the summary's stream: the
-  responder's `objects`, then its reconcile messages, the summary's sender
-  answering them. `objects` are taken only before the first reconcile
-  message; one after is an error that ends the stream. What came is taken
-  in before the drill-down is answered, and added to the set reconciled,
-  so the backstop does not ask for it again.
-- **Reading: who is answered.** A summary for a set the sender may not
-  name is answered as for an empty set: nothing sent, an empty drill-down.
-  A peer that may give but not take this set (one offered, or the admin
-  device being joined) is sent no objects, and is reconciled with the set
-  as held. **Reading: how large a summary is taken.** At most 8 MiB of
-  short ids from someone else's device (about a million ids at 8 bytes),
-  64 MiB from one of this person's; a larger one is treated as malformed
-  and its stream reset. The spec might say a device may refuse a summary
-  too large for it.
-- **Reading: split points.** A range of `c > 32` ids is split at positions
-  `floor(c * i / 16)`; each subrange's upper bound is the full 32-byte id
-  at the next split position, and the last keeps the received bound. The
-  first range starts at the beginning of the id space, so the all-zero id
-  is included.
-- **Reading: what a "list" teaches.** On receiving a list, a side records
-  the listed ids it lacks as wanted, besides replying "you lack". Listed
-  and "you lack" ids outside their range are ignored. Skip ranges carry
-  no payload; list and "you lack" ranges always carry one, possibly empty.
-  Adjacent skips in a reply are merged.
+  its exchange has ended.
 - **Spec ambiguity: "list of object bytes".** Chose a list of byte strings,
   each the stored encoding of one object (objects travel as their
   original bytes, `encoding.md#unknown-fields`). An `objects` message is
@@ -345,15 +362,6 @@ what it reads, and what it keeps for data written by 0.1.29 and before:
   `objects` message records embedded as records; the sealed form seals
   the canonical encoding of that same list (a top-level list value).
   Bundles holding any other message are rejected.
-- **Spec observation: additive fingerprints are not collision resistant.**
-  Two ranges with the same count and the same id sum mod 2^256 have the
-  same fingerprint, whatever the ids. Honest ids are BLAKE3 outputs and do
-  not collide in practice, but a peer able to choose many objects (and so
-  ids) can search for sets whose sums match (a generalized birthday
-  problem) and hide ids from a reconciliation. The property tests use
-  hash ids for this reason; artificial ids that differ only in their top
-  byte collide trivially.
-
 - **Notices reach only the devices in touch.** `sync.md#notices` is
   implemented for a person's own devices, which are all a device has
   sessions with here, and to the contacts' devices it has sessions with
@@ -382,8 +390,7 @@ what it reads, and what it keeps for data written by 0.1.29 and before:
   fetches it again. The `blob` service flushes before it answers for an
   object still waiting.
 - `MemSet` keeps sorted blocks of at most 512 ids with lazily rebuilt
-  prefix sums, so a range fingerprint costs two binary searches and at
-  most a few hundred 256-bit additions at any set size.
+  prefix counts, so a position costs a binary search at any set size.
 - **Background fetch order** (`cardinald/src/fetch.rs`, `sched.rs`). Each
   device fetches in its own order, with no coordination and nothing on
   the wire: the wanted files, in their natural order, are split into runs

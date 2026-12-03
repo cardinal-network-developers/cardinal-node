@@ -17,7 +17,7 @@ use cardinal_link::{
     Bind, CarrierKind, Endpoint, EndpointConfig, LocalIdentity, MemoryDirectory, Priority,
     SecretEntry, Service, Session, Target,
 };
-use cardinal_sync::{BlobItem, BlobReply, BlobRequest, MemSet, Message, Mode, Range, Reconciler};
+use cardinal_sync::{BlobItem, BlobReply, BlobRequest, Body, MemSet, Message, Symbols};
 use cardinald::keys::Keys;
 use cardinald::mailbox::TOKEN_SESSIONS;
 use common::*;
@@ -147,26 +147,8 @@ async fn reconcile_within(
     have: MemSet,
     wait: Duration,
 ) -> Vec<[u8; 32]> {
-    let mut rec = Reconciler::new(label, have);
     let mut st = s.open_stream(Service::SYNC, Priority::Interactive).unwrap();
-    let first = Value::Record(rec.initiate().to_record());
-    st.send_message(&first).await.unwrap();
-    while !rec.is_done() {
-        let Ok(Ok(Some(v))) = tokio::time::timeout(wait, st.recv_message_max(1 << 22)).await else {
-            break;
-        };
-        let Some(r) = v.as_record() else { break };
-        let Ok(m @ Message::Reconcile { .. }) = Message::from_record(r) else {
-            break;
-        };
-        for reply in rec.handle(&m).unwrap() {
-            st.send_message(&Value::Record(reply.to_record()))
-                .await
-                .unwrap();
-        }
-    }
-    let _ = st.shutdown().await;
-    rec.take_wanted()
+    sync_peer::open(&mut st, label, have, wait).await
 }
 
 #[test]
@@ -818,19 +800,10 @@ fn a_false_invitation_gets_nothing_from_who_accepts_it() {
                 tokio::time::timeout(Duration::from_secs(10), s.accept_stream()).await
             {
                 if let Ok(Some(v)) = log.recv_message_max(1 << 16).await {
-                    let label = v.as_record().and_then(|r| Message::from_record(r).ok());
-                    if let Some(Message::Reconcile { label, .. }) = label {
-                        let nothing_new = Message::Reconcile {
-                            label,
-                            ranges: vec![Range {
-                                upper: None,
-                                mode: Mode::Skip,
-                            }],
-                            end: true,
-                        };
-                        let _ = log
-                            .send_message(&Value::Record(nothing_new.to_record()))
-                            .await;
+                    let first = v.as_record().and_then(|r| Message::from_record(r).ok());
+                    if let Some(first @ Message::Symbols(_)) = first {
+                        // Nothing new: an exchange answered as if empty.
+                        sync_peer::answer(&mut log, first, MemSet::new()).await;
                     }
                 }
                 let _ = log.shutdown().await;
@@ -847,31 +820,38 @@ fn a_false_invitation_gets_nothing_from_who_accepts_it() {
     assert_eq!(spaces(&ana).len(), all.len(), "a space was made");
 }
 
-/// Sends a reconcile of `rounds` lists of ids this device has never seen,
+/// Opens `rounds` exchanges, each listing ids this device has never seen,
 /// and says how many were answered.
 async fn offer_ids(s: &Session, label: [u8; 32], rounds: u64) -> u64 {
     const IDS: u64 = 7000;
-    let mut st = s.open_stream(Service::SYNC, Priority::Interactive).unwrap();
     for round in 0..rounds {
-        let ids = (0..IDS).map(|i| {
-            let mut id = [1; 32];
-            id[..8].copy_from_slice(&(round * IDS + i).to_be_bytes());
-            id
-        });
-        let offer = Message::Reconcile {
-            label,
-            ranges: vec![Range {
-                upper: None,
-                mode: Mode::List(ids.collect()),
-            }],
-            end: true,
-        };
-        if st
-            .send_message(&Value::Record(offer.to_record()))
-            .await
-            .is_err()
-        {
+        let Ok(mut st) = s.open_stream(Service::SYNC, Priority::Interactive) else {
             return round;
+        };
+        let ids: Vec<[u8; 32]> = (0..IDS)
+            .map(|i| {
+                let mut id = [1; 32];
+                id[..8].copy_from_slice(&(round * IDS + i).to_be_bytes());
+                id
+            })
+            .collect();
+        let chunks: Vec<&[[u8; 32]]> = ids.chunks(1900).collect();
+        let last = chunks.len() - 1;
+        for (i, c) in chunks.into_iter().enumerate() {
+            let offer = Message::Symbols(Symbols {
+                label,
+                count: IDS,
+                body: Body::Ids(c.to_vec()),
+                end: i == last,
+                stripe: None,
+            });
+            if st
+                .send_message(&Value::Record(offer.to_record()))
+                .await
+                .is_err()
+            {
+                return round;
+            }
         }
         let reply = tokio::time::timeout(Duration::from_secs(3), st.recv_message_max(1 << 22));
         if !matches!(reply.await, Ok(Ok(Some(_)))) {
@@ -916,9 +896,14 @@ fn offers_of_ids_are_not_kept() {
     cy.stop();
     rt.block_on(async {
         let (_endpoint, s) = cy_as_modified.open().await.expect("a contact connects");
+        let pid = carol.child.as_ref().unwrap().id();
+        let before = resident(pid);
         let answered = offer_ids(&s, shared.unwrap(), 40).await;
-        eprintln!("MEASURE a contact was answered {answered} rounds of ids");
-        assert!(answered < 20, "a contact was still heard after {answered}");
+        let grew = resident(pid).saturating_sub(before) >> 20;
+        eprintln!("MEASURE a contact was answered {answered} rounds of ids, carol grew {grew} MiB");
+        // Each exchange learns at most MAX_WANTED ids from someone else's
+        // device, and what it learns waits only for that device's answers.
+        assert!(grew < 80, "a contact made a device keep {grew} MiB");
     });
 }
 

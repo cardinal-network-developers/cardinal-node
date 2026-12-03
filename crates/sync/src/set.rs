@@ -1,17 +1,14 @@
-//! Sorted id sets with fast range sums.
+//! Sorted id sets.
 
 use std::sync::OnceLock;
 
-use crate::fingerprint::{fingerprint, Fingerprint, Sum};
 use crate::Id;
 
 /// A sorted set of ids, as reconciliation needs to see it: by position.
 ///
-/// Position `i` is the `i`-th smallest id. A range `[lower, upper)` of ids
-/// is the positions `rank(lower) .. rank(upper)`. Implementations backed by
-/// a database answer these with an order-statistic index; [`MemSet`] keeps
-/// cached prefix sums so a range fingerprint costs a binary search and a
-/// few hundred additions, whatever the set's size.
+/// Position `i` is the `i`-th smallest id. Implementations backed by a
+/// database answer these with an order-statistic index; [`MemSet`] keeps
+/// cached prefix counts over blocks.
 pub trait SetStore {
     /// Number of ids.
     fn len(&self) -> usize;
@@ -27,9 +24,6 @@ pub trait SetStore {
     /// The id at position `i < len()`.
     fn at(&self, i: usize) -> Id;
 
-    /// The sum of the ids at positions `a .. b`.
-    fn sum(&self, a: usize, b: usize) -> Sum;
-
     /// The ids at positions `a .. b`.
     fn ids(&self, a: usize, b: usize) -> Vec<Id> {
         (a..b).map(|i| self.at(i)).collect()
@@ -39,11 +33,6 @@ pub trait SetStore {
     fn contains(&self, id: &Id) -> bool {
         let r = self.rank(id);
         r < self.len() && self.at(r) == *id
-    }
-
-    /// The fingerprint of positions `a .. b`.
-    fn fingerprint(&self, a: usize, b: usize) -> Fingerprint {
-        fingerprint(self.sum(a, b), (b - a) as u64)
     }
 }
 
@@ -56,9 +45,6 @@ impl<S: SetStore + ?Sized> SetStore for &S {
     }
     fn at(&self, i: usize) -> Id {
         (**self).at(i)
-    }
-    fn sum(&self, a: usize, b: usize) -> Sum {
-        (**self).sum(a, b)
     }
     fn ids(&self, a: usize, b: usize) -> Vec<Id> {
         (**self).ids(a, b)
@@ -83,27 +69,22 @@ impl SetStore for EmptySet {
     fn at(&self, _i: usize) -> Id {
         panic!("EmptySet has no ids")
     }
-    fn sum(&self, _a: usize, _b: usize) -> Sum {
-        Sum::ZERO
-    }
 }
 
 /// Ids per block, at most. Blocks split in half when they exceed it.
 const BLOCK: usize = 512;
 
-/// Prefix counts and sums over blocks, rebuilt lazily after changes.
+/// Prefix counts over blocks, rebuilt lazily after changes.
 struct Cache {
     /// `counts[i]` = ids in blocks `0..i`.
     counts: Vec<usize>,
-    /// `sums[i]` = sum of ids in blocks `0..i`.
-    sums: Vec<Sum>,
 }
 
 /// An in-memory sorted set: a list of sorted blocks of at most 512 ids.
 ///
-/// Inserting and removing cost O(512 + blocks). Range queries use prefix
-/// sums over blocks, rebuilt once after any change (O(blocks)), plus at
-/// most one partial block at each end. A million ids is about 2,000 blocks.
+/// Inserting and removing cost O(512 + blocks). Positions use prefix
+/// counts over blocks, rebuilt once after any change (O(blocks)). A million
+/// ids is about 2,000 blocks.
 #[derive(Default)]
 pub struct MemSet {
     blocks: Vec<Vec<Id>>,
@@ -251,20 +232,13 @@ impl MemSet {
     fn cache(&self) -> &Cache {
         self.cache.get_or_init(|| {
             let mut counts = Vec::with_capacity(self.blocks.len() + 1);
-            let mut sums = Vec::with_capacity(self.blocks.len() + 1);
             let mut c = 0;
-            let mut s = Sum::ZERO;
             counts.push(0);
-            sums.push(s);
             for blk in &self.blocks {
                 c += blk.len();
-                for id in blk {
-                    s = s.add_id(id);
-                }
                 counts.push(c);
-                sums.push(s);
             }
-            Cache { counts, sums }
+            Cache { counts }
         })
     }
 
@@ -274,24 +248,6 @@ impl MemSet {
         // The last block whose start count is <= i.
         let b = c.counts.partition_point(|&n| n <= i) - 1;
         (b, i - c.counts[b])
-    }
-
-    /// Sum of the ids at positions `0 .. i`.
-    fn prefix_sum(&self, i: usize) -> Sum {
-        let (b, off) = self.locate(i);
-        let c = self.cache();
-        if b >= self.blocks.len() {
-            return c.sums[b];
-        }
-        let blk = &self.blocks[b];
-        // Add from the nearer end of the block.
-        if off <= blk.len() / 2 {
-            blk[..off].iter().fold(c.sums[b], |s, id| s.add_id(id))
-        } else {
-            blk[off..]
-                .iter()
-                .fold(c.sums[b + 1], |s, id| s.minus(Sum::of(id)))
-        }
     }
 }
 
@@ -322,20 +278,6 @@ impl SetStore for MemSet {
     fn at(&self, i: usize) -> Id {
         let (b, off) = self.locate(i);
         self.blocks[b][off]
-    }
-
-    fn sum(&self, a: usize, b: usize) -> Sum {
-        if a >= b {
-            return Sum::ZERO;
-        }
-        // Within one block, add directly.
-        let (ba, oa) = self.locate(a);
-        if ba < self.blocks.len() && oa + (b - a) <= self.blocks[ba].len() {
-            return self.blocks[ba][oa..oa + (b - a)]
-                .iter()
-                .fold(Sum::ZERO, |s, id| s.add_id(id));
-        }
-        self.prefix_sum(b).minus(self.prefix_sum(a))
     }
 
     fn ids(&self, a: usize, b: usize) -> Vec<Id> {
@@ -390,8 +332,6 @@ mod tests {
             assert!(s.contains(x));
         }
         for (a, b) in [(0, 0), (0, v.len()), (10, 700), (511, 513), (1000, 1001)] {
-            let expect = v[a..b].iter().fold(Sum::ZERO, |s, x| s.add_id(x));
-            assert_eq!(s.sum(a, b), expect, "{a}..{b}");
             assert_eq!(s.ids(a, b), v[a..b].to_vec());
         }
         assert_eq!(s.rank(&[0xff; 32]), v.len());

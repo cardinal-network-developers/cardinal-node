@@ -333,6 +333,9 @@ pub struct Daemon {
     /// What this device lacks of each set, which peers hold it and which
     /// is being asked, so `want`s spread across peers (`sync.md#fetching-objects`).
     pub spread: Mutex<cardinal_sync::Spread<[u8; 32]>>,
+    /// The exchanges open, for stripes and what waits on a push, and the
+    /// devices seen running software from before D113 (`exchange.rs`).
+    pub exchanges: crate::exchange::Exchanges,
     /// The person's grant to inspect what this device holds, if any
     /// (`inspect.rs`): in memory only, so a restart ends it.
     pub inspection: crate::inspect::Inspection,
@@ -581,6 +584,9 @@ impl Daemon {
         let old_versions = paths.old_versions();
         let mailbox = crate::mailbox::Mailbox::load(paths.mailbox());
         let rendezvous = crate::rendezvous::Rendezvous::load(paths.in_use());
+        // Each device asks for what it lacks in an order of its own
+        // (`exchange.rs`, `Flow`).
+        let own_order = *blake3::hash(&keys.key()).as_bytes();
         let d = Arc::new(Daemon {
             paths,
             config: Mutex::new(config),
@@ -612,7 +618,8 @@ impl Daemon {
             after_call: Mutex::new(crate::calls::AfterCall::default()),
             conditions: crate::conditions::Conditions::default(),
             rang: Mutex::new(HashMap::new()),
-            spread: Mutex::new(cardinal_sync::Spread::new()),
+            spread: Mutex::new(cardinal_sync::Spread::new().in_own_order(own_order)),
+            exchanges: Default::default(),
             inspection: Default::default(),
             apps: Default::default(),
             _lock: lock,
@@ -933,6 +940,16 @@ impl Daemon {
             .values()
             .filter(|c| !c.session.is_closed() && theirs(&c.kind))
             .map(|c| c.session.clone())
+            .collect()
+    }
+
+    /// Every open session's peer, by its static key, and who it was last
+    /// found to be.
+    pub fn open_sessions(&self) -> Vec<([u8; 32], PeerKind)> {
+        lock(&self.sessions)
+            .iter()
+            .filter(|(_, c)| !c.session.is_closed())
+            .map(|(k, c)| (*k, c.kind))
             .collect()
     }
 

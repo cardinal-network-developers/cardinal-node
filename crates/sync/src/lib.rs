@@ -1,67 +1,36 @@
-//! Sync (`core/spec/sync.md`): range-based set reconciliation of 32-byte
-//! ids, fetching objects with `want` and `objects`, `heads` notices, the
-//! `blob` service's messages, and bundles for sneakernet.
+//! Sync (`core/spec/sync.md`): rateless reconciliation of sets of 32-byte
+//! ids, with push ([`exchange`], over the coded symbols of [`riblt`]),
+//! fetching objects with `want` and `objects`, `heads` notices, the `blob`
+//! service's messages, and bundles for sneakernet.
 //!
-//! Everything here is transport-agnostic. A [`Reconciler`] is a state
-//! machine over a [`SetStore`]: feed it each incoming `reconcile` message,
-//! and once the peer's turn has ended it returns this side's turn to send.
-//! After every message, [`Reconciler::take_wanted`] holds the ids this side
-//! has just learned it lacks; fetch them at once with [`want_messages`],
-//! spreading them across peers with a [`Spread`]. On a long-delay link a
-//! side may open with a summary instead ([`summary_messages`],
-//! [`SummaryReader`]).
+//! Everything here is transport-agnostic. An [`exchange::Opener`] and an
+//! [`exchange::Responder`] are state machines: feed each the other's
+//! messages, and each says what to send, what it lacks, and what it is asked
+//! to push. Ids learned to be lacking are fetched with [`want_messages`],
+//! spread across peers with a [`Spread`].
 //!
-//! ```
-//! use cardinal_sync::{MemSet, Message, Reconciler};
-//!
-//! let label = [1u8; 32];
-//! let a: MemSet = (0u8..100).map(|i| [i; 32]).collect();
-//! let b: MemSet = (50u8..150).map(|i| [i; 32]).collect();
-//! let mut ra = Reconciler::new(label, &a);
-//! let mut rb = Reconciler::new(label, &b);
-//! let (mut wa, mut wb) = (0, 0);
-//! let mut turn = vec![ra.initiate()];
-//! let mut to_b = true;
-//! while !turn.is_empty() {
-//!     let mut next = Vec::new();
-//!     for m in turn {
-//!         let m = Message::decode(&m.encode()).unwrap();
-//!         let (r, w) = if to_b { (&mut rb, &mut wb) } else { (&mut ra, &mut wa) };
-//!         next = r.handle(&m).unwrap();
-//!         *w += r.take_wanted().len();
-//!     }
-//!     turn = next;
-//!     to_b = !to_b;
-//! }
-//! assert_eq!((wa, wb), (50, 50));
-//! ```
+//! Ops 1 (the range drill-down) and 5 (the summary) are retired (D113):
+//! they decode as [`SyncError::UnknownOp`], which a device ignores.
 
 mod blob;
 mod bundle;
 mod error;
+pub mod exchange;
 mod fetch;
-mod fingerprint;
 mod message;
-mod reconcile;
-#[cfg(feature = "riblt")]
 pub mod riblt;
 mod set;
 mod spread;
-mod summary;
 
 pub use blob::{BlobItem, BlobReply, BlobRequest, MAX_BLOB_REQUEST};
 pub use bundle::Bundle;
 pub use error::SyncError;
 pub use fetch::{answer_want, objects_messages, want_messages, MAX_WANT};
-pub use fingerprint::{fingerprint, Fingerprint, Sum};
-pub use message::{Message, Mode, Range};
-pub use reconcile::{Reconciler, Stats, LIST_THRESHOLD, MAX_MESSAGE, MAX_TURN, SPLIT};
+pub use message::{
+    symbols_of, Answer, Body, Message, Status, Stripe, Symbols, MAX_MESSAGE, RETIRED_OPS,
+};
 pub use set::{EmptySet, MemSet, SetStore};
 pub use spread::Spread;
-pub use summary::{
-    sends_everything, short_id, summary_bits, summary_messages, Summary, SummaryReader,
-    ASSUMED_OTHER_BITS,
-};
 
 /// A 32-byte object id, ordered bytewise.
 pub type Id = [u8; 32];

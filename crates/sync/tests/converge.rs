@@ -1,4 +1,6 @@
-//! Two in-memory peers reconcile random overlapping sets.
+//! Two in-memory peers reconcile random overlapping sets by exchanges
+//! (`sync.md#an-exchange`), every message encoded and decoded on the way,
+//! with and without a stripe to push and `push me`.
 //!
 //! The large cases are ignored by default; run them in release:
 //!
@@ -8,10 +10,8 @@
 
 use std::time::Instant;
 
-use cardinal_sync::{
-    answer_want, short_id, summary_bits, summary_messages, want_messages, Id, MemSet, Message,
-    Reconciler, SetStore, SummaryReader, MAX_MESSAGE, MAX_TURN,
-};
+use cardinal_sync::exchange::{choose_push, first_symbols, Opener, Responder, Step, Tuning};
+use cardinal_sync::{answer_want, want_messages, Id, MemSet, Message, SetStore, Stripe};
 use proptest::prelude::*;
 
 /// Deterministic ids: BLAKE3 of a seed and a counter.
@@ -24,366 +24,276 @@ fn id(seed: u64, n: u64) -> Id {
 
 #[derive(Debug, Default)]
 struct Outcome {
-    messages: u64,
-    turns: u64,
+    /// What each side learned it lacks, by list or by push.
+    a_lacks: Vec<Id>,
+    b_lacks: Vec<Id>,
+    /// Of those, pushed.
+    a_pushed: usize,
+    b_pushed: usize,
     round_trips: u64,
     bytes_a: u64,
     bytes_b: u64,
-    truncated: u64,
 }
 
-fn reconcile(a: &MemSet, b: &MemSet, max: usize) -> (Vec<Id>, Vec<Id>, Outcome) {
-    reconcile_turns(a, b, max, MAX_TURN, MAX_TURN)
+fn rt(m: &Message, bytes: &mut u64) -> Message {
+    let e = m.encode();
+    *bytes += e.len() as u64;
+    Message::decode(&e).unwrap()
 }
 
-/// Runs a reconciliation, A initiating, each side with its own turn limit;
-/// gathers what each learns after every message, as a fetcher would.
-fn reconcile_turns(
-    a: &MemSet,
-    b: &MemSet,
-    max: usize,
-    turn_a: usize,
-    turn_b: usize,
-) -> (Vec<Id>, Vec<Id>, Outcome) {
-    let label = [9u8; 32];
-    let mut ra = Reconciler::new(label, a)
-        .with_max_message(max)
-        .with_max_turn(turn_a);
-    let rb = Reconciler::new(label, b)
-        .with_max_message(max)
-        .with_max_turn(turn_b);
-    let first = vec![ra.initiate()];
-    let (wa, wb, out) = converse(ra, rb, first, max);
-    (wa, wb, out)
-}
-
-/// Carries turns between two reconcilers until both are done, starting
-/// with `turn` going to B.
-fn converse<S: SetStore>(
-    mut ra: Reconciler<S>,
-    mut rb: Reconciler<S>,
-    mut turn: Vec<Message>,
-    max: usize,
-) -> (Vec<Id>, Vec<Id>, Outcome) {
+/// One exchange: `a` opens, naming `stripe`; each side asks the other to
+/// push what it lacks if `ask`.
+fn exchange(a: &MemSet, b: &MemSet, first: usize, stripe: Option<Stripe>, ask: bool) -> Outcome {
+    let label = [3u8; 32];
+    let (mut o, first) = Opener::new(label, a.clone(), None, first, stripe);
+    let mut r = Responder::new(label, b.clone(), Tuning::default());
     let mut out = Outcome::default();
-    let (mut wa, mut wb) = (Vec::new(), Vec::new());
-    let mut to_b = true;
-    while !turn.is_empty() {
-        out.turns += 1;
-        let mut next = Vec::new();
-        for m in turn {
-            let bytes = m.encode();
-            assert!(bytes.len() <= max, "message of {} bytes", bytes.len());
-            if to_b {
-                out.bytes_a += bytes.len() as u64;
-            } else {
-                out.bytes_b += bytes.len() as u64;
-            }
-            out.messages += 1;
-            let m = Message::decode(&bytes).unwrap();
-            let (r, w) = if to_b {
-                (&mut rb, &mut wb)
-            } else {
-                (&mut ra, &mut wa)
-            };
-            assert!(next.is_empty(), "a reply before the turn ended");
-            next = r.handle(&m).unwrap();
-            w.extend(r.take_wanted());
-        }
-        turn = next;
-        to_b = !to_b;
-        assert!(out.messages < 100_000, "no convergence");
+    // What is in flight each way: messages, or objects by id.
+    enum Item {
+        M(Message),
+        Objects(Vec<Id>),
     }
-    assert!(ra.is_done() && rb.is_done());
-    out.round_trips = out.turns.div_ceil(2);
-    out.truncated = ra.stats().truncated + rb.stats().truncated;
-    wa.sort();
-    wa.dedup();
-    wb.sort();
-    wb.dedup();
-    (wa, wb, out)
+    let mut to_b: Vec<Item> = first.into_iter().map(Item::M).collect();
+    let mut to_a: Vec<Item> = Vec::new();
+    while !to_b.is_empty() || !to_a.is_empty() {
+        out.round_trips += 1;
+        assert!(out.round_trips < 1000, "no end");
+        for item in std::mem::take(&mut to_b) {
+            match item {
+                Item::Objects(ids) => {
+                    let objs: Vec<_> = ids.iter().map(|i| (Some(*i), 64)).collect();
+                    r.on_objects(&objs).unwrap();
+                    out.b_pushed += ids.len();
+                    out.b_lacks.extend(ids);
+                }
+                Item::M(m) => match r.on_message(&rt(&m, &mut out.bytes_a)).unwrap() {
+                    Step::Send(ms) => to_a.extend(ms.into_iter().map(Item::M)),
+                    Step::Difference {
+                        lack,
+                        they_lack,
+                        stripe,
+                    } => {
+                        let asked = if ask { lack.clone() } else { Vec::new() };
+                        if !ask {
+                            out.b_lacks.extend(&lack);
+                        }
+                        let pushed = stripe
+                            .map(|s| choose_push(&they_lack, s, |_| Some(64)))
+                            .unwrap_or_default();
+                        let msgs = r.answer(asked.clone(), pushed.clone());
+                        let n_ask = if asked.is_empty() {
+                            0
+                        } else {
+                            asked.len().div_ceil(1900)
+                        };
+                        let mut msgs = msgs.into_iter();
+                        to_a.extend(msgs.by_ref().take(n_ask).map(Item::M));
+                        if !pushed.is_empty() {
+                            to_a.push(Item::Objects(pushed));
+                        }
+                        to_a.extend(msgs.map(Item::M));
+                    }
+                    Step::PushAsked(ids) => to_a.push(Item::Objects(ids)),
+                    Step::Lacks(ids) => out.b_lacks.extend(ids),
+                    Step::Nothing => {}
+                },
+            }
+        }
+        for item in std::mem::take(&mut to_a) {
+            match item {
+                Item::Objects(ids) => {
+                    let objs: Vec<_> = ids.iter().map(|i| (Some(*i), 64)).collect();
+                    o.on_objects(&objs).unwrap();
+                    out.a_pushed += ids.len();
+                    out.a_lacks.extend(ids);
+                }
+                Item::M(m) => match o.on_message(&rt(&m, &mut out.bytes_b)).unwrap() {
+                    Step::Send(ms) => to_b.extend(ms.into_iter().map(Item::M)),
+                    Step::Difference { lack, .. } => {
+                        let asked = if ask { lack.clone() } else { Vec::new() };
+                        if !ask {
+                            out.a_lacks.extend(&lack);
+                        }
+                        to_b.extend(o.found(asked).into_iter().map(Item::M));
+                    }
+                    Step::PushAsked(ids) => to_b.push(Item::Objects(ids)),
+                    Step::Lacks(ids) => out.a_lacks.extend(ids),
+                    Step::Nothing => {}
+                },
+            }
+        }
+    }
+    out.a_lacks.sort();
+    out.b_lacks.sort();
+    out
 }
 
-/// Sets of about `n` ids each, sharing `n * (1 - diff)`, each holding
-/// `n * diff` the other lacks.
-fn overlapping(n: u64, diff: f64, seed: u64) -> (MemSet, MemSet, Vec<Id>, Vec<Id>) {
-    let only = (n as f64 * diff) as u64;
-    let common = n - only;
-    let shared: Vec<Id> = (0..common).map(|i| id(seed, i)).collect();
-    let only_a: Vec<Id> = (0..only).map(|i| id(seed + 1, i)).collect();
-    let only_b: Vec<Id> = (0..only).map(|i| id(seed + 2, i)).collect();
-    let a = MemSet::from_unsorted(shared.iter().chain(&only_a).copied().collect());
-    let b = MemSet::from_unsorted(shared.into_iter().chain(only_b.iter().copied()).collect());
-    let mut only_a = only_a;
-    let mut only_b = only_b;
-    only_a.sort();
-    only_b.sort();
-    (a, b, only_a, only_b)
+fn diff(x: &MemSet, y: &MemSet) -> Vec<Id> {
+    x.iter().filter(|i| !y.contains(i)).copied().collect()
 }
 
-fn case(n: u64, diff: f64) {
-    let t = Instant::now();
-    let (a, b, only_a, only_b) = overlapping(n, diff, n ^ diff.to_bits());
-    let built = t.elapsed();
-    let t = Instant::now();
-    let (wa, wb, o) = reconcile(&a, &b, MAX_MESSAGE);
-    let took = t.elapsed();
-    assert_eq!(wa, only_b, "A must want exactly B's extra ids");
-    assert_eq!(wb, only_a, "B must want exactly A's extra ids");
-    println!(
-        "n={n:>8} diff={:>6.2}% each-side-extra={:>6}  round trips={:>4}  bytes A->B={:>9} B->A={:>9}  truncated={:>3}  reconcile {:>7.1} ms (build {:.1} ms)",
-        diff * 100.0,
-        only_a.len(),
-        o.round_trips,
-        o.bytes_a,
-        o.bytes_b,
-        o.truncated,
-        took.as_secs_f64() * 1e3,
-        built.as_secs_f64() * 1e3,
-    );
+fn overlapping(n: u64, diff_frac: f64, seed: u64) -> (MemSet, MemSet) {
+    let d = ((n as f64) * diff_frac) as u64;
+    let a = (0..n).map(|i| id(seed, i)).collect();
+    let b = (d / 2..n + d - d / 2).map(|i| id(seed, i)).collect();
+    (a, b)
+}
+
+fn check(a: &MemSet, b: &MemSet, first: usize, stripe: Option<Stripe>, ask: bool) -> Outcome {
+    let out = exchange(a, b, first, stripe, ask);
+    assert_eq!(out.a_lacks, diff(b, a), "what a lacks");
+    assert_eq!(out.b_lacks, diff(a, b), "what b lacks");
+    out
 }
 
 #[test]
 fn moderate_sets() {
-    for (n, diff) in [
-        (10_000, 0.0),
+    for (n, d) in [
+        (1000u64, 0.0),
+        (1000, 0.01),
         (10_000, 0.001),
-        (10_000, 0.01),
-        (10_000, 0.5),
-        (50_000, 0.01),
-        (100_000, 0.0005),
+        (10_000, 0.1),
+        (3000, 1.0),
     ] {
-        case(n, diff);
+        let (a, b) = overlapping(n, d, n ^ 7);
+        for stripe in [None, Some(Stripe::ALL)] {
+            let t = Instant::now();
+            let o = check(
+                &a,
+                &b,
+                first_symbols(64.0 * 1024.0),
+                stripe,
+                stripe.is_some(),
+            );
+            eprintln!(
+                "{n} ids, {d}: {} round trips, {} + {} bytes, pushed {} and {}, {:?}",
+                o.round_trips,
+                o.bytes_a,
+                o.bytes_b,
+                o.a_pushed,
+                o.b_pushed,
+                t.elapsed()
+            );
+        }
     }
 }
 
 #[test]
 #[ignore]
 fn large_sets() {
-    for (n, diff) in [
-        (1_000_000, 0.0),
-        (1_000_000, 0.00001),
-        (1_000_000, 0.0001),
-        (1_000_000, 0.001),
-        (1_000_000, 0.01),
-        (1_000_000, 0.1),
-    ] {
-        case(n, diff);
+    for (n, d) in [(1_000_000u64, 0.0001), (1_000_000, 0.01), (200_000, 0.5)] {
+        let (a, b) = overlapping(n, d, n);
+        let t = Instant::now();
+        let o = check(
+            &a,
+            &b,
+            first_symbols(256.0 * 1024.0),
+            Some(Stripe::ALL),
+            true,
+        );
+        eprintln!(
+            "{n} ids, {d}: {} round trips, {} + {} bytes, {:?}",
+            o.round_trips,
+            o.bytes_a,
+            o.bytes_b,
+            t.elapsed()
+        );
     }
 }
 
 #[test]
 fn disjoint_and_one_sided() {
-    let a: MemSet = (0..5000).map(|i| id(1, i)).collect();
-    let b: MemSet = (0..5000).map(|i| id(2, i)).collect();
+    let a: MemSet = (0..500).map(|i| id(1, i)).collect();
+    let b: MemSet = (0..700).map(|i| id(2, i)).collect();
     let empty = MemSet::new();
-    let (wa, wb, _) = reconcile(&a, &b, MAX_MESSAGE);
-    assert_eq!(wa.len(), 5000);
-    assert_eq!(wb.len(), 5000);
-    let (wa, wb, o) = reconcile(&empty, &a, MAX_MESSAGE);
-    assert_eq!(wa.len(), 5000);
-    assert!(wb.is_empty());
-    // An empty initiator lists nothing; the peer answers "you lack" with
-    // everything, in one turn of as many messages as the size limit
-    // requires, and the initiator's skips end it.
-    assert_eq!(o.turns, 3, "{o:?}");
-    assert!(o.messages > o.turns, "{o:?}");
+    for (x, y) in [(&a, &b), (&a, &empty), (&empty, &b), (&empty, &empty)] {
+        for first in [1, 128, 4096] {
+            check(x, y, first, None, false);
+            check(x, y, first, Some(Stripe::ALL), true);
+        }
+    }
 }
 
+/// What an exchange lists, fetched with `want`, makes the sets equal.
 #[test]
-fn reconcile_then_fetch() {
-    let (a, b, _, _) = overlapping(20_000, 0.02, 77);
-    // Objects are the ids' preimages here: "object" = id bytes reversed.
-    let object = |id: &Id| {
-        let mut o = id.to_vec();
-        o.reverse();
-        o
-    };
-    let (wa, wb, _) = reconcile(&a, &b, MAX_MESSAGE);
-    let mut a2 = a.clone();
-    for want in want_messages([9; 32], &wa) {
-        let Message::Want { ids, .. } = want else {
+fn exchange_then_fetch() {
+    let (a, b) = overlapping(5000, 0.05, 11);
+    let out = exchange(&a, &b, 256, None, false);
+    let mut b2 = b.clone();
+    for m in want_messages([3; 32], &out.b_lacks) {
+        let Message::Want { ids, .. } = m else {
             unreachable!()
         };
-        for reply in answer_want([9; 32], &ids, |id| b.contains(id).then(|| object(id))) {
-            let Message::Objects { objects, .. } = Message::decode(&reply.encode()).unwrap() else {
+        for reply in answer_want([3; 32], &ids, |id| a.contains(id).then(|| id.to_vec())) {
+            let Message::Objects { objects, .. } = reply else {
                 unreachable!()
             };
             for o in objects {
-                let mut id = [0u8; 32];
-                id.copy_from_slice(&o);
-                id.reverse();
-                a2.insert(id);
+                b2.insert(o.try_into().unwrap());
             }
         }
     }
+    assert!(diff(&a, &b2).is_empty());
+}
+
+/// Several peers, each named a different stripe: each pushes its part,
+/// and together they push what the opener lacks once.
+#[test]
+fn stripes_split_a_push() {
+    let (a, b) = overlapping(4000, 0.0, 5);
+    let new: MemSet = (0..2000).map(|i| id(9, i)).collect();
     let mut b2 = b.clone();
-    b2.extend_from(wb);
-    assert_eq!(a2.len(), b2.len());
-    assert!(a2.iter().eq(b2.iter()));
-    // And now they agree in one round trip.
-    let (wa, wb, o) = reconcile(&a2, &b2, MAX_MESSAGE);
-    assert!(wa.is_empty() && wb.is_empty());
-    assert_eq!(o.round_trips, 1);
+    b2.extend_from(new.iter().copied());
+    let mut pushed = 0;
+    for j in 0..3 {
+        let s = Stripe {
+            index: j,
+            of: 3,
+            at_most: None,
+        };
+        let out = exchange(&a, &b2, 512, Some(s), false);
+        pushed += out.a_pushed;
+        assert_eq!(out.a_lacks, new.iter().copied().collect::<Vec<_>>());
+    }
+    assert_eq!(pushed, 2000);
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(200))]
+    #![proptest_config(ProptestConfig::with_cases(48))]
 
-    /// Arbitrary sets drawn from a small universe (so they overlap) and
-    /// arbitrary message limits always converge to the exact differences.
     #[test]
     fn converges(
-        xs in proptest::collection::vec(0u64..3000, 0..1500),
-        ys in proptest::collection::vec(0u64..3000, 0..1500),
-        max in 4096usize..70_000,
-        a_starts in any::<bool>(),
-        turns in (0usize..3, 0usize..3),
+        n in 0u64..3000,
+        only_a in 0u64..300,
+        only_b in 0u64..300,
+        seed in any::<u64>(),
+        first in 1usize..600,
+        push in any::<bool>(),
     ) {
-        let a: MemSet = xs.iter().map(|&i| id(5, i)).collect();
-        let b: MemSet = ys.iter().map(|&i| id(5, i)).collect();
-        let (first, second) = if a_starts { (&a, &b) } else { (&b, &a) };
-        // One-message turns, a few messages, or the default.
-        let limit = |k: usize| [max, 3 * max, MAX_TURN][k];
-        let (w1, w2, _) = reconcile_turns(first, second, max, limit(turns.0), limit(turns.1));
-        let expect1: Vec<Id> = second.iter().filter(|i| !first.contains(i)).copied().collect();
-        let expect2: Vec<Id> = first.iter().filter(|i| !second.contains(i)).copied().collect();
-        prop_assert_eq!(w1, expect1);
-        prop_assert_eq!(w2, expect2);
+        let a: MemSet = (0..n).chain(10_000..10_000 + only_a).map(|i| id(seed, i)).collect();
+        let b: MemSet = (0..n).chain(20_000..20_000 + only_b).map(|i| id(seed, i)).collect();
+        let stripe = push.then_some(Stripe::ALL);
+        let out = exchange(&a, &b, first, stripe, push);
+        prop_assert_eq!(out.a_lacks, diff(&b, &a));
+        prop_assert_eq!(out.b_lacks, diff(&a, &b));
     }
 
-    /// Ids clustered at the extremes of the id space (long shared prefixes
-    /// of 0x00, 0x7f and 0xff bytes, plus the all-zero and all-one ids)
-    /// converge too. The tail of each id stays a hash: ids with only a few
-    /// free bytes would make the additive fingerprints of the specification
-    /// collide (two ranges whose ids differ only in their top byte can have
-    /// equal sums), which real ids, being hashes, do not.
     #[test]
     fn clustered_ids(
-        xs in proptest::collection::vec((0u8..3, 0usize..31, any::<u16>()), 0..200),
-        ys in proptest::collection::vec((0u8..3, 0usize..31, any::<u16>()), 0..200),
-        extremes in any::<(bool, bool)>(),
+        n in 1u64..2000,
+        k in 1u64..50,
+        first in 1usize..300,
     ) {
-        let mk = |(p, n, r): (u8, usize, u16)| {
-            let fill = [0x00, 0x7f, 0xff];
-            let mut id = id(99, r as u64);
-            id[..n].fill(fill[p as usize]);
-            id
+        // Ids that share long prefixes: the first bytes equal.
+        let mk = |i: u64| {
+            let mut x = [0u8; 32];
+            x[24..].copy_from_slice(&i.to_be_bytes());
+            x
         };
-        let mut a: MemSet = xs.into_iter().map(mk).collect();
-        let b: MemSet = ys.into_iter().map(mk).collect();
-        if extremes.0 {
-            a.insert([0u8; 32]);
-        }
-        if extremes.1 {
-            a.insert([0xffu8; 32]);
-        }
-        let (wa, wb, _) = reconcile(&a, &b, 4096);
-        let ea: Vec<Id> = b.iter().filter(|i| !a.contains(i)).copied().collect();
-        let eb: Vec<Id> = a.iter().filter(|i| !b.contains(i)).copied().collect();
-        prop_assert_eq!(wa, ea);
-        prop_assert_eq!(wb, eb);
+        let a: MemSet = (0..n).map(mk).collect();
+        let b: MemSet = (k..n + k).map(mk).collect();
+        let out = exchange(&a, &b, first, Some(Stripe::ALL), false);
+        prop_assert_eq!(out.a_lacks, diff(&b, &a));
+        prop_assert_eq!(out.b_lacks, diff(&a, &b));
     }
-}
-
-/// A summary round on a long-delay link: A opens with a summary of `a`
-/// (with `bits`, and `extra` short ids added as if A held more), B answers
-/// with the objects it sends, A takes them in, and B opens the exact
-/// drill-down as initiator. Returns what B sent, what A learned it still
-/// lacks, what B learned it lacks, and the turns of the backstop.
-fn summary_round(
-    a: &MemSet,
-    b: &MemSet,
-    bits: u32,
-    extra: &[[u8; 32]],
-) -> (Vec<Id>, Vec<Id>, Vec<Id>, Outcome) {
-    let label = [9u8; 32];
-    let nonce = [3u8; 32];
-    let mut msgs = summary_messages(label, a, nonce, bits, MAX_MESSAGE);
-    if !extra.is_empty() {
-        // A chance match: A names short ids it does not hold.
-        let Message::Summary {
-            count, short_ids, ..
-        } = &mut msgs[0]
-        else {
-            unreachable!()
-        };
-        let w = (bits / 8) as usize;
-        let mut all: Vec<Vec<u8>> = short_ids.chunks(w).map(<[u8]>::to_vec).collect();
-        all.extend(extra.iter().map(|s| s[..w].to_vec()));
-        all.sort();
-        *short_ids = all.concat();
-        *count += extra.len() as u64;
-        assert_eq!(msgs.len(), 1, "a small set for this");
-    }
-    let mut reader = SummaryReader::new(label, 1 << 30);
-    let mut summary = None;
-    for m in &msgs {
-        summary = reader.push(&Message::decode(&m.encode()).unwrap()).unwrap();
-    }
-    let summary = summary.expect("the whole summary");
-    let sent = summary.to_send(b);
-    let mut a2 = a.clone();
-    a2.extend_from(sent.iter().copied());
-    // The backstop: B initiates, A answers with what it holds now.
-    let mut rb = Reconciler::new(label, b);
-    let ra = Reconciler::new(label, &a2);
-    let first = vec![rb.initiate()];
-    // The first turn goes to `converse`'s second side, A here.
-    let (wb, wa, o) = converse(rb, ra, first, MAX_MESSAGE);
-    (sent, wa, wb, o)
-}
-
-fn three_ways(n: u64, common: u64, seed: u64) -> (MemSet, MemSet) {
-    let a: MemSet = (0..n).map(|i| id(seed, i)).collect();
-    let b: MemSet = (n - common..2 * n - common).map(|i| id(seed, i)).collect();
-    (a, b)
-}
-
-#[test]
-fn a_summary_sends_what_is_absent_and_the_backstop_agrees() {
-    let (a, b) = three_ways(20_000, 15_000, 41);
-    let (sent, wa, wb, o) = summary_round(&a, &b, summary_bits(a.len()), &[]);
-    let expect: Vec<Id> = b.iter().filter(|i| !a.contains(i)).copied().collect();
-    assert_eq!(sent, expect, "B sends exactly what A lacks");
-    assert!(wa.is_empty(), "the backstop finds nothing more for A");
-    let lacks: Vec<Id> = a.iter().filter(|i| !b.contains(i)).copied().collect();
-    assert_eq!(wb, lacks, "and gives B what it lacks");
-    println!("summary backstop: {o:?}");
-}
-
-#[test]
-fn a_summary_of_nothing_brings_everything() {
-    let empty = MemSet::new();
-    let b: MemSet = (0..5000).map(|i| id(42, i)).collect();
-    let (sent, wa, wb, o) = summary_round(&empty, &b, summary_bits(0), &[]);
-    assert_eq!(sent.len(), 5000);
-    assert!(wa.is_empty() && wb.is_empty());
-    // B's fingerprint, A's equal one: one round trip.
-    assert_eq!(o.turns, 2, "{o:?}");
-}
-
-#[test]
-fn short_bits_send_the_whole_set() {
-    let (a, b) = three_ways(3000, 2000, 43);
-    // 24 bits for 3,000 a side: E = 9e6 / 2^24, far above 2^-20.
-    let (sent, wa, _, _) = summary_round(&a, &b, 24, &[]);
-    assert_eq!(sent.len(), b.len(), "everything B holds");
-    assert!(wa.is_empty());
-}
-
-#[test]
-fn the_backstop_finds_a_chance_match() {
-    let a: MemSet = (0..20).map(|i| id(44, i)).collect();
-    let b: MemSet = (10..40).map(|i| id(44, i)).collect();
-    // One of B's ids that A lacks, its short id in A's summary as though
-    // one of A's own had the same.
-    let hidden = id(44, 30);
-    let bits = summary_bits(a.len());
-    let forged = short_id(&[3u8; 32], &hidden, (bits / 8) as usize);
-    let (sent, wa, wb, _) = summary_round(&a, &b, bits, &[forged]);
-    assert!(!sent.contains(&hidden), "held back by the chance match");
-    assert_eq!(sent.len(), 19);
-    assert_eq!(wa, vec![hidden], "the drill-down finds it");
-    assert_eq!(wb.len(), 10);
 }

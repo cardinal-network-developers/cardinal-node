@@ -253,6 +253,15 @@ pub struct Result {
     pub events: u64,
     /// Packets lost.
     pub lost: u64,
+    /// Wire bytes each node sent, acknowledgements of what it received
+    /// included.
+    pub sent: Vec<u64>,
+    /// Of those, stream bytes of objects messages.
+    pub sent_objects: Vec<u64>,
+    /// Objects each node pushed.
+    pub pushed: Vec<u64>,
+    /// Objects each node got twice.
+    pub dups: Vec<u64>,
 }
 
 /// The simulation of node 0 (the receiver) with peers 1..n.
@@ -288,11 +297,32 @@ impl Sim {
         flow: bool,
         seed: u64,
     ) -> Sim {
+        let links: Vec<(PeerId, PeerId, Profile)> =
+            (1..nodes.len()).map(|p| (0, p, profile)).collect();
+        Sim::with_links(nodes, &links, target, count_cpu, cc, flow, seed)
+    }
+
+    /// Nodes linked as `links` says, each link with its own profile; each
+    /// node is told what a round trip of each of its links is worth.
+    pub fn with_links(
+        mut nodes: Vec<Node>,
+        links: &[(PeerId, PeerId, Profile)],
+        target: usize,
+        count_cpu: bool,
+        cc: bool,
+        flow: bool,
+        seed: u64,
+    ) -> Sim {
         let n = nodes.len();
         let mut dirs = Vec::new();
         let mut dir_of = HashMap::new();
-        for p in 1..n {
-            for (a, b) in [(0, p), (p, 0)] {
+        for &(x, y, profile) in links {
+            let rtt_bytes = (profile.rate * profile.rtt).min(256.0 * 1024.0);
+            nodes[x].link(y, rtt_bytes);
+            nodes[y].link(x, rtt_bytes);
+            nodes[x].link_rtt(y, profile.rtt);
+            nodes[y].link_rtt(x, profile.rtt);
+            for (a, b) in [(x, y), (y, x)] {
                 dir_of.insert((a, b), dirs.len());
                 dirs.push(Dir {
                     from: a,
@@ -377,6 +407,7 @@ impl Sim {
     fn run<F: FnOnce(&mut Node) -> Vec<Out>>(&mut self, node: PeerId, t: Ns, f: F) {
         let start = t.max(self.busy_until[node]);
         let c0 = Instant::now();
+        self.nodes[node].now = start as f64 / 1e9;
         let outs = f(&mut self.nodes[node]);
         let dt = c0.elapsed().as_secs_f64();
         self.cpu[node] += dt;
@@ -661,9 +692,17 @@ impl Sim {
     }
 
     /// Starts node 0's reconciliation with every peer and runs to the end.
-    pub fn run_all(mut self, limit: Ns) -> Result {
+    pub fn run_all(self, limit: Ns) -> Result {
         let peers: Vec<PeerId> = (1..self.nodes.len()).collect();
-        self.run(0, 0, |n| n.start(&peers));
+        self.run_starts(vec![(0, peers)], limit)
+    }
+
+    /// Starts each node's reconciliation with the peers given beside it,
+    /// all at once, and runs to the end.
+    pub fn run_starts(mut self, starts: Vec<(PeerId, Vec<PeerId>)>, limit: Ns) -> Result {
+        for (node, peers) in starts {
+            self.run(node, 0, |n| n.start(&peers));
+        }
         while let Some(Reverse((t, seq))) = self.queue.pop() {
             if t > limit {
                 break;
@@ -700,8 +739,11 @@ impl Sim {
         }
         let n = self.nodes.len();
         for p in 1..n {
-            let up = &self.dirs[self.dir_of[&(0, p)]];
-            let down = &self.dirs[self.dir_of[&(p, 0)]];
+            let (Some(&u), Some(&d)) = (self.dir_of.get(&(0, p)), self.dir_of.get(&(p, 0))) else {
+                continue;
+            };
+            let up = &self.dirs[u];
+            let down = &self.dirs[d];
             // Acks for what one side sent travel the other way.
             self.res.up.push(up.wire + down.acks / 2 * ACK);
             self.res.down.push(down.wire + up.acks / 2 * ACK);
@@ -709,6 +751,15 @@ impl Sim {
             self.res.down_objects.push(down.object_bytes);
             self.res.lost += up.lost + down.lost;
         }
+        self.res.sent = vec![0; n];
+        self.res.sent_objects = vec![0; n];
+        for dir in &self.dirs {
+            let back = &self.dirs[self.dir_of[&(dir.to, dir.from)]];
+            self.res.sent[dir.from] += dir.wire + back.acks / 2 * ACK;
+            self.res.sent_objects[dir.from] += dir.object_bytes;
+        }
+        self.res.pushed = self.nodes.iter().map(|x| x.c.pushed).collect();
+        self.res.dups = self.nodes.iter().map(|x| x.c.dup_objects).collect();
         self.res.cpu = self.cpu.clone();
         let r = &self.nodes[0].c;
         self.res.dup = r.dup_objects;

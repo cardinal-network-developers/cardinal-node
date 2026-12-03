@@ -1,107 +1,124 @@
 //! Messages of the `sync` service (`sync.md#messages`).
+//!
+//! Each message is checked here on its own: its fields, their types, and
+//! the rules one message can break by itself. What spans messages (a turn
+//! going on where the one before stopped, a count that stays one value,
+//! ids on the right side) is the exchange's ([`crate::exchange`]).
 
 use cardinal_encoding::{Record, SchemaError, Value};
 
-use crate::{Fingerprint, Id, Label, SyncError};
+use crate::riblt::{self, Symbol};
+use crate::{Id, Label, SyncError};
 
-/// What a range asks of the receiver.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Mode {
-    /// 0: nothing to do.
-    Skip,
-    /// 1: the sender's fingerprint of the range.
-    Fingerprint(Fingerprint),
-    /// 2: every id the sender holds in the range.
-    List(Vec<Id>),
-    /// 3: ids the sender holds in the range that the receiver lacks.
-    YouLack(Vec<Id>),
+/// The most bytes a message of op 6 or 7 may take, and what an `objects`
+/// message holds where its objects allow.
+pub const MAX_MESSAGE: usize = 64 * 1024;
+
+/// Ops 1 (the range drill-down) and 5 (the summary), retired by D113: a
+/// device ignores them, as any op it does not know. One that sends them runs
+/// software from before D113.
+pub const RETIRED_OPS: [u64; 2] = [1, 5];
+
+/// A stripe the opener names for the responder to push (`sync.md#push`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stripe {
+    /// Which part, below `of` (field 7).
+    pub index: u32,
+    /// Of how many parts, 1 to 256 (field 8).
+    pub of: u32,
+    /// The most bytes of objects to push (field 9); `None`, the whole
+    /// stripe.
+    pub at_most: Option<u64>,
 }
 
-impl Mode {
-    /// The mode number.
-    pub fn number(&self) -> u64 {
+impl Stripe {
+    /// Every id, with no cap.
+    pub const ALL: Stripe = Stripe {
+        index: 0,
+        of: 1,
+        at_most: None,
+    };
+
+    /// Whether `id` is in it.
+    pub fn holds(&self, id: &Id) -> bool {
+        riblt::in_stripe(id, self.index, self.of)
+    }
+}
+
+/// What a turn's message carries: symbols or ids, never both.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Body {
+    /// Fields 3 and 4: coded symbols from index `first`, packed.
+    Symbols {
+        /// The index of the first.
+        first: u64,
+        /// One or more symbols, written one after another.
+        packed: Vec<u8>,
+    },
+    /// Field 5: ids the opener holds, ascending.
+    Ids(Vec<Id>),
+}
+
+/// Op 6, symbols, which only the opener sends.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Symbols {
+    /// The set.
+    pub label: Label,
+    /// How many ids the opener's set holds.
+    pub count: u64,
+    /// Symbols or ids.
+    pub body: Body,
+    /// Whether it ends its turn (field 6).
+    pub end: bool,
+    /// Fields 7 to 9, in the first message only.
+    pub stripe: Option<Stripe>,
+}
+
+/// What an answer says (op 7, field 2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Status {
+    /// 0: the difference is known; the ids are what the receiver lacks
+    /// that the sender did not push.
+    Decoded,
+    /// 1: send this many more symbols.
+    More(u64),
+    /// 2: the ids are every id the responder holds.
+    MyIds,
+    /// 3: list every id you hold, instead of symbols.
+    YourIds,
+    /// 4: the ids are what the sender lacks: push their objects.
+    PushMe,
+}
+
+impl Status {
+    /// The status number.
+    pub fn number(self) -> u64 {
         match self {
-            Mode::Skip => 0,
-            Mode::Fingerprint(_) => 1,
-            Mode::List(_) => 2,
-            Mode::YouLack(_) => 3,
+            Status::Decoded => 0,
+            Status::More(_) => 1,
+            Status::MyIds => 2,
+            Status::YourIds => 3,
+            Status::PushMe => 4,
         }
     }
 }
 
-/// One range of a reconcile message: from the previous range's upper bound
-/// (or the start), inclusive, to `upper`, exclusive (or the end).
+/// Op 7, an answer.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Range {
-    /// Exclusive upper bound; `None` in the final range.
-    pub upper: Option<Id>,
-    /// What to do with the range.
-    pub mode: Mode,
-}
-
-impl Range {
-    /// The record form `{1: upper bound, 2: mode, 3: payload}`.
-    pub fn to_record(&self) -> Record {
-        let r = Record::new()
-            .with_opt(1, self.upper)
-            .with(2, self.mode.number());
-        match &self.mode {
-            Mode::Skip => r,
-            Mode::Fingerprint(f) => r.with(3, *f),
-            Mode::List(ids) | Mode::YouLack(ids) => r.with(3, id_list(ids)),
-        }
-    }
-
-    /// Reads the record form.
-    pub fn from_record(r: &Record) -> Result<Range, SyncError> {
-        let upper = r.opt_bytes_n::<32>(1)?;
-        let mode = match r.uint(2)? {
-            0 => Mode::Skip,
-            1 => Mode::Fingerprint(r.bytes_n::<16>(3)?),
-            2 => Mode::List(read_ids(r, 3)?),
-            3 => Mode::YouLack(read_ids(r, 3)?),
-            _ => return Err(SchemaError::Invalid("unknown range mode").into()),
-        };
-        Ok(Range { upper, mode })
-    }
-
-    /// Bytes this range adds to a message.
-    pub fn encoded_len(&self) -> usize {
-        self.to_record().encoded_len()
-    }
-}
-
-fn id_list(ids: &[Id]) -> Value {
-    Value::List(ids.iter().map(|id| Value::from(*id)).collect())
-}
-
-fn read_ids(r: &Record, key: u64) -> Result<Vec<Id>, SyncError> {
-    r.list(key)?
-        .iter()
-        .map(|v| {
-            v.as_bytes()
-                .and_then(|b| <[u8; 32]>::try_from(b).ok())
-                .ok_or(SyncError::Schema(SchemaError::Invalid(
-                    "ids must be 32 bytes",
-                )))
-        })
-        .collect()
+pub struct Answer {
+    /// The set.
+    pub label: Label,
+    /// What it says.
+    pub status: Status,
+    /// Ids, by status, ascending.
+    pub ids: Vec<Id>,
+    /// Whether it is the last message of its answer (field 5).
+    pub last: bool,
 }
 
 /// A message of the `sync` service.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Message {
-    /// 1: `{0: 1, 1: label, 2: ranges, 3: end of turn}`.
-    Reconcile {
-        /// The set.
-        label: Label,
-        /// Ascending ranges, going on from where the turn's previous
-        /// message stopped; the turn's messages together cover every id.
-        ranges: Vec<Range>,
-        /// Whether this is the last message of its turn (field 3, written
-        /// only when true).
-        end: bool,
-    },
     /// 2: `{0: 2, 1: label, 2: ids}`; at most [`MAX_WANT`](crate::MAX_WANT) ids.
     Want {
         /// The set.
@@ -123,37 +140,56 @@ pub enum Message {
         /// The latest objects the sender holds.
         ids: Vec<Id>,
     },
-    /// 5: `{0: 5, 1: label, 2: count, 3: nonce, 4: bits, 5: short ids,
-    /// 6: end of turn}`, on long delays (`sync.md#long-delays`).
-    Summary {
-        /// The set.
-        label: Label,
-        /// How many ids the sender holds in the set.
-        count: u64,
-        /// Random, new for each summary.
-        nonce: [u8; 32],
-        /// The length of a short id in bits: a multiple of 8, 8 to 256.
-        bits: u32,
-        /// This message's short ids, ascending, written one after another.
-        short_ids: Vec<u8>,
-        /// Whether this is the last message of the summary (field 6,
-        /// written only when true).
-        end: bool,
-    },
+    /// 6: symbols, or the opener's ids.
+    Symbols(Symbols),
+    /// 7: an answer.
+    Answer(Answer),
+}
+
+fn id_list(ids: &[Id]) -> Value {
+    Value::List(ids.iter().map(|id| Value::from(*id)).collect())
+}
+
+fn read_ids(r: &Record, key: u64) -> Result<Vec<Id>, SyncError> {
+    r.list(key)?
+        .iter()
+        .map(|v| {
+            v.as_bytes()
+                .and_then(|b| <[u8; 32]>::try_from(b).ok())
+                .ok_or(SyncError::Schema(SchemaError::Invalid(
+                    "ids must be 32 bytes",
+                )))
+        })
+        .collect()
+}
+
+/// Ids of an exchange: 32 bytes and strictly ascending.
+fn read_ascending(r: &Record, key: u64) -> Result<Vec<Id>, SyncError> {
+    let ids = read_ids(r, key).map_err(|_| SyncError::Malformed("ids that are not 32 bytes"))?;
+    if ids.windows(2).any(|w| w[0] >= w[1]) {
+        return Err(SyncError::Malformed("ids that are not ascending"));
+    }
+    Ok(ids)
+}
+
+/// A field that is `true` or left out.
+fn read_true(r: &Record, key: u64) -> Result<bool, SyncError> {
+    match r.get(key) {
+        None => Ok(false),
+        Some(v) if v.as_uint() == Some(1) => Ok(true),
+        Some(_) => Err(SyncError::Malformed("a mark that is not true")),
+    }
+}
+
+fn malformed(e: SchemaError) -> SyncError {
+    let _ = e;
+    SyncError::Malformed("a field of the wrong type")
 }
 
 impl Message {
     /// The record form.
     pub fn to_record(&self) -> Record {
         match self {
-            Message::Reconcile { label, ranges, end } => Record::new()
-                .with(0, 1u64)
-                .with(1, *label)
-                .with(
-                    2,
-                    Value::List(ranges.iter().map(|r| r.to_record().into()).collect()),
-                )
-                .with_opt(3, end.then_some(1u64)),
             Message::Want { label, ids } => Record::new()
                 .with(0, 2u64)
                 .with(1, *label)
@@ -168,43 +204,50 @@ impl Message {
                 .with(0, 4u64)
                 .with(1, *label)
                 .with(2, id_list(ids)),
-            Message::Summary {
-                label,
-                count,
-                nonce,
-                bits,
-                short_ids,
-                end,
-            } => Record::new()
-                .with(0, 5u64)
-                .with(1, *label)
-                .with(2, *count)
-                .with(3, *nonce)
-                .with(4, u64::from(*bits))
-                .with(5, short_ids.clone())
-                .with_opt(6, end.then_some(1u64)),
+            Message::Symbols(s) => {
+                let mut r = Record::new()
+                    .with(0, 6u64)
+                    .with(1, s.label)
+                    .with(2, s.count);
+                match &s.body {
+                    Body::Symbols { first, packed } => {
+                        r = r.with(3, *first).with(4, packed.clone());
+                    }
+                    Body::Ids(ids) => r = r.with(5, id_list(ids)),
+                }
+                r.with_opt(6, s.end.then_some(1u64))
+                    .with_opt(7, s.stripe.map(|t| u64::from(t.index)))
+                    .with_opt(8, s.stripe.map(|t| u64::from(t.of)))
+                    .with_opt(9, s.stripe.and_then(|t| t.at_most))
+            }
+            Message::Answer(a) => Record::new()
+                .with(0, 7u64)
+                .with(1, a.label)
+                .with(2, a.status.number())
+                .with_opt(
+                    3,
+                    match a.status {
+                        Status::More(n) => Some(n),
+                        _ => None,
+                    },
+                )
+                .with_opt(4, (!a.ids.is_empty()).then(|| id_list(&a.ids)))
+                .with_opt(5, a.last.then_some(1u64)),
         }
     }
 
-    /// Reads the record form. Ranges of a reconcile message are checked:
-    /// at least one, upper bounds strictly ascending, and the last
-    /// open-ended exactly when the message ends its turn. A summary's bits
-    /// are checked, and its short ids for whole length and order within the
-    /// message; what spans messages is [`SummaryReader`](crate::SummaryReader)'s.
+    /// Reads the record form, checking what one message can break by
+    /// itself. A message of op 6 or 7 that breaks a rule is
+    /// [`SyncError::Malformed`]; an op this implementation does not know,
+    /// the retired 1 and 5 among them, is [`SyncError::UnknownOp`], which a
+    /// device ignores.
     pub fn from_record(r: &Record) -> Result<Message, SyncError> {
         let op = r.uint(0)?;
+        if matches!(op, 6 | 7) {
+            return Message::exchange_from_record(op, r);
+        }
         let label = r.bytes_n::<32>(1)?;
         Ok(match op {
-            1 => {
-                let ranges = r
-                    .record_list(2)?
-                    .into_iter()
-                    .map(Range::from_record)
-                    .collect::<Result<Vec<_>, _>>()?;
-                let end = r.opt_bool(3)?.unwrap_or(false);
-                check_ranges(&ranges, end)?;
-                Message::Reconcile { label, ranges, end }
-            }
             2 => Message::Want {
                 label,
                 ids: read_ids(r, 2)?,
@@ -225,36 +268,120 @@ impl Message {
                 label,
                 ids: read_ids(r, 2)?,
             },
-            5 => {
-                let bits = r.uint(4)?;
-                if !(8..=256).contains(&bits) || bits % 8 != 0 {
-                    return Err(SyncError::BadSummary(
-                        "bits must be a multiple of 8 from 8 to 256",
-                    ));
-                }
-                let short_ids = r.bytes(5)?.to_vec();
-                let width = (bits / 8) as usize;
-                if short_ids.len() % width != 0 {
-                    return Err(SyncError::BadSummary("short ids are not whole"));
-                }
-                if short_ids
-                    .chunks(width)
-                    .zip(short_ids.chunks(width).skip(1))
-                    .any(|(a, b)| a > b)
-                {
-                    return Err(SyncError::BadSummary("short ids must ascend"));
-                }
-                Message::Summary {
-                    label,
-                    count: r.uint(2)?,
-                    nonce: r.bytes_n::<32>(3)?,
-                    bits: bits as u32,
-                    short_ids,
-                    end: r.opt_bool(6)?.unwrap_or(false),
-                }
-            }
             _ => return Err(SyncError::UnknownOp(op)),
         })
+    }
+
+    fn exchange_from_record(op: u64, r: &Record) -> Result<Message, SyncError> {
+        if r.encoded_len() > MAX_MESSAGE {
+            return Err(SyncError::Malformed("a message over 64 KiB"));
+        }
+        let label = r.bytes_n::<32>(1).map_err(malformed)?;
+        if op == 6 {
+            let count = r.uint(2).map_err(malformed)?;
+            let body = match (r.get(4), r.get(5)) {
+                (Some(_), None) => {
+                    let packed = r.bytes(4).map_err(malformed)?.to_vec();
+                    if packed.is_empty() {
+                        return Err(SyncError::Malformed("no symbols"));
+                    }
+                    riblt::unpack(&packed)?;
+                    let first = r
+                        .opt_uint(3)
+                        .map_err(malformed)?
+                        .ok_or(SyncError::Malformed("symbols with no first index"))?;
+                    Body::Symbols { first, packed }
+                }
+                (None, Some(_)) => {
+                    if r.contains(3) {
+                        return Err(SyncError::Malformed("a first index with no symbols"));
+                    }
+                    Body::Ids(read_ascending(r, 5)?)
+                }
+                (Some(_), Some(_)) => {
+                    return Err(SyncError::Malformed("both symbols and ids"));
+                }
+                (None, None) => return Err(SyncError::Malformed("neither symbols nor ids")),
+            };
+            let stripe = match (
+                r.opt_uint(7).map_err(malformed)?,
+                r.opt_uint(8).map_err(malformed)?,
+            ) {
+                (Some(i), Some(k)) if (1..=256).contains(&k) && i < k => {
+                    let at_most = r.opt_uint(9).map_err(malformed)?;
+                    if at_most == Some(0) {
+                        return Err(SyncError::Malformed("push at most nothing"));
+                    }
+                    Some(Stripe {
+                        index: i as u32,
+                        of: k as u32,
+                        at_most,
+                    })
+                }
+                (None, None) => {
+                    if r.contains(9) {
+                        return Err(SyncError::Malformed("push at most with no stripe"));
+                    }
+                    None
+                }
+                _ => return Err(SyncError::Malformed("a stripe out of range")),
+            };
+            return Ok(Message::Symbols(Symbols {
+                label,
+                count,
+                body,
+                end: read_true(r, 6)?,
+                stripe,
+            }));
+        }
+        let status = match r.uint(2).map_err(malformed)? {
+            0 => Status::Decoded,
+            1 => {
+                let n = r
+                    .opt_uint(3)
+                    .map_err(malformed)?
+                    .ok_or(SyncError::Malformed("more with no number"))?;
+                if n == 0 {
+                    return Err(SyncError::Malformed("more for no symbols"));
+                }
+                Status::More(n)
+            }
+            2 => Status::MyIds,
+            3 => Status::YourIds,
+            4 => Status::PushMe,
+            _ => return Err(SyncError::Malformed("an unknown status")),
+        };
+        if !matches!(status, Status::More(_)) && r.contains(3) {
+            return Err(SyncError::Malformed("more with another status"));
+        }
+        let ids = match r.get(4) {
+            None => Vec::new(),
+            Some(_) => {
+                if !matches!(status, Status::Decoded | Status::MyIds | Status::PushMe) {
+                    return Err(SyncError::Malformed("ids with a status that has none"));
+                }
+                let ids = read_ascending(r, 4)?;
+                if ids.is_empty() {
+                    return Err(SyncError::Malformed("an empty list of ids"));
+                }
+                ids
+            }
+        };
+        if status == Status::PushMe && ids.is_empty() {
+            return Err(SyncError::Malformed("a push me that names nothing"));
+        }
+        let last = read_true(r, 5)?;
+        if matches!(status, Status::More(_) | Status::YourIds) && !last {
+            return Err(SyncError::Malformed(
+                "an answer of one message not marked last",
+            ));
+        }
+        Ok(Message::Answer(Answer {
+            label,
+            status,
+            ids,
+            last,
+        }))
     }
 
     /// The canonical encoding.
@@ -270,106 +397,36 @@ impl Message {
     /// The label (or, for heads, the space id) the message is about.
     pub fn label(&self) -> &Label {
         match self {
-            Message::Reconcile { label, .. }
-            | Message::Want { label, .. }
+            Message::Want { label, .. }
             | Message::Objects { label, .. }
-            | Message::Summary { label, .. } => label,
-            Message::Heads { label, .. } => label,
+            | Message::Heads { label, .. } => label,
+            Message::Symbols(s) => &s.label,
+            Message::Answer(a) => &a.label,
         }
     }
 }
 
-/// Checks the ranges of one message: non-empty, strictly ascending upper
-/// bounds, and the last one open-ended exactly when the message ends its
-/// turn (`sync.md#messages`). That one message goes on where the one before
-/// it stopped is the [`Reconciler`](crate::Reconciler)'s to check.
-pub(crate) fn check_ranges(ranges: &[Range], end: bool) -> Result<(), SyncError> {
-    let Some((last, init)) = ranges.split_last() else {
-        return Err(SyncError::BadRanges("no ranges"));
-    };
-    if end && last.upper.is_some() {
-        return Err(SyncError::BadRanges(
-            "a turn's final range must be open-ended",
-        ));
-    }
-    if !end && last.upper.is_none() {
-        return Err(SyncError::BadRanges(
-            "only a turn's final range may be open-ended",
-        ));
-    }
-    if let (Some(u), Some(p)) = (&last.upper, init.last().and_then(|r| r.upper.as_ref())) {
-        if p >= u {
-            return Err(SyncError::BadRanges("upper bounds must ascend"));
-        }
-    }
-    let mut prev: Option<&Id> = None;
-    for r in init {
-        let Some(u) = &r.upper else {
-            return Err(SyncError::BadRanges(
-                "only the final range may be open-ended",
-            ));
-        };
-        if prev.is_some_and(|p| p >= u) {
-            return Err(SyncError::BadRanges("upper bounds must ascend"));
-        }
-        prev = Some(u);
-    }
-    Ok(())
+/// The symbols of a message of op 6, unpacked (checked when it was read).
+pub fn symbols_of(packed: &[u8]) -> Vec<Symbol> {
+    riblt::unpack(packed).unwrap_or_default()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn sym(m: &Message) -> Result<Message, SyncError> {
+        Message::decode(&m.encode())
+    }
+
     #[test]
     fn round_trips() {
+        let packed = riblt::pack(&[Symbol {
+            sum: [3; 32],
+            check: 9,
+            count: 2,
+        }]);
         let msgs = vec![
-            Message::Reconcile {
-                label: [1; 32],
-                ranges: vec![
-                    Range {
-                        upper: Some([2; 32]),
-                        mode: Mode::Skip,
-                    },
-                    Range {
-                        upper: Some([3; 32]),
-                        mode: Mode::Fingerprint([9; 16]),
-                    },
-                    Range {
-                        upper: Some([4; 32]),
-                        mode: Mode::List(vec![[3; 32], [3u8; 32].map(|x| x + 1)]),
-                    },
-                    Range {
-                        upper: None,
-                        mode: Mode::YouLack(vec![]),
-                    },
-                ],
-                end: true,
-            },
-            Message::Reconcile {
-                label: [1; 32],
-                ranges: vec![Range {
-                    upper: Some([2; 32]),
-                    mode: Mode::Skip,
-                }],
-                end: false,
-            },
-            Message::Summary {
-                label: [1; 32],
-                count: 3,
-                nonce: [4; 32],
-                bits: 16,
-                short_ids: vec![0, 1, 0, 1, 9, 9],
-                end: true,
-            },
-            Message::Summary {
-                label: [1; 32],
-                count: 0,
-                nonce: [4; 32],
-                bits: 8,
-                short_ids: vec![],
-                end: false,
-            },
             Message::Want {
                 label: [1; 32],
                 ids: vec![[5; 32]],
@@ -382,74 +439,142 @@ mod tests {
                 label: [7; 32],
                 ids: vec![[8; 32], [9; 32]],
             },
+            Message::Symbols(Symbols {
+                label: [1; 32],
+                count: 2,
+                body: Body::Symbols {
+                    first: 0,
+                    packed: packed.clone(),
+                },
+                end: true,
+                stripe: Some(Stripe {
+                    index: 1,
+                    of: 3,
+                    at_most: Some(4096),
+                }),
+            }),
+            Message::Symbols(Symbols {
+                label: [1; 32],
+                count: 0,
+                body: Body::Ids(vec![]),
+                end: true,
+                stripe: Some(Stripe::ALL),
+            }),
+            Message::Answer(Answer {
+                label: [1; 32],
+                status: Status::More(7),
+                ids: vec![],
+                last: true,
+            }),
+            Message::Answer(Answer {
+                label: [1; 32],
+                status: Status::PushMe,
+                ids: vec![[1; 32], [2; 32]],
+                last: false,
+            }),
+            Message::Answer(Answer {
+                label: [1; 32],
+                status: Status::Decoded,
+                ids: vec![],
+                last: true,
+            }),
         ];
         for m in msgs {
-            assert_eq!(Message::decode(&m.encode()).unwrap(), m);
+            assert_eq!(sym(&m).unwrap(), m);
         }
     }
 
     #[test]
-    fn rejects_bad_ranges() {
-        let bad = |ranges: Vec<Range>| {
-            Message::decode(
-                &Message::Reconcile {
-                    label: [0; 32],
-                    ranges,
-                    end: true,
-                }
-                .encode(),
-            )
-            .is_err()
-        };
-        assert!(bad(vec![]));
-        assert!(bad(vec![Range {
-            upper: Some([1; 32]),
-            mode: Mode::Skip
-        }]));
-        assert!(bad(vec![
-            Range {
-                upper: Some([2; 32]),
-                mode: Mode::Skip
-            },
-            Range {
-                upper: Some([1; 32]),
-                mode: Mode::Skip
-            },
-            Range {
-                upper: None,
-                mode: Mode::Skip
-            }
-        ]));
-        assert!(bad(vec![
-            Range {
-                upper: None,
-                mode: Mode::Skip
-            },
-            Range {
-                upper: None,
-                mode: Mode::Skip
-            }
-        ]));
+    fn retired_and_unknown_ops_are_unknown() {
+        for op in [1u64, 5, 8, 99] {
+            let r = Record::new().with(0, op).with(1, [0u8; 32]);
+            assert_eq!(
+                Message::from_record(&r),
+                Err(SyncError::UnknownOp(op)),
+                "op {op}"
+            );
+        }
     }
 
     #[test]
-    fn rejects_bad_summaries() {
-        let summary = |bits: u32, short_ids: Vec<u8>| Message::Summary {
-            label: [0; 32],
-            count: 2,
-            nonce: [0; 32],
-            bits,
-            short_ids,
-            end: true,
+    fn what_one_message_can_break() {
+        let base = || Record::new().with(0, 6u64).with(1, [0u8; 32]).with(2, 1u64);
+        let packed = riblt::pack(&[Symbol {
+            sum: [3; 32],
+            check: 9,
+            count: 1,
+        }]);
+        let bad = |r: Record| matches!(Message::from_record(&r), Err(SyncError::Malformed(_)));
+        assert!(!bad(base().with(3, 0u64).with(4, packed.clone())));
+        assert!(bad(base().with(4, packed.clone())), "no first");
+        assert!(
+            bad(base().with(3, 0u64).with(4, packed[..40].to_vec())),
+            "not whole"
+        );
+        assert!(
+            bad(base().with(3, 0u64).with(4, Vec::<u8>::new())),
+            "no symbols"
+        );
+        assert!(bad(base()
+            .with(3, 0u64)
+            .with(4, packed.clone())
+            .with(5, id_list(&[[1; 32]]))));
+        assert!(bad(base()), "neither");
+        assert!(
+            bad(base().with(5, id_list(&[[2; 32], [1; 32]]))),
+            "descending"
+        );
+        assert!(
+            bad(base().with(5, id_list(&[[1; 32], [1; 32]]))),
+            "repeated"
+        );
+        assert!(bad(
+            base().with(5, Value::List(vec![Value::from(vec![1u8; 31])]))
+        ));
+        assert!(bad(base().with(5, id_list(&[[1; 32]])).with(3, 0u64)));
+        assert!(
+            bad(base().with(5, id_list(&[[1; 32]])).with(6, 0u64)),
+            "end false"
+        );
+        let ids = || base().with(5, id_list(&[[1; 32]]));
+        assert!(!bad(ids().with(7, 0u64).with(8, 1u64)));
+        assert!(!bad(ids().with(7, 255u64).with(8, 256u64).with(9, 1u64)));
+        assert!(bad(ids().with(7, 1u64).with(8, 1u64)), "out of range");
+        assert!(bad(ids().with(7, 0u64).with(8, 257u64)));
+        assert!(bad(ids().with(7, 0u64).with(8, 0u64)));
+        assert!(bad(ids().with(7, 0u64)), "half a stripe");
+        assert!(bad(ids().with(9, 10u64)), "a cap with no stripe");
+        assert!(bad(ids().with(7, 0u64).with(8, 1u64).with(9, 0u64)));
+
+        let ans = |status: u64| {
+            Record::new()
+                .with(0, 7u64)
+                .with(1, [0u8; 32])
+                .with(2, status)
         };
-        let ok = |m: Message| Message::decode(&m.encode()).is_ok();
-        assert!(ok(summary(16, vec![0, 1, 0, 2])));
-        assert!(ok(summary(16, vec![0, 1, 0, 1])), "equal ones each listed");
-        assert!(!ok(summary(16, vec![0, 2, 0, 1])), "descending");
-        assert!(!ok(summary(16, vec![0, 1, 0])), "not whole");
-        assert!(!ok(summary(12, vec![0, 1, 0, 2])), "not a multiple of 8");
-        assert!(!ok(summary(0, vec![])));
-        assert!(!ok(summary(264, vec![])));
-        assert!(ok(summary(256, vec![7; 32])));
+        assert!(!bad(ans(1).with(3, 5u64).with(5, 1u64)));
+        assert!(bad(ans(1).with(5, 1u64)), "more with no number");
+        assert!(bad(ans(1).with(3, 0u64).with(5, 1u64)));
+        assert!(bad(ans(1).with(3, 5u64)), "one message, not last");
+        assert!(bad(ans(3)), "your ids not last");
+        assert!(bad(ans(0).with(3, 5u64)));
+        assert!(bad(ans(5).with(5, 1u64)), "unknown status");
+        assert!(bad(ans(4).with(5, 1u64)), "push me naming nothing");
+        assert!(bad(ans(1)
+            .with(3, 1u64)
+            .with(4, id_list(&[[1; 32]]))
+            .with(5, 1u64)));
+        assert!(bad(ans(0).with(4, Value::List(vec![])).with(5, 1u64)));
+        assert!(!bad(ans(0).with(5, 1u64)));
+        assert!(!bad(ans(2)));
+        // Over 64 KiB.
+        let many: Vec<Id> = (0..2100u32)
+            .map(|i| {
+                let mut id = [0u8; 32];
+                id[..4].copy_from_slice(&i.to_be_bytes());
+                id
+            })
+            .collect();
+        assert!(bad(ans(0).with(4, id_list(&many))));
     }
 }

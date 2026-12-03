@@ -209,7 +209,7 @@ fn drive(
     let dispatch = |outs: Vec<Out>, writers: &mut HashMap<StreamId, mpsc::UnboundedSender<Out>>| {
         for o in outs {
             let st = o.stream;
-            if !writers.contains_key(&st) {
+            let w = writers.entry(st).or_insert_with(|| {
                 let s = &sessions[&o.to];
                 let stream = s
                     .open_stream(Service::SYNC, Priority::Background)
@@ -218,9 +218,9 @@ fn drive(
                 let (wtx, wrx) = mpsc::unbounded_channel();
                 rt.spawn(write_loop(w, wrx, label, size));
                 rt.spawn(read_loop(r, o.to, st, tx.clone()));
-                writers.insert(st, wtx);
-            }
-            let _ = writers[&st].send(o);
+                wtx
+            });
+            let _ = w.send(o);
         }
     };
     let record = |node: &Node, dt: Duration| {
@@ -321,6 +321,11 @@ async fn main() {
         rtt_bytes: (p.rate * p.rtt).min(256.0 * 1024.0),
         kept: args.iter().any(|a| a == "--kept"),
         fetch_budget: 32 << 20,
+        capped: true,
+        notices: false,
+        skip_held: false,
+        own_order: false,
+        adaptive: false,
     };
     let label = *blake3::hash(b"bench label").as_bytes();
     let link = Link {

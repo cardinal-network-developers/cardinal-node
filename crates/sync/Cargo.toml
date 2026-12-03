@@ -1,6 +1,6 @@
 [package]
 name = "cardinal-sync"
-description = "Range-based set reconciliation, object fetching, blob transfer messages, and bundles of the Cardinal protocol"
+description = "Rateless set reconciliation with push, object fetching, blob transfer messages, and bundles of the Cardinal protocol"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -16,8 +16,3 @@ blake3.workspace = true
 proptest.workspace = true
 serde_json.workspace = true
 hex.workspace = true
-
-[features]
-# Experimental rateless IBLT reconciliation, for benchmarks/reconcile.md
-# only: nothing in the daemon uses it.
-riblt = []

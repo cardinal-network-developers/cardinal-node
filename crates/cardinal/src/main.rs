@@ -2521,6 +2521,9 @@ fn print_devices(devs: &[api::Device]) {
             println!("      {f}");
         }
         print!("{}", unreadable_line(d.unreadable.as_ref()));
+        if d.old_software == Some(true) {
+            println!("      runs an older version, which cannot sync with this one: update it");
+        }
     }
 }
 

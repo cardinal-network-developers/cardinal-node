@@ -11,7 +11,7 @@ publish = false
 [dependencies]
 cardinal-encoding.workspace = true
 cardinal-crypto.workspace = true
-cardinal-sync = { workspace = true, features = ["riblt"] }
+cardinal-sync.workspace = true
 cardinal-link.workspace = true
 blake3.workspace = true
 tokio.workspace = true

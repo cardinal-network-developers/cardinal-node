@@ -2,7 +2,7 @@
 
 use cardinal_encoding::write_varint;
 
-use crate::Id;
+use cardinal_sync::{Id, SetStore};
 
 /// A 16-byte range fingerprint.
 pub type Fingerprint = [u8; 16];
@@ -81,29 +81,18 @@ pub fn fingerprint(sum: Sum, count: u64) -> Fingerprint {
     h.as_bytes()[..16].try_into().unwrap()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn arithmetic() {
-        let max = Sum([u64::MAX; 4]);
-        let one = Sum([1, 0, 0, 0]);
-        assert_eq!(max.plus(one), Sum::ZERO);
-        assert_eq!(Sum::ZERO.minus(one), max);
-        let a = Sum::of(&[0xab; 32]);
-        let b = Sum::of(&[0x17; 32]);
-        assert_eq!(a.plus(b).minus(b), a);
-        assert_eq!(Sum::of(&a.to_bytes()), a);
+/// Range sums and fingerprints over any set, from its ids: what the
+/// drill-down needed of a set before D113 retired it.
+pub trait RangeSums: SetStore {
+    /// The sum of the ids at positions `a .. b`.
+    fn sum(&self, a: usize, b: usize) -> Sum {
+        self.ids(a, b).iter().fold(Sum::ZERO, |s, id| s.add_id(id))
     }
 
-    #[test]
-    fn empty_fingerprint() {
-        let mut input = vec![0u8; 32];
-        input.push(0);
-        assert_eq!(
-            fingerprint(Sum::ZERO, 0)[..],
-            blake3::hash(&input).as_bytes()[..16]
-        );
+    /// The fingerprint of positions `a .. b`.
+    fn fingerprint(&self, a: usize, b: usize) -> Fingerprint {
+        fingerprint(self.sum(a, b), (b - a) as u64)
     }
 }
+
+impl<S: SetStore + ?Sized> RangeSums for S {}

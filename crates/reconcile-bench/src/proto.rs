@@ -1,19 +1,31 @@
 //! One device's side of reconciling one set with its peers, without I/O:
-//! messages in, messages out. The drill-down, summary, want and objects
-//! paths follow `crates/cardinald/src/net.rs` (`converse`,
-//! `answer_summary`, `Fetcher`, `fetch_worker`, `fetch_raw`); the RIBLT
-//! paths are this experiment's.
+//! messages in, messages out.
+//!
+//! - The drill-down and the summary follow node main's daemon before D113
+//!   (`crates/cardinald/src/net.rs` there: `converse`, `answer_summary`),
+//!   with the retired code kept in [`crate::legacy`].
+//! - RIBLT runs the daemon's own exchange (`cardinal_sync::exchange`), with
+//!   the choices `crates/cardinald/src/exchange.rs` makes: a stripe per
+//!   peer, capped at about a round trip of its link where there are several
+//!   peers (or not, to measure against); `push me` only with one peer;
+//!   ids listed in a stripe another peer is pushing deferred until that push
+//!   ends; and a device marked slow pushes nothing.
+//! - Wants follow `Fetcher`/`fetch_worker`: a [`Spread`], several batches in
+//!   flight per peer, the next asked as one is answered.
+//! - Notices, where on: a device that takes new objects tells its other
+//!   peers its newest (`heads`), and a peer that lacks it reconciles with
+//!   that device, as one that finds parents missing does.
 
 use std::collections::{HashMap, HashSet};
 
-use cardinal_sync::riblt::{
-    self, in_stripe, pack, unpack, Decoder, Encoder, Kept, RibltMessage, Status, IDS_PER_MESSAGE,
-    SYMBOLS_PER_MESSAGE,
-};
+use cardinal_sync::exchange::{choose_push, Opener, Responder, Step, Tuning};
+use cardinal_sync::riblt::Kept;
 use cardinal_sync::{
-    objects_messages, summary_bits, summary_messages, want_messages, Id, Label, MemSet, Message,
-    Reconciler, SetStore, Spread, SummaryReader, MAX_MESSAGE, MAX_WANT,
+    objects_messages, want_messages, Id, Label, MemSet, Message, SetStore, Spread, Status, Stripe,
+    MAX_WANT,
 };
+
+use crate::legacy::{self, summary_bits, summary_messages, Reconciler, SummaryReader};
 
 /// A node, by index.
 pub type PeerId = usize;
@@ -23,15 +35,14 @@ pub type StreamId = u64;
 /// How sets are reconciled.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Method {
-    /// Range-based drill-down, as on any link today.
+    /// Range-based drill-down, as on any link on main.
     Drill,
     /// A summary, the answer's objects, then the drill-down as backstop,
-    /// as on long links today.
+    /// as on long links on main.
     Summary,
-    /// RIBLT, with plain id lists where they are cheaper; wants.
+    /// RIBLT, with lists where they are cheaper; nothing pushed, wants.
     Riblt,
-    /// RIBLT, the responder pushing what the initiator lacks (its stripe of
-    /// it, with several peers).
+    /// RIBLT with push (D113): stripes, `push me`, and the rest by want.
     RibltPush,
 }
 
@@ -64,25 +75,69 @@ impl Method {
 pub struct Config {
     /// The method the initiator uses.
     pub method: Method,
-    /// `want` batches in flight per peer: 1 in the daemon today.
+    /// `want` batches in flight per peer: 8 in the daemon now, 1 before.
     pub want_window: usize,
     /// Symbols in a first RIBLT batch.
     pub first_symbols: usize,
-    /// What a round trip is worth, in bytes: the link's rate times its
-    /// round trip, but no more than 256 KiB, as a session's window early on
-    /// carries little more. A RIBLT responder weighs a round trip against
-    /// bytes.
+    /// What a round trip is worth, in bytes, where a link sets none of its
+    /// own ([`Node::link`]): the link's rate times its round trip, but no
+    /// more than 256 KiB.
     pub rtt_bytes: f64,
-    /// Whether RIBLT symbols are kept between reconciliations
-    /// ([`Kept`]), or coded from the set each time.
+    /// Whether RIBLT symbols are kept between reconciliations.
     pub kept: bool,
     /// The most a peer's fetcher has come or expected, in bytes, as the
     /// daemon's `FETCH_BUDGET` (0: no limit but the window).
     pub fetch_budget: usize,
+    /// Whether a stripe is capped at about a round trip of its link where
+    /// there are several peers (D113, "Also decided"); else the whole
+    /// stripe is pushed.
+    pub capped: bool,
+    /// Whether devices pass news on to their other peers.
+    pub notices: bool,
+    /// Whether a batch to ask for leaves out what is held by then.
+    pub skip_held: bool,
+    /// Whether each device asks for what it lacks in an order of its own,
+    /// not ascending.
+    pub own_order: bool,
+    /// Whether a peer is asked small batches, one at a time, until its
+    /// answers show it is fast: batches double (16 to 256 ids) and the
+    /// window grows by one while each answer comes within
+    /// [`QUICK`] plus two round trips, and fall back when one does not.
+    pub adaptive: bool,
+}
+
+/// An answer to a want that takes no longer than this, beyond two round
+/// trips, shows the peer can be asked for more.
+pub const QUICK: f64 = 0.25;
+
+/// The smallest batch an adaptive fetcher asks for.
+pub const SMALL_BATCH: usize = 8;
+
+impl Config {
+    /// The settings as the daemon has them, for `method`.
+    pub fn daemon(method: Method, rtt_bytes: f64, first_symbols: usize) -> Config {
+        Config {
+            method,
+            want_window: 8,
+            first_symbols,
+            rtt_bytes,
+            kept: false,
+            fetch_budget: 32 << 20,
+            capped: true,
+            notices: false,
+            skip_held: false,
+            own_order: false,
+            adaptive: false,
+        }
+    }
 }
 
 /// What the daemon guesses an object's size to be before it has seen one.
 const FIRST_GUESS: usize = 4096;
+
+/// The most this side takes unasked from a peer, as the push of a whole
+/// stripe: the daemon's, from its own devices.
+const PUSH_MOST: u64 = 4 << 30;
 
 /// What travels on a stream.
 #[derive(Clone, Debug)]
@@ -134,32 +189,26 @@ enum Conv {
     },
     /// Reading a summary, to answer it.
     SummaryIn { peer: PeerId, reader: SummaryReader },
-    /// A `want` of ours, waiting for its objects and the end.
+    /// A `want` of ours, waiting for its objects and the end; `direct`
+    /// where a notice asked it, outside the spread.
     WantOut {
         peer: PeerId,
         ids: Vec<Id>,
         guess: usize,
+        direct: bool,
+        at: f64,
     },
-    /// A RIBLT this side opened.
-    RibltInit {
+    /// An exchange this side opened.
+    Open {
         peer: PeerId,
-        log_pos: usize,
-        enc: Option<Box<Encoder>>,
-        ids_in: Vec<Id>,
-        lack_in: Vec<Id>,
-        push_in: Vec<Id>,
+        opener: Box<Opener>,
+        asked_of_me: bool,
     },
-    /// A RIBLT the peer opened.
-    RibltResp {
+    /// An exchange the peer opened.
+    Answer {
         peer: PeerId,
-        log_pos: usize,
-        remote_count: u64,
-        dec: Option<Box<Decoder>>,
-        stripe: Option<(u32, u32)>,
-        ids_in: Vec<Id>,
-        answered: bool,
-        /// It asked for the initiator's ids, and takes no more symbols.
-        asked_ids: bool,
+        responder: Box<Responder>,
+        asked_of_me: bool,
     },
     /// Over: what still arrives on it is ignored.
     Done,
@@ -174,12 +223,14 @@ pub struct Counters {
     pub dup_objects: u64,
     /// Turns of drill-down this node sent.
     pub turns: u64,
-    /// RIBLT batches of symbols (or lists) this node sent.
+    /// RIBLT turns this node opened or sent.
     pub batches: u64,
     /// Symbols this node sent.
     pub symbols: u64,
     /// `want` messages this node sent.
     pub wants: u64,
+    /// Objects this node pushed unasked or on `push me`.
+    pub pushed: u64,
 }
 
 /// One device.
@@ -196,18 +247,29 @@ pub struct Node {
     convs: HashMap<StreamId, Conv>,
     next_stream: u64,
     peers: Vec<PeerId>,
-    /// Push mode: peers whose push has ended, and ids listed by a peer
-    /// that another peer's push should bring.
-    push_done: HashSet<PeerId>,
-    deferred: Vec<(PeerId, Id)>,
-    /// Kept RIBLT symbols, and every id added since the start, so that the
-    /// set as it was when a reconciliation began can be had again.
+    /// What a round trip of each peer's link is worth, in bytes.
+    link: HashMap<PeerId, f64>,
+    /// Whether it pushes at all: a device on a slow or costly link does not.
+    pushes: bool,
+    /// Peers whose push of a stripe to this node has not ended, and ids
+    /// listed by a peer waiting for another's push to end.
+    pushing: HashMap<PeerId, Stripe>,
+    deferred: Vec<(PeerId, Id, PeerId)>,
+    /// Kept RIBLT symbols.
     kept: Option<Kept>,
-    added: Vec<Id>,
     /// Objects seen and their bytes, for the fetcher's estimate, and the
     /// bytes expected of each peer's batches in flight.
     seen: (usize, usize),
     expected: HashMap<PeerId, usize>,
+    /// Per peer, for an adaptive fetcher: ids per batch, and batches in
+    /// flight.
+    flow: HashMap<PeerId, (usize, usize)>,
+    /// Round trip of each peer's link, seconds.
+    rtts: HashMap<PeerId, f64>,
+    /// Bytes a second each peer's answers came at, lately.
+    rates: HashMap<PeerId, f64>,
+    /// The time now, seconds, set by whoever runs it.
+    pub now: f64,
     /// Counters.
     pub c: Counters,
 }
@@ -215,6 +277,9 @@ pub struct Node {
 impl Node {
     /// A node holding `set`, whose objects are `size(id)` bytes.
     pub fn new(me: PeerId, label: Label, cfg: Config, set: MemSet, size: fn(&Id) -> usize) -> Node {
+        let kept = cfg
+            .kept
+            .then(|| Kept::of_set(&label, &set, Kept::DEFAULT_LEN));
         Node {
             me,
             label,
@@ -226,33 +291,63 @@ impl Node {
             convs: HashMap::new(),
             next_stream: 0,
             peers: Vec::new(),
-            push_done: HashSet::new(),
+            link: HashMap::new(),
+            pushes: true,
+            pushing: HashMap::new(),
             deferred: Vec::new(),
-            kept: None,
-            added: Vec::new(),
+            kept,
             seen: (0, 0),
             expected: HashMap::new(),
+            flow: HashMap::new(),
+            rtts: HashMap::new(),
+            rates: HashMap::new(),
+            now: 0.0,
             c: Counters::default(),
         }
-        .keeping()
+        .ordered()
     }
 
-    /// With kept symbols, if the configuration says so: coded once here,
-    /// as a device would have them from before.
-    fn keeping(mut self) -> Node {
-        if self.cfg.kept {
-            self.kept = Some(Kept::of_set(&self.label, &self.set, Kept::DEFAULT_LEN));
+    fn ordered(mut self) -> Node {
+        if self.cfg.own_order {
+            let key = *blake3::hash(&(self.me as u64).to_le_bytes()).as_bytes();
+            self.spread = Spread::new().in_own_order(key);
         }
         self
     }
 
-    /// The set as it was when `pos` ids had been added.
-    fn set_at(&self, pos: usize) -> MemSet {
-        let mut s = self.set.clone();
-        for id in &self.added[pos..] {
-            s.remove(id);
+    /// Its link to `peer` has a round trip of `rtt` seconds.
+    pub fn link_rtt(&mut self, peer: PeerId, rtt: f64) {
+        self.rtts.insert(peer, rtt);
+    }
+
+    fn flow_of(&self, peer: PeerId) -> (usize, usize) {
+        if !self.cfg.adaptive {
+            return (MAX_WANT, self.cfg.want_window);
         }
-        s
+        self.flow.get(&peer).copied().unwrap_or((SMALL_BATCH, 1))
+    }
+
+    /// A device on a slow or costly link: it pushes nothing.
+    pub fn slow(mut self) -> Node {
+        self.pushes = false;
+        self
+    }
+
+    /// Its link to `peer` is worth `rtt_bytes` a round trip.
+    pub fn link(&mut self, peer: PeerId, rtt_bytes: f64) {
+        self.link.insert(peer, rtt_bytes);
+        if !self.peers.contains(&peer) {
+            self.peers.push(peer);
+            self.peers.sort_unstable();
+        }
+    }
+
+    fn rtt_bytes(&self, peer: PeerId) -> f64 {
+        self.link
+            .get(&peer)
+            .copied()
+            .unwrap_or(self.cfg.rtt_bytes)
+            .min(256.0 * 1024.0)
     }
 
     fn stream(&mut self) -> StreamId {
@@ -269,6 +364,12 @@ impl Node {
             len,
             objects: false,
         }
+    }
+
+    fn msgs(&self, to: PeerId, stream: StreamId, ms: &[Message]) -> Vec<Out> {
+        ms.iter()
+            .map(|m| self.raw(to, stream, m.encode()))
+            .collect()
     }
 
     fn fin(to: PeerId, stream: StreamId) -> Out {
@@ -292,8 +393,7 @@ impl Node {
                 .copied()
                 .collect();
             let bodies = held.iter().map(|i| object_bytes(i, (self.size)(i)));
-            let msgs = objects_messages(self.label, bodies);
-            for m in msgs {
+            for m in objects_messages(self.label, bodies) {
                 let Message::Objects { objects, .. } = &m else {
                     unreachable!()
                 };
@@ -314,207 +414,106 @@ impl Node {
         out
     }
 
-    /// Begins reconciling with `peers` (this node initiates).
+    /// Begins reconciling with `peers` (this node opens).
     pub fn start(&mut self, peers: &[PeerId]) -> Vec<Out> {
-        self.peers = peers.to_vec();
+        for p in peers {
+            if !self.peers.contains(p) {
+                self.peers.push(*p);
+            }
+        }
+        self.peers.sort_unstable();
         let mut out = Vec::new();
-        let k = peers.len() as u32;
-        // One encoder and one first batch, the same for every peer (the
-        // checks are keyed with the label): each peer then gets a copy, to
-        // go on from as it asks for more.
-        let mut shared: Option<(Encoder, Vec<u8>)> = None;
-        for (j, &p) in peers.iter().enumerate() {
-            let st = self.stream();
-            match self.cfg.method {
-                Method::Drill => {
-                    let mut rec = Box::new(Reconciler::new(self.label, self.set.clone()));
-                    let m = rec.initiate();
-                    self.c.turns += 1;
+        for &p in peers {
+            out.extend(self.open(p));
+        }
+        out
+    }
+
+    /// Whether an exchange or drill-down with `peer` that this node opened
+    /// is under way.
+    fn open_with(&self, peer: PeerId) -> bool {
+        self.convs.values().any(|c| match c {
+            Conv::Open { peer: p, .. } => *p == peer,
+            Conv::Recon { peer: p, .. } => *p == peer,
+            _ => false,
+        })
+    }
+
+    /// Opens a reconciliation with `p`.
+    fn open(&mut self, p: PeerId) -> Vec<Out> {
+        let st = self.stream();
+        let mut out = Vec::new();
+        match self.cfg.method {
+            Method::Drill => {
+                let mut rec = Box::new(Reconciler::new(self.label, self.set.clone()));
+                let m = rec.initiate();
+                self.c.turns += 1;
+                out.push(self.raw(p, st, m.encode()));
+                self.convs.insert(
+                    st,
+                    Conv::Recon {
+                        peer: p,
+                        rec,
+                        objects_first: false,
+                    },
+                );
+            }
+            Method::Summary => {
+                let bits = summary_bits(self.set.len());
+                let nonce = *blake3::hash(&st.to_le_bytes()).as_bytes();
+                for m in summary_messages(self.label, &self.set, nonce, bits, legacy::MAX_MESSAGE) {
                     out.push(self.raw(p, st, m.encode()));
-                    self.convs.insert(
-                        st,
-                        Conv::Recon {
-                            peer: p,
-                            rec,
-                            objects_first: false,
-                        },
-                    );
                 }
-                Method::Summary => {
-                    let bits = summary_bits(self.set.len());
-                    let nonce = *blake3::hash(&st.to_le_bytes()).as_bytes();
-                    for m in summary_messages(self.label, &self.set, nonce, bits, MAX_MESSAGE) {
-                        out.push(self.raw(p, st, m.encode()));
-                    }
-                    self.c.turns += 1;
-                    let rec = Box::new(Reconciler::new(self.label, self.set.clone()));
-                    self.convs.insert(
-                        st,
-                        Conv::Recon {
-                            peer: p,
-                            rec,
-                            objects_first: true,
-                        },
-                    );
-                }
-                Method::Riblt | Method::RibltPush => {
-                    let stripe = (self.cfg.method == Method::RibltPush).then_some((j as u32, k));
-                    let n = self.set.len();
-                    let enc = if n * 34 <= self.cfg.first_symbols * 43 {
-                        let ids: Vec<Id> = self.set.iter().copied().collect();
-                        out.extend(self.id_list_outs(p, st, &ids, stripe));
-                        None
+                self.c.turns += 1;
+                let rec = Box::new(Reconciler::new(self.label, self.set.clone()));
+                self.convs.insert(
+                    st,
+                    Conv::Recon {
+                        peer: p,
+                        rec,
+                        objects_first: true,
+                    },
+                );
+            }
+            Method::Riblt | Method::RibltPush => {
+                let stripe = (self.cfg.method == Method::RibltPush).then(|| {
+                    let k = self.peers.len().max(1);
+                    let j = self.peers.iter().position(|q| *q == p).unwrap_or(0);
+                    let cap = if k > 1 && self.cfg.capped {
+                        Some((self.rtt_bytes(p) as u64).clamp(16 << 10, 8 << 20))
                     } else {
-                        if shared.is_none() {
-                            let mut enc = match &self.kept {
-                                Some(k) => Encoder::from_kept(k),
-                                None => Encoder::new(&self.label, &self.set),
-                            };
-                            let n = self.cfg.first_symbols.max(1);
-                            let syms = pack(&enc.produce_n_with(n, &self.set));
-                            shared = Some((enc, syms));
-                        }
-                        let (enc, syms) = shared.as_ref().unwrap();
-                        out.extend(self.packed_outs(p, st, syms, stripe));
-                        Some(Box::new(enc.clone()))
+                        Some(PUSH_MOST)
                     };
-                    self.c.batches += 1;
-                    self.convs.insert(
-                        st,
-                        Conv::RibltInit {
-                            peer: p,
-                            log_pos: self.added.len(),
-                            enc,
-                            ids_in: Vec::new(),
-                            lack_in: Vec::new(),
-                            push_in: Vec::new(),
-                        },
-                    );
+                    Stripe {
+                        index: (j % 256) as u32,
+                        of: k.min(256) as u32,
+                        at_most: cap,
+                    }
+                });
+                let (opener, first) = Opener::new(
+                    self.label,
+                    self.set.clone(),
+                    self.kept.as_ref(),
+                    self.cfg.first_symbols,
+                    stripe,
+                );
+                self.c.batches += 1;
+                self.c.symbols += opener.symbols_sent();
+                out.extend(self.msgs(p, st, &first));
+                if let Some(s) = stripe {
+                    self.pushing.insert(p, s);
                 }
+                self.convs.insert(
+                    st,
+                    Conv::Open {
+                        peer: p,
+                        opener: Box::new(opener),
+                        asked_of_me: false,
+                    },
+                );
             }
         }
         out
-    }
-
-    fn id_list_outs(
-        &self,
-        to: PeerId,
-        st: StreamId,
-        ids: &[Id],
-        stripe: Option<(u32, u32)>,
-    ) -> Vec<Out> {
-        let n = ids.len() as u64;
-        let mut chunks: Vec<&[Id]> = ids.chunks(IDS_PER_MESSAGE).collect();
-        if chunks.is_empty() {
-            chunks.push(&[]);
-        }
-        let last = chunks.len() - 1;
-        chunks
-            .into_iter()
-            .enumerate()
-            .map(|(i, c)| {
-                let m = RibltMessage::Symbols {
-                    label: self.label,
-                    count: n,
-                    first: 0,
-                    symbols: Vec::new(),
-                    ids: Some(c.to_vec()),
-                    end: i == last,
-                    stripe,
-                };
-                self.raw(to, st, m.encode())
-            })
-            .collect()
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn symbol_outs(
-        &mut self,
-        to: PeerId,
-        st: StreamId,
-        enc: &mut Encoder,
-        n: usize,
-        stripe: Option<(u32, u32)>,
-        log_pos: usize,
-    ) -> Vec<Out> {
-        let mut out = Vec::new();
-        let mut left = n.max(1);
-        self.c.symbols += left as u64;
-        // Past the kept symbols, the set as it was when this began.
-        let then = enc.needs_set_for(left).then(|| self.set_at(log_pos));
-        while left > 0 {
-            let take = left.min(SYMBOLS_PER_MESSAGE);
-            let first = enc.next_index();
-            let syms = match &then {
-                Some(set) => enc.produce_n_with(take, set),
-                None => enc.produce_n(take),
-            };
-            left -= take;
-            let m = RibltMessage::Symbols {
-                label: self.label,
-                count: self.set.len() as u64,
-                first,
-                symbols: pack(&syms),
-                ids: None,
-                end: left == 0,
-                stripe,
-            };
-            out.push(self.raw(to, st, m.encode()));
-        }
-        out
-    }
-
-    /// The first batch, already packed, as messages.
-    fn packed_outs(
-        &mut self,
-        to: PeerId,
-        st: StreamId,
-        packed: &[u8],
-        stripe: Option<(u32, u32)>,
-    ) -> Vec<Out> {
-        let per = SYMBOLS_PER_MESSAGE;
-        let mut syms = unpack(packed).expect("own symbols");
-        self.c.symbols += syms.len() as u64;
-        let mut out = Vec::new();
-        let mut first = 0u64;
-        while !syms.is_empty() {
-            let rest = syms.split_off(per.min(syms.len()));
-            let n = syms.len() as u64;
-            let m = RibltMessage::Symbols {
-                label: self.label,
-                count: self.set.len() as u64,
-                first,
-                symbols: pack(&syms),
-                ids: None,
-                end: rest.is_empty(),
-                stripe,
-            };
-            first += n;
-            out.push(self.raw(to, st, m.encode()));
-            syms = rest;
-        }
-        out
-    }
-
-    fn answer_outs(&self, to: PeerId, st: StreamId, status: Status, ids: &[Id]) -> Vec<Out> {
-        let mut chunks: Vec<&[Id]> = ids.chunks(IDS_PER_MESSAGE).collect();
-        if chunks.is_empty() {
-            chunks.push(&[]);
-        }
-        let last = chunks.len() - 1;
-        chunks
-            .into_iter()
-            .enumerate()
-            .map(|(i, c)| {
-                let m = RibltMessage::Answer {
-                    label: self.label,
-                    status,
-                    ids: c.to_vec(),
-                    end: i == last,
-                };
-                self.raw(to, st, m.encode())
-            })
-            .collect()
     }
 
     /// `peer` holds `ids`, which this node may lack: fetch them, spread.
@@ -533,7 +532,8 @@ impl Node {
         let mut out = Vec::new();
         loop {
             let busy = self.outstanding.get(&peer).copied().unwrap_or(0);
-            if busy >= self.cfg.want_window {
+            let (batch_ids, window) = self.flow_of(peer);
+            if busy >= window {
                 break;
             }
             let each = self.seen.1.checked_div(self.seen.0).unwrap_or(FIRST_GUESS);
@@ -544,9 +544,20 @@ impl Node {
             {
                 break;
             }
-            let batch = self.spread.take(&self.label, peer, MAX_WANT);
+            let mut batch = self.spread.take(&self.label, peer, batch_ids);
             if batch.is_empty() {
                 break;
+            }
+            if self.cfg.skip_held {
+                let (held, lacked): (Vec<Id>, Vec<Id>) =
+                    batch.into_iter().partition(|i| self.set.contains(i));
+                let set = &self.set;
+                self.spread
+                    .settle(&self.label, peer, &held, |i| set.contains(i));
+                batch = lacked;
+                if batch.is_empty() {
+                    continue;
+                }
             }
             let guess = each * batch.len();
             *self.expected.entry(peer).or_default() += guess;
@@ -563,6 +574,8 @@ impl Node {
                     peer,
                     ids: batch,
                     guess,
+                    direct: false,
+                    at: self.now,
                 },
             );
         }
@@ -581,8 +594,8 @@ impl Node {
         out
     }
 
-    /// Objects arrived: keeps the new ones. Returns how many were new.
-    fn take(&mut self, ids: &[Id]) -> Vec<Id> {
+    /// Objects arrived from `from`: keeps the new ones, and passes news on.
+    fn take(&mut self, from: PeerId, ids: &[Id]) -> (Vec<Id>, Vec<Out>) {
         let mut new = Vec::new();
         for id in ids {
             self.seen.0 += 1;
@@ -591,20 +604,66 @@ impl Node {
                 if let Some(k) = &mut self.kept {
                     k.insert(id);
                 }
-                self.added.push(*id);
                 self.c.new_objects += 1;
                 new.push(*id);
             } else {
                 self.c.dup_objects += 1;
             }
         }
-        new
+        let mut out = Vec::new();
+        if self.cfg.notices && !new.is_empty() {
+            let head = *new.iter().max().unwrap();
+            for q in self.peers.clone() {
+                if q == from {
+                    continue;
+                }
+                let st = self.stream();
+                let m = Message::Heads {
+                    label: self.label,
+                    ids: vec![head],
+                };
+                out.push(self.raw(q, st, m.encode()));
+                out.push(Node::fin(q, st));
+            }
+        }
+        (new, out)
     }
 
     /// The peer ended `stream`.
-    pub fn on_fin(&mut self, _from: PeerId, stream: StreamId) -> Vec<Out> {
+    pub fn on_fin(&mut self, from: PeerId, stream: StreamId) -> Vec<Out> {
         match self.convs.remove(&stream) {
-            Some(Conv::WantOut { peer, ids, guess }) => {
+            Some(Conv::WantOut {
+                peer,
+                ids,
+                guess,
+                direct,
+                at,
+            }) => {
+                if direct {
+                    return Vec::new();
+                }
+                if self.cfg.adaptive {
+                    let rtt = self.rtts.get(&peer).copied().unwrap_or(0.1);
+                    let (b, w) = self.flow_of(peer);
+                    let took = (self.now - at).max(1e-6);
+                    let bytes: usize = ids.iter().map(|i| (self.size)(i)).sum();
+                    let rate = bytes as f64 / took;
+                    let r = self.rates.entry(peer).or_insert(rate);
+                    *r = 0.5 * *r + 0.5 * rate;
+                    let mine = *r;
+                    let best = self.rates.values().copied().fold(0.0, f64::max);
+                    let quick = took <= QUICK + 2.0 * rtt || mine >= best / 2.0;
+                    let next = if quick {
+                        if b < MAX_WANT {
+                            ((b * 2).min(MAX_WANT), w)
+                        } else {
+                            (b, (w * 2).min(self.cfg.want_window))
+                        }
+                    } else {
+                        ((b / 2).max(SMALL_BATCH), 1)
+                    };
+                    self.flow.insert(peer, next);
+                }
                 if let Some(e) = self.expected.get_mut(&peer) {
                     *e -= guess;
                 }
@@ -616,6 +675,14 @@ impl Node {
                 }
                 self.pump_all()
             }
+            Some(Conv::Open { opener, .. }) => {
+                // The responder's half has ended: its push is over, and what
+                // was asked of it and did not come goes by want.
+                let mut out = self.push_over(from);
+                out.extend(self.learn(from, opener.unanswered()));
+                out
+            }
+            Some(Conv::Answer { responder, .. }) => self.learn(from, responder.unanswered()),
             Some(other) => {
                 self.convs.insert(stream, other);
                 Vec::new()
@@ -627,37 +694,48 @@ impl Node {
     /// A message from `from` on `stream`.
     pub fn on_message(&mut self, from: PeerId, stream: StreamId, payload: &Payload) -> Vec<Out> {
         let body = match payload {
-            Payload::Objects(ids) => {
-                let new = self.take(ids);
-                if let Some(Conv::Recon {
-                    rec, objects_first, ..
-                }) = self.convs.get_mut(&stream)
-                {
-                    if *objects_first {
-                        for id in new {
-                            rec.set_mut().insert(id);
-                        }
-                    }
-                }
-                return Vec::new();
-            }
+            Payload::Objects(ids) => return self.on_objects(from, stream, ids),
             Payload::Raw(b) => b,
             Payload::Fin => return self.on_fin(from, stream),
         };
-        match Message::decode(body) {
-            Ok(m) => self.on_sync(from, stream, m),
+        match legacy::Message::decode(body) {
+            Ok(m) => self.on_legacy(from, stream, m),
             Err(cardinal_sync::SyncError::UnknownOp(6 | 7)) => {
-                let m = RibltMessage::decode(body).expect("riblt message");
-                self.on_riblt(from, stream, m)
+                let m = Message::decode(body).expect("an exchange's message");
+                self.on_exchange(from, stream, m)
             }
             Err(e) => panic!("bad message: {e}"),
         }
     }
 
-    fn on_sync(&mut self, from: PeerId, st: StreamId, m: Message) -> Vec<Out> {
+    fn on_objects(&mut self, from: PeerId, stream: StreamId, ids: &[Id]) -> Vec<Out> {
+        let sized: Vec<(Option<Id>, usize)> =
+            ids.iter().map(|i| (Some(*i), (self.size)(i))).collect();
+        match self.convs.get_mut(&stream) {
+            Some(Conv::Open { opener, .. }) => opener.on_objects(&sized).expect("pushed objects"),
+            Some(Conv::Answer { responder, .. }) => {
+                responder.on_objects(&sized).expect("pushed objects")
+            }
+            _ => {}
+        }
+        let (new, out) = self.take(from, ids);
+        if let Some(Conv::Recon {
+            rec, objects_first, ..
+        }) = self.convs.get_mut(&stream)
+        {
+            if *objects_first {
+                for id in new {
+                    rec.set_mut().insert(id);
+                }
+            }
+        }
+        out
+    }
+
+    fn on_legacy(&mut self, from: PeerId, st: StreamId, m: legacy::Message) -> Vec<Out> {
         let mut out = Vec::new();
         match m {
-            Message::Reconcile { .. } => {
+            legacy::Message::Reconcile { .. } => {
                 let conv = self.convs.entry(st).or_insert_with(|| Conv::Recon {
                     peer: from,
                     rec: Box::new(Reconciler::new(self.label, self.set.clone())),
@@ -688,7 +766,7 @@ impl Node {
                 }
                 out.extend(self.learn(peer, wanted));
             }
-            Message::Summary { .. } => {
+            legacy::Message::Summary { .. } => {
                 let conv = self.convs.entry(st).or_insert_with(|| Conv::SummaryIn {
                     peer: from,
                     reader: SummaryReader::new(self.label, 64 << 20),
@@ -713,350 +791,171 @@ impl Node {
                     },
                 );
             }
-            Message::Want { ids, .. } => {
+            legacy::Message::Want { ids, .. } => {
                 out.extend(self.objects_outs(from, st, &ids[..ids.len().min(MAX_WANT)]));
                 out.push(Node::fin(from, st));
             }
-            Message::Objects { .. } | Message::Heads { .. } => {
-                unreachable!("objects travel as Payload::Objects")
+            legacy::Message::Heads { ids, .. } => {
+                // A notice: what it names and this node lacks comes from the
+                // sender, and the parents by reconciling with it.
+                let missing: Vec<Id> = ids.into_iter().filter(|i| !self.set.contains(i)).collect();
+                if !missing.is_empty() {
+                    let st2 = self.stream();
+                    for m in want_messages(self.label, &missing) {
+                        out.push(self.raw(from, st2, m.encode()));
+                    }
+                    out.push(Node::fin(from, st2));
+                    self.convs.insert(
+                        st2,
+                        Conv::WantOut {
+                            peer: from,
+                            ids: missing,
+                            guess: 0,
+                            direct: true,
+                            at: self.now,
+                        },
+                    );
+                    if !self.open_with(from) {
+                        out.extend(self.open(from));
+                    }
+                }
             }
+            legacy::Message::Objects { .. } => unreachable!("objects travel as Payload::Objects"),
         }
         out
     }
 
-    fn on_riblt(&mut self, from: PeerId, st: StreamId, m: RibltMessage) -> Vec<Out> {
-        match m {
-            RibltMessage::Symbols {
-                count,
-                symbols,
-                ids,
-                end,
+    fn on_exchange(&mut self, from: PeerId, st: StreamId, m: Message) -> Vec<Out> {
+        if matches!(m, Message::Symbols(_)) && !self.convs.contains_key(&st) {
+            let mut r = Responder::new(
+                self.label,
+                self.set.clone(),
+                Tuning {
+                    rtt_bytes: self.rtt_bytes(from),
+                },
+            );
+            if let Some(k) = &self.kept {
+                r = r.with_kept(k.clone());
+            }
+            self.convs.insert(
+                st,
+                Conv::Answer {
+                    peer: from,
+                    responder: Box::new(r),
+                    asked_of_me: false,
+                },
+            );
+        }
+        let push_method = self.cfg.method == Method::RibltPush;
+        let single = self.peers.len() <= 1;
+        let step = match self.convs.get_mut(&st) {
+            Some(Conv::Open { opener, .. }) => opener.on_message(&m),
+            Some(Conv::Answer { responder, .. }) => responder.on_message(&m),
+            _ => return Vec::new(),
+        }
+        .expect("a well-formed exchange");
+        let mut out = Vec::new();
+        let opener_side = matches!(self.convs.get(&st), Some(Conv::Open { .. }));
+        match step {
+            Step::Nothing => {}
+            Step::Send(ms) => {
+                for m in &ms {
+                    if let Message::Symbols(s) = m {
+                        if let cardinal_sync::Body::Symbols { packed, .. } = &s.body {
+                            self.c.symbols += cardinal_sync::symbols_of(packed).len() as u64;
+                        }
+                    }
+                }
+                self.c.batches += 1;
+                out.extend(self.msgs(from, st, &ms));
+            }
+            Step::Difference {
+                lack,
+                they_lack,
                 stripe,
-                ..
-            } => self.on_symbols(from, st, count, symbols, ids, end, stripe),
-            RibltMessage::Answer {
-                status, ids, end, ..
-            } => self.on_answer(from, st, status, ids, end),
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn on_symbols(
-        &mut self,
-        from: PeerId,
-        st: StreamId,
-        count: u64,
-        symbols: Vec<u8>,
-        ids: Option<Vec<Id>>,
-        end: bool,
-        stripe: Option<(u32, u32)>,
-    ) -> Vec<Out> {
-        let mut out = Vec::new();
-        let conv = self.convs.entry(st).or_insert_with(|| Conv::RibltResp {
-            peer: from,
-            remote_count: count,
-            dec: None,
-            stripe,
-            ids_in: Vec::new(),
-            answered: false,
-            asked_ids: false,
-            log_pos: self.added.len(),
-        });
-        let Conv::RibltResp {
-            dec,
-            ids_in,
-            answered,
-            asked_ids,
-            log_pos,
-            ..
-        } = conv
-        else {
-            return out;
-        };
-        let log_pos = *log_pos;
-        if *answered || (*asked_ids && ids.is_none()) {
-            return out;
-        }
-        if let Some(ids) = ids {
-            ids_in.extend(ids);
-            if !end {
-                return out;
-            }
-            // The whole of their set: the difference exactly.
-            let theirs = std::mem::take(ids_in);
-            *answered = true;
-            return self.exact(from, st, theirs);
-        }
-        let n_mine = self.set.len() as f64;
-        if dec.is_none() {
-            // Before decoding anything: the counts alone may show that a
-            // plain list is cheaper than the symbols it would take.
-            let lower = (count as f64 - n_mine).abs();
-            let more = (1.45 * lower + 32.0 - self.cfg.first_symbols as f64).max(0.0);
-            if more > 0.0 {
-                let rtt = self.cfg.rtt_bytes;
-                let (c_more, c_my, c_your) =
-                    (more * 43.0 + rtt, n_mine * 34.0, count as f64 * 34.0 + rtt);
-                if c_my <= c_more && c_my <= c_your {
-                    *answered = true;
-                    let mine: Vec<Id> = self.set.iter().copied().collect();
-                    out.extend(self.answer_outs(from, st, Status::MyIds, &mine));
-                    return out;
+            } => {
+                let ask = if push_method && single {
+                    lack.clone()
+                } else {
+                    Vec::new()
+                };
+                let asked: HashSet<Id> = ask.iter().copied().collect();
+                let rest: Vec<Id> = lack.into_iter().filter(|i| !asked.contains(i)).collect();
+                if opener_side {
+                    let Some(Conv::Open { opener, .. }) = self.convs.get_mut(&st) else {
+                        unreachable!()
+                    };
+                    let ms = opener.found(ask);
+                    out.extend(self.msgs(from, st, &ms));
+                    out.push(Node::fin(from, st));
+                    out.extend(self.push_over(from));
+                } else {
+                    let pushed = match stripe {
+                        Some(s) if push_method && self.pushes => {
+                            let size = self.size;
+                            choose_push(&they_lack, s, |i| Some(size(i)))
+                        }
+                        _ => Vec::new(),
+                    };
+                    self.c.pushed += pushed.len() as u64;
+                    let Some(Conv::Answer { responder, .. }) = self.convs.get_mut(&st) else {
+                        unreachable!()
+                    };
+                    let ms = responder.answer(ask, pushed.clone());
+                    let (push_me, rest_ms): (Vec<Message>, Vec<Message>) =
+                        ms.into_iter().partition(
+                            |m| matches!(m, Message::Answer(a) if a.status == Status::PushMe),
+                        );
+                    out.extend(self.msgs(from, st, &push_me));
+                    out.extend(self.objects_outs(from, st, &pushed));
+                    out.extend(self.msgs(from, st, &rest_ms));
+                    out.push(Node::fin(from, st));
                 }
-                if c_your < c_more {
-                    *asked_ids = true;
-                    out.extend(self.answer_outs(from, st, Status::YourIds, &[]));
-                    return out;
-                }
+                out.extend(self.listed(from, rest));
             }
-            *dec = Some(Box::new(match &self.kept {
-                Some(k) => Decoder::with_kept(k),
-                None => Decoder::new(&self.label, &self.set),
-            }));
-        }
-        let syms = unpack(&symbols).expect("symbols");
-        let then = dec
-            .as_ref()
-            .unwrap()
-            .needs_set_for(syms.len())
-            .then(|| self.set_at(log_pos));
-        let Some(Conv::RibltResp {
-            dec,
-            answered,
-            asked_ids,
-            ..
-        }) = self.convs.get_mut(&st)
-        else {
-            unreachable!()
-        };
-        let d = dec.as_mut().unwrap();
-        match &then {
-            Some(set) => d.add_batch_with(syms, set),
-            None => d.add_batch(syms),
-        }
-        d.decode();
-        if d.is_decoded() {
-            *answered = true;
-            let lack = d.remote().to_vec();
-            let they_lack = d.local().to_vec();
-            out.extend(self.decoded(from, st, they_lack, lack));
-            return out;
-        }
-        if !end {
-            return out;
-        }
-        let got = d.received() as f64;
-        let est = d.estimate().max((count as f64 - n_mine).abs());
-        let need = (1.45 * est + 32.0).ceil();
-        let more = (need - got).max(got / 2.0).max(64.0);
-        let rtt = self.cfg.rtt_bytes;
-        let (c_more, c_my, c_your) = (more * 43.0 + rtt, n_mine * 34.0, count as f64 * 34.0 + rtt);
-        if c_my <= c_more && c_my <= c_your {
-            *answered = true;
-            let mine: Vec<Id> = self.set.iter().copied().collect();
-            out.extend(self.answer_outs(from, st, Status::MyIds, &mine));
-        } else if c_your < c_more {
-            *asked_ids = true;
-            out.extend(self.answer_outs(from, st, Status::YourIds, &[]));
-        } else {
-            out.extend(self.answer_outs(from, st, Status::More(more as u64), &[]));
-        }
-        out
-    }
-
-    /// The responder knows the initiator's whole set.
-    fn exact(&mut self, from: PeerId, st: StreamId, theirs: Vec<Id>) -> Vec<Out> {
-        let theirs = MemSet::from_unsorted(theirs);
-        let lack: Vec<Id> = theirs
-            .iter()
-            .filter(|i| !self.set.contains(i))
-            .copied()
-            .collect();
-        let they_lack: Vec<Id> = self
-            .set
-            .iter()
-            .filter(|i| !theirs.contains(i))
-            .copied()
-            .collect();
-        self.decoded(from, st, they_lack, lack)
-    }
-
-    /// The difference is known: push the stripe of what the initiator
-    /// lacks, if asked to, and list the rest; and fetch what this side
-    /// lacks, or, pushing, ask the initiator to push it.
-    fn decoded(&mut self, to: PeerId, st: StreamId, they_lack: Vec<Id>, lack: Vec<Id>) -> Vec<Out> {
-        let stripe = match self.convs.get(&st) {
-            Some(Conv::RibltResp { stripe, .. }) => *stripe,
-            _ => None,
-        };
-        let mut out = Vec::new();
-        if stripe.is_some() {
-            if !lack.is_empty() {
-                out.extend(self.answer_outs(to, st, Status::PushMe, &lack));
-            }
-        } else {
-            out.extend(self.learn(to, lack));
-        }
-        let list = match stripe {
-            Some(s) => {
-                let (push, list): (Vec<Id>, Vec<Id>) =
-                    they_lack.into_iter().partition(|i| in_stripe(i, s));
-                out.extend(self.objects_outs(to, st, &push));
-                list
-            }
-            None => they_lack,
-        };
-        out.extend(self.answer_outs(to, st, Status::Decoded, &list));
-        out.push(Node::fin(to, st));
-        out
-    }
-
-    fn on_answer(
-        &mut self,
-        from: PeerId,
-        st: StreamId,
-        status: Status,
-        ids: Vec<Id>,
-        end: bool,
-    ) -> Vec<Out> {
-        let mut out = Vec::new();
-        if let Some(Conv::RibltResp { ids_in, .. }) = self.convs.get_mut(&st) {
-            // The initiator worked the difference out from our ids: what
-            // it lists, we lack.
-            ids_in.extend(ids);
-            if end {
-                let ids = std::mem::take(ids_in);
-                if status == Status::PushMe {
-                    // It lacks these, which we hold: push them.
-                    return self.objects_outs(from, st, &ids);
-                }
-                self.convs.insert(st, Conv::Done);
-                return self.learn(from, ids);
-            }
-            return out;
-        }
-        let push = self.cfg.method == Method::RibltPush;
-        let Some(Conv::RibltInit {
-            enc,
-            ids_in,
-            lack_in,
-            push_in,
-            log_pos,
-            ..
-        }) = self.convs.get_mut(&st)
-        else {
-            return out;
-        };
-        let log_pos = *log_pos;
-        match status {
-            Status::PushMe => {
-                push_in.extend(ids);
-                if end {
-                    let ids = std::mem::take(push_in);
+            Step::PushAsked(ids) => {
+                if self.pushes {
+                    self.c.pushed += ids.len() as u64;
                     out.extend(self.objects_outs(from, st, &ids));
                 }
-            }
-            Status::Decoded => {
-                lack_in.extend(ids);
-                if !end {
-                    return out;
-                }
-                let lack = std::mem::take(lack_in);
-                self.convs.insert(st, Conv::Done);
-                out.extend(self.listed(from, lack));
-            }
-            Status::More(n) => {
-                let mut e = enc.take().expect("an encoder");
-                let n = n as usize;
-                self.c.batches += 1;
-                out.extend(self.symbol_outs(from, st, &mut e, n, None, log_pos));
-                if let Some(Conv::RibltInit { enc, .. }) = self.convs.get_mut(&st) {
-                    *enc = Some(e);
-                }
-            }
-            Status::MyIds => {
-                ids_in.extend(ids);
-                if !end {
-                    return out;
-                }
-                let theirs = MemSet::from_unsorted(std::mem::take(ids_in));
-                self.convs.insert(st, Conv::Done);
-                let lack: Vec<Id> = theirs
-                    .iter()
-                    .filter(|i| !self.set.contains(i))
-                    .copied()
-                    .collect();
-                let they_lack: Vec<Id> = self
-                    .set
-                    .iter()
-                    .filter(|i| !theirs.contains(i))
-                    .copied()
-                    .collect();
-                // With one peer, pushing goes both ways; with several, what
-                // this side lacks is spread over them as wants.
-                let ask_push = push && self.peers.len() == 1 && !lack.is_empty();
-                if ask_push {
-                    out.extend(self.answer_outs(from, st, Status::PushMe, &lack));
-                }
-                if push {
-                    out.extend(self.objects_outs(from, st, &they_lack));
-                    out.extend(self.answer_outs(from, st, Status::Decoded, &[]));
-                } else {
-                    out.extend(self.answer_outs(from, st, Status::Decoded, &they_lack));
-                }
                 out.push(Node::fin(from, st));
-                // Push stripes are not used on this path: nothing to defer.
-                self.push_done.insert(from);
-                if !ask_push {
-                    out.extend(self.learn(from, lack));
+                if let Some(Conv::Open { asked_of_me, .. } | Conv::Answer { asked_of_me, .. }) =
+                    self.convs.get_mut(&st)
+                {
+                    *asked_of_me = true;
                 }
-                out.extend(self.flush_deferred());
             }
-            Status::YourIds => {
-                self.c.batches += 1;
-                let ids: Vec<Id> = self.set.iter().copied().collect();
-                out.extend(self.id_list_outs(from, st, &ids, None));
+            Step::Lacks(ids) => {
+                let asked = match self.convs.get(&st) {
+                    Some(Conv::Open { asked_of_me, .. } | Conv::Answer { asked_of_me, .. }) => {
+                        *asked_of_me
+                    }
+                    _ => false,
+                };
+                if !asked {
+                    out.push(Node::fin(from, st));
+                }
+                if opener_side {
+                    out.extend(self.push_over(from));
+                }
+                out.extend(self.listed(from, ids));
             }
         }
         out
     }
 
-    /// A peer listed what this node lacks, after pushing its own stripe.
-    fn listed(&mut self, from: PeerId, lack: Vec<Id>) -> Vec<Out> {
-        if self.cfg.method != Method::RibltPush {
-            return self.learn(from, lack);
-        }
-        self.push_done.insert(from);
-        let k = self.peers.len() as u32;
-        let mut now = Vec::new();
-        for id in lack {
-            let pusher = self.peers[(u32::from(id[0]) % k) as usize];
-            if self.push_done.contains(&pusher) {
-                now.push(id);
-            } else {
-                self.deferred.push((from, id));
-            }
-        }
-        let mut out = self.learn(from, now);
-        out.extend(self.flush_deferred());
-        out
-    }
-
-    /// Ids whose pusher has finished, and still lacked: fetch them.
-    fn flush_deferred(&mut self) -> Vec<Out> {
-        let k = self.peers.len() as u32;
-        if k == 0 {
+    /// `peer`'s push to this node has ended: what waited on it is fetched,
+    /// where still lacking.
+    fn push_over(&mut self, peer: PeerId) -> Vec<Out> {
+        if self.pushing.remove(&peer).is_none() {
             return Vec::new();
         }
-        let peers = self.peers.clone();
-        let done = self.push_done.clone();
-        let (ready, wait): (Vec<(PeerId, Id)>, Vec<(PeerId, Id)>) =
-            std::mem::take(&mut self.deferred)
-                .into_iter()
-                .partition(|(_, id)| done.contains(&peers[(u32::from(id[0]) % k) as usize]));
+        let (ready, wait): (Vec<_>, Vec<_>) = std::mem::take(&mut self.deferred)
+            .into_iter()
+            .partition(|(_, _, pusher)| *pusher == peer || !self.pushing.contains_key(pusher));
         self.deferred = wait;
         let mut by: HashMap<PeerId, Vec<Id>> = HashMap::new();
-        for (p, id) in ready {
+        for (p, id, _) in ready {
             by.entry(p).or_default().push(id);
         }
         let mut out = Vec::new();
@@ -1066,11 +965,27 @@ impl Node {
         out
     }
 
+    /// A peer listed what this node lacks: what is in a stripe a peer is
+    /// pushing (another, or this one on the exchange this node opened)
+    /// waits for that push to end.
+    fn listed(&mut self, from: PeerId, lack: Vec<Id>) -> Vec<Out> {
+        let mut now = Vec::new();
+        for id in lack {
+            match self
+                .pushing
+                .iter()
+                .find(|(_, s)| s.holds(&id))
+                .map(|(p, _)| *p)
+            {
+                Some(pusher) => self.deferred.push((from, id, pusher)),
+                None => now.push(id),
+            }
+        }
+        self.learn(from, now)
+    }
+
     /// Whether nothing is left in flight at this node.
     pub fn idle(&self) -> bool {
         self.outstanding.values().all(|n| *n == 0) && self.spread.len(&self.label) == 0
     }
 }
-
-/// Re-exported for the bins.
-pub use riblt::Symbol;

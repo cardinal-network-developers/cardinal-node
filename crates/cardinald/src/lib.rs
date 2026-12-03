@@ -23,6 +23,7 @@ pub mod copies;
 pub mod core;
 pub mod daemon;
 pub mod directory;
+pub mod exchange;
 pub mod fetch;
 pub mod file_history;
 pub mod following;

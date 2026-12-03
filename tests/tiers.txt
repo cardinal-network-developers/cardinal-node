@@ -55,6 +55,7 @@ sync/vectors                    quick   all             1
 reconcile-bench/lib             quick   all             0
 reconcile-bench/bin/sim         quick   all             0
 reconcile-bench/bin/real        quick   all             0
+reconcile-bench/bin/topo        quick   all             0
 reconcile-bench/converge        branch  all             30
 link/lib                        quick   all,reach       2
 link/attached                   quick   reach           1
@@ -88,7 +89,7 @@ cardinal/forward                quick   reach,files     3
 cardinal/carriers               quick   reach           3
 cardinal/crash                  quick   recovery,files  4
 cardinal/eviction               quick   files           3
-cardinal/long_delay             quick   files           3
+cardinal/pushes                quick   files           3
 cardinal/group_folder           quick   groups,files    4
 cardinal/device_names           quick   basics          3
 cardinal/names                  quick   basics          3

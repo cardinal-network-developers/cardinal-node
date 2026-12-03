@@ -1,7 +1,8 @@
 //! Range-based set reconciliation (`sync.md#range-reconciliation`).
 
-use crate::message::check_ranges;
-use crate::{Id, Label, Message, Mode, Range, SetStore, SyncError};
+use super::fingerprint::RangeSums;
+use super::message::{check_ranges, Message, Mode, Range};
+use cardinal_sync::{Id, Label, SetStore, SyncError};
 
 /// A side lists its ids in a range instead of splitting it when it holds
 /// at most this many.
@@ -283,8 +284,8 @@ impl<S: SetStore> Reconciler<S> {
             Message::Reconcile { label, ranges, end } if *label == self.label => {
                 self.receive(ranges, *end)
             }
-            Message::Reconcile { .. } => Err(SyncError::BadRanges("message for another label")),
-            _ => Err(SyncError::BadRanges("not a reconcile message")),
+            Message::Reconcile { .. } => Err(SyncError::Malformed("message for another label")),
+            _ => Err(SyncError::Malformed("not a reconcile message")),
         }
     }
 
@@ -298,12 +299,12 @@ impl<S: SetStore> Reconciler<S> {
     pub fn receive(&mut self, ranges: &[Range], end: bool) -> Result<Vec<Message>, SyncError> {
         check_ranges(ranges, end)?;
         if self.done {
-            return Err(SyncError::BadRanges("the reconciliation has ended"));
+            return Err(SyncError::Malformed("the reconciliation has ended"));
         }
         let mut t = self.turn.take().unwrap_or_else(Turn::new);
         if let (Some(l), Some(u)) = (&t.lower, &ranges[0].upper) {
             if u <= l {
-                return Err(SyncError::BadRanges(
+                return Err(SyncError::Malformed(
                     "a message must go on where the one before it stopped",
                 ));
             }
@@ -497,205 +498,5 @@ impl<S: SetStore> Reconciler<S> {
         t.lower = lower;
         t.lower_rank = lower_rank;
         t.truncated = truncated;
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::MemSet;
-
-    fn id(n: u64) -> Id {
-        *blake3::hash(&n.to_le_bytes()).as_bytes()
-    }
-
-    fn run(a: &MemSet, b: &MemSet, max: usize) -> (Vec<Id>, Vec<Id>, u64) {
-        run_turns(a, b, max, MAX_TURN, MAX_TURN)
-    }
-
-    /// Reconciles with each side's own turn limit; returns what each
-    /// learned it lacks and how many turns went across.
-    fn run_turns(
-        a: &MemSet,
-        b: &MemSet,
-        max: usize,
-        turn_a: usize,
-        turn_b: usize,
-    ) -> (Vec<Id>, Vec<Id>, u64) {
-        let mut ra = Reconciler::new([0; 32], a)
-            .with_max_message(max)
-            .with_max_turn(turn_a);
-        let mut rb = Reconciler::new([0; 32], b)
-            .with_max_message(max)
-            .with_max_turn(turn_b);
-        let mut turn = vec![ra.initiate()];
-        let mut to_b = true;
-        let mut n = 0;
-        let (mut wa, mut wb) = (Vec::new(), Vec::new());
-        while !turn.is_empty() {
-            let mut reply = Vec::new();
-            for m in turn {
-                let bytes = m.encode();
-                assert!(bytes.len() <= max, "{} > {max}", bytes.len());
-                let m = Message::decode(&bytes).unwrap();
-                let (r, w) = if to_b {
-                    (&mut rb, &mut wb)
-                } else {
-                    (&mut ra, &mut wa)
-                };
-                assert!(reply.is_empty(), "a reply before the turn ended");
-                reply = r.handle(&m).unwrap();
-                w.extend(r.take_wanted());
-            }
-            turn = reply;
-            to_b = !to_b;
-            n += 1;
-            assert!(n < 10_000, "no convergence");
-        }
-        assert!(ra.is_done() && rb.is_done());
-        wa.sort();
-        wa.dedup();
-        wb.sort();
-        wb.dedup();
-        (wa, wb, n)
-    }
-
-    fn diff(x: &MemSet, y: &MemSet) -> Vec<Id> {
-        x.iter().filter(|i| !y.contains(i)).copied().collect()
-    }
-
-    #[test]
-    fn small_cases() {
-        let empty = MemSet::new();
-        let ten: MemSet = (0..10).map(id).collect();
-        let many: MemSet = (0..1000).map(id).collect();
-        for (a, b) in [
-            (&empty, &empty),
-            (&empty, &ten),
-            (&ten, &empty),
-            (&ten, &ten),
-            (&many, &many),
-            (&many, &empty),
-            (&empty, &many),
-            (&ten, &many),
-            (&many, &ten),
-        ] {
-            let (wa, wb, _) = run(a, b, MAX_MESSAGE);
-            assert_eq!(wa, diff(b, a));
-            assert_eq!(wb, diff(a, b));
-        }
-    }
-
-    #[test]
-    fn identical_sets_take_one_round_trip() {
-        let s: MemSet = (0..10_000).map(id).collect();
-        let (_, _, n) = run(&s, &s, MAX_MESSAGE);
-        assert_eq!(n, 2);
-    }
-
-    #[test]
-    fn tiny_messages_still_converge() {
-        let a: MemSet = (0..3000).map(id).collect();
-        let b: MemSet = (1500..6000).map(id).collect();
-        let (wa, wb, _) = run(&a, &b, 4096);
-        assert_eq!(wa, diff(&b, &a));
-        assert_eq!(wb, diff(&a, &b));
-    }
-
-    #[test]
-    fn extreme_ids() {
-        let a: MemSet = [[0u8; 32], [0xff; 32]]
-            .into_iter()
-            .chain((0..100).map(id))
-            .collect();
-        let b: MemSet = (50..150).map(id).collect();
-        let (wa, wb, _) = run(&a, &b, MAX_MESSAGE);
-        assert_eq!(wa, diff(&b, &a));
-        assert_eq!(wb, diff(&a, &b));
-    }
-
-    #[test]
-    fn long_turns_meet_one_message_turns() {
-        let a: MemSet = (0..5000).map(id).collect();
-        let b: MemSet = (2500..9000).map(id).collect();
-        let (wa, wb, long) = run_turns(&a, &b, 4096, 64 * 4096, 64 * 4096);
-        assert_eq!(wa, diff(&b, &a));
-        assert_eq!(wb, diff(&a, &b));
-        for (ta, tb) in [(4096, 64 * 4096), (64 * 4096, 4096), (4096, 4096)] {
-            let (wa, wb, n) = run_turns(&a, &b, 4096, ta, tb);
-            assert_eq!(wa, diff(&b, &a), "{ta} {tb}");
-            assert_eq!(wb, diff(&a, &b), "{ta} {tb}");
-            assert!(n >= long, "{n} turns against {long}");
-        }
-    }
-
-    #[test]
-    fn several_message_turns_save_round_trips() {
-        let a: MemSet = (0..3000).map(id).collect();
-        let b: MemSet = (1500..6000).map(id).collect();
-        let (_, _, one) = run_turns(&a, &b, 4096, 4096, 4096);
-        let (_, _, many) = run_turns(&a, &b, 4096, MAX_TURN, MAX_TURN);
-        assert!(many * 4 < one, "{many} turns against {one}");
-    }
-
-    #[test]
-    fn a_turn_must_go_on_in_order() {
-        let a: MemSet = (0..100).map(id).collect();
-        let mut r = Reconciler::new([0; 32], &a);
-        let mid = id(5);
-        let first = [Range {
-            upper: Some(mid),
-            mode: Mode::Fingerprint([0; 16]),
-        }];
-        assert!(r.receive(&first, false).unwrap().is_empty());
-        assert!(r.in_turn());
-        // Back before where the last message stopped.
-        let back = [
-            Range {
-                upper: Some(mid),
-                mode: Mode::Skip,
-            },
-            Range {
-                upper: None,
-                mode: Mode::Skip,
-            },
-        ];
-        assert!(r.receive(&back, true).is_err());
-        // A message not ending its turn may not be open-ended, and the
-        // last of a turn must be.
-        assert!(r
-            .receive(
-                &[Range {
-                    upper: None,
-                    mode: Mode::Skip
-                }],
-                false
-            )
-            .is_err());
-        assert!(r
-            .receive(
-                &[Range {
-                    upper: Some([0xff; 32]),
-                    mode: Mode::Skip
-                }],
-                true
-            )
-            .is_err());
-    }
-
-    #[test]
-    fn learns_before_the_turn_ends() {
-        let a: MemSet = (0..10).map(id).collect();
-        let mut r = Reconciler::new([0; 32], &a);
-        let mut theirs: Vec<Id> = (100..110).map(id).collect();
-        theirs.sort();
-        let part = [Range {
-            upper: Some([0x80; 32]),
-            mode: Mode::List(theirs.iter().filter(|i| i[0] < 0x80).copied().collect()),
-        }];
-        assert!(r.receive(&part, false).unwrap().is_empty());
-        let early = r.take_wanted();
-        assert!(!early.is_empty());
-        assert!(early.iter().all(|i| i[0] < 0x80));
     }
 }

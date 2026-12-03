@@ -1315,6 +1315,10 @@ typed!(
         10 unreadable: Option<Unreadable>,
         11 dials: Option<u64>,
         12 redial_s: Option<u64>,
+        /// True where it was seen running software from before D113
+        /// (0.1.29 and earlier) since this device started: it reconciles
+        /// nothing with this one until it is updated.
+        13 old_software: Option<bool>,
     }
 );
 typed!(

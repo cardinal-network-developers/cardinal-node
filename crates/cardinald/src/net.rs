@@ -4,15 +4,14 @@
 //! Every request opens its own stream. The opener's first message names
 //! the conversation:
 //!
-//! - `reconcile`: a dialogue on the stream, in turns of one or more
-//!   messages, until a side's turn holds only skips; each side fetches what
-//!   it lacks with `want` as soon as it learns of it, spread across the
-//!   peers reconciling the set at once.
-//! - `summary`: on a long-delay link, the opener's short ids; answered with
-//!   the objects it lacks, then a `reconcile` the answerer opens.
+//! - `symbols` (op 6): an exchange of rateless reconciliation with push
+//!   (`exchange.rs`); each side fetches what it lacks with `want` as soon
+//!   as it learns of it, spread across the peers reconciling the set at
+//!   once.
 //! - `want`: answered with `objects` messages, then the stream ends.
 //! - `objects`: pushed after a write (entries under 900 bytes).
 //! - `heads`: pushed after a write; the receiver wants what it lacks.
+//! - anything else, the retired ops 1 and 5 among them: ignored.
 //!
 //! On the `blob` service, one request and one reply per stream.
 
@@ -24,8 +23,7 @@ use cardinal_encoding::Value;
 use cardinal_link::{Priority, Service, Session, Stream};
 use cardinal_space::SpaceId;
 use cardinal_sync::{
-    identity_log_label, want_messages, BlobReply, BlobRequest, Label, MemSet, Message, Reconciler,
-    SetStore,
+    identity_log_label, want_messages, BlobReply, BlobRequest, Label, MemSet, Message,
 };
 use tokio::io::AsyncWriteExt;
 
@@ -36,10 +34,10 @@ use crate::sched::{PeerStats, Scheduler};
 /// Pushed entries larger than this travel as `heads` (`sync.md#when-to-sync`).
 const PUSH_LIMIT: usize = 900;
 /// Largest message accepted on a stream.
-const MAX_MESSAGE: usize = 48 * 1024 * 1024;
+pub(crate) const MAX_MESSAGE: usize = 48 * 1024 * 1024;
 /// How many ids a reconcile with someone else's device may learn before this
 /// side fetches them. The rest come with the next reconcile.
-const MAX_WANTED: usize = 64 * 1024;
+pub(crate) const MAX_WANTED: usize = 64 * 1024;
 /// How many of a contact's streams are served at once. The rest wait their
 /// turn, unread, so too many slow only that session.
 const CONTACT_STREAMS: usize = 32;
@@ -54,6 +52,8 @@ pub(crate) fn to_value(m: &Message) -> Value {
 }
 
 pub(crate) fn from_value(v: Value) -> anyhow::Result<Message> {
+    // A `SyncError` stays one, for whoever reads it to tell an op it does
+    // not know from a malformed message.
     match v {
         Value::Record(r) => Ok(Message::from_record(&r)?),
         _ => anyhow::bail!("a sync message must be a record"),
@@ -83,12 +83,12 @@ pub enum Access {
 
 impl Access {
     /// Whether a peer may fetch objects of the set from this device.
-    fn may_fetch(self) -> bool {
+    pub(crate) fn may_fetch(self) -> bool {
         matches!(self, Access::Full | Access::Other(_) | Access::Read)
     }
 
     /// Whether this device takes objects of the set from a peer.
-    fn takes_objects(self) -> bool {
+    pub(crate) fn takes_objects(self) -> bool {
         !matches!(self, Access::None | Access::Read)
     }
 }
@@ -390,31 +390,25 @@ async fn handle_stream(d: &Arc<Daemon>, s: &Session, mut st: Stream) -> anyhow::
     let Some(v) = st.recv_message_max(longest).await? else {
         return Ok(());
     };
-    match from_value(v)? {
-        m @ Message::Reconcile { .. } => {
-            let label = *m.label();
-            let access = d.access(kind, &label);
-            let set = if access == Access::None {
-                MemSet::new()
-            } else {
-                d.core().set(&label)
-            };
-            let mut rec = Reconciler::new(label, set);
-            let mut fetcher = Fetcher::start(d, s, label, access);
-            let talk = Talk {
-                kind,
-                peer: s.peer_static(),
-                access,
-                longest,
-                wait: None,
-                objects_first: false,
-            };
-            let r = converse(d, &mut st, &mut rec, Some(m), &talk, &mut fetcher).await;
-            let _ = st.shutdown().await;
-            r?;
-            fetcher.finish().await?;
+    let m = match from_value(v) {
+        Ok(m) => m,
+        Err(e) => {
+            if let Some(cardinal_sync::SyncError::UnknownOp(op)) =
+                e.downcast_ref::<cardinal_sync::SyncError>()
+            {
+                crate::exchange::ignore(d, s, st, *op).await;
+                return Ok(());
+            }
+            st.reset(0);
+            return Err(e);
         }
-        m @ Message::Summary { .. } => answer_summary(d, s, st, kind, m).await?,
+    };
+    match m {
+        m @ Message::Symbols(_) => crate::exchange::answer(d, s, st, kind, m).await?,
+        Message::Answer(_) => {
+            // An answer opens nothing.
+            st.reset(0);
+        }
         Message::Want { label, ids } => {
             if d.access(kind, &label).may_fetch() {
                 let msgs = {
@@ -455,7 +449,7 @@ async fn handle_stream(d: &Arc<Daemon>, s: &Session, mut st: Stream) -> anyhow::
 
 /// Whether a peer is someone else's device, and so is not trusted with this
 /// device's memory.
-fn is_someone_else(kind: PeerKind) -> bool {
+pub(crate) fn is_someone_else(kind: PeerKind) -> bool {
     matches!(
         kind,
         PeerKind::Token(_) | PeerKind::Contact(..) | PeerKind::Inviting(..) | PeerKind::Stranger
@@ -506,359 +500,19 @@ async fn reconcile_inner(
     if !access.takes_objects() {
         return Ok(());
     }
-    let long = long_delay(s);
-    let r = Box::pin(reconcile_once(d, s, label, access, kind, long)).await;
-    match r {
-        // an answer to the summary beyond what one may carry: refused, and
-        // reconciled as on any link
-        Err(e) if long && e.downcast_ref::<TooMuchUnasked>().is_some() => {
-            tracing::debug!("{e}: reconciling {} turn by turn", short(&label));
-            Box::pin(reconcile_once(d, s, label, access, kind, false)).await
-        }
-        r => r,
-    }
-}
-
-/// A summary's answer brought more objects than one may carry
-/// ([`SUMMARY_ANSWER_FROM_OTHERS`]).
-#[derive(Debug)]
-struct TooMuchUnasked;
-
-impl std::fmt::Display for TooMuchUnasked {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("an answer to a summary beyond what one may carry")
-    }
-}
-
-impl std::error::Error for TooMuchUnasked {}
-
-/// The most objects, and bytes of them, taken unasked as the answer to
-/// this side's summary: from someone else's device as many as a
-/// drill-down may learn of ([`MAX_WANTED`]); from this person's own, 16
-/// times that. Beyond, the stream is reset and the set reconciled turn by
-/// turn, its objects asked for.
-const SUMMARY_ANSWER_FROM_OTHERS: (usize, usize) = (MAX_WANTED, 256 << 20);
-const SUMMARY_ANSWER_FROM_OWN: (usize, usize) = (16 * MAX_WANTED, 4 << 30);
-
-/// `CARDINAL_TEST_SUMMARY_ANSWER_MAX`, where tests set it: the most
-/// objects a summary's answer may carry, in place of the limits above.
-fn test_answer_max() -> Option<usize> {
-    std::env::var("CARDINAL_TEST_SUMMARY_ANSWER_MAX")
-        .ok()
-        .and_then(|v| v.parse().ok())
-}
-
-async fn reconcile_once(
-    d: &Arc<Daemon>,
-    s: &Session,
-    label: Label,
-    access: Access,
-    kind: PeerKind,
-    long: bool,
-) -> anyhow::Result<()> {
-    let set = d.core().set(&label);
-    let mut st = s.open_stream(Service::SYNC, Priority::Background)?;
-    if long {
-        // One turn of short ids, so that the other sends at once what this
-        // side lacks; the drill-down it then opens is the backstop.
-        let bits = cardinal_sync::summary_bits(set.len());
-        let nonce = cardinal_crypto::random_bytes::<32>();
-        tracing::debug!(
-            "reconcile {} with {}: a summary of {} ids, {bits} bits each",
-            short(&label),
-            short(&s.peer_static()),
-            set.len()
-        );
-        for m in
-            cardinal_sync::summary_messages(label, &set, nonce, bits, cardinal_sync::MAX_MESSAGE)
-        {
-            st.send_message(&to_value(&m)).await?;
-        }
-    }
-    let mut rec = Reconciler::new(label, set);
-    if !long {
-        st.send_message(&to_value(&rec.initiate())).await?;
-    }
-    let mut fetcher = Fetcher::start(d, s, label, access);
-    let talk = Talk {
-        kind,
-        peer: s.peer_static(),
-        access,
-        // What answers a summary is objects asked for, as large as any.
-        longest: if long {
-            MAX_MESSAGE
-        } else {
-            longest_from(kind)
-        },
-        wait: Some(patience(s)),
-        objects_first: long,
-    };
-    let r = converse(d, &mut st, &mut rec, None, &talk, &mut fetcher).await;
-    let _ = st.shutdown().await;
-    r?;
-    fetcher.finish().await
-}
-
-/// Above this measured round trip a link is long, and a reconciliation
-/// opens with a summary (`sync.md#long-delays`).
-const LONG_DELAY: Duration = Duration::from_secs(2);
-
-/// The most bytes of short ids a summary may hold: from someone else's
-/// device, about a million ids of 8 bytes; from this person's own, 64 MiB.
-const SUMMARY_FROM_OTHERS: usize = 8 << 20;
-const SUMMARY_FROM_OWN: usize = 64 << 20;
-
-/// Whether the link to a peer is long: its measured round trip is above
-/// [`LONG_DELAY`], or above `CARDINAL_TEST_SUMMARY_RTT_MS` where tests set
-/// it (0: every link).
-fn long_delay(s: &Session) -> bool {
-    let limit = test_summary_rtt().unwrap_or(LONG_DELAY);
-    limit.is_zero() || s.stats().srtt.is_some_and(|rtt| rtt > limit)
-}
-
-fn test_summary_rtt() -> Option<Duration> {
-    static LIMIT: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
-    *LIMIT.get_or_init(|| {
-        std::env::var("CARDINAL_TEST_SUMMARY_RTT_MS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .map(Duration::from_millis)
-    })
+    Box::pin(crate::exchange::open(d, s, label, access, kind)).await
 }
 
 /// How long to wait for a peer's next message: [`REQUEST_TIMEOUT`], or
 /// four round trips on a link slower than that.
-fn patience(s: &Session) -> Duration {
+pub(crate) fn patience(s: &Session) -> Duration {
     let rtt = s.stats().srtt.unwrap_or_default();
     REQUEST_TIMEOUT.max(rtt * 4)
 }
 
-/// How a reconciliation on one stream goes.
-struct Talk {
-    kind: PeerKind,
-    /// The peer's static key.
-    peer: [u8; 32],
-    access: Access,
-    /// The longest message taken from the peer.
-    longest: usize,
-    /// How long to wait for each message, if not for ever.
-    wait: Option<Duration>,
-    /// Whether objects may come before the peer's first reconcile message:
-    /// the answer to this side's summary.
-    objects_first: bool,
-}
-
-/// Carries a reconciliation on `st` until a turn of only skips ends it:
-/// takes each message of the peer's turns, sends this side's turns, and
-/// hands what it learns this side lacks to `fetcher` at once
-/// (`sync.md#range-reconciliation`). `first` is a message already read.
-/// Objects that answer this side's summary are taken in before the
-/// drill-down begins, and added to the set reconciled, so the backstop
-/// does not ask for them again.
-async fn converse(
-    d: &Arc<Daemon>,
-    st: &mut Stream,
-    rec: &mut Reconciler<MemSet>,
-    mut first: Option<Message>,
-    talk: &Talk,
-    fetcher: &mut Fetcher,
-) -> anyhow::Result<()> {
-    let mut messages = 0u32;
-    let mut objects_ok = talk.objects_first;
-    let mut arrived: Vec<Vec<u8>> = Vec::new();
-    let mut arrived_bytes = 0usize;
-    let (most, most_bytes) = if is_someone_else(talk.kind) {
-        SUMMARY_ANSWER_FROM_OTHERS
-    } else {
-        SUMMARY_ANSWER_FROM_OWN
-    };
-    let most = test_answer_max().unwrap_or(most);
-    let (mut unasked, mut unasked_bytes) = (0usize, 0usize);
-    loop {
-        let m = match first.take() {
-            Some(m) => m,
-            None => {
-                let next = st.recv_message_max(talk.longest);
-                let v = match talk.wait {
-                    Some(w) => tokio::time::timeout(w, next)
-                        .await
-                        .map_err(|_| anyhow::anyhow!("timed out"))??,
-                    None => next.await?,
-                };
-                let Some(v) = v else { break };
-                from_value(v)?
-            }
-        };
-        match m {
-            Message::Objects { objects, .. } if objects_ok => {
-                let bytes = objects.iter().map(Vec::len).sum::<usize>();
-                unasked += objects.len();
-                unasked_bytes += bytes;
-                if unasked > most || unasked_bytes > most_bytes {
-                    st.reset(0);
-                    return Err(TooMuchUnasked.into());
-                }
-                arrived_bytes += bytes;
-                arrived.extend(objects);
-                if arrived_bytes >= INGEST_BATCH {
-                    arrived_bytes = 0;
-                    take_in(d, talk, rec, std::mem::take(&mut arrived)).await?;
-                }
-            }
-            m @ Message::Reconcile { .. } => {
-                if objects_ok {
-                    objects_ok = false;
-                    take_in(d, talk, rec, std::mem::take(&mut arrived)).await?;
-                }
-                let turn = rec.handle(&m)?;
-                for out in &turn {
-                    st.send_message(&to_value(out)).await?;
-                }
-                let wanted = rec.take_wanted();
-                if talk.access.takes_objects() {
-                    fetcher.learn(wanted);
-                }
-                if rec.is_done() {
-                    break;
-                }
-                if is_someone_else(talk.kind) && fetcher.learned >= MAX_WANTED {
-                    break;
-                }
-            }
-            _ => anyhow::bail!("expected reconcile"),
-        }
-        messages += 1;
-        if messages > 100_000 {
-            anyhow::bail!("reconciliation does not end");
-        }
-    }
-    Ok(())
-}
-
 /// How many bytes of objects that came together are taken in at once:
 /// taking in rebuilds what is held, so not one message at a time.
-const INGEST_BATCH: usize = 16 << 20;
-
-/// Takes in the objects that answered this side's summary, and adds what
-/// is now held to the set being reconciled.
-async fn take_in(
-    d: &Arc<Daemon>,
-    talk: &Talk,
-    rec: &mut Reconciler<MemSet>,
-    objects: Vec<Vec<u8>>,
-) -> anyhow::Result<()> {
-    let access = talk.access;
-    if objects.is_empty() || !access.takes_objects() {
-        return Ok(());
-    }
-    let label = *rec.label();
-    let ids = object_ids(d, label, access, &objects);
-    let d2 = d.clone();
-    let outcome = tokio::task::spawn_blocking(move || d2.ingest(label, objects, access)).await??;
-    d.pass_on(label, outcome.complete, outcome.objects, talk.peer);
-    let core = d.core();
-    for id in ids.into_iter().flatten() {
-        if core.has(&label, &id) {
-            rec.set_mut().insert(id);
-        }
-    }
-    Ok(())
-}
-
-/// Answers a summary (`sync.md#long-delays`): reads the rest of it, sends
-/// every object whose short id is absent from it (or, when chance matches
-/// are likely enough, every object), and then opens the exact drill-down
-/// as its initiator. A malformed summary resets the stream.
-async fn answer_summary(
-    d: &Arc<Daemon>,
-    s: &Session,
-    mut st: Stream,
-    kind: PeerKind,
-    first: Message,
-) -> anyhow::Result<()> {
-    let label = *first.label();
-    let access = d.access(kind, &label);
-    let limit = if is_someone_else(kind) {
-        SUMMARY_FROM_OTHERS
-    } else {
-        SUMMARY_FROM_OWN
-    };
-    let longest = longest_from(kind);
-    let mut reader = cardinal_sync::SummaryReader::new(label, limit);
-    let mut m = first;
-    let summary = loop {
-        match reader.push(&m) {
-            Ok(Some(summary)) => break summary,
-            Ok(None) => {}
-            Err(e) => {
-                st.reset(0);
-                return Err(e.into());
-            }
-        }
-        // the rest of it, waited for in proportion to the round trip
-        let next = tokio::time::timeout(patience(s), st.recv_message_max(longest));
-        let Some(v) = next
-            .await
-            .map_err(|_| anyhow::anyhow!("summary: the rest of it timed out"))??
-        else {
-            return Ok(());
-        };
-        m = match from_value(v) {
-            Ok(m @ Message::Summary { .. }) => m,
-            _ => {
-                st.reset(0);
-                anyhow::bail!("summary: a message that is not one in the middle");
-            }
-        };
-    };
-    let set = if access == Access::None {
-        MemSet::new()
-    } else {
-        d.core().set(&label)
-    };
-    if access.may_fetch() {
-        let everything = summary.sends_everything(set.len());
-        let (summary2, set2) = (summary.clone(), set.clone());
-        let ids = tokio::task::spawn_blocking(move || summary2.to_send(&set2)).await?;
-        tracing::debug!(
-            "answering a summary of {} from {}: {} ids against {}, {} bits; sending {}{}",
-            short(&label),
-            short(&s.peer_static()),
-            summary.count,
-            set.len(),
-            summary.bits,
-            ids.len(),
-            if everything { ", everything" } else { "" }
-        );
-        for chunk in ids.chunks(cardinal_sync::MAX_WANT) {
-            let msgs = {
-                let core = d.core();
-                cardinal_sync::objects_messages(
-                    label,
-                    chunk.iter().filter_map(|id| core.get(&label, id)),
-                )
-            };
-            for m in msgs {
-                st.send_message(&to_value(&m)).await?;
-            }
-        }
-    }
-    let mut rec = Reconciler::new(label, set);
-    st.send_message(&to_value(&rec.initiate())).await?;
-    let mut fetcher = Fetcher::start(d, s, label, access);
-    let talk = Talk {
-        kind,
-        peer: s.peer_static(),
-        access,
-        longest,
-        wait: Some(patience(s)),
-        objects_first: false,
-    };
-    let r = converse(d, &mut st, &mut rec, None, &talk, &mut fetcher).await;
-    let _ = st.shutdown().await;
-    r?;
-    fetcher.finish().await
-}
+pub(crate) const INGEST_BATCH: usize = 16 << 20;
 
 /// Fetches what one reconciliation learns this side lacks, as it learns it
 /// (`sync.md#fetching-objects`). The ids go to the daemon's [`Spread`]:
@@ -867,7 +521,7 @@ async fn answer_summary(
 /// fetcher dropped unfinished lets its worker run out on its own.
 ///
 /// [`Spread`]: cardinal_sync::Spread
-struct Fetcher {
+pub(crate) struct Fetcher {
     d: Arc<Daemon>,
     label: Label,
     peer: [u8; 32],
@@ -876,10 +530,13 @@ struct Fetcher {
     task: Option<tokio::task::JoinHandle<anyhow::Result<()>>>,
     /// How many ids it was told of.
     learned: usize,
+    /// Whether the peer is someone else's device, which is told of at most
+    /// [`MAX_WANTED`].
+    limited: bool,
 }
 
 impl Fetcher {
-    fn start(d: &Arc<Daemon>, s: &Session, label: Label, access: Access) -> Fetcher {
+    pub(crate) fn start(d: &Arc<Daemon>, s: &Session, label: Label, access: Access) -> Fetcher {
         let wake = Arc::new(tokio::sync::Notify::new());
         let ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let task = access.takes_objects().then(|| {
@@ -895,13 +552,20 @@ impl Fetcher {
             ended,
             task,
             learned: 0,
+            limited: is_someone_else(d.classify(s)),
         }
     }
 
     /// The peer holds `ids`, which this side lacked when it learned them.
-    fn learn(&mut self, ids: Vec<[u8; 32]>) {
+    /// From someone else's device, at most [`MAX_WANTED`] in all: the rest
+    /// come with the next exchange.
+    pub(crate) fn learn(&mut self, ids: Vec<[u8; 32]>) {
         if self.task.is_none() || ids.is_empty() {
             return;
+        }
+        let mut ids = ids;
+        if self.limited {
+            ids.truncate(MAX_WANTED.saturating_sub(self.learned));
         }
         let ids: Vec<[u8; 32]> = {
             let core = self.d.core();
@@ -920,7 +584,7 @@ impl Fetcher {
 
     /// The reconciliation has ended: waits until everything learned has
     /// come, from this peer or another.
-    async fn finish(mut self) -> anyhow::Result<()> {
+    pub(crate) async fn finish(mut self) -> anyhow::Result<()> {
         self.end();
         match self.task.take() {
             Some(t) => t.await?,
@@ -1008,20 +672,32 @@ async fn fetch_worker(
     let r: anyhow::Result<()> = async {
         loop {
             let over = ended.load(std::sync::atomic::Ordering::Acquire);
-            // Ask for more while there is room, in batches and in bytes.
-            while inflight.len() < window {
+            // Ask for more while there is room, in batches and in bytes:
+            // as much as this peer's answers have shown it takes.
+            loop {
+                let (each_batch, room) = d.exchanges.flow(&peer, window);
+                if inflight.len() >= room {
+                    break;
+                }
                 let Some(each) =
                     room_for_a_batch(inflight.len(), expected + bytes, seen, seen_bytes)
                 else {
                     break;
                 };
-                let batch = d
-                    .spread
-                    .lock()
-                    .unwrap()
-                    .take(&label, peer, cardinal_sync::MAX_WANT);
+                let batch = d.spread.lock().unwrap().take(&label, peer, each_batch);
                 if batch.is_empty() {
                     break;
+                }
+                // What came meanwhile from someone else is not asked for.
+                let (held, batch): (Vec<[u8; 32]>, Vec<[u8; 32]>) = {
+                    let core = d.core();
+                    batch.into_iter().partition(|id| core.has(&label, id))
+                };
+                if !held.is_empty() {
+                    settle(d, &label, peer, &held);
+                }
+                if batch.is_empty() {
+                    continue;
                 }
                 let guess = each * batch.len();
                 expected += guess;
@@ -1030,7 +706,12 @@ async fn fetch_worker(
                     if let Some(t) = crate::news::late() {
                         tokio::time::sleep(t).await;
                     }
+                    let start = Instant::now();
                     let r = fetch_raw(&d2, &s2, label, &batch, access).await;
+                    let rtt = s2.stats().srtt.unwrap_or_default();
+                    let n = r.as_ref().ok().map(|o| o.iter().map(Vec::len).sum());
+                    d2.exchanges
+                        .answered(s2.peer_static(), n, start.elapsed(), rtt, window);
                     (batch, guess, r)
                 });
             }
@@ -1177,7 +858,7 @@ async fn fetch_raw(
 /// The id of each object of a set, as the layer that owns the set makes
 /// it: an identity entry's, or the BLAKE3 of the bytes. `None` for one
 /// that is not even an entry.
-fn object_ids(
+pub(crate) fn object_ids(
     d: &Daemon,
     label: Label,
     access: Access,
@@ -1214,7 +895,7 @@ async fn ingest(
 
 /// [`ingest`], reconciling again with the peer for missing parents only if
 /// `follow`: not while more of the same set is still coming.
-async fn ingest_from(
+pub(crate) async fn ingest_from(
     d: &Arc<Daemon>,
     s: &Session,
     label: Label,

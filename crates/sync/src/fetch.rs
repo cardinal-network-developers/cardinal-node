@@ -1,6 +1,6 @@
 //! Fetching objects after reconciliation (`sync.md#fetching-objects`).
 
-use crate::reconcile::MAX_MESSAGE;
+use crate::message::MAX_MESSAGE;
 use crate::{Id, Label, Message};
 
 /// The most ids one `want` message names.

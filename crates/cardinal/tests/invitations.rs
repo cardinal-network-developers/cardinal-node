@@ -20,7 +20,7 @@ use cardinal_link::{
     SecretEntry, Service, Session, Stream, Target,
 };
 use cardinal_space::{Profile, SealedEntry, Space, SpaceOp};
-use cardinal_sync::{answer_want, identity_log_label, want_messages, MemSet, Message, Reconciler};
+use cardinal_sync::{answer_want, identity_log_label, want_messages, MemSet, Message};
 use cardinald::keys::Keys;
 use common::*;
 use tokio::io::AsyncWriteExt;
@@ -88,30 +88,10 @@ async fn tell(s: &Session, service: Service, message: cardinal_encoding::Record)
     }
 }
 
-/// What a reconcile says the other end has and `have` lacks.
+/// What an exchange says the other end has and `have` lacks.
 async fn reconcile(s: &Session, label: [u8; 32], have: MemSet) -> Vec<[u8; 32]> {
-    let mut rec = Reconciler::new(label, have);
     let mut st = s.open_stream(Service::SYNC, Priority::Interactive).unwrap();
-    let first = Value::Record(rec.initiate().to_record());
-    st.send_message(&first).await.unwrap();
-    while !rec.is_done() {
-        let Ok(Ok(Some(v))) =
-            tokio::time::timeout(Duration::from_secs(3), st.recv_message_max(1 << 22)).await
-        else {
-            break;
-        };
-        let Some(r) = v.as_record() else { break };
-        let Ok(m @ Message::Reconcile { .. }) = Message::from_record(r) else {
-            break;
-        };
-        for reply in rec.handle(&m).unwrap() {
-            st.send_message(&Value::Record(reply.to_record()))
-                .await
-                .unwrap();
-        }
-    }
-    let _ = st.shutdown().await;
-    rec.take_wanted()
+    sync_peer::open(&mut st, label, have, Duration::from_secs(3)).await
 }
 
 /// Everything the other end will give of `label`.
@@ -225,9 +205,8 @@ fn answer(s: Session, sets: Sets) -> mpsc::UnboundedReceiver<Stream> {
                     return;
                 };
                 match m {
-                    m @ Message::Reconcile { .. } => {
+                    m @ Message::Symbols(_) => {
                         let label = *m.label();
-                        let mut m = m;
                         if STALL.lock().unwrap().contains(&label) {
                             tokio::time::sleep(Duration::from_secs(10)).await;
                         }
@@ -237,25 +216,7 @@ fn answer(s: Session, sets: Sets) -> mpsc::UnboundedReceiver<Stream> {
                                 set.insert(*id);
                             }
                         }
-                        let mut rec = Reconciler::new(label, set);
-                        while let Ok(turn) = rec.handle(&m) {
-                            for reply in turn {
-                                let _ = st.send_message(&Value::Record(reply.to_record())).await;
-                            }
-                            if rec.is_done() {
-                                break;
-                            }
-                            let Ok(Some(v)) = st.recv_message_max(1 << 24).await else {
-                                break;
-                            };
-                            let Some(Ok(next @ Message::Reconcile { .. })) =
-                                v.as_record().map(Message::from_record)
-                            else {
-                                break;
-                            };
-                            m = next;
-                        }
-                        let _ = st.shutdown().await;
+                        sync_peer::answer(&mut st, m, set).await;
                     }
                     Message::Want { label, ids } => {
                         let items = sets

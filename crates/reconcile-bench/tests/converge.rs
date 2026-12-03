@@ -18,6 +18,11 @@ fn run(receiver: &MemSet, peer: &MemSet, peers: usize, method: Method, link: usi
         rtt_bytes: p.rate * p.rtt,
         kept: after,
         fetch_budget: 32 << 20,
+        capped: true,
+        notices: false,
+        skip_held: false,
+        own_order: false,
+        adaptive: false,
     };
     let label = [9u8; 32];
     let mut nodes = vec![Node::new(0, label, cfg, receiver.clone(), size_small)];

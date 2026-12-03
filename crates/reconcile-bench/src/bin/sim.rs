@@ -55,6 +55,7 @@ fn one(
     flow: bool,
     grow: bool,
     kept: bool,
+    adaptive: bool,
 ) -> String {
     let wall = Instant::now();
     let c = case(case_name).expect("case");
@@ -72,6 +73,11 @@ fn one(
         rtt_bytes: (p.rate * p.rtt).min(256.0 * 1024.0),
         kept,
         fetch_budget: 32 << 20,
+        capped: true,
+        notices: false,
+        skip_held: false,
+        own_order: adaptive,
+        adaptive,
     };
     let label = *blake3::hash(b"bench label").as_bytes();
     let mut nodes = vec![Node::new(0, label, cfg, c.receiver.clone(), size)];
@@ -162,6 +168,7 @@ fn main() {
     let flow = args.iter().any(|a| a == "--flow");
     let grow = args.iter().any(|a| a == "--flow-grow");
     let kept = args.iter().any(|a| a == "--kept");
+    let adaptive = args.iter().any(|a| a == "--adaptive");
     let threads: usize = arg(&args, "--threads").map_or(4, |s| s.parse().unwrap());
     let out: Box<dyn Write + Send> = match arg(&args, "--out") {
         Some(path) => {
@@ -208,7 +215,9 @@ fn main() {
             let Some((p, c, k, m, w, fs)) = jobs.lock().unwrap().pop() else {
                 return;
             };
-            let row = one(p, &c, k, &objects, m, w, fs, cpu, cc, flow, grow, kept);
+            let row = one(
+                p, &c, k, &objects, m, w, fs, cpu, cc, flow, grow, kept, adaptive,
+            );
             let mut o = out.lock().unwrap();
             writeln!(o, "{row}").unwrap();
             o.flush().unwrap();

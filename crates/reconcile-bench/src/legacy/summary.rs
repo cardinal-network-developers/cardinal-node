@@ -7,7 +7,8 @@
 //! then opens an ordinary reconciliation as its initiator, the exact
 //! backstop.
 
-use crate::{Id, Label, Message, SetStore, SyncError};
+use super::message::Message;
+use cardinal_sync::{Id, Label, SetStore, SyncError};
 
 /// Bytes of a summary message besides its short ids.
 const SUMMARY_OVERHEAD: usize = 128;
@@ -198,18 +199,18 @@ impl SummaryReader {
             end,
         } = msg
         else {
-            return Err(SyncError::BadSummary("not a summary"));
+            return Err(SyncError::Malformed("not a summary"));
         };
         if self.done {
-            return Err(SyncError::BadSummary("the summary has ended"));
+            return Err(SyncError::Malformed("the summary has ended"));
         }
         if *label != self.label {
-            return Err(SyncError::BadSummary("message for another label"));
+            return Err(SyncError::Malformed("message for another label"));
         }
         let head = (*count, *nonce, *bits);
         match self.head {
             None => self.head = Some(head),
-            Some(h) if h != head => return Err(SyncError::BadSummary("fields 1 to 4 must repeat")),
+            Some(h) if h != head => return Err(SyncError::Malformed("fields 1 to 4 must repeat")),
             Some(_) => {}
         }
         let w = (*bits / 8) as usize;
@@ -221,15 +222,15 @@ impl SummaryReader {
             short_ids.get(..w),
         ) {
             if last > first {
-                return Err(SyncError::BadSummary("short ids must ascend"));
+                return Err(SyncError::Malformed("short ids must ascend"));
             }
         }
         let total = (self.short_ids.len() + short_ids.len()) / w;
         if total as u64 > *count {
-            return Err(SyncError::BadSummary("more short ids than the count"));
+            return Err(SyncError::Malformed("more short ids than the count"));
         }
         if self.short_ids.len() + short_ids.len() > self.limit {
-            return Err(SyncError::BadSummary("larger than this device takes"));
+            return Err(SyncError::Malformed("larger than this device takes"));
         }
         self.short_ids.extend_from_slice(short_ids);
         if !*end {
@@ -237,7 +238,7 @@ impl SummaryReader {
         }
         self.done = true;
         if total as u64 != *count {
-            return Err(SyncError::BadSummary("fewer short ids than the count"));
+            return Err(SyncError::Malformed("fewer short ids than the count"));
         }
         Ok(Some(Summary {
             count: *count,
@@ -245,118 +246,5 @@ impl SummaryReader {
             bits: *bits,
             short_ids: std::mem::take(&mut self.short_ids),
         }))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::MemSet;
-
-    fn id(n: u64) -> Id {
-        *blake3::hash(&n.to_le_bytes()).as_bytes()
-    }
-
-    fn read(msgs: &[Message]) -> Result<Summary, SyncError> {
-        let mut r = SummaryReader::new([1; 32], 1 << 30);
-        let mut out = None;
-        for m in msgs {
-            let m = Message::decode(&m.encode())?;
-            out = r.push(&m)?;
-        }
-        out.ok_or(SyncError::BadSummary("unfinished"))
-    }
-
-    #[test]
-    fn bits_grow_with_the_set() {
-        assert_eq!(summary_bits(0), 56);
-        assert_eq!(summary_bits(1), 56);
-        assert_eq!(summary_bits(50_000), 72);
-        assert_eq!(summary_bits(10_000_000), 80);
-        assert_eq!(summary_bits(usize::MAX), 120);
-        for n in [1usize, 1000, 50_000, 10_000_000] {
-            assert!(!sends_everything(n as u64, 1 << 32, summary_bits(n)));
-        }
-    }
-
-    #[test]
-    fn the_rule_for_everything() {
-        // E = 2^-20 exactly is not more than it.
-        assert!(!sends_everything(1, 1, 20));
-        assert!(sends_everything(2, 1, 20));
-        assert!(sends_everything(1, 1, 8));
-        assert!(!sends_everything(0, 1000, 8));
-        assert!(!sends_everything(1000, 0, 8));
-        assert!(!sends_everything(u64::MAX, u64::MAX, 256));
-        // The spec's examples: 32 bits for 50,000 a side is E ≈ 0.58.
-        assert!(sends_everything(50_000, 50_000, 32));
-    }
-
-    #[test]
-    fn answers_what_is_absent() {
-        let a: MemSet = (0..3000).map(id).collect();
-        let b: MemSet = (1000..5000).map(id).collect();
-        let msgs = summary_messages([1; 32], &a, [9; 32], summary_bits(a.len()), 4096);
-        assert!(msgs.len() > 1);
-        let s = read(&msgs).unwrap();
-        assert_eq!(s.count, 3000);
-        let send = s.to_send(&b);
-        let expect: Vec<Id> = b.iter().filter(|i| !a.contains(i)).copied().collect();
-        assert_eq!(send, expect);
-    }
-
-    #[test]
-    fn nothing_held() {
-        let empty = MemSet::new();
-        let b: MemSet = (0..100).map(id).collect();
-        let msgs = summary_messages([1; 32], &empty, [9; 32], summary_bits(0), 4096);
-        assert_eq!(msgs.len(), 1);
-        let s = read(&msgs).unwrap();
-        assert_eq!(s.count, 0);
-        assert_eq!(s.to_send(&b).len(), 100);
-    }
-
-    #[test]
-    fn short_bits_send_everything() {
-        let a: MemSet = (0..3000).map(id).collect();
-        let b: MemSet = (0..3000).map(id).collect();
-        let s = read(&summary_messages([1; 32], &a, [9; 32], 16, 4096)).unwrap();
-        assert!(s.sends_everything(b.len()));
-        assert_eq!(s.to_send(&b).len(), 3000);
-    }
-
-    #[test]
-    fn malformed() {
-        let a: MemSet = (0..3000).map(id).collect();
-        let msgs = summary_messages([1; 32], &a, [9; 32], 64, 4096);
-        assert!(read(&msgs).is_ok());
-        // Cut short: fewer short ids than the count.
-        let mut short = msgs.clone();
-        short.remove(1);
-        assert!(read(&short).is_err());
-        // Out of order across messages.
-        let mut swapped = msgs.clone();
-        swapped.swap(0, 1);
-        assert!(read(&swapped).is_err());
-        // A field that does not repeat.
-        let mut changed = msgs.clone();
-        if let Message::Summary { nonce, .. } = &mut changed[1] {
-            *nonce = [8; 32];
-        }
-        assert!(read(&changed).is_err());
-        // More than the count.
-        let mut more = msgs.clone();
-        if let Message::Summary { count, .. } = &mut more[0] {
-            *count = 1;
-        }
-        assert!(read(&more[..1]).is_err());
-        // Past a limit this device sets.
-        let mut r = SummaryReader::new([1; 32], 100);
-        assert!(r.push(&msgs[0]).is_err());
-        // Something after the end.
-        let mut r = SummaryReader::new([1; 32], 1 << 30);
-        let one = summary_messages([1; 32], &MemSet::new(), [9; 32], 8, 4096);
-        assert!(r.push(&one[0]).unwrap().is_some());
-        assert!(r.push(&one[0]).is_err());
     }
 }

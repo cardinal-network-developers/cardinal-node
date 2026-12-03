@@ -94,7 +94,9 @@ pub mod __private {
 /// (D109): `accept` says `again`, and `watch` tells `reached`. An
 /// invitation may say whom it is meant for (D110): `invite`'s `meant_for`,
 /// shown in `invitations`, offered as the petname, and told beside the
-/// name they suggest in `watch`'s `new contact`.
+/// name they suggest in `watch`'s `new contact`. Reconciliation is D113's,
+/// which software from before it does not speak: `devices` says
+/// `old_software` of a device seen running it.
 pub const VERSION: u64 = 4;
 
 /// The most a message may be, either way (`interface.md`, The local interface).

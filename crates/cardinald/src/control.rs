@@ -3640,6 +3640,8 @@ pub(crate) fn device_list(d: &Daemon) -> Vec<api::Device> {
                 // the next try (`redial.rs`)
                 dials: Some(dials),
                 redial_s: redial.map(|w| w.as_secs()),
+                // seen running software from before D113 (`exchange.rs`)
+                old_software: x.filter(|x| d.exchanges.old_software(x)).map(|_| true),
                 // what this device's fetcher thinks of it as a source
                 fetch: x.and_then(|x| stats.get(&x)).map(|s| api::Fetch {
                     rate: s.rate as u64,
@@ -3720,6 +3722,7 @@ fn devices(d: &Daemon) -> Vec<Value> {
                 // the next try (`redial.rs`)
                 "dials": dials,
                 "redial_s": redial.map(|w| w.as_secs()),
+                "old_software": x.filter(|x| d.exchanges.old_software(x)).map(|_| true),
                 // what this device's fetcher thinks of it as a source
                 "fetch": x.and_then(|x| stats.get(&x)).map(|s| json!({
                     "rate": s.rate as u64,

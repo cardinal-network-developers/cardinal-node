@@ -1,31 +1,26 @@
-//! Rateless invertible Bloom lookup tables, after Yang, Gilad and Alizadeh,
-//! "Practical Rateless Set Reconciliation" (SIGCOMM 2024). **Experimental**,
-//! behind the `riblt` feature, for the measurements in
-//! `benchmarks/reconcile.md`: nothing in the specification or the daemon
-//! uses it.
+//! Rateless set reconciliation's coded symbols (`sync.md#coded-symbols`,
+//! `#decoding`), after Yang, Gilad and Alizadeh, "Practical Rateless Set
+//! Reconciliation" (SIGCOMM 2024).
 //!
-//! One side encodes its set as a stream of coded symbols, as many as asked
-//! for; the other subtracts its own symbols for the same indices and peels
-//! the difference out of them. Every id goes into symbol 0 and into later
+//! One side codes its set into a stream of coded symbols, as many as asked
+//! for; the other takes its own symbols for the same indices away from them
+//! and peels the difference out. Every id goes into symbol 0 and into later
 //! symbols ever more sparsely (index `i` with probability about
 //! `1 / (1 + i/2)`), so a difference of `d` ids decodes from about
-//! `1.35 d` symbols for large `d`, whatever the sizes of the sets.
+//! `1.35 d` symbols, whatever the sizes of the sets.
 //!
-//! A coded symbol here is the XOR of its ids (32 bytes), the XOR of their
-//! checks (8 bytes: the first eight of `BLAKE3.keyed_hash(key, id)`), and
-//! a signed count. A difference symbol is *pure* when its count is ±1 and
-//! its check is the check of its sum: it then holds exactly one id, on the
-//! side its sign says.
+//! A coded symbol is the XOR of its ids (32 bytes), the XOR of their checks
+//! (8 bytes: the first eight of `BLAKE3.keyed_hash(label, id)`), and a
+//! count. A difference symbol is *pure* when its count is ±1 and its check
+//! is the check of its sum: it then holds exactly one id, on the side its
+//! sign says.
 //!
-//! The index mapping is the reference implementation's
-//! (github.com/yangl1996/riblt, `mapping.go`): seeded with an id's check,
-//! a multiplicative PRNG, and a jump of
-//! `ceil((last + 1.5) * (2^32 / sqrt(r + 1) - 1))`, which uses floating
-//! point. A specification would want an integer form of it.
+//! The index sequence is the paper's reference mapping, in binary64
+//! arithmetic as `sync.md` spells it out, stopping below 2^60.
 
-use cardinal_encoding::{read_varint, write_varint, Record, SchemaError, Value};
+use cardinal_encoding::{read_varint, write_varint};
 
-use crate::{Id, Label, SetStore, SyncError};
+use crate::{Id, SetStore, SyncError};
 
 /// A coded symbol, or the difference of two.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -79,15 +74,37 @@ impl Mapping {
 
     #[inline]
     fn next(&mut self) -> u64 {
+        if self.last >= INDEX_LIMIT {
+            return self.last;
+        }
         let r = self.prng.wrapping_mul(0xda94_2042_e4dd_58b5);
         self.prng = r;
-        let jump = ((self.last as f64 + 1.5)
-            * ((1u64 << 32) as f64 / ((r as f64) + 1.0).sqrt() - 1.0))
-            .ceil();
-        // `as` saturates; an index past 2^63 is never reached.
-        self.last = self.last.saturating_add((jump as u64).max(1));
+        let a = self.last as f64 + 1.5;
+        let d = (1u64 << 32) as f64 / ((r as f64) + 1.0).sqrt() - 1.0;
+        // `as` saturates: a step past 2^64 is past the limit anyway.
+        let j = ((a * d).ceil() as u64).max(1);
+        let next = self.last.saturating_add(j);
+        self.last = if next >= INDEX_LIMIT { u64::MAX } else { next };
         self.last
     }
+}
+
+/// No index reaches this: field 3 of a message could not carry it
+/// (`sync.md#coded-symbols`). A mapping that reaches it has no more
+/// indices, and stands at `u64::MAX`.
+pub const INDEX_LIMIT: u64 = 1 << 60;
+
+/// The indices an id with check `check` goes into, ascending, while below
+/// `end`: 0 first.
+pub fn indices(check: u64, end: u64) -> Vec<u64> {
+    let mut m = Mapping::new(check);
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at < end {
+        out.push(at);
+        at = m.next();
+    }
+    out
 }
 
 /// Ids being coded, each with its mapping at the next index it goes to.
@@ -522,227 +539,52 @@ impl Decoder {
 }
 
 /// Bytes of one symbol on the wire, at most: sum, check, and the count as
-/// a zigzag varint.
-pub const SYMBOL_MAX: usize = 32 + 8 + 10;
+/// a varint of at most 9 bytes.
+pub const SYMBOL_MAX: usize = 32 + 8 + 9;
 
 /// Symbols written one after another: sum, check (little-endian), count
-/// (zigzag varint).
+/// (an unsigned varint). A symbol on the wire codes one set, so its count
+/// is never negative.
 pub fn pack(symbols: &[Symbol]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(symbols.len() * 43);
+    let mut out = Vec::with_capacity(symbols.len() * 42);
     for s in symbols {
+        debug_assert!(s.count >= 0, "a set's symbol");
         out.extend_from_slice(&s.sum);
         out.extend_from_slice(&s.check.to_le_bytes());
-        write_varint(((s.count << 1) ^ (s.count >> 63)) as u64, &mut out);
+        write_varint(s.count as u64, &mut out);
     }
     out
 }
 
-/// Reads packed symbols.
+/// Reads packed symbols: whole ones, each count a varint
+/// ([encoding.md](../../core/spec/encoding.md#varint): minimal, at most 9
+/// bytes).
 pub fn unpack(mut b: &[u8]) -> Result<Vec<Symbol>, SyncError> {
-    let bad = || SyncError::Schema(SchemaError::Invalid("symbols are not whole"));
+    let bad = |why| SyncError::Malformed(why);
     let mut out = Vec::new();
     while !b.is_empty() {
         if b.len() < 41 {
-            return Err(bad());
+            return Err(bad("symbols are not whole"));
         }
         let sum: Id = b[..32].try_into().unwrap();
         let check = u64::from_le_bytes(b[32..40].try_into().unwrap());
-        let (z, used) = read_varint(&b[40..], 0).map_err(|_| bad())?;
-        let count = ((z >> 1) as i64) ^ -((z & 1) as i64);
-        out.push(Symbol { sum, check, count });
+        let (count, used) =
+            read_varint(&b[40..], 0).map_err(|_| bad("a symbol's count is not a varint"))?;
+        out.push(Symbol {
+            sum,
+            check,
+            count: count as i64,
+        });
         b = &b[40 + used..];
     }
     Ok(out)
 }
 
-/// What an answer says (op 7, field 2).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Status {
-    /// 0: the difference is known; `ids` are what the receiver lacks.
-    Decoded,
-    /// 1: send `more` symbols after those sent.
-    More(u64),
-    /// 2: `ids` are every id the sender holds.
-    MyIds,
-    /// 3: send every id you hold instead of symbols.
-    YourIds,
-    /// 4: `ids` are what the sender lacks and the receiver holds: push
-    /// them.
-    PushMe,
+/// Whether `id` falls in stripe `index` of `of`: its first byte, modulo
+/// `of`, is `index` (`sync.md#push`).
+pub fn in_stripe(id: &Id, index: u32, of: u32) -> bool {
+    u32::from(id[0]) % of == index
 }
-
-/// The experimental messages, ops 6 and 7 of the `sync` service.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum RibltMessage {
-    /// 6: `{0: 6, 1: label, 2: count, 3: first index, 4: symbols, 5: ids,
-    /// 6: end of turn, 7: stripe, 8: stripes}`. Symbols from `first`, or
-    /// (field 5) every id the sender holds. `count` is how many ids the
-    /// sender holds. Stripes, in the first message only, ask the receiver
-    /// to push the objects of the ids `i` of `k` (by the first byte of the
-    /// id modulo `k`) and to list the rest.
-    Symbols {
-        /// The set.
-        label: Label,
-        /// How many ids the sender holds.
-        count: u64,
-        /// The index of the first symbol.
-        first: u64,
-        /// Packed symbols.
-        symbols: Vec<u8>,
-        /// Or every id the sender holds, in pieces.
-        ids: Option<Vec<Id>>,
-        /// Whether this ends the turn.
-        end: bool,
-        /// Which ids to push, if any: (stripe, stripes).
-        stripe: Option<(u32, u32)>,
-    },
-    /// 7: `{0: 7, 1: label, 2: status, 3: more, 4: ids, 5: end of turn}`.
-    Answer {
-        /// The set.
-        label: Label,
-        /// What it says.
-        status: Status,
-        /// Ids, by status.
-        ids: Vec<Id>,
-        /// Whether this ends the turn.
-        end: bool,
-    },
-}
-
-fn id_list(ids: &[Id]) -> Value {
-    Value::List(ids.iter().map(|id| Value::from(*id)).collect())
-}
-
-fn read_ids(r: &Record, key: u64) -> Result<Vec<Id>, SyncError> {
-    r.list(key)?
-        .iter()
-        .map(|v| {
-            v.as_bytes()
-                .and_then(|b| <[u8; 32]>::try_from(b).ok())
-                .ok_or(SyncError::Schema(SchemaError::Invalid(
-                    "ids must be 32 bytes",
-                )))
-        })
-        .collect()
-}
-
-impl RibltMessage {
-    /// The record form.
-    pub fn to_record(&self) -> Record {
-        match self {
-            RibltMessage::Symbols {
-                label,
-                count,
-                first,
-                symbols,
-                ids,
-                end,
-                stripe,
-            } => Record::new()
-                .with(0, 6u64)
-                .with(1, *label)
-                .with(2, *count)
-                .with(3, *first)
-                .with_opt(4, (ids.is_none()).then(|| symbols.clone()))
-                .with_opt(5, ids.as_ref().map(|i| id_list(i)))
-                .with_opt(6, end.then_some(1u64))
-                .with_opt(7, stripe.map(|s| u64::from(s.0)))
-                .with_opt(8, stripe.map(|s| u64::from(s.1))),
-            RibltMessage::Answer {
-                label,
-                status,
-                ids,
-                end,
-            } => {
-                let (st, more) = match status {
-                    Status::Decoded => (0u64, None),
-                    Status::More(n) => (1, Some(*n)),
-                    Status::MyIds => (2, None),
-                    Status::YourIds => (3, None),
-                    Status::PushMe => (4, None),
-                };
-                Record::new()
-                    .with(0, 7u64)
-                    .with(1, *label)
-                    .with(2, st)
-                    .with_opt(3, more)
-                    .with_opt(4, (!ids.is_empty()).then(|| id_list(ids)))
-                    .with_opt(5, end.then_some(1u64))
-            }
-        }
-    }
-
-    /// Reads the record form.
-    pub fn from_record(r: &Record) -> Result<RibltMessage, SyncError> {
-        let op = r.uint(0)?;
-        let label = r.bytes_n::<32>(1)?;
-        Ok(match op {
-            6 => {
-                let ids = match r.opt_list(5)? {
-                    Some(_) => Some(read_ids(r, 5)?),
-                    None => None,
-                };
-                let symbols = r.opt_bytes(4)?.map(<[u8]>::to_vec).unwrap_or_default();
-                let stripe = match (r.opt_uint(7)?, r.opt_uint(8)?) {
-                    (Some(i), Some(k)) if i < k && k > 0 && k <= 256 => Some((i as u32, k as u32)),
-                    (None, None) => None,
-                    _ => return Err(SchemaError::Invalid("bad stripe").into()),
-                };
-                RibltMessage::Symbols {
-                    label,
-                    count: r.uint(2)?,
-                    first: r.uint(3)?,
-                    symbols,
-                    ids,
-                    end: r.opt_bool(6)?.unwrap_or(false),
-                    stripe,
-                }
-            }
-            7 => {
-                let status = match r.uint(2)? {
-                    0 => Status::Decoded,
-                    1 => Status::More(r.uint(3)?),
-                    2 => Status::MyIds,
-                    3 => Status::YourIds,
-                    4 => Status::PushMe,
-                    _ => return Err(SchemaError::Invalid("unknown status").into()),
-                };
-                let ids = match r.opt_list(4)? {
-                    Some(_) => read_ids(r, 4)?,
-                    None => Vec::new(),
-                };
-                RibltMessage::Answer {
-                    label,
-                    status,
-                    ids,
-                    end: r.opt_bool(5)?.unwrap_or(false),
-                }
-            }
-            _ => return Err(SyncError::UnknownOp(op)),
-        })
-    }
-
-    /// The canonical encoding.
-    pub fn encode(&self) -> Vec<u8> {
-        self.to_record().encode()
-    }
-
-    /// Decodes a message.
-    pub fn decode(bytes: &[u8]) -> Result<RibltMessage, SyncError> {
-        RibltMessage::from_record(&Record::decode(bytes)?)
-    }
-}
-
-/// Whether `id` falls in stripe `i` of `k`.
-pub fn in_stripe(id: &Id, stripe: (u32, u32)) -> bool {
-    u32::from(id[0]) % stripe.1 == stripe.0
-}
-
-/// Ids per message when listing them, so a message stays under 64 KiB.
-pub const IDS_PER_MESSAGE: usize = 1900;
-
-/// Symbols per message, so a message stays under 64 KiB.
-pub const SYMBOLS_PER_MESSAGE: usize = 1500;
 
 #[cfg(test)]
 mod tests {
@@ -932,65 +774,22 @@ mod tests {
     }
 
     #[test]
-    fn symbols_and_messages_round_trip() {
+    fn symbols_round_trip() {
         let a: MemSet = (0..1000).map(id).collect();
         let syms = Encoder::new(&KEY, &a).produce_n(300);
         assert_eq!(unpack(&pack(&syms)).unwrap(), syms);
         assert!(unpack(&pack(&syms)[..50]).is_err());
-        let msgs = [
-            RibltMessage::Symbols {
-                label: [1; 32],
-                count: 1000,
-                first: 0,
-                symbols: pack(&syms),
-                ids: None,
-                end: true,
-                stripe: Some((1, 3)),
-            },
-            RibltMessage::Symbols {
-                label: [1; 32],
-                count: 2,
-                first: 0,
-                symbols: Vec::new(),
-                ids: Some(vec![id(1), id(2)]),
-                end: false,
-                stripe: None,
-            },
-            RibltMessage::Answer {
-                label: [1; 32],
-                status: Status::More(400),
-                ids: Vec::new(),
-                end: true,
-            },
-            RibltMessage::Answer {
-                label: [1; 32],
-                status: Status::Decoded,
-                ids: vec![id(3)],
-                end: true,
-            },
-        ];
-        for m in msgs {
-            assert_eq!(RibltMessage::decode(&m.encode()).unwrap(), m);
-        }
-        // A full message of symbols stays under 64 KiB.
-        let big = Encoder::new(&KEY, &a).produce_n(SYMBOLS_PER_MESSAGE);
-        let m = RibltMessage::Symbols {
-            label: [1; 32],
-            count: 1000,
-            first: 0,
-            symbols: pack(&big),
-            ids: None,
-            end: true,
-            stripe: None,
-        };
-        assert!(m.encode().len() <= 64 * 1024, "{}", m.encode().len());
-        let ids: Vec<Id> = (0..IDS_PER_MESSAGE as u64).map(id).collect();
-        let m = RibltMessage::Answer {
-            label: [1; 32],
-            status: Status::Decoded,
-            ids,
-            end: true,
-        };
-        assert!(m.encode().len() <= 64 * 1024);
+        // A count that is not minimal is not a varint.
+        let mut b = pack(&syms[..1]);
+        b.pop();
+        b.extend_from_slice(&[0x80 | (syms[0].count as u8), 0x00]);
+        assert!(unpack(&b).is_err());
+    }
+
+    #[test]
+    fn indices_stop_below_the_limit() {
+        // The check whose first step makes p 2^64 - 1: a × d is 0, j is 1.
+        assert_eq!(&indices(8393710235039378019, 4)[..2], &[0, 1]);
+        assert_eq!(indices(0, u64::MAX), vec![0, 6442450943]);
     }
 }
