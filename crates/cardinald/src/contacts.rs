@@ -1024,19 +1024,27 @@ pub async fn serve(d: &Arc<Daemon>, s: &Session, mut st: Stream) -> anyhow::Resu
         if let Err(e) = invitation_used(d, s, &them) {
             tracing::debug!("counting an invitation's use: {e:#}");
         }
-        let petname = made_by
-            .and_then(|r| r.meant_for)
-            .unwrap_or_else(|| name.clone());
-        record_contact(
-            d,
-            &them,
-            &petname,
-            Some(&name),
-            &shared,
-            regard,
-            Some(&met),
-            recovery_of.as_ref(),
-        )?;
+        // An exchange of a moment ago may have recorded them meanwhile:
+        // never a second record.
+        let petname = match known(d, &them) {
+            Some(k) => k.petname,
+            None => {
+                let petname = made_by
+                    .and_then(|r| r.meant_for)
+                    .unwrap_or_else(|| name.clone());
+                record_contact(
+                    d,
+                    &them,
+                    &petname,
+                    Some(&name),
+                    &shared,
+                    regard,
+                    Some(&met),
+                    recovery_of.as_ref(),
+                )?;
+                petname
+            }
+        };
         drop(using);
         send(&mut st, &ContactMessage::Done).await?;
         if let Err(e) = net::reconcile(d, s, shared).await {
