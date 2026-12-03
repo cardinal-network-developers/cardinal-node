@@ -466,3 +466,126 @@ fn an_old_device_in_a_call_group_sees_an_ordinary_group() {
     no_panic(&bo);
     no_panic(&ana);
 }
+
+/// The calendar program of this build, beside the binary under test.
+fn calendar_at(d: &Dev) -> std::process::Command {
+    let bin = std::path::PathBuf::from(BIN).with_file_name("cardinal-calendar");
+    assert!(bin.exists(), "{} is not built", bin.display());
+    let mut c = std::process::Command::new(bin);
+    c.env("CARDINAL_APP_SOCKET", d.home.join("control-apps.sock"));
+    c
+}
+
+/// The simplified specification (D102 to D110) against a store the release
+/// before wrote: a grant this device made to itself as a host (D107), a
+/// group succeeded with the old space's keys in its genesis (`start` field
+/// 7, D106), and an approval for every space of an application (D105).
+/// Updated, the device opens all of it, says it is still a host, writes
+/// its device node in place of the grant once, lists the approval as
+/// covering nothing, and keeps going without a panic.
+#[test]
+fn a_store_the_old_version_wrote_runs_here() {
+    let Some(old) = old_bin() else { return };
+    use serde_json::json;
+    let root = tempfile::tempdir().unwrap();
+    let mut ana = old_device(root.path(), "ana", &old);
+    ana.start_with(&["--no-mount"]);
+    ana.cli(&["init", "--yes", "--name", "ana"]);
+    let mut bo = old_device(root.path(), "bo", &old);
+    bo.start_with(&["--no-mount"]);
+    bo.cli(&["init", "--yes", "--name", "bo"]);
+    let at = format!("127.0.0.1:{}", ana.port);
+    let code = ana.cli(&["invite", "--address", &at, "--name", "Ana"]);
+    bo.cli(&["accept", code.trim(), "--name", "Ana"]);
+    wait("they meet", 30, || ana.cli(&["contacts"]).contains("bo"));
+    common::ask(&ana, &json!({"cmd": "contact", "who": "bo", "name": "Bo"}));
+    // a host by the person's act: 0.1.29 grants itself
+    common::ask(&ana, &json!({"cmd": "host", "addresses": [at]}));
+    let status = |d: &Dev| common::ask(d, &json!({"cmd": "status"}));
+    assert_eq!(status(&ana)["hosts"], 1, "{}", status(&ana));
+    // a group, and Bo taken out of it: its successor's genesis carries
+    // the old space's keys (`start` field 7)
+    let made = common::ask(
+        &ana,
+        &json!({"cmd": "group-create", "name": "Family", "people": ["Bo"]}),
+    );
+    let g = made["group"].as_str().unwrap().to_owned();
+    common::ask(&ana, &json!({"cmd": "say", "group": g, "text": "before"}));
+    let moved = common::ask(
+        &ana,
+        &json!({"cmd": "group-remove", "group": g, "who": "Bo"}),
+    );
+    let g2 = moved["group"].as_str().unwrap_or(&g).to_owned();
+    // an approval for every calendar: the old service records the family
+    let mut started = calendar_at(&ana)
+        .args(["new", "Ana's calendar"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut asked = serde_json::Value::Null;
+    wait("ana is asked", 30, || {
+        asked = common::ask(&ana, &json!({"cmd": "app-questions"}))["questions"][0].clone();
+        !asked.is_null()
+    });
+    let id = asked["id"].as_u64().unwrap().to_string();
+    ana.cli(&["approve", &id]);
+    assert!(started.wait().unwrap().success());
+    let approvals = common::ask(&ana, &json!({"cmd": "approvals"}));
+    assert_eq!(
+        approvals["approvals"].as_array().unwrap().len(),
+        1,
+        "{approvals}"
+    );
+    bo.stop();
+
+    // updated
+    ana.stop();
+    ana.bin = BIN.into();
+    ana.start_with(&["--no-mount"]);
+    wait("still a host", 30, || status(&ana)["hosts"] == 1);
+    // the grant to itself became its device node, once
+    let inspect_token = common::ask(&ana, &json!({"cmd": "inspect-on"}))["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let hosts_in_account = |d: &Dev| {
+        let shown = common::ask(d, &json!({"cmd": "inspect", "token": inspect_token}));
+        let spaces = shown["spaces"].as_array().cloned().unwrap_or_default();
+        let account = spaces
+            .iter()
+            .find(|s| s["profile"] == 1)
+            .expect("the account")["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let nodes = common::ask(
+            d,
+            &json!({"cmd": "inspect-nodes", "token": inspect_token, "space": account, "kind": 3}),
+        );
+        let all = nodes["nodes"].as_array().cloned().unwrap_or_default();
+        all.iter().filter(|n| n["deleted"] != true).count()
+    };
+    wait("the grant to itself is gone", 30, || {
+        hosts_in_account(&ana) == 0
+    });
+    assert_eq!(status(&ana)["hosts"], 1);
+    // the group, succeeded, opens and is written in
+    let groups = common::ask(&ana, &json!({"cmd": "groups"}));
+    assert!(groups.to_string().contains("Family"), "{groups}");
+    common::ask(&ana, &json!({"cmd": "say", "group": g2, "text": "after"}));
+    let said = common::ask(&ana, &json!({"cmd": "messages", "group": g2}));
+    assert!(said.to_string().contains("after"), "{said}");
+    // the approval for every calendar covers nothing now (D105)
+    let approvals = common::ask(&ana, &json!({"cmd": "approvals"}));
+    let a = &approvals["approvals"][0];
+    assert!(a["covers"].as_str().unwrap().starts_with("nothing"), "{a}");
+    let listed = calendar_at(&ana).arg("list").output().unwrap();
+    assert!(listed.status.success());
+    assert!(String::from_utf8_lossy(&listed.stdout).trim().is_empty());
+    // and once more, from what it wrote itself
+    ana.stop();
+    ana.start_with(&["--no-mount"]);
+    wait("a host after a restart", 30, || status(&ana)["hosts"] == 1);
+    no_panic(&ana);
+}
