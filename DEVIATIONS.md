@@ -70,6 +70,10 @@ what it reads, and what it keeps for data written by 0.1.29 and before:
   unknown where 0.1.29 wrote them; nothing is posted again on its own, and
   what a successor did not carry is counted for its author to send again
   ([Succession](#succession-specspacesmdsuccession)).
+- **D107, grants between identities.** A person's own host is its device
+  node (fields 4 to 6), a grant has one quota (field 9), `register` sends
+  no class, kind 8 is retired, tokens do not rotate, and what a host name
+  resolved to is remembered ([Hosts](#hosts-spechostsmd)).
 - **D109, reaching a contact again.** An invitation used between two
   people who are already each other's contacts reconciles their logs and
   the space their contact records name, sets each one's reach node as at
@@ -3012,14 +3016,24 @@ Readings chosen where the specification is silent, and what is not built:
   pinged twice within 60 s is kept alive by one, and one that then
   goes quiet for 60 s is let go (the phone that only answers has no ping of
   its own to go unanswered), so that it is dialled again or replaced.
-- **Only a person's own device is a host.** A device with `cardinal host`
-  grants itself to its own identity, the case `hosts.md#grants` calls the
-  common one. It holds spaces as any of the person's devices does, under
+- **A person's own host is its device node** (D107,
+  `hosts.md#a-persons-own-host`). A device with `cardinal host`, or one
+  that names itself (D72), says so in its device node in the account:
+  field 4, a host; field 5, a mailbox; field 6, its endpoints
+  (`account::own_host_ops`). Nothing grants itself. Each device reads
+  them as a grant its person's devices stand for (`Core::own_hosts`),
+  with the identity log's link key. A grant to itself that 0.1.29 wrote
+  is read the same way while its device's node has no endpoints, and the
+  device itself writes its node from it, and deletes it, at start
+  (`host::migrate_own_grant`; written once, nothing after). It holds spaces as any of the person's devices does, under
   their space ids, not random labels, and it can read them. Hosts that
   cannot read what they store are not implemented.
-- **A host's mailbox has one quota class, set in the code:** 256 envelopes
-  waiting and 1024 deposits a day per token, kept 30 days. A grant has no
-  `classes`. `usage` is served and nothing asks for it.
+- **A host's mailbox has one quota, set in the code:** 256 envelopes
+  waiting and 1024 deposits a day per token, kept 30 days. A grant to a
+  contact carries its one quota in field 9 (D107); one 0.1.29 wrote, with
+  classes in field 4, is read with its first class as the quota, and
+  field 4 is never written. `register` sends no class. `usage` is served
+  and nothing asks for it.
 - **A host collects its own mailbox.** It is one of the owner's devices, and
   what it takes in reaches the others by sync, so they do not poll it, which
   costs a device on a metered connection nothing. `fetch` and `ack` are served
@@ -3310,13 +3324,16 @@ Readings chosen where the specification is silent, and what is not built:
     - **Tests** name the router's address with
       `CARDINAL_TEST_ROUTER_MAC` (or `none`), beside
       `CARDINAL_TEST_GATEWAY`.
-  - **Told apart by what it serves.** Its grant offers mailbox,
-    rendezvous and relay, and no storage; an explicit host's always
-    offers storage. Every device of the person reads it that way, since
-    the format has nothing else to say it: a grant without storage is
-    named unasked only among trusted contacts, by whichever device sets
-    the list. It is not on the recovery sheet. Its mailbox has the one
-    quota class there is (above), not a smaller one.
+  - **Told apart by an account setting** (a reading; D107 leaves no
+    field for it). The device node says only that a device is a host;
+    a host by the person's act also has the account setting `restore
+    point <device key in hex>`, true, written and deleted with it, and is
+    read as serving storage. A host without it is one that named
+    itself: named unasked only among trusted contacts, by whichever
+    device sets the list, and not on the recovery sheet. A grant 0.1.29
+    wrote tells them apart as it did, by storage. Needs the author's
+    word: the specification keeps both kinds and no longer says how a
+    device tells another of its person's apart.
   - **"Never where its person said no"** (D75) is the account's record:
     a device that named itself adds itself unasked wherever every other
     member is trusted and the record says no no, to an empty list too.
@@ -3363,8 +3380,16 @@ Readings chosen where the specification is silent, and what is not built:
 - **A new host does not tell contacts it is there** unless a mailbox of theirs
   can carry the reach node. Someone through hosts only who had no host when
   they were invited stays out of reach of the other until then.
-- **Join requests are not implemented**, so an invitation still needs its
-  inviter online.
+- **No join requests** (D107): core kind 8 is retired, and an invitation
+  names one of the inviter's devices, their host where they have one,
+  which answers it whichever device made it. The invitee tries again
+  while it does not answer.
+- **A host named by DNS** (D107, `implementing.md#a-host-named-by-dns`).
+  What a name this device dials resolved to is kept, with when, in
+  `resolved.json` (256 names at most), and tried when the name does not
+  resolve or gives nothing (`resolved::lookup`): for addresses the person
+  gave by name, and for `restore-from-host`. Names in a host's endpoints
+  are still not dialled ([above](#hosts-spechostsmd)).
 - **Rendezvous and relay with a token are a host's, for its own person.**
   Every device of a person offers both to the others, host or not, as D49 has
   it, and a host serves trusted contacts with the token their reach node gives.
@@ -3375,7 +3400,7 @@ Readings chosen where the specification is silent, and what is not built:
   malformed. Here 4 means a device that is not present, and 5 one that will
   not relay (on battery) or a token holder asking again within a second, and a
   request missing a field is answered 3.
-- **A token's relay counts nothing.** There is one quota class, so relayed bytes
+- **A token's relay counts nothing.** There is one quota, so relayed bytes
   count against no limit. What bounds a holder is the four sessions a token may
   hold, and a device's agreement.
 - **A trusted contact may use a token on the session it has.** The link keeps

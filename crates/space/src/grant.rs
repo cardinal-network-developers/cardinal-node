@@ -123,12 +123,12 @@ impl fmt::Display for Endpoint {
     }
 }
 
-/// A quota class (`hosts.md#grants`): what one token may use. A limit
-/// left out (`None`) is no limit, and 0 is a limit of zero.
+/// The quota of a grant (`hosts.md#grants`, field 9): what each token
+/// registered under it may use. A limit left out (`None`) is no limit,
+/// and 0 is a limit of zero. A grant has one (D107): the numbered quota
+/// classes of field 4 are retired.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct QuotaClass {
-    /// Its number. Class 0 applies to tokens registered without one.
-    pub number: u64,
+pub struct Quota {
     /// Envelopes waiting under one token.
     pub outstanding: Option<u64>,
     /// Deposits a day under one token.
@@ -137,27 +137,39 @@ pub struct QuotaClass {
     pub relay_bytes: Option<u64>,
 }
 
-impl QuotaClass {
+impl Quota {
     fn to_record(&self) -> Record {
         Record::new()
-            .with(1, self.number)
-            .with_opt(2, self.outstanding)
-            .with_opt(3, self.per_day)
-            .with_opt(4, self.relay_bytes)
+            .with_opt(1, self.outstanding)
+            .with_opt(2, self.per_day)
+            .with_opt(3, self.relay_bytes)
     }
 
-    fn from_record(r: &Record) -> Option<QuotaClass> {
+    /// Reads field 9 as its table has it: `{1: outstanding, 2: per day,
+    /// 3: relay bytes}`.
+    fn from_record(r: &Record) -> Option<Quota> {
+        Quota::from_keys(r, [1, 2, 3])
+    }
+
+    /// Reads what a grant 0.1.29 or before wrote: the first of its
+    /// numbered classes in field 4, `{1: number, 2: outstanding, 3: per
+    /// day, 4: relay bytes}`, read as the one quota.
+    fn from_class(r: &Record) -> Option<Quota> {
+        r.get(1)?.as_uint()?;
+        Quota::from_keys(r, [2, 3, 4])
+    }
+
+    fn from_keys(r: &Record, keys: [u64; 3]) -> Option<Quota> {
         let limit = |k: u64| -> Option<Option<u64>> {
             match r.get(k) {
                 None => Some(None),
                 Some(v) => v.as_uint().map(Some),
             }
         };
-        Some(QuotaClass {
-            number: r.get(1)?.as_uint()?,
-            outstanding: limit(2)?,
-            per_day: limit(3)?,
-            relay_bytes: limit(4)?,
+        Some(Quota {
+            outstanding: limit(keys[0])?,
+            per_day: limit(keys[1])?,
+            relay_bytes: limit(keys[2])?,
         })
     }
 }
@@ -171,8 +183,8 @@ pub struct Grant {
     pub served: [u8; 32],
     /// Its services.
     pub services: Vec<u64>,
-    /// Its quota classes: none, no limit but the host's own.
-    pub classes: Vec<QuotaClass>,
+    /// Its quota (field 9): none, no limit but the host's own.
+    pub quota: Option<Quota>,
     /// Bytes of storage granted: `None`, the field left out, when there is
     /// no limit; 0 is none at all.
     pub storage_bytes: Option<u64>,
@@ -193,10 +205,7 @@ impl Grant {
             .with(1, self.host)
             .with(2, self.served)
             .with(3, Value::list(self.services.iter().copied()))
-            .with(
-                4,
-                Value::list(self.classes.iter().map(QuotaClass::to_record)),
-            )
+            .with_opt(9, self.quota.as_ref().map(Quota::to_record))
             .with_opt(5, self.storage_bytes)
             .with_opt(6, self.retention_days)
             .with(
@@ -236,13 +245,15 @@ impl Grant {
                 .iter()
                 .map(Value::as_uint)
                 .collect::<Option<_>>()?,
-            classes: match r.get(4) {
-                None => Vec::new(),
-                Some(v) => v
-                    .as_list()?
-                    .iter()
-                    .map(|c| QuotaClass::from_record(c.as_record()?))
-                    .collect::<Option<_>>()?,
+            // field 9; or, from a grant written before D107, the first
+            // class of field 4, which is retired
+            quota: match (r.get(9), r.get(4)) {
+                (Some(q), _) => Some(Quota::from_record(q.as_record()?)?),
+                (None, Some(v)) => match v.as_list()?.first() {
+                    Some(c) => Some(Quota::from_class(c.as_record()?)?),
+                    None => None,
+                },
+                (None, None) => None,
             },
             // left out, no limit; there, a uint, or it is no grant
             storage_bytes: limit(5)?,
@@ -269,7 +280,7 @@ mod tests {
             host: [1; 32],
             served: [1; 32],
             services: vec![STORAGE],
-            classes: Vec::new(),
+            quota: None,
             storage_bytes: None,
             retention_days: None,
             endpoints: vec![
@@ -334,21 +345,42 @@ mod tests {
         assert_eq!(Grant::open(&o.encode()), None);
     }
 
-    /// `hosts.md#grants`: a quota class reads back, a limit left out as
-    /// none.
+    /// `hosts.md#grants`: the one quota (field 9) reads back, a limit
+    /// left out as none; a grant written before D107, with its classes in
+    /// field 4, reads its first class as the quota, and field 4 is never
+    /// written.
     #[test]
-    fn quota_classes_read_back() {
+    fn the_quota_reads_back_and_an_old_class_is_read_as_it() {
         let key = SigningKey::from_seed(&[2; 32]);
+        let quota = Quota {
+            outstanding: Some(256),
+            per_day: Some(0),
+            relay_bytes: None,
+        };
         let g = Grant {
-            classes: vec![QuotaClass {
-                number: 0,
-                outstanding: Some(256),
-                per_day: Some(0),
-                relay_bytes: None,
-            }],
+            quota: Some(quota.clone()),
             ..grant()
         };
-        assert_eq!(Grant::open(&g.sign(&key)).unwrap().0, g);
+        let bytes = g.sign(&key);
+        assert_eq!(Grant::open(&bytes).unwrap().0, g);
+        let inner = SignedObject::decode(&bytes).unwrap();
+        assert!(inner.inner().get(4).is_none() && inner.inner().get(9).is_some());
+        let base = grant();
+        let class = Record::new().with(1, 0u64).with(2, 256u64).with(3, 0u64);
+        let old = Record::new()
+            .with(0, HOST_GRANT)
+            .with(1, base.host)
+            .with(2, base.served)
+            .with(3, Value::list(base.services.iter().copied()))
+            .with(4, Value::list([Value::Record(class)]))
+            .with(
+                7,
+                Value::list(base.endpoints.iter().map(Endpoint::to_record)),
+            )
+            .with(8, base.link_key.to_record());
+        let mut o = SignedObject::new(old);
+        key.sign_object(&mut o);
+        assert_eq!(Grant::open(&o.encode()).unwrap().0.quota, Some(quota));
     }
 
     #[test]
@@ -398,7 +430,6 @@ mod tests {
             .with(1, g.host)
             .with(2, g.served)
             .with(3, Value::list(g.services.iter().copied()))
-            .with(4, Value::list(Vec::<Record>::new()))
             .with(7, Value::list(given.iter().cloned()))
             .with(8, g.link_key.to_record());
         let mut o = SignedObject::new(inner);

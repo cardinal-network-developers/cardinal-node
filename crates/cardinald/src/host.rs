@@ -20,7 +20,7 @@ use cardinal_encoding::{Record, Value};
 use cardinal_identity::Power;
 use cardinal_link::{Admission, LinkError, Priority, Role, Service, Session, Stream, Target};
 use cardinal_space::account;
-use cardinal_space::grant::{Endpoint, Grant, MAILBOX, RELAY, RENDEZVOUS, STORAGE};
+use cardinal_space::grant::{Endpoint, Grant, MAILBOX, STORAGE};
 use cardinal_space::SpaceOp;
 use cardinal_sync::identity_log_label;
 #[cfg(any(test, debug_assertions, feature = "by-name"))]
@@ -143,20 +143,9 @@ fn enable_at(d: &Arc<Daemon>, endpoints: Vec<Endpoint>) -> anyhow::Result<crate:
     warnings.extend(names_warning(&endpoints, listening));
     warnings.extend(away_warning(&endpoints));
     warnings.extend(logout_warning());
-    let (space, mut ops) = own_nodes(d, true)?;
-    let identity = own_identity(d)?;
-    let grant = Grant {
-        host: identity,
-        served: identity,
-        services: vec![MAILBOX, STORAGE, RENDEZVOUS, RELAY],
-        classes: Vec::new(),
-        storage_bytes: None,
-        retention_days: None,
-        endpoints,
-        link_key: d.keys.link.public_key().clone(),
-    }
-    .sign(&d.keys.signing);
-    ops.push(account::create_host(&grant));
+    // its device node says so, and the account that it is a restore
+    // point (D107): no grant to itself
+    let (space, ops) = own_nodes(d, true, &endpoints)?;
     d.write_and_push(&space, ops)?;
     {
         let mut c = d.config();
@@ -261,16 +250,62 @@ fn logout_warning() -> Option<String> {
     })
 }
 
-/// This device's own grant as a host, if it is one.
+/// What says this device is its person's host, as a grant
+/// ([`crate::core::Core::own_hosts`]), if it is one.
 pub(crate) fn own_grant(d: &Daemon) -> Option<Grant> {
     let me = d.keys.key();
-    let core = d.core();
-    let space = core.account().and_then(|a| a.space.as_ref())?;
-    account::hosts(space.state())
-        .iter()
-        .filter_map(|h| Grant::open(&h.grant))
+    d.core()
+        .own_hosts()
+        .into_iter()
         .find(|(_, signer)| *signer == me)
         .map(|(g, _)| g)
+}
+
+/// Writes in this device's node what the grant to itself that 0.1.29 or
+/// before wrote said, and takes that grant away (D107): its host flag, its
+/// mailbox and its endpoints, and for a host by the person's act, the
+/// restore point setting. Run at start; writes nothing once done, or where
+/// there is no such grant.
+pub fn migrate_own_grant(d: &Arc<Daemon>) -> anyhow::Result<()> {
+    let me = d.keys.key();
+    let (space, ops) = {
+        let core = d.core();
+        let Some(ident) = core.identity.as_ref() else {
+            return Ok(());
+        };
+        let Some(acc) = core.account() else {
+            return Ok(());
+        };
+        let Some(sp) = acc.space.as_ref() else {
+            return Ok(());
+        };
+        let st = sp.state();
+        let mine: Vec<(cardinal_space::NodeId, Grant)> = account::hosts(st)
+            .into_iter()
+            .filter_map(|h| {
+                let (g, signer) = Grant::open(&h.grant)?;
+                (signer == me && g.host == ident.id() && g.served == ident.id())
+                    .then_some((h.node, g))
+            })
+            .collect();
+        let Some((_, g)) = mine.first() else {
+            return Ok(());
+        };
+        let restore = g.services.contains(&STORAGE);
+        let mut ops: Vec<SpaceOp> = mine.iter().map(|(n, _)| SpaceOp::delete(*n)).collect();
+        ops.extend(account::own_host_ops(
+            st,
+            &me,
+            true,
+            g.services.contains(&MAILBOX),
+            &g.endpoints,
+            restore,
+        ));
+        (acc.id, ops)
+    };
+    d.write_and_push(&space, ops)?;
+    tracing::info!("this device's grant to itself is now what its device node says");
+    Ok(())
 }
 
 /// Offers what this version of a host offers, on a device that became one
@@ -351,7 +386,7 @@ fn is_this_device(host: &str) -> bool {
 /// Stops being a host: this device keeps what it has, and no longer offers
 /// to restore anyone.
 pub fn disable(d: &Arc<Daemon>) -> anyhow::Result<crate::api::HostsReply> {
-    let (space, ops) = own_nodes(d, false)?;
+    let (space, ops) = own_nodes(d, false, &[])?;
     d.write_and_push(&space, ops)?;
     d.config().host = false;
     d.save_config()?;
@@ -367,17 +402,13 @@ pub fn disable(d: &Arc<Daemon>) -> anyhow::Result<crate::api::HostsReply> {
     Ok(crate::api::HostsReply { hosts: hosts(d)? })
 }
 
-fn own_identity(d: &Daemon) -> anyhow::Result<[u8; 32]> {
-    d.core()
-        .identity
-        .as_ref()
-        .map(|i| i.id())
-        .ok_or_else(|| anyhow::anyhow!("this device does not belong to anyone"))
-}
-
 /// The account space, and ops that mark this device as a host or not and
 /// take back any grant it made before.
-fn own_nodes(d: &Daemon, host: bool) -> anyhow::Result<([u8; 32], Vec<SpaceOp>)> {
+fn own_nodes(
+    d: &Daemon,
+    host: bool,
+    endpoints: &[Endpoint],
+) -> anyhow::Result<([u8; 32], Vec<SpaceOp>)> {
     let core = d.core();
     let acc = core
         .account()
@@ -389,16 +420,15 @@ fn own_nodes(d: &Daemon, host: bool) -> anyhow::Result<([u8; 32], Vec<SpaceOp>)>
         .state();
     let me = d.keys.key();
     let mut ops = Vec::new();
+    // what 0.1.29 wrote, a grant to itself, goes: the device node says it
     for h in account::hosts(st) {
         if Grant::open(&h.grant).is_some_and(|(_, signer)| signer == me) {
             ops.push(SpaceOp::delete(h.node));
         }
     }
-    if let Some(n) = account::devices(st).into_iter().find(|n| n.key == me) {
-        // Whether it is always on, field 3, is its own to say as it helps
-        // others or not (`hosting::say_always_on`), host or not.
-        ops.push(account::set_field(n.node, 4, host));
-    }
+    // Whether it is always on, field 3, is its own to say as it helps
+    // others or not (`hosting::say_always_on`), host or not.
+    ops.extend(account::own_host_ops(st, &me, host, host, endpoints, host));
     Ok((acc.id, ops))
 }
 
@@ -414,14 +444,9 @@ pub fn sheet(d: &Daemon) -> anyhow::Result<Json> {
         .ok_or_else(|| anyhow::anyhow!("this device does not belong to anyone"))?;
     let st = ident.state();
     let names = core.device_names();
-    let hosts = core
-        .account()
-        .and_then(|a| a.space.as_ref())
-        .map(|sp| account::hosts(sp.state()))
-        .unwrap_or_default();
+    let hosts = core.own_hosts();
     let hosts: Vec<Json> = hosts
-        .iter()
-        .filter_map(|h| Grant::open(&h.grant))
+        .into_iter()
         .filter(|(g, signer)| {
             g.services.contains(&STORAGE) && g.served == ident.id() && st.power(signer).is_some()
         })
@@ -445,14 +470,9 @@ pub fn hosts(d: &Daemon) -> anyhow::Result<Vec<crate::api::Host>> {
         .ok_or_else(|| anyhow::anyhow!("this device does not belong to anyone"))?;
     let st = ident.state();
     let names = core.device_names();
-    let hosts = core
-        .account()
-        .and_then(|a| a.space.as_ref())
-        .map(|sp| account::hosts(sp.state()))
-        .unwrap_or_default();
+    let hosts = core.own_hosts();
     Ok(hosts
-        .iter()
-        .filter_map(|h| Grant::open(&h.grant))
+        .into_iter()
         .filter(|(g, signer)| {
             g.services.contains(&STORAGE) && g.served == ident.id() && st.power(signer).is_some()
         })
@@ -666,10 +686,12 @@ pub(crate) async fn open_restore(
     // A name can have several addresses, and not all of them need work.
     // what a person typed parses to an address this version can use
     let (name, port) = (endpoint.host().unwrap_or_default(), endpoint.port());
-    let addrs = tokio::net::lookup_host((name.as_str(), port.unwrap_or(0)))
-        .await
-        .map(|a| a.collect::<Vec<SocketAddr>>())
-        .unwrap_or_default();
+    // what the name gave before, where it gives nothing now (D107)
+    let named = match name.contains(':') {
+        true => format!("[{name}]:{}", port.unwrap_or(0)),
+        false => format!("{name}:{}", port.unwrap_or(0)),
+    };
+    let addrs = crate::resolved::lookup(&d.paths.resolved(), &named).await;
     let mut failed = anyhow::anyhow!("cannot find {at}");
     let mut found = None;
     for addr in addrs {
@@ -725,20 +747,9 @@ fn enable_at_by_name(d: &Arc<Daemon>, endpoints: Vec<Endpoint>) -> anyhow::Resul
     warnings.extend(names_warning(&endpoints, listening));
     warnings.extend(away_warning(&endpoints));
     warnings.extend(logout_warning());
-    let (space, mut ops) = own_nodes(d, true)?;
-    let identity = own_identity(d)?;
-    let grant = Grant {
-        host: identity,
-        served: identity,
-        services: vec![MAILBOX, STORAGE, RENDEZVOUS, RELAY],
-        classes: Vec::new(),
-        storage_bytes: None,
-        retention_days: None,
-        endpoints,
-        link_key: d.keys.link.public_key().clone(),
-    }
-    .sign(&d.keys.signing);
-    ops.push(account::create_host(&grant));
+    // its device node says so, and the account that it is a restore
+    // point (D107): no grant to itself
+    let (space, ops) = own_nodes(d, true, &endpoints)?;
     d.write_and_push(&space, ops)?;
     {
         let mut c = d.config();
@@ -758,7 +769,7 @@ fn enable_at_by_name(d: &Arc<Daemon>, endpoints: Vec<Endpoint>) -> anyhow::Resul
 /// to restore anyone.
 #[cfg(any(test, debug_assertions, feature = "by-name"))]
 pub fn disable_by_name(d: &Arc<Daemon>) -> anyhow::Result<Json> {
-    let (space, ops) = own_nodes(d, false)?;
+    let (space, ops) = own_nodes(d, false, &[])?;
     d.write_and_push(&space, ops)?;
     d.config().host = false;
     d.save_config()?;

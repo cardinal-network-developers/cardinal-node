@@ -1613,6 +1613,10 @@ impl Daemon {
             if let Err(e) = d.ensure_placement() {
                 tracing::debug!("housekeeping: {e:#}");
             }
+            // a grant to itself, as 0.1.29 wrote, is its device node now
+            if let Err(e) = crate::host::migrate_own_grant(&d) {
+                tracing::debug!("housekeeping: {e:#}");
+            }
             if let Err(e) = crate::host::refresh(&d) {
                 tracing::debug!("housekeeping: {e:#}");
             }
@@ -2051,12 +2055,10 @@ impl Daemon {
             }
         }
         for (p, tag) in manual {
-            let lookup = tokio::net::lookup_host(p.clone()).await;
-            if let Ok(it) = lookup {
-                for sa in it {
-                    if !out.iter().any(|(x, _)| *x == sa) {
-                        out.push((sa, tag.clone().or(Some(p.clone()))));
-                    }
+            // what the name gave before, where it gives nothing now (D107)
+            for sa in crate::resolved::lookup(&self.paths.resolved(), &p).await {
+                if !out.iter().any(|(x, _)| *x == sa) {
+                    out.push((sa, tag.clone().or(Some(p.clone()))));
                 }
             }
         }

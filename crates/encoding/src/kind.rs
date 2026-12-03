@@ -65,8 +65,8 @@ pub const BLOB_INDEX: u64 = 5;
 pub const INVITATION: u64 = 6;
 /// Envelope payload (`hosts.md#envelopes`).
 pub const ENVELOPE_PAYLOAD: u64 = 7;
-/// Join request (`contact.md#when-the-inviter-is-offline`).
-pub const JOIN_REQUEST: u64 = 8;
+/// Retired: the join request (D107). Never given to anything else.
+pub const RETIRED_JOIN_REQUEST: u64 = 8;
 /// Host grant (`hosts.md#grants`).
 pub const HOST_GRANT: u64 = 9;
 /// Retired: the public address (D103). Never given to anything else.
@@ -91,7 +91,6 @@ pub fn core_kind_name(n: u64) -> Option<&'static str> {
         BLOB_INDEX => "blob index",
         INVITATION => "invitation",
         ENVELOPE_PAYLOAD => "envelope payload",
-        JOIN_REQUEST => "join request",
         HOST_GRANT => "host grant",
         ENVELOPE => "envelope",
         BUNDLE => "bundle",

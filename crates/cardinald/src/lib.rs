@@ -57,6 +57,7 @@ pub mod recovering;
 pub mod recovery;
 pub mod redial;
 pub mod rendezvous;
+pub mod resolved;
 pub mod sched;
 pub mod settings;
 pub mod setup;

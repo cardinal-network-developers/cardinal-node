@@ -236,6 +236,10 @@ impl Paths {
     pub fn peers(&self) -> PathBuf {
         self.home.join("peers.json")
     }
+    /// What host names this device dials resolved to (`resolved.rs`).
+    pub fn resolved(&self) -> PathBuf {
+        self.home.join("resolved.json")
+    }
     /// The outside addresses this device names itself at (`outside.rs`).
     pub fn outside(&self) -> PathBuf {
         self.home.join("outside.json")

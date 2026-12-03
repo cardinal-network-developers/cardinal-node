@@ -36,7 +36,7 @@ use cardinal_encoding::{Record, Value};
 use cardinal_identity::KeyId;
 use cardinal_link::{Service, Session, Target};
 use cardinal_space::account;
-use cardinal_space::grant::{Endpoint, Grant, QuotaClass, MAILBOX, RELAY, RENDEZVOUS};
+use cardinal_space::grant::{Endpoint, Grant, Quota, MAILBOX, RELAY, RENDEZVOUS};
 use cardinal_space::relationship::{self, Hosting, Reach};
 use cardinal_space::{NodeId, SpaceId, SpaceOp};
 #[cfg(any(test, debug_assertions, feature = "by-name"))]
@@ -156,10 +156,9 @@ fn now() -> u64 {
     since.map_or(0, |t| t.as_secs())
 }
 
-/// The default quota class of a grant to a contact (D87).
-pub fn default_class() -> QuotaClass {
-    QuotaClass {
-        number: 0,
+/// The default quota of a grant to a contact (D87).
+pub fn default_class() -> Quota {
+    Quota {
         outstanding: Some(ENVELOPES),
         per_day: Some(ENVELOPES),
         relay_bytes: Some(RELAY_BYTES),
@@ -304,7 +303,7 @@ pub(crate) struct Serving {
     pub who: [u8; 32],
     pub space: SpaceId,
     pub active: bool,
-    pub class: QuotaClass,
+    pub class: Quota,
     pub node: NodeId,
     pub grant: Grant,
 }
@@ -386,7 +385,7 @@ pub(crate) fn serving(d: &Daemon) -> Vec<Serving> {
                 who,
                 space,
                 active: trusted && !h.ended,
-                class: grant.classes.first().cloned().unwrap_or_default(),
+                class: grant.quota.clone().unwrap_or_default(),
                 node,
                 grant,
             };
@@ -748,7 +747,7 @@ fn present_of(d: &Daemon, who: &[u8; 32]) -> Vec<([u8; 32], Session, Vec<SocketA
 
 /// What is left of a contact's relay bytes today, all their tokens
 /// together.
-fn relay_budget(d: &Daemon, who: &[u8; 32], class: &QuotaClass) -> Option<Arc<AtomicU64>> {
+fn relay_budget(d: &Daemon, who: &[u8; 32], class: &Quota) -> Option<Arc<AtomicU64>> {
     let limit = class.relay_bytes?;
     let day = now() / DAY;
     let mut all = lock(&d.mailbox.hosted.relay);
@@ -1045,7 +1044,7 @@ async fn name(d: &Arc<Daemon>, h: &MyHost, s: &Session) -> bool {
             continue;
         }
         let token: Token = random_bytes();
-        let one = Value::Record(Record::new().with(1, token).with(2, 0u64));
+        let one = Value::Record(Record::new().with(1, token));
         let ask = Record::new()
             .with(0, mailbox::OP_REGISTER)
             .with(1, Value::list([one]));
@@ -1382,7 +1381,7 @@ pub fn offer(
     let was = standing
         .as_ref()
         .and_then(|(_, h)| grants(d, &me, &contact.identity, h).into_iter().next())
-        .and_then(|(_, g)| g.classes.first().cloned());
+        .and_then(|(_, g)| g.quota.clone());
     let mut class = was.unwrap_or_else(default_class);
     if let Some(n) = envelopes {
         class.outstanding = Some(n);
@@ -1396,7 +1395,7 @@ pub fn offer(
             host: me,
             served: contact.identity,
             services,
-            classes: vec![class.clone()],
+            quota: Some(class.clone()),
             storage_bytes: Some(0),
             retention_days: None,
             endpoints: endpoints.to_vec(),
@@ -1415,7 +1414,7 @@ pub fn offer(
             let mut ops = Vec::new();
             // the quota, on every device already serving
             for (node, g) in &have {
-                if g.classes.first() != Some(&class) {
+                if g.quota.as_ref() != Some(&class) {
                     let again = grant_for(g.services.clone(), &g.endpoints, &g.link_key);
                     ops.push(relationship::set_host_serving(*node, &again));
                 }
@@ -1539,7 +1538,7 @@ pub fn list(d: &Daemon) -> crate::api::HostingReply {
         let gs = grants(d, &host, &served, &h);
         let class = gs
             .first()
-            .and_then(|(_, g)| g.classes.first().cloned())
+            .and_then(|(_, g)| g.quota.clone())
             .unwrap_or_default();
         let name = |g: &Grant| match mine.get(g.link_key.x25519()) {
             Some(k) if by_me => device_name(d, k),
@@ -1661,7 +1660,7 @@ pub fn offer_by_name(
     let was = standing
         .as_ref()
         .and_then(|(_, h)| grants(d, &me, &contact.identity, h).into_iter().next())
-        .and_then(|(_, g)| g.classes.first().cloned());
+        .and_then(|(_, g)| g.quota.clone());
     let mut class = was.unwrap_or_else(default_class);
     if let Some(n) = envelopes {
         class.outstanding = Some(n);
@@ -1675,7 +1674,7 @@ pub fn offer_by_name(
             host: me,
             served: contact.identity,
             services,
-            classes: vec![class.clone()],
+            quota: Some(class.clone()),
             storage_bytes: Some(0),
             retention_days: None,
             endpoints: endpoints.to_vec(),
@@ -1694,7 +1693,7 @@ pub fn offer_by_name(
             let mut ops = Vec::new();
             // the quota, on every device already serving
             for (node, g) in &have {
-                if g.classes.first() != Some(&class) {
+                if g.quota.as_ref() != Some(&class) {
                     let again = grant_for(g.services.clone(), &g.endpoints, &g.link_key);
                     ops.push(relationship::set_host_serving(*node, &again));
                 }
@@ -1804,7 +1803,7 @@ pub fn list_by_name(d: &Daemon) -> Json {
         let gs = grants(d, &host, &served, &h);
         let class = gs
             .first()
-            .and_then(|(_, g)| g.classes.first().cloned())
+            .and_then(|(_, g)| g.quota.clone())
             .unwrap_or_default();
         let name = |g: &Grant| match mine.get(g.link_key.x25519()) {
             Some(k) if by_me => device_name(d, k),
@@ -1950,7 +1949,7 @@ mod tests {
         }
 
         fn bo_registers(&self, t: &Token) {
-            let one = Value::Record(Record::new().with(1, *t).with(2, 0u64));
+            let one = Value::Record(Record::new().with(1, *t));
             let r = Record::new()
                 .with(0, mailbox::OP_REGISTER)
                 .with(1, Value::list([one]));
@@ -2025,8 +2024,14 @@ mod tests {
         let me = h.d.core().me().unwrap();
         let hosting = &h.hostings()[0];
         let grants = grants(&h.d, &me, &h.bo_id, hosting);
-        assert_eq!(grants[0].1.classes[0].relay_bytes, Some(most * 1_000_000));
-        assert_eq!(grants[0].1.classes[0].outstanding, Some((1 << 60) - 1));
+        assert_eq!(
+            grants[0].1.quota.as_ref().unwrap().relay_bytes,
+            Some(most * 1_000_000)
+        );
+        assert_eq!(
+            grants[0].1.quota.as_ref().unwrap().outstanding,
+            Some((1 << 60) - 1)
+        );
     }
 
     /// A household whose one always-on device sits behind a router, with
@@ -2059,7 +2064,7 @@ mod tests {
         assert!(!named_in_reach(&g), "named where it cannot be reached");
         // No token is his here, so nobody leaves him anything.
         let his: Token = random_bytes();
-        let one = Value::Record(Record::new().with(1, his).with(2, 0u64));
+        let one = Value::Record(Record::new().with(1, his));
         let r = Record::new()
             .with(0, mailbox::OP_REGISTER)
             .with(1, Value::list([one]));
@@ -2184,7 +2189,7 @@ mod tests {
             host: h.bo_id,
             served: me,
             services: vec![RENDEZVOUS, RELAY],
-            classes: vec![default_class()],
+            quota: Some(default_class()),
             storage_bytes: Some(0),
             retention_days: None,
             endpoints: Vec::new(),
@@ -2338,7 +2343,7 @@ mod tests {
             host: h.bo_id,
             served: me,
             services: vec![MAILBOX, RENDEZVOUS, RELAY],
-            classes: vec![default_class()],
+            quota: Some(default_class()),
             storage_bytes: Some(0),
             retention_days: None,
             endpoints: vec![Endpoint::parse("192.0.2.1:7171").unwrap()],

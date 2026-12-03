@@ -34,7 +34,7 @@ use std::sync::Arc;
 
 use cardinal_encoding::{Record, Value};
 use cardinal_space::account;
-use cardinal_space::grant::{Endpoint, Grant, MAILBOX, RELAY, RENDEZVOUS, STORAGE};
+use cardinal_space::grant::{Endpoint, Grant, STORAGE};
 use cardinal_space::SpaceOp;
 use serde::{Deserialize, Serialize};
 
@@ -404,7 +404,7 @@ pub fn tick(d: &Arc<Daemon>) {
 /// it away where `named` is empty, and says in its device node whether it
 /// is a host.
 fn write_grant(d: &Arc<Daemon>, named: &[Named]) -> anyhow::Result<()> {
-    let (space, mut ops) = {
+    let (space, ops) = {
         let core = d.core();
         let acc = core
             .account()
@@ -416,35 +416,27 @@ fn write_grant(d: &Arc<Daemon>, named: &[Named]) -> anyhow::Result<()> {
             .state();
         let me = d.keys.key();
         let mut ops = Vec::new();
+        // what 0.1.29 wrote, a grant to itself, goes: the device node says
+        // it now (D107)
         for h in account::hosts(st) {
             if Grant::open(&h.grant).is_some_and(|(_, signer)| signer == me) {
                 ops.push(SpaceOp::delete(h.node));
             }
         }
-        ops.extend(host_flags(st, &me, !named.is_empty()));
+        let on = !named.is_empty();
+        ops.extend(account::own_host_ops(
+            st,
+            &me,
+            on,
+            on,
+            &endpoints(named),
+            false,
+        ));
         (acc.id, ops)
     };
-    if !named.is_empty() {
-        let identity = d
-            .core()
-            .identity
-            .as_ref()
-            .map(|i| i.id())
-            .ok_or_else(|| anyhow::anyhow!("this device does not belong to anyone"))?;
-        let grant = Grant {
-            host: identity,
-            served: identity,
-            services: vec![MAILBOX, RENDEZVOUS, RELAY],
-            classes: Vec::new(),
-            storage_bytes: None,
-            retention_days: None,
-            endpoints: endpoints(named),
-            link_key: d.keys.link.public_key().clone(),
-        }
-        .sign(&d.keys.signing);
-        ops.push(account::create_host(&grant));
+    if !ops.is_empty() {
+        d.write_and_push(&space, ops)?;
     }
-    d.write_and_push(&space, ops)?;
     // The list is in place before the entries that name it are kept.
     d.outside.lock().unwrap_or_else(|e| e.into_inner()).named = named.to_vec();
     if named.is_empty() {

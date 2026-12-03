@@ -1569,14 +1569,72 @@ impl Core {
         let devices = cardinal_space::account::devices(space.state());
         let hosting = |key: &KeyId| devices.iter().any(|d| d.key == *key && d.is_host);
         let device = |key: &KeyId| devices.iter().any(|d| d.key == *key);
-        cardinal_space::account::hosts(space.state())
-            .iter()
-            .filter_map(|h| cardinal_space::grant::Grant::open(&h.grant))
+        self.own_hosts()
+            .into_iter()
             .filter(|(g, signer)| {
                 g.services.contains(&cardinal_space::grant::MAILBOX)
                     && (hosting(signer) || (crate::outside::is_self_named(g) && device(signer)))
             })
             .collect()
+    }
+
+    /// This person's own devices that are their host
+    /// (`hosts.md#a-persons-own-host`, D107), each as the grant its device
+    /// node stands for: field 4 says it is a host, field 5 that it keeps a
+    /// mailbox, field 6 where it is reached, its link key is the identity
+    /// log's, and it serves with storage too where the account says it is
+    /// a restore point (a host by the person's act, not one that named
+    /// itself). A device whose node says none of that yet, and that granted
+    /// itself as 0.1.29 did, is read from that grant until it writes its
+    /// node: the grant says what the node will.
+    pub fn own_hosts(&self) -> Vec<(cardinal_space::grant::Grant, KeyId)> {
+        use cardinal_space::grant::{Grant, MAILBOX, RELAY, RENDEZVOUS, STORAGE};
+        let (Some(space), Some(ident)) = (
+            self.account().and_then(|a| a.space.as_ref()),
+            self.identity.as_ref(),
+        ) else {
+            return Vec::new();
+        };
+        let st = space.state();
+        let me = ident.id();
+        let keys = ident.state();
+        let mut out = Vec::new();
+        let devices = cardinal_space::account::devices(st);
+        for d in &devices {
+            if !d.is_host || d.endpoints.is_empty() {
+                continue;
+            }
+            let Some(link_key) = keys.keys.get(&d.key).and_then(|k| k.link_key.clone()) else {
+                continue;
+            };
+            let mut services = Vec::new();
+            if d.mailbox {
+                services.push(MAILBOX);
+            }
+            if cardinal_space::account::is_restore_point(st, &d.key) {
+                services.push(STORAGE);
+            }
+            services.extend([RENDEZVOUS, RELAY]);
+            let grant = Grant {
+                host: me,
+                served: me,
+                services,
+                quota: None,
+                storage_bytes: None,
+                retention_days: None,
+                endpoints: d.endpoints.clone(),
+                link_key,
+            };
+            out.push((grant, d.key));
+        }
+        let written = |k: &KeyId| out.iter().any(|(_, d)| d == k);
+        let legacy: Vec<_> = cardinal_space::account::hosts(st)
+            .iter()
+            .filter_map(|h| Grant::open(&h.grant))
+            .filter(|(g, signer)| g.host == me && g.served == me && !written(signer))
+            .collect();
+        out.extend(legacy);
+        out
     }
 
     /// Every host and token `who` gives in a space, in their reach node
@@ -3525,14 +3583,11 @@ impl Core {
         written
     }
 
-    /// The addresses a host's grant gives for a device, leaving out names.
+    /// The addresses a device of this person's that is their host gives,
+    /// leaving out names.
     pub fn host_addresses(&self, device: &KeyId) -> Vec<std::net::SocketAddr> {
-        let Some(space) = self.account().and_then(|a| a.space.as_ref()) else {
-            return Vec::new();
-        };
-        cardinal_space::account::hosts(space.state())
-            .iter()
-            .filter_map(|h| cardinal_space::grant::Grant::open(&h.grant))
+        self.own_hosts()
+            .into_iter()
             .filter(|(_, signer)| signer == device)
             .flat_map(|(g, _)| g.endpoints)
             .filter_map(|e| e.socket_addr())
@@ -4845,7 +4900,7 @@ mod tests {
                 // as `cardinal host` makes one: storage too, so it is no
                 // device that named itself (D72)
                 services: vec![MAILBOX, STORAGE],
-                classes: Vec::new(),
+                quota: None,
                 storage_bytes: None,
                 retention_days: None,
                 endpoints: vec![Endpoint::parse(address).unwrap()],
@@ -4916,6 +4971,60 @@ mod tests {
             self.core.write_entry(&account, ops).unwrap();
             assert!(self.core.mailboxes().is_empty());
         }
+    }
+
+    /// D107: a grant to itself, as 0.1.29 wrote, is read as what the
+    /// device node now says, and once the node says it, the node is what
+    /// is read; writing it again writes nothing.
+    #[test]
+    fn a_grant_to_itself_reads_as_the_device_node_until_it_is_written() {
+        use cardinal_space::grant::{MAILBOX, STORAGE};
+        let mut ana = Person::new();
+        ana.hosts_at("203.0.113.5:7171");
+        let me = ana.core.keys.key();
+        let legacy = ana.core.own_hosts();
+        assert_eq!(legacy.len(), 1);
+        assert!(legacy[0].0.services.contains(&STORAGE));
+        let account = ana.core.account_id().unwrap();
+        let ops = {
+            let st = ana.space(&account).state();
+            let mut ops: Vec<SpaceOp> = account::hosts(st)
+                .iter()
+                .map(|h| SpaceOp::delete(h.node))
+                .collect();
+            ops.extend(account::own_host_ops(
+                st,
+                &me,
+                true,
+                true,
+                &legacy[0].0.endpoints,
+                true,
+            ));
+            ops
+        };
+        ana.core.write_entry(&account, ops).unwrap();
+        let now = ana.core.own_hosts();
+        assert_eq!(now.len(), 1);
+        let (g, device) = &now[0];
+        assert_eq!(*device, me);
+        assert_eq!(g.endpoints, legacy[0].0.endpoints);
+        assert_eq!(g.link_key, legacy[0].0.link_key);
+        assert!(g.services.contains(&MAILBOX) && g.services.contains(&STORAGE));
+        assert!(account::hosts(ana.space(&account).state()).is_empty());
+        assert_eq!(ana.core.mailboxes().len(), 1);
+        let again = account::own_host_ops(
+            ana.space(&account).state(),
+            &me,
+            true,
+            true,
+            &legacy[0].0.endpoints,
+            true,
+        );
+        assert!(again.is_empty(), "{again:?}");
+        // and off: nothing says it is a host any more
+        let off = account::own_host_ops(ana.space(&account).state(), &me, false, false, &[], false);
+        ana.core.write_entry(&account, off).unwrap();
+        assert!(ana.core.own_hosts().is_empty() && ana.core.mailboxes().is_empty());
     }
 
     fn four() -> [Person; 4] {

@@ -842,7 +842,7 @@ async fn reach_here(
             let Some(s) = d.session(&host) else {
                 continue;
             };
-            let one = Value::Record(Record::new().with(1, token).with(2, 0u64));
+            let one = Value::Record(Record::new().with(1, token));
             let ask = Record::new()
                 .with(0, OP_REGISTER)
                 .with(1, Value::list([one]));

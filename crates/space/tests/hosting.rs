@@ -4,7 +4,7 @@
 
 use cardinal_crypto::{HybridKeyPair, RecoveryPhrase};
 use cardinal_identity::{Created, DeviceKeys, IdentityLog, Power};
-use cardinal_space::grant::{Grant, QuotaClass, MAILBOX};
+use cardinal_space::grant::{Grant, Quota, MAILBOX};
 use cardinal_space::relationship;
 use cardinal_space::{NodeId, Policy, Profile, SealedEntry, Space, SpaceOp};
 
@@ -108,12 +108,11 @@ fn grant(p: &Pair, port: u16) -> Vec<u8> {
         host: p.ana.log.id(),
         served: p.bo.log.id(),
         services: vec![MAILBOX],
-        classes: vec![QuotaClass {
-            number: 0,
+        quota: Some(Quota {
             outstanding: Some(256),
             per_day: Some(256),
             relay_bytes: Some(50_000_000),
-        }],
+        }),
         storage_bytes: Some(0),
         retention_days: None,
         endpoints: vec![
@@ -152,7 +151,7 @@ fn an_offer_counts_only_from_whom_it_may() {
         assert!(h.accepted && !h.ended);
         assert_eq!(h.serving.len(), 2);
         let opened = Grant::open(&h.serving[0].1).unwrap().0;
-        assert_eq!(opened.classes[0].relay_bytes, Some(50_000_000));
+        assert_eq!(opened.quota.as_ref().unwrap().relay_bytes, Some(50_000_000));
     }
 
     // Either ends it, and nothing undoes that.

@@ -185,6 +185,80 @@ pub fn short_key(k: &KeyId) -> String {
 
 /// A device node's name (field 2).
 pub const DEVICE_NAME: u64 = 2;
+/// A device node's field 4: it is a host for this identity.
+pub const DEVICE_IS_HOST: u64 = 4;
+/// Field 5: it keeps a mailbox for this identity (D107).
+pub const DEVICE_MAILBOX: u64 = 5;
+/// Field 6: its endpoints, where it can be reached as a host (D107).
+pub const DEVICE_ENDPOINTS: u64 = 6;
+
+/// The name of the setting that says a device of the person's is a host by
+/// their act, a restore point on the recovery sheet, and not one that only
+/// named itself (D72): `restore point <device key in hex>`, true. The
+/// device node says only that it is a host (D107); this says which kind.
+pub fn restore_point_setting(key: &KeyId) -> String {
+    let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
+    format!("restore point {hex}")
+}
+
+/// Whether the account says `key`'s device is a restore point
+/// ([`restore_point_setting`]).
+pub fn is_restore_point(state: &State, key: &KeyId) -> bool {
+    let name = restore_point_setting(key);
+    settings(state)
+        .iter()
+        .any(|(n, v)| *n == name && v.as_bool() == Some(true))
+}
+
+/// What says, in the account, that this device is its person's own host
+/// (`hosts.md#a-persons-own-host`, D107): its device node's fields 4, 5
+/// and 6, set to `host`, `mailbox` and `endpoints` (cleared where empty),
+/// and, for a host by the person's act, the restore point setting, which
+/// is deleted otherwise. Only what differs is written.
+pub fn own_host_ops(
+    state: &State,
+    key: &KeyId,
+    host: bool,
+    mailbox: bool,
+    endpoints: &[crate::grant::Endpoint],
+    restore_point: bool,
+) -> Vec<SpaceOp> {
+    let mut ops = Vec::new();
+    if let Some(d) = devices(state).into_iter().find(|d| d.key == *key) {
+        if d.is_host != host {
+            ops.push(set_field(d.node, DEVICE_IS_HOST, host));
+        }
+        if d.mailbox != mailbox {
+            ops.push(set_field(d.node, DEVICE_MAILBOX, mailbox));
+        }
+        if d.endpoints != endpoints {
+            ops.push(match endpoints.is_empty() {
+                true => SpaceOp::set(d.node, DEVICE_ENDPOINTS, None),
+                false => SpaceOp::set(
+                    d.node,
+                    DEVICE_ENDPOINTS,
+                    Some(Value::list(
+                        endpoints.iter().map(crate::grant::Endpoint::to_record),
+                    )),
+                ),
+            });
+        }
+    }
+    let name = restore_point_setting(key);
+    let marks: Vec<NodeId> = state
+        .children(&ROOT)
+        .into_iter()
+        .filter(|n| n.kind == NodeKind::Uint(SETTING) && !n.deleted)
+        .filter(|n| last(n, 1).and_then(Value::as_text) == Some(name.as_str()))
+        .map(|n| n.id)
+        .collect();
+    match (restore_point, marks.is_empty()) {
+        (true, true) => ops.push(create_setting(&name, true)),
+        (false, false) => ops.extend(marks.into_iter().map(SpaceOp::delete)),
+        _ => {}
+    }
+    ops
+}
 
 /// `create` of a device node.
 pub fn create_device(key: &KeyId, name: &str, always_on: bool, is_host: bool) -> SpaceOp {
@@ -752,6 +826,10 @@ pub struct DeviceRecord {
     pub always_on: bool,
     /// Whether it is a host for this identity.
     pub is_host: bool,
+    /// Whether it keeps a mailbox for this identity (field 5, D107).
+    pub mailbox: bool,
+    /// Where it can be reached as a host (field 6, D107).
+    pub endpoints: Vec<crate::grant::Endpoint>,
 }
 
 /// A host node.
@@ -1050,6 +1128,19 @@ pub fn devices(state: &State) -> Vec<DeviceRecord> {
                     .to_owned(),
                 always_on: last(n, 3).and_then(|v| v.as_bool()).unwrap_or(false),
                 is_host: last(n, 4).and_then(|v| v.as_bool()).unwrap_or(false),
+                mailbox: last(n, DEVICE_MAILBOX)
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+                endpoints: last(n, DEVICE_ENDPOINTS)
+                    .and_then(|v| v.as_list())
+                    .map(|l| {
+                        l.iter()
+                            .filter_map(|e| {
+                                Some(crate::grant::Endpoint::from_record(e.as_record()?))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default(),
             })
         })
         .collect();
