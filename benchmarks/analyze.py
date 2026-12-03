@@ -29,7 +29,7 @@ def load(name):
     if not os.path.exists(path):
         return []
     with open(path) as f:
-        if name == "validate-real.csv":
+        if name.startswith("validate-real"):
             fields = ("kind,link,case,peers,objects,method,window,first_s,recv_done_s,all_done_s,"
                       "up_bytes,down_bytes,down_per_peer,up_per_peer,cpu_recv_s,cpu_peers_s,dropped").split(",")
             return list(csv.DictReader(f, fieldnames=fields))
@@ -68,10 +68,10 @@ def b(n):
     return f"{n / 1e9:.1f} GB"
 
 
-def index(rows, window="1"):
+def index(rows, window=None):
     out = {}
     for r in rows:
-        if r.get("window", "1") != window:
+        if window is not None and r.get("window", "1") != window:
             continue
         key = (r["link"], r["case"], r["peers"], r["method"])
         out.setdefault(key, []).append(r)
@@ -242,7 +242,89 @@ def variant_table(rows, col_key, title_vals):
     return "\n".join(out)
 
 
+CELLS = [
+    ("lan", "one-1", "1"), ("lan", "split-1000", "1"), ("lan", "one-10000", "1"),
+    ("internet", "one-1", "1"), ("internet", "split-1000", "1"), ("internet", "one-10000", "1"),
+    ("internet", "new", "1"), ("internet", "new", "3"),
+    ("mobile", "one-1", "1"), ("mobile", "split-1000", "1"), ("mobile", "new", "1"),
+    ("moon", "one-1", "1"), ("moon", "split-10000", "1"), ("moon", "new", "1"),
+    ("mars", "one-1", "1"), ("mars", "split-1000", "1"), ("mars", "one-10000", "1"),
+    ("mars", "split-10000", "1"), ("mars", "new", "1"), ("mars", "new", "3"),
+]
+
+
+def before_after(before, after, cells=CELLS, col="all_done_s"):
+    bi, ai = index(before), index(after)
+    out = ["| link | case | peers | " + " | ".join(f"{m}: before → after" for m in METHODS) + " |",
+           "|---|---|---|" + "---|" * len(METHODS)]
+    for link, c, k in cells:
+        cells_ = []
+        for m in METHODS:
+            b_, a_ = bi.get((link, c, k, m)), ai.get((link, c, k, m))
+            if not b_ or not a_:
+                cells_.append("—")
+                continue
+            cells_.append(f"{t(med(b_, col))} → {t(med(a_, col))}")
+        out.append(f"| {link} | {CASE_NAME[c]} | {k} | " + " | ".join(cells_) + " |")
+    return "\n".join(out)
+
+
+def before_after_all(before, after, peers="1"):
+    """Every case and link: the fastest method before and after."""
+    bi, ai = index(before), index(after)
+    out = ["| link | case | " + " | ".join(f"{m}" for m in METHODS) + " |",
+           "|---|---|" + "---|" * len(METHODS)]
+    for link in LINKS:
+        for c in CASES:
+            row_ = []
+            for m in METHODS:
+                b_, a_ = bi.get((link, c, peers, m)), ai.get((link, c, peers, m))
+                row_.append(f"{t(med(b_, 'all_done_s'))} → {t(med(a_, 'all_done_s'))}" if b_ and a_ else "—")
+            out.append(f"| {link} | {CASE_NAME[c]} | " + " | ".join(row_) + " |")
+    return "\n".join(out)
+
+
 if __name__ == "__main__":
+    before, after = load("before.csv"), load("after.csv")
+    if before and after:
+        print("## Before and after the slow-link fixes and kept symbols\n")
+        print("Before: one `want` in flight, the link's fixed 1 MiB/256 KiB windows, RIBLT "
+              "symbols coded each time. After: up to eight `want`s in flight within 32 MiB, "
+              "windows that grow to the path, RIBLT symbols kept.\n")
+        print("### Time until both hold everything\n")
+        print(before_after(before, after))
+        print("\n### The receiver's first new object\n")
+        print(before_after(before, after, col="first_s"))
+        print("\n### Every case, one peer\n")
+        print(before_after_all(before, after))
+        print("\n### Every case, three peers\n")
+        print(before_after_all(before, after, "3"))
+        print("\n### CPU, before\n")
+        print(cpu_table(before))
+        print("\n### CPU, after\n")
+        print(cpu_table(after))
+        print("\n### After, every cell, one peer\n")
+        print(main_tables(after, "1", ", after"))
+        print("\n### After, every cell, three peers\n")
+        print(main_tables(after, "3", ", after, three peers"))
+        bb, ba = load("big-before.csv"), load("big-after.csv")
+        if bb and ba:
+            print("\n### 64 KB objects, before and after\n")
+            print(before_after(bb, ba, [(l, c, k) for l in LINKS for c in ["one-1", "one-10000", "split-1000", "new"] for k in ["1", "3"]]))
+        rb, ra = load("validate-real-before.csv"), load("validate-real-after.csv")
+        if rb and ra:
+            print("\n### Real link sessions, before and after\n")
+            print("Medians of the runs; `bin/real` built from the commit before the fixes "
+                  "(6ac9b19) and after.\n")
+            print(before_after(rb, ra, sorted({(r["link"], r["case"], r["peers"]) for r in ra},
+                                              key=lambda k: (LINKS.index(k[0]), CASES.index(k[1]), k[2]))))
+        vr, vs = load("validate-real-after.csv"), load("validate-sim-after.csv")
+        if vr and vs:
+            tab, summ = validation_table(vr, vs)
+            print("\n### Validation, after\n")
+            print("\n".join("- " + x for x in summ))
+            print()
+            print(tab)
     main = load("main.csv")
     print("## Main matrix, one peer\n")
     print(main_tables(main, "1"))

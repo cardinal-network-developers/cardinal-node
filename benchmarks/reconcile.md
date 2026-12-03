@@ -9,6 +9,19 @@ replace the drill-down and the summary (`core/spec/sync.md`), on fast and slow
 links, with sets close in size or wildly different, few changes or many, and
 with wants still spread over several peers?
 
+**Second round, the same day:** the two slow-link findings fixed on node
+branch `slow-links` (several wants in flight; windows that grow), RIBLT
+symbols kept between reconciliations, and the whole matrix run again for
+all four methods before and after: see
+[Before and after](#before-and-after-the-slow-link-fixes-and-kept-symbols).
+In short: the fixes help every method on slow links (a new device on Mars
+by drill-down 10.9 days → 34 hours, by RIBLT+push 6.2 days → 5.7 hours,
+with the link's windows counted); kept symbols take RIBLT's CPU cost away
+for small differences, so RIBLT+push now wins on the LAN too (one missing:
+1.2 ms against 4.9 ms); and RIBLT+push is fastest or within 5% in 115 of
+120 cells. The drill-down catches up where one want at a time held it back.
+The first round's sections below are as they were, except where marked.
+
 ## The answer in short
 
 - **RIBLT with object push wins wherever a round trip costs more than its
@@ -337,7 +350,10 @@ simulation leaves out is the link's background limit and pacing, which hold
 one long transfer to about 70% of the rate (a new device: 74 s against 50 s)
 and cost the drill-down and wants less, since they rarely fill the window.
 Every method is affected alike, and the order of the methods was the same in
-every cell. On the LAN profile the bottleneck emulator and the link's
+every cell. (Second round: the cause was the link's fixed 256 KiB stream
+window, not the background limit; with windows that grow, the real runs
+match the simulation. See
+[Before and after](#before-and-after-the-slow-link-fixes-and-kept-symbols).) On the LAN profile the bottleneck emulator and the link's
 encryption on one machine moved about 400 Mbit/s and added a few ms per
 exchange, so real LAN times are not a check of the model; the bytes are, and
 RIBLT's CPU cost showed up as simulated (59 against 66 ms for one missing).
@@ -345,6 +361,168 @@ Two close LAN cells changed order (10k missing: push 399 ms and drill-down
 439 ms real, against 195 and 183 simulated).
 
 Full table: [reconcile-tables.md](reconcile-tables.md#validation).
+
+## Before and after the slow-link fixes and kept symbols
+
+The owner asked for the two slow-link findings to be fixed whatever
+becomes of RIBLT, and for kept symbols on the LAN. Three changes:
+
+1. **Several `want`s in flight** (`slow-links` 3a5e04a, 92b8398). The
+   daemon's fetcher keeps up to 8 batches of 256 ids in flight to an own
+   device or a contact's (which serve 32 of a session's streams at once),
+   4 to anyone else (a session opened with a token is served 8 streams and
+   the rest are reset), within 32 MiB of objects come or expected per peer,
+   estimated from the objects seen: ordinary entries keep all 8 out, the
+   largest (256 KiB) go one batch at a time. Wants stay spread by `Spread`
+   as before. Why 8: in the first round, 4 already caught the internet
+   cases up and 16 helped only Mars; 8 is the most that stays a quarter of
+   a contact's stream allowance and keeps the memory bound small.
+2. **Receive windows that grow** (`slow-links` f30a674). A window raised
+   less than two round trips after its last raise doubles first, as QUIC
+   stacks tune theirs, so it settles near twice the bandwidth-delay
+   product: up to 16 MiB a session (100 kbit/s at 20 minutes, 1 Gbit/s at
+   130 ms), a stream's up to its session's, and 32 MiB of growth for all
+   of a device's sessions together, on top of the initial 1 MiB each: a
+   phone with forty sessions has 40 MiB of initial windows already, and
+   growth adds at most 32 MiB, enough for two sessions on the longest paths
+   or many ordinary ones, which barely grow. A stream's send buffer, which
+   holds what is not yet acknowledged, now holds what the peer's window
+   lets out (it was a fixed 1 MiB, a second cap on long paths). Background
+   priority and the congestion controller are untouched. Over TCP, with no
+   round trip measured, windows keep their initial size.
+3. **Kept RIBLT symbols** (`iblt` 6ca029c). A set's first 4,096 symbols
+   (192 KiB) are kept and changed as ids come and go, about 17 symbols an
+   id; an encoder gives them and codes the set only past them, a decoder
+   subtracts them likewise. In the measurement each device's are made
+   before the clock starts, as a device would have them from before, and
+   each object that arrives updates them on the clock.
+
+`slow-links` passed the release tier on Saint Joseph (103 binaries, 1,202
+tests, fmt, clippy, the Android build, doc-tests, API tables) after one
+clippy fix.
+
+"Before" below is the node as on `main`: one want in flight and the fixed
+1 MiB/256 KiB windows (which the first round's main matrix left out),
+RIBLT symbols coded each time. "After" is all three changes. Everything
+else as in the first round; CPU on the i9, two runs at a time.
+
+### Time until both hold everything (first new object in brackets where it moved)
+
+| link | case | peers | drill | summary | riblt | riblt+push |
+|---|---|---|---|---|---|---|
+| LAN | lacks 1 | 1 | 6.6 → 4.9 ms | 39 → 37 ms | 59 → **2.2 ms** | 58 → **1.2 ms** |
+| LAN | split 1k | 1 | 30 → 31 ms | 64 → 63 ms | 84 → **14 ms** | 82 → **12 ms** |
+| LAN | lacks 10k | 1 | 182 → **132 ms** | **139 → 139 ms** | 251 → 168 ms | 196 → 162 ms |
+| LAN | holds nothing | 1 | 1.5 → **1.0 s** | **1.0 → 1.0 s** | 1.6 → 1.1 s | **1.0 → 1.0 s** |
+| internet | lacks 1 | 1 | 324 → 324 ms | 624 → 624 ms | 232 → 172 ms | 152 → **91 ms** |
+| internet | split 1k | 1 | 1.5 → 1.5 s | 1.9 → 1.8 s | 786 → 625 ms | 654 → **584 ms** |
+| internet | lacks 10k | 1 | 9.7 → 6.5 s | **5.7 → 5.7 s** | 9.2 → 5.9 s | **5.7 → 5.6 s** |
+| internet | split 10k | 1 | 5.9 → 6.7 s | 8.4 → 7.2 s | 5.2 → 3.7 s | 3.5 → **3.4 s** |
+| internet | holds nothing | 1 | 84 → 52 s | **50 → 50 s** | 84 → 52 s | **50 → 50 s** |
+| internet | holds nothing | 3 | 29 → 18 s | 50 → 50 s | 29 → 19 s | **17 → 17 s** |
+| mobile | lacks 1 | 1 | 1.5 → 1.5 s | 6.8 → 6.8 s | 1.0 → 0.96 s | 0.72 → **0.66 s** |
+| mobile | holds nothing | 1 | 13 → **10 min** (first 2.6 → 5.7 s) | **10 → 10 min** | 13 → **10 min** | **10 → 10 min** |
+| Moon | split 10k | 1 | 2 → 2 min | 4 → 3 min | 2 min → 82 s | 84 → **76 s** |
+| Moon | holds nothing | 1 | 37 → **17 min** | 20 → **17 min** | 37 → **17 min** | 20 → **17 min** |
+| Mars | lacks 1 | 1 | 80 → 80 min | 120 → 101 min | 40 → 40 min | **20 → 20 min** |
+| Mars | split 1k | 1 | 4.3 → 3.7 h | 5.8 → 4.5 h | 2.3 → **2.0 h** | 2.0 → **2.0 h** |
+| Mars | lacks 10k | 1 | 29.7 → 7.1 h | 17.3 → **4.4 h** | 29.0 → 6.4 h | 17.0 → **4.4 h** |
+| Mars | split 10k | 1 | 16.4 → 6.2 h | 24.9 → 7.3 h | 15.7 → 5.4 h | 10.3 → **4.4 h** |
+| Mars | holds nothing | 1 | 10.9 d → 34 h | 6.2 d → **5.7 h** | 11.1 d → 36 h | 6.2 d → **5.7 h** |
+| Mars | holds nothing | 3 | 3.7 d → 13 h | 6.2 d → 5.7 h | 3.8 d → 14 h | 2.1 d → **4.1 h** |
+
+64 KB objects, where the windows mattered most (one peer):
+
+| link | case | drill | summary | riblt | riblt+push |
+|---|---|---|---|---|---|
+| Moon | holds nothing | 18.4 → 15.7 h | 18.1 → **15.5 h** | 18.4 → 15.6 h | 18.1 → **15.5 h** |
+| Mars | split 1k | 45 → 6.3 h | 3.6 d → 8.3 h | 43 → **4.0 h** | 43 → **4.0 h** |
+| Mars | lacks 10k | 35 d → 34 h | 35 d → **20 h** | 35 d → 34 h | 35 d → **20 h** |
+| Mars | holds nothing | 351 → 12.7 d | 348 → **6.6 d** | 351 → 12.8 d | 348 → **6.6 d** |
+
+What the changes did:
+
+- **Windows that grow** are what Moon and Mars needed: with the fixed
+  windows a stream carried 256 KiB a round trip, and every method was held
+  to that (a new device with 64 KB objects: 348 days on Mars; 6.6 days, the
+  link's own rate, after). They also explain the gap the first round's
+  validation found on the internet: real bulk transfers there ran at 70%
+  of the rate, which the first report put down to the background limit;
+  with the windows grown, the real runs match the simulation (a new
+  device: 51 s real against 50 s simulated, against 74 s before).
+- **Several wants** bring the drill-down and plain RIBLT up to the link on
+  the internet (a new device 84 → 52 s, 10k missing 9.7 → 6.5 s) and to
+  within 1.4–6× of push on Mars, where 8 batches of ordinary entries (about
+  2.4 MB) still do not fill a 20-minute round trip (15 MB). The first
+  object of a new device on mobile comes later (2.6 → 5.7 s), because
+  eight batches now share the link from the start; and the drill-down with
+  10k split each way on the internet slows (5.9 → 6.7 s), its turns now
+  sharing the link with eight batches of objects.
+- **Kept symbols** remove RIBLT's CPU cost for small differences: on the
+  LAN one missing id takes 1.2 ms by RIBLT+push against 4.9 ms by the
+  drill-down; split 1k, 12 against 31 ms. With 10k differences the decode
+  goes past the kept symbols and codes the set (about 35 ms a side), and
+  the drill-down is as fast. Updating the kept symbols as 100k objects
+  arrive costs about 20 ms in all.
+- **The order of the methods** changes only where the drill-down and
+  plain RIBLT were held back by one want at a time: they now tie push and
+  the summary on the internet for large one-sided differences. RIBLT+push
+  stays fastest or within 5% in 115 of the 120 cells of the main matrix
+  (one and three peers). The exceptions: three LAN cells with 10k
+  differing, where decoding goes past the kept symbols and the drill-down
+  wins (10k missing, one peer: 132 ms against 162 ms), and mobile with 1k
+  and 10k split, where plain RIBLT's wants beat push by 13% and 5%.
+
+CPU per reconciliation, median over the links, one peer, receiver / peer:
+
+| case | drill | summary | riblt before → after | riblt+push before → after |
+|---|---|---|---|---|
+| lacks 1 | 1 / 0 ms | 9 / 18 ms | 30 / 30 → 0 / 0 ms | 30 / 30 → 0 / 0 ms |
+| lacks 100 | 2 / 2 ms | 10 / 18 ms | 31 / 30 → 0 / 0 ms | 30 / 30 → 0 / 0 ms |
+| lacks 10k | 27 / 24 ms | 13 / 21 ms | 52 / 51 → 38 / 33 ms | 42 / 51 → 28 / 33 ms |
+| split 10k | 24 / 33 ms | 30 / 37 ms | 54 / 73 → 37 / 56 ms | 49 / 67 → 32 / 51 ms |
+
+### Real link sessions, before and after
+
+The validation cells again on real `cardinal-link` sessions (UDP on
+localhost through the emulated bottleneck), `bin/real` built from the
+commit before the fixes (6ac9b19, the link as on `main`) and after, run
+alternately. Medians of two runs where there were two:
+
+| link | case | peers | drill: before → after | summary: before → after | riblt: before → after | riblt+push: before → after |
+|---|---|---|---|---|---|---|
+| lan | lacks 1 | 1 | 19 ms → 21 ms | 69 ms → 67 ms | 70 ms → 8.8 ms | 70 ms → 5.9 ms |
+| lan | lacks 100 | 1 | 36 ms → 33 ms | 70 ms → 69 ms | 80 ms → 18 ms | 75 ms → 12 ms |
+| lan | lacks 10k | 1 | 439 ms → 329 ms | 342 ms → 228 ms | 510 ms → 309 ms | 388 ms → 281 ms |
+| lan | split 1k | 1 | 95 ms → 81 ms | 127 ms → 113 ms | 128 ms → 48 ms | 120 ms → 37 ms |
+| lan | split 1k | 3 | 100 ms → 88 ms | 220 ms → 216 ms | 150 ms → 41 ms | 131 ms → 39 ms |
+| lan | holds nothing | 1 | 3.9 s → 2.2 s | 2.7 s → 1.9 s | 3.9 s → 2.3 s | 2.8 s → 1.9 s |
+| lan | holds nothing | 3 | 2.8 s → 2.7 s | 6.4 s → 8.6 s | 2.7 s → 2.6 s | 2.3 s → 2.3 s |
+| internet | lacks 1 | 1 | 339 ms → 340 ms | 753 ms → 668 ms | 262 ms → 182 ms | 178 ms → 101 ms |
+| internet | lacks 100 | 1 | 666 ms → 663 ms | 923 ms → 835 ms | 420 ms → 350 ms | 338 ms → 266 ms |
+| internet | lacks 10k | 1 | 11 s → 7.2 s | 8.3 s → 6.1 s | 11 s → 6.2 s | 8.3 s → 6.0 s |
+| internet | split 1k | 1 | 1.6 s → 1.6 s | 2.3 s → 1.9 s | 976 ms → 1.1 s | 839 ms → 703 ms |
+| internet | split 1k | 3 | 1.4 s → 1.6 s | 2.5 s → 2.2 s | 861 ms → 1.0 s | 833 ms → 692 ms |
+| internet | holds nothing | 1 | 95 s → 52 s | 74 s → 51 s | 97 s → 52 s | 74 s → 51 s |
+| internet | holds nothing | 3 | 33 s → 19 s | 74 s → 51 s | 34 s → 19 s | 25 s → 17 s |
+
+On the internet profile the fixes show as simulated: a new device 95 → 52 s
+by drill-down and 74 → 51 s by summary or push (the link now filled), and
+kept symbols take 60–80 ms off RIBLT. The real runs after are within 1.01
+to 1.72 times the simulation (median 1.06; before it was 1.17), bytes
+within 2%. Two cells moved the wrong way: plain RIBLT with 1k split (976 ms
+→ 1.1 s) and the drill-down with 1k split across three peers (1.4 → 1.6 s),
+as the simulation's drill-down with 10k split did, the wants now sharing
+the link with the turns. On the LAN profile, where the emulator on
+localhost is the bottleneck as before, RIBLT with kept symbols drops from
+70 ms to 6–9 ms for one missing id, and the summary with three peers took
+longer (6.4 → 8.6 s, three times 124 MB through the emulator).
+
+The full before-and-after tables (every case, one and three peers, 64 KB
+objects, the validation cells) are in
+[reconcile-tables.md](reconcile-tables.md#before-and-after-the-slow-link-fixes-and-kept-symbols);
+the rows in `results/before.csv`, `after.csv`, `big-before.csv`,
+`big-after.csv`, `validate-*-before.csv` and `validate-*-after.csv`.
 
 ## What a spec section would need
 
