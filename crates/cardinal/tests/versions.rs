@@ -12,6 +12,12 @@
 //! person is told (`an_old_device_that_cannot_be_read_is_named`,
 //! `an_old_contact_that_cannot_be_read_is_named`) pass. The rest hold
 //! again against 0.1.19 and later.
+//!
+//! D113 changed reconciliation on the wire: 0.1.29 and this release
+//! reconcile nothing with each other. What a notice carries still travels
+//! (`updating_one_device_leaves_both_syncing` holds), and a store 0.1.29
+//! wrote runs here; but a device cannot join across them, nor be offered a
+//! group, so the four tests that pair or offer across them are ignored.
 
 mod common;
 
@@ -155,6 +161,7 @@ fn updating_one_device_leaves_both_syncing() {
 }
 
 #[test]
+#[ignore = "D113: the release before and this one reconcile nothing (a wire change, D113's Cost), so a device cannot join, or be offered a group, across them"]
 fn pairing_works_across_versions() {
     let Some(old) = old_bin() else { return };
     let root = tempfile::tempdir().unwrap();
@@ -175,6 +182,7 @@ fn pairing_works_across_versions() {
 }
 
 #[test]
+#[ignore = "D113: the release before and this one reconcile nothing (a wire change, D113's Cost), so a device cannot join, or be offered a group, across them"]
 fn an_old_device_lives_beside_contacts() {
     let Some(old) = old_bin() else { return };
     let root = tempfile::tempdir().unwrap();
@@ -215,6 +223,7 @@ fn an_old_device_lives_beside_contacts() {
 }
 
 #[test]
+#[ignore = "D113: the release before and this one reconcile nothing (a wire change, D113's Cost), so a device cannot join, or be offered a group, across them"]
 fn a_new_device_with_an_old_host() {
     let Some(old) = old_bin() else { return };
     let root = tempfile::tempdir().unwrap();
@@ -385,6 +394,7 @@ fn an_old_contact_that_cannot_be_read_is_named() {
 /// and shows the offer; joined, it syncs both ways, and goes on syncing
 /// after the mark is set false ("Keep this group").
 #[test]
+#[ignore = "D113: the release before and this one reconcile nothing (a wire change, D113's Cost), so a device cannot join, or be offered a group, across them"]
 fn an_old_device_in_a_call_group_sees_an_ordinary_group() {
     let Some(old) = bin_before_call_groups() else {
         return;

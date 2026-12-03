@@ -98,7 +98,11 @@ what it reads, and what it keeps for data written by 0.1.29 and before:
   one way to reconcile; ops 1 and 5 are retired, ignored without ending the
   stream, and their sender noted as running older software (`devices`
   says `old_software`). 0.1.29 and this branch reconcile nothing with each
-  other, as D113's Cost says ([Sync](#sync-specsyncmd)).
+  other, as D113's Cost says ([Sync](#sync-specsyncmd)). What a notice
+  carries still travels between them, and a store 0.1.29 wrote runs here;
+  pairing across them does not finish (the joining device never gets the
+  account), nor does an offer of a group, so four `versions` tests that do
+  so are ignored.
 
 ## Encoding (`spec/encoding.md`)
 
