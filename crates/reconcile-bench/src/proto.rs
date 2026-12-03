@@ -112,6 +112,7 @@ fn varint_len(n: usize) -> usize {
     cardinal_encoding::varint(n as u64).len()
 }
 
+#[allow(dead_code)] // who each is with, kept for reading traces
 enum Conv {
     /// A drill-down (or a summary's backstop), and whether objects that
     /// answer this side's summary may still come first.

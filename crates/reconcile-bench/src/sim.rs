@@ -17,8 +17,14 @@
 //!   follows it on that stream waits;
 //! - acknowledgements are counted, one of about 50 bytes per two packets,
 //!   in the other direction, but take no time;
-//! - congestion control and flow-control windows are not modelled: a
-//!   sender may use the whole rate at once.
+//! - congestion control, optionally: each direction's window starts at 32
+//!   packets, as the link's does, and grows by what is acknowledged (slow
+//!   start) until it covers the round trip, then stays: loss on a quiet
+//!   link does not shrink it, as in the link's controller. Pacing and the
+//!   background limit are not modelled;
+//! - flow control, optionally: the link's fixed windows, 256 KiB of
+//!   unread data per stream and 1 MiB per session, with credit coming back
+//!   half a round trip after the data arrived.
 //!
 //! Each node handles one message at a time. The CPU time its handler takes
 //! (measured) is added to the simulated clock, unless turned off.
@@ -115,7 +121,17 @@ struct Unit {
     seq: u64,
     done: Vec<Out>,
     packets: u64,
+    /// Wire bytes against the congestion window, stream bytes against
+    /// flow control.
+    cc_wire: u64,
+    cc_bytes: u64,
 }
+
+/// The link's initial window: 32 packets.
+const INITIAL_WINDOW: f64 = 32.0 * 1232.0;
+/// The link's fixed flow-control windows.
+const STREAM_WINDOW: u64 = 256 * 1024;
+const SESSION_WINDOW: u64 = 1024 * 1024;
 
 /// One direction of a link.
 struct Dir {
@@ -140,9 +156,20 @@ struct Dir {
     packets: u64,
     lost: u64,
     acks: u64,
+    cwnd: f64,
+    ss_cap: f64,
+    in_flight: u64,
+    stream_inflight: HashMap<StreamId, u64>,
+    session_inflight: u64,
 }
 
 enum Ev {
+    Credit {
+        dir: usize,
+        stream: StreamId,
+        wire: u64,
+        bytes: u64,
+    },
     Free(usize),
     Arrive {
         dir: usize,
@@ -210,6 +237,8 @@ pub struct Sim {
     busy_until: Vec<Ns>,
     cpu: Vec<f64>,
     count_cpu: bool,
+    cc: bool,
+    flow: bool,
     rng: u64,
     target: usize,
     res: Result,
@@ -223,6 +252,8 @@ impl Sim {
         profile: Profile,
         target: usize,
         count_cpu: bool,
+        cc: bool,
+        flow: bool,
         seed: u64,
     ) -> Sim {
         let n = nodes.len();
@@ -251,6 +282,11 @@ impl Sim {
                     packets: 0,
                     lost: 0,
                     acks: 0,
+                    cwnd: INITIAL_WINDOW,
+                    ss_cap: profile.rate * profile.rtt * 1.25 + 16.0 * 1232.0,
+                    in_flight: 0,
+                    stream_inflight: HashMap::new(),
+                    session_inflight: 0,
                 });
             }
         }
@@ -265,6 +301,8 @@ impl Sim {
             seq: 0,
             now: 0,
             count_cpu,
+            cc,
+            flow,
             rng: seed | 1,
             target,
             res: Result::default(),
@@ -358,17 +396,49 @@ impl Sim {
                 unit.packets = lost;
                 self.at(end + rtt + ns(0.010), Ev::Retx { dir: d, unit });
             } else {
+                self.credit_at(d, end + delay + delay, &unit);
                 self.at(end + delay, Ev::Arrive { dir: d, unit });
             }
             self.at(end, Ev::Free(d));
             return;
         }
-        let Some(st) = dir.rr.pop_front() else {
+        // A stream with flow-control credit, round-robin.
+        let flow = self.flow;
+        let mut chosen = None;
+        for _ in 0..dir.rr.len() {
+            let st = dir.rr.pop_front().unwrap();
+            let used = dir.stream_inflight.get(&st).copied().unwrap_or(0);
+            if flow && (used >= STREAM_WINDOW || dir.session_inflight >= SESSION_WINDOW) {
+                dir.rr.push_back(st);
+                continue;
+            }
+            chosen = Some(st);
+            break;
+        }
+        let Some(st) = chosen else {
             dir.busy = false;
             return;
         };
-        let q = dir.queues.get_mut(&st).unwrap();
         let mut room = cap_packets as usize * PAYLOAD;
+        if self.cc && dir.in_flight > 0 && dir.in_flight as f64 + (room + 16 * 46) as f64 > dir.cwnd
+        {
+            // Only what the window has room for, a packet at least.
+            let free = (dir.cwnd - dir.in_flight as f64).max(0.0) as usize;
+            if free < 1232 {
+                dir.rr.push_front(st);
+                dir.busy = false;
+                return;
+            }
+            room = (free / 1232).max(1) * PAYLOAD;
+        }
+        if flow {
+            let used = dir.stream_inflight.get(&st).copied().unwrap_or(0);
+            room = room
+                .min((STREAM_WINDOW - used) as usize)
+                .min((SESSION_WINDOW - dir.session_inflight) as usize)
+                .max(1);
+        }
+        let q = dir.queues.get_mut(&st).unwrap();
         let mut bytes = 0usize;
         let mut obj = 0usize;
         let mut done = Vec::new();
@@ -403,6 +473,9 @@ impl Sim {
         dir.object_bytes += obj as u64;
         dir.packets += packets;
         dir.acks += packets;
+        dir.in_flight += wire as u64;
+        *dir.stream_inflight.entry(st).or_default() += bytes as u64;
+        dir.session_inflight += bytes as u64;
         let seq = {
             let s = dir.next_seq.entry(st).or_default();
             *s += 1;
@@ -420,14 +493,48 @@ impl Sim {
             seq,
             done,
             packets: lost,
+            cc_wire: wire as u64,
+            cc_bytes: bytes as u64,
         };
         if lost > 0 {
             self.dirs[d].lost += lost;
             self.at(end + rtt + ns(0.010), Ev::Retx { dir: d, unit });
         } else {
+            self.credit_at(d, end + delay + delay, &unit);
             self.at(end + delay, Ev::Arrive { dir: d, unit });
         }
         self.at(end, Ev::Free(d));
+    }
+
+    fn credit_at(&mut self, d: usize, t: Ns, unit: &Unit) {
+        self.at(
+            t,
+            Ev::Credit {
+                dir: d,
+                stream: unit.stream,
+                wire: unit.cc_wire,
+                bytes: unit.cc_bytes,
+            },
+        );
+    }
+
+    fn credit(&mut self, d: usize, stream: StreamId, wire: u64, bytes: u64) {
+        let dir = &mut self.dirs[d];
+        dir.in_flight -= wire;
+        if dir.cwnd < dir.ss_cap {
+            dir.cwnd = (dir.cwnd + wire as f64).min(dir.ss_cap);
+        }
+        if let Some(u) = dir.stream_inflight.get_mut(&stream) {
+            *u -= bytes;
+            if *u == 0 {
+                dir.stream_inflight.remove(&stream);
+            }
+        }
+        dir.session_inflight -= bytes;
+        if !dir.busy && (!dir.rr.is_empty() || !dir.retx.is_empty()) {
+            dir.busy = true;
+            self.free(d);
+        }
     }
 
     fn arrive(&mut self, d: usize, unit: Unit) {
@@ -467,6 +574,12 @@ impl Sim {
             let ev = self.events.remove(&seq).unwrap();
             match ev {
                 Ev::Free(d) => self.free(d),
+                Ev::Credit {
+                    dir,
+                    stream,
+                    wire,
+                    bytes,
+                } => self.credit(dir, stream, wire, bytes),
                 Ev::Arrive { dir, unit } => self.arrive(dir, unit),
                 Ev::Retx { dir, unit } => {
                     self.dirs[dir].retx.push_back(unit);

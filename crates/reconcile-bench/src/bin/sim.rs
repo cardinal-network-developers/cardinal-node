@@ -46,6 +46,8 @@ fn one(
     window: usize,
     first: Option<usize>,
     cpu: bool,
+    cc: bool,
+    flow: bool,
 ) -> String {
     let wall = Instant::now();
     let c = case(case_name).expect("case");
@@ -67,7 +69,7 @@ fn one(
     for j in 1..=peers {
         nodes.push(Node::new(j, label, cfg, c.peer.clone(), size));
     }
-    let sim = Sim::new(nodes, p, target, cpu, 0x9e37_79b9_7f4a_7c15);
+    let sim = Sim::new(nodes, p, target, cpu, cc, flow, 0x9e37_79b9_7f4a_7c15);
     let r = sim.run_all(ns(1e8));
     let f = |x: Option<f64>| x.map_or("".to_string(), |v| format!("{v:.6}"));
     let up: u64 = r.up.iter().sum();
@@ -144,6 +146,8 @@ fn main() {
         .map(|s| (s != "auto").then(|| s.parse().unwrap()))
         .collect();
     let cpu = !args.iter().any(|a| a == "--no-cpu");
+    let cc = !args.iter().any(|a| a == "--no-cc");
+    let flow = args.iter().any(|a| a == "--flow");
     let threads: usize = arg(&args, "--threads").map_or(4, |s| s.parse().unwrap());
     let out: Box<dyn Write + Send> = match arg(&args, "--out") {
         Some(path) => {
@@ -190,7 +194,7 @@ fn main() {
             let Some((p, c, k, m, w, fs)) = jobs.lock().unwrap().pop() else {
                 return;
             };
-            let row = one(p, &c, k, &objects, m, w, fs, cpu);
+            let row = one(p, &c, k, &objects, m, w, fs, cpu, cc, flow);
             let mut o = out.lock().unwrap();
             writeln!(o, "{row}").unwrap();
             o.flush().unwrap();
