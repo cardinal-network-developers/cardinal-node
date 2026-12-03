@@ -189,7 +189,8 @@ fn ana_shares_a_calendar_with_ben_whose_program_sees_it() {
     assert!(cal(&ben, &["list"]).trim().is_empty());
     let approving = cal_waiting(&ben, &["approve"]);
     let q = answer(&ben, &[]);
-    assert_eq!(q["asks"], "family");
+    assert_eq!(q["asks"], "space");
+    assert_eq!(q["spaces"][0]["name"], "Ana's calendar", "{q}");
     finished(approving);
     let listed = cal(&ben, &["list"]);
     assert!(listed.contains("Ana's calendar  (to see)"), "{listed}");
@@ -211,7 +212,7 @@ fn ana_shares_a_calendar_with_ben_whose_program_sees_it() {
     // the approvals are in the account, and listed
     let approvals = ben.cli(&["apps", "approvals"]);
     assert!(
-        approvals.contains("may see every Calendar, on this device"),
+        approvals.contains("may see Ana's calendar, on this device"),
         "{approvals}"
     );
 
@@ -359,9 +360,9 @@ fn a_write_the_documents_do_not_allow_is_refused() {
     assert_eq!(docs["nodes"].as_array().unwrap().len(), 1, "{docs}");
 }
 
-/// A document that adds guests to the calendar: a guest is a member.
-fn guests(calendar: &[u8]) -> Vec<u8> {
-    let root = cardinal_space::application::name_of(calendar);
+/// An application of guests, a document of its own (D105): a guest is a
+/// member.
+fn guests() -> Vec<u8> {
     let field = Record::new().with(1, 1u64).with(2, "who").with(3, 7u64);
     let guest = Record::new()
         .with(1, 1u64)
@@ -372,23 +373,22 @@ fn guests(calendar: &[u8]) -> Vec<u8> {
         .with(0, 14u64)
         .with(1, "Guests")
         .with(2, "Who comes to an event.")
-        .with(3, root)
+        .with(4, Record::new().with(1, true).with(2, 0u64))
         .with(5, Value::list([Value::Record(guest)]))
         .with(6, "Guests.\n")
-        .with(8, "en")
         .encode()
 }
 
-/// What a program is given of another application's kinds is typed by
-/// the documents the space holds: a member as a handle, never as an
-/// identity. A question goes when the program that asked it does.
+/// What a program is given of a space whose document it did not give is
+/// typed by the document the space holds: a member as a handle, never as
+/// an identity. A question goes when the program that asked it does.
 #[test]
 fn another_application_s_members_are_handles_and_a_question_goes_with_its_asker() {
     let root = tempfile::tempdir().unwrap();
     let ana = person(root.path(), "ana");
     let cal_doc = calendar(&ana).arg("document").output().unwrap().stdout;
-    let guest_doc = guests(&cal_doc);
-    let cal_root = cardinal_space::application::name_of(&cal_doc);
+    let guest_doc = guests();
+    let guest_root = cardinal_space::application::name_of(&guest_doc);
     let connect = |d: &Dev, docs: &[&[u8]]| {
         let mut p = Raw::new(d);
         let docs = Value::List(docs.iter().map(|b| Value::from(b.to_vec())).collect());
@@ -396,7 +396,7 @@ fn another_application_s_members_are_handles_and_a_question_goes_with_its_asker(
         assert_eq!(hello.uint(0).unwrap(), 0, "{hello}");
         p
     };
-    // a program with both documents starts a calendar
+    // a program with both documents starts a space of guests
     let socket = app_socket(&ana);
     let both = (cal_doc.clone(), guest_doc.clone());
     let started = std::thread::spawn(move || {
@@ -410,7 +410,7 @@ fn another_application_s_members_are_handles_and_a_question_goes_with_its_asker(
         let r = p.ask(
             Record::new()
                 .with(0, 4u64)
-                .with(1, cal_root)
+                .with(1, guest_root)
                 .with(2, "Party"),
         );
         assert_eq!(r.uint(0).unwrap(), 0, "{r}");
@@ -426,11 +426,7 @@ fn another_application_s_members_are_handles_and_a_question_goes_with_its_asker(
         .bytes(1)
         .unwrap()
         .to_vec();
-    let guests = cardinal_space::application::Document::parse(&guest_doc).unwrap();
-    let kind = match guests.node_kind(1) {
-        cardinal_space::NodeKind::Named(k) => k,
-        k => panic!("a child's kind is named: {k:?}"),
-    };
+    let kind = 1u64;
     let op = Record::new()
         .with(0, 32u64)
         .with(1, kind)
@@ -444,7 +440,8 @@ fn another_application_s_members_are_handles_and_a_question_goes_with_its_asker(
             .with(2, Value::list([Value::Record(op)])),
     );
     assert_eq!(ok.uint(0).unwrap(), 0, "{ok}");
-    // a program with the calendar's document alone is given her handle
+    // the same program, with the calendar's document alone, is given her
+    // handle, typed by the document the space holds
     let mut q = connect(&ana, &[&cal_doc]);
     let nodes = q.ask(Record::new().with(0, 7u64).with(1, space.clone()));
     assert_eq!(nodes.uint(0).unwrap(), 0, "{nodes}");
@@ -452,7 +449,7 @@ fn another_application_s_members_are_handles_and_a_question_goes_with_its_asker(
     let guest = all
         .iter()
         .filter_map(Value::as_record)
-        .find(|n| n.bytes(2).is_ok_and(|k| k == kind))
+        .find(|n| n.uint(2).is_ok_and(|k| k == kind))
         .expect("the guest is listed");
     let field = guest.list(5).unwrap()[0].as_record().unwrap().clone();
     assert_eq!(
@@ -463,7 +460,7 @@ fn another_application_s_members_are_handles_and_a_question_goes_with_its_asker(
     assert!(field.get(4).is_none(), "{field}");
 
     // a question waits for Ana while its asker is there, and goes with it
-    let mut sharing = connect(&ana, &[&cal_doc]);
+    let mut sharing = connect(&ana, &[&cal_doc, &guest_doc]);
     sharing
         .0
         .send_raw(&Record::new().with(0, 11u64).with(1, space.clone()).encode())

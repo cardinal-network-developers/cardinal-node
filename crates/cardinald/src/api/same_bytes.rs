@@ -3711,9 +3711,10 @@ async fn what_programs_ask_is_answered_the_same() {
             d,
             "/usr/bin/cal",
             "Calendar",
-            Asks::Family {
+            Asks::Space {
                 root: [5; 32],
                 change: true,
+                spaces: vec![([8; 32], "Family".into())],
             },
             "see and change your calendars",
         ));

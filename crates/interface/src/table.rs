@@ -1087,29 +1087,48 @@ macro_rules! gone {
 typed!(
     /// What a program asks the person, waiting for their answer.
     APP_QUESTION "app question" AppQuestion {
-        /// `family`, `new-space` or `share`.
-        1 asks: Cow<'static, str> where "family" | "new-space" | "share",
+        /// `space`, `new-space` or `share`; `family` is no longer asked
+        /// (D105).
+        1 asks: Cow<'static, str> where "space" | "new-space" | "share",
         2 id: u64,
         3 name: String,
         4 program: String,
         /// Of `share`: `reader` or `writer`.
         5 role: Option<Cow<'static, str>> where "reader" | "writer",
         6 what: String,
+        /// Of `space`: the person's spaces of the application, to pick one
+        /// from; `app-answer` names the one picked with `space`.
+        7 spaces: Option<Vec<AppSpace>>,
+    }
+);
+typed!(
+    /// A space a program asks to be approved for, as the picker lists it.
+    APP_SPACE "app space" AppSpace {
+        /// The person's name for it.
+        1 name: String,
+        2 space: [u8; 32],
     }
 );
 typed!(
     /// An approval of the person's, made on one of their devices.
     APPROVAL "approval" ApprovalShown {
         1 change: bool,
-        /// The family's title, or the start of its root in hex.
+        /// The person's name for the space it covers; for one made before
+        /// approvals were for one space, which covers nothing (D105), says
+        /// so.
         2 covers: String,
         3 device: Option<String>,
+        /// No longer used (D105): what field 4 of the approval holds, as
+        /// `space` gives it, sent for windows made before.
         4 family: [u8; 32],
         5 id: [u8; 16],
         6 name: String,
         7 program: String,
         8 revoked: bool,
         9 this_device: bool,
+        /// The space it covers: field 4 of the approval, which names a space
+        /// no longer held, or none, where `covers` says so.
+        10 space: Option<[u8; 32]>,
     }
 );
 typed!(
@@ -3989,6 +4008,8 @@ typed!(fields AppAnswerArgs {
     2 yes: Option<bool>,
     3 people: Option<Vec<Reference>>,
     4 role: Option<String>,
+    /// Of `space`: the one picked, of those the question lists.
+    5 space: Option<Reference>,
 });
 asks!(APP_ANSWER: 221 "app-answer" AppAnswerArgs -> Done, writes);
 typed!(fields ApprovalsArgs {

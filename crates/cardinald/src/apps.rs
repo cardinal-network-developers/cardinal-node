@@ -97,9 +97,14 @@ type Answer = Result<Record, No>;
 /// What the person is asked.
 #[derive(Clone, Debug)]
 pub enum Asks {
-    /// May the program see, or see and change, every space of a family.
-    Family { root: [u8; 32], change: bool },
-    /// May it start a space, and change the family's spaces.
+    /// Which of the person's spaces of an application the program may see,
+    /// or see and change (D105): the picker lists them.
+    Space {
+        root: [u8; 32],
+        change: bool,
+        spaces: Vec<(SpaceId, String)>,
+    },
+    /// May it start a space, which the yes approves it for, to change it.
     NewSpace { root: [u8; 32], name: String },
     /// Whom to share a space with, and as what.
     Share { space: SpaceId, role: u64 },
@@ -111,6 +116,8 @@ pub struct Said {
     pub yes: bool,
     pub people: Vec<String>,
     pub role: Option<u64>,
+    /// Of [`Asks::Space`]: the space picked.
+    pub space: Option<SpaceId>,
 }
 
 /// A question waiting for the person.
@@ -321,7 +328,10 @@ pub struct Approval {
     pub device: [u8; 32],
     pub program: String,
     pub named: String,
-    pub family: [u8; 32],
+    /// Field 4: the id of the one space it covers (D105). One made before
+    /// named an application there, which is no space's id, and so covers
+    /// nothing.
+    pub space: [u8; 32],
     pub change: bool,
     pub revoked: bool,
 }
@@ -346,7 +356,7 @@ pub fn approvals(core: &Core) -> Vec<Approval> {
                 device: b32(last(n, 1))?,
                 program: text(2)?,
                 named: text(3).unwrap_or_default(),
-                family: b32(last(n, 4))?,
+                space: b32(last(n, 4))?,
                 change: flag(5),
                 revoked: n
                     .values(6)
@@ -357,24 +367,25 @@ pub fn approvals(core: &Core) -> Vec<Approval> {
         .collect()
 }
 
-/// The families a program is approved for on this device, and whether it
-/// may change each.
-fn approved(d: &Daemon, program: &str) -> HashMap<[u8; 32], bool> {
+/// The spaces a program is approved for on this device, and whether it may
+/// change each.
+fn approved(d: &Daemon, program: &str) -> HashMap<SpaceId, bool> {
     let me = d.keys.key();
-    let mut out: HashMap<[u8; 32], bool> = HashMap::new();
+    let mut out: HashMap<SpaceId, bool> = HashMap::new();
     for a in approvals(&d.core()) {
         if a.device == me && a.program == program && !a.revoked {
-            *out.entry(a.family).or_default() |= a.change;
+            *out.entry(a.space).or_default() |= a.change;
         }
     }
     out
 }
 
+/// Records the person's approval of one space for a program (D105).
 pub(crate) fn record_approval(
     d: &Arc<Daemon>,
     program: &str,
     named: &str,
-    root: [u8; 32],
+    space: SpaceId,
     change: bool,
 ) -> anyhow::Result<()> {
     let account = d
@@ -385,7 +396,7 @@ pub(crate) fn record_approval(
         .with(1, d.keys.key())
         .with(2, program)
         .with(3, named)
-        .with(4, root)
+        .with(4, space)
         .with(5, change);
     let op = SpaceOp::create(NodeKind::Uint(APPROVAL), ROOT, "approval", fields);
     d.write_and_push(&account, vec![op])?;
@@ -665,8 +676,8 @@ fn page(
 
 // ---- What a program may see ----
 
-/// The spaces a program may see, with the family each is of, and whether
-/// it may change it.
+/// The spaces a program may see, with the application each is of, and
+/// whether it may change it: those approved for it, one by one (D105).
 fn visible(d: &Daemon, program: &str) -> Vec<(SpaceId, [u8; 32], bool)> {
     let ok = approved(d, program);
     if ok.is_empty() {
@@ -682,7 +693,7 @@ fn visible(d: &Daemon, program: &str) -> Vec<(SpaceId, [u8; 32], bool)> {
         let Profile::Named(root) = sp.profile() else {
             continue;
         };
-        let Some(change) = ok.get(&root) else {
+        let Some(change) = ok.get(id) else {
             continue;
         };
         if !core.is_joined(id) || core.is_superseded(id) || sp.has_left(&me) {
@@ -737,10 +748,16 @@ fn hello(d: &Arc<Daemon>, conn: &mut Conn, rec: &Record) -> Answer {
         named
     };
     conn.family = Some(family);
-    let ok = approved(d, &conn.program);
-    let approved: Vec<Value> = ok
+    // field 1, the family, is no longer used: field 3 is the space's handle
+    let approved: Vec<Value> = visible(d, &conn.program)
         .iter()
-        .map(|(f, c)| Value::Record(Record::new().with(1, *f).with_opt(2, c.then_some(true))))
+        .map(|(id, _, c)| {
+            Value::Record(
+                Record::new()
+                    .with_opt(2, c.then_some(true))
+                    .with(3, space_handle(d, &conn.program, id)),
+            )
+        })
         .collect();
     Ok(Record::new()
         .with(2, API)
@@ -763,49 +780,94 @@ const UNISOLATED: &str = "Any program on this computer could read all of your Ca
 
 fn root_given(conn: &Conn, rec: &Record, k: u64) -> Result<[u8; 32], No> {
     let root: [u8; 32] = bytes_arg(rec, k, "an application")?;
-    let f = conn.family()?;
-    match f.document(&root) {
-        Some(d) if d.parent.is_none() && d.translates.is_none() => Ok(root),
-        Some(_) => Err(no(err::FAILED, "that is not the root of its family")),
+    match conn.family()?.document(&root) {
+        Some(_) => Ok(root),
         None => Err(no(err::FAILED, "that application was not given in hello")),
     }
 }
 
+/// The person's spaces of an application, as the picker lists them: those
+/// joined and not left or succeeded, with the person's name for each.
+fn spaces_of_application(d: &Daemon, root: &[u8; 32]) -> Vec<(SpaceId, String)> {
+    let core = d.core();
+    let Some(me) = core.me() else {
+        return Vec::new();
+    };
+    let mut out: Vec<(SpaceId, String)> = core
+        .spaces
+        .iter()
+        .filter_map(|(id, h)| {
+            let sp = h.space.as_ref()?;
+            let ok = sp.profile() == Profile::Named(*root)
+                && core.is_joined(id)
+                && !core.is_superseded(id)
+                && !sp.has_left(&me);
+            ok.then(|| (*id, local_name(&core, id)))
+        })
+        .collect();
+    out.sort_by(|a, b| a.1.cmp(&b.1).then(a.0.cmp(&b.0)));
+    out
+}
+
+/// `approve`: asks the person which of their spaces of an application the
+/// program implements to approve for it (D105). A program from before
+/// this, which sends only `family` (argument 1), is asked nothing and
+/// answered nothing.
 async fn approve(d: &Arc<Daemon>, conn: &Conn, rec: &Record) -> Answer {
-    let root = root_given(conn, rec, 1)?;
-    let change = rec.get(2).and_then(Value::as_bool).unwrap_or(false);
-    let had = approved(d, &conn.program).get(&root).copied();
-    let done = |change: bool| {
-        Record::new().with(
-            2,
-            Record::new()
-                .with(1, root)
-                .with_opt(2, change.then_some(true)),
-        )
-    };
-    if had.is_some_and(|c| c || !change) {
-        return Ok(done(had.unwrap_or(false)));
-    }
-    let t = title(conn, &root);
-    let what = match change {
-        true => format!("{} may see and change every {t} you have, and those shared with you later. {UNISOLATED}", conn.named),
-        false => format!("{} may see every {t} you have, and those shared with you later. {UNISOLATED}", conn.named),
-    };
-    let said = d
-        .apps
-        .ask(
-            d,
-            &conn.program,
-            &conn.named,
-            Asks::Family { root, change },
-            what,
-        )
-        .await;
-    if !said.yes {
+    if rec.get(3).is_none() {
         return Ok(Record::new());
     }
-    record_approval(d, &conn.program, &conn.named, root, change)?;
-    Ok(done(change))
+    let root = root_given(conn, rec, 3)?;
+    let change = rec.get(2).and_then(Value::as_bool).unwrap_or(false);
+    let had = approved(d, &conn.program);
+    // those not yet approved as asked
+    let spaces: Vec<(SpaceId, String)> = spaces_of_application(d, &root)
+        .into_iter()
+        .filter(|(id, _)| !had.get(id).is_some_and(|c| *c || !change))
+        .collect();
+    if spaces.is_empty() {
+        return Ok(Record::new());
+    }
+    let t = title(conn, &root);
+    let names: Vec<String> = spaces
+        .iter()
+        .map(|(_, n)| {
+            if n.is_empty() {
+                "(unnamed)".into()
+            } else {
+                n.clone()
+            }
+        })
+        .collect();
+    let what = match change {
+        true => format!(
+            "{} wants to see and change a {t}: {}. Only the one you pick. {UNISOLATED}",
+            conn.named,
+            names.join(", ")
+        ),
+        false => format!(
+            "{} wants to see a {t}: {}. Only the one you pick. {UNISOLATED}",
+            conn.named,
+            names.join(", ")
+        ),
+    };
+    let asks = Asks::Space {
+        root,
+        change,
+        spaces: spaces.clone(),
+    };
+    let said = d.apps.ask(d, &conn.program, &conn.named, asks, what).await;
+    let picked = said.space.filter(|p| spaces.iter().any(|(id, _)| id == p));
+    let Some(space) = picked.filter(|_| said.yes) else {
+        return Ok(Record::new());
+    };
+    record_approval(d, &conn.program, &conn.named, space, change)?;
+    Ok(Record::new().with(
+        2,
+        Record::new()
+            .with_opt(2, change.then_some(true))
+            .with(3, space_handle(d, &conn.program, &space)),
+    ))
 }
 
 async fn new_space(d: &Arc<Daemon>, conn: &Conn, rec: &Record) -> Answer {
@@ -814,26 +876,23 @@ async fn new_space(d: &Arc<Daemon>, conn: &Conn, rec: &Record) -> Answer {
     if name.is_empty() || name.contains('\n') {
         return Err(no(err::FAILED, "a space's name is one line, not empty"));
     }
-    let may = approved(d, &conn.program).get(&root).copied() == Some(true);
-    if !may {
-        let t = title(conn, &root);
-        let what = format!(
-            "{} wants to start a {t}: {name}. It will be able to see and change every {t} you have, and those shared with you later. {UNISOLATED}",
-            conn.named
-        );
-        let asks = Asks::NewSpace {
-            root,
-            name: name.clone(),
-        };
-        if !d
-            .apps
-            .ask(d, &conn.program, &conn.named, asks, what)
-            .await
-            .yes
-        {
-            return Err(no(err::NOT_APPROVED, "the person said no"));
-        }
-        record_approval(d, &conn.program, &conn.named, root, true)?;
+    // asked every time: the yes approves this new space, and no other
+    let t = title(conn, &root);
+    let what = format!(
+        "{} wants to start a {t}: {name}. It will be able to see and change it, and no other. {UNISOLATED}",
+        conn.named
+    );
+    let asks = Asks::NewSpace {
+        root,
+        name: name.clone(),
+    };
+    if !d
+        .apps
+        .ask(d, &conn.program, &conn.named, asks, what)
+        .await
+        .yes
+    {
+        return Err(no(err::NOT_APPROVED, "the person said no"));
     }
     let doc = conn.family()?.document(&root).expect("given").clone();
     let genesis = vec![SpaceOp::from_record(application::document_node(&doc))];
@@ -843,6 +902,7 @@ async fn new_space(d: &Arc<Daemon>, conn: &Conn, rec: &Record) -> Answer {
         .account_id()
         .ok_or_else(|| anyhow::anyhow!("the account space is not here yet"))?;
     d.write_and_push(&account, vec![account::create_space(&id, &name)])?;
+    record_approval(d, &conn.program, &conn.named, id, true)?;
     d.bump();
     Ok(Record::new().with(2, space_handle(d, &conn.program, &id)))
 }
@@ -1035,13 +1095,13 @@ fn outward(
     given(f, v, &member, &mut file)
 }
 
-/// The kinds the documents a space holds declare, as the space names
-/// them: of its own application's root, and of every child document. A
-/// root document of another application says nothing here.
+/// The kinds the space's own application document declares, as the space
+/// names them, from its document node. A document of another application
+/// says nothing here.
 fn held_kinds(st: &cardinal_space::State, root: &[u8; 32]) -> HashMap<NodeKind, KindDef> {
     let mut out = HashMap::new();
     for doc in application::documents_in(st) {
-        if doc.translates.is_some() || (doc.parent.is_none() && doc.name != *root) {
+        if doc.name != *root {
             continue;
         }
         for k in &doc.kinds {
@@ -1054,7 +1114,7 @@ fn held_kinds(st: &cardinal_space::State, root: &[u8; 32]) -> HashMap<NodeKind, 
 
 fn nodes(d: &Arc<Daemon>, conn: &Conn, rec: &Record) -> Answer {
     let (id, root, _) = space_of(d, conn, rec, 1)?;
-    let family = conn.family()?;
+    let family = conn.family()?.only(&[root]);
     let parent: Option<NodeId> = match rec.get(2) {
         None => None,
         Some(_) => Some(bytes_arg(rec, 2, "a parent")?),
@@ -1298,13 +1358,8 @@ fn write(d: &Arc<Daemon>, conn: &Conn, rec: &Record) -> Answer {
                 }
                 inside.push(op);
             }
-            let checked = application::check(&family, sp.state(), &me, &inside)
-                .map_err(|r| refused(r.at, r.why))?;
-            let mut all = checked.clone();
-            for doc in application::documents_wanted(&family, sp.state(), &checked) {
-                all.push(application::document_node(&doc));
-            }
-            all
+            application::check(&family, sp.state(), &me, &inside)
+                .map_err(|r| refused(r.at, r.why))?
         };
         let ops: Vec<SpaceOp> = checked.into_iter().map(SpaceOp::from_record).collect();
         core.write_entry(&id, ops)?
@@ -1547,7 +1602,7 @@ pub(crate) fn ask_for_test(
 
 fn asks_name(a: &Asks) -> &'static str {
     match a {
-        Asks::Family { .. } => "family",
+        Asks::Space { .. } => "space",
         Asks::NewSpace { .. } => "new-space",
         Asks::Share { .. } => "share",
     }
@@ -1563,6 +1618,18 @@ pub fn questions(d: &Daemon) -> Vec<crate::api::AppQuestion> {
                 Asks::Share { role, .. } => Some(role_name(role).into()),
                 _ => None,
             };
+            let spaces = match &q.asks {
+                Asks::Space { spaces, .. } => Some(
+                    spaces
+                        .iter()
+                        .map(|(id, name)| crate::api::AppSpace {
+                            name: name.clone(),
+                            space: *id,
+                        })
+                        .collect(),
+                ),
+                _ => None,
+            };
             crate::api::AppQuestion {
                 asks: asks_name(&q.asks).into(),
                 id: q.id,
@@ -1570,6 +1637,7 @@ pub fn questions(d: &Daemon) -> Vec<crate::api::AppQuestion> {
                 program: q.program.clone(),
                 role,
                 what: q.what.clone(),
+                spaces,
             }
         })
         .collect()
@@ -1588,8 +1656,17 @@ pub fn questions_by_name(d: &Daemon) -> Json {
                     Asks::Share { role, .. } => Some(role_name(role)),
                     _ => None,
                 };
+                let spaces = match &q.asks {
+                    Asks::Space { spaces, .. } => Some(
+                        spaces
+                            .iter()
+                            .map(|(id, name)| json!({"name": name, "space": hex::encode(id)}))
+                            .collect::<Vec<_>>(),
+                    ),
+                    _ => None,
+                };
                 json!({"id": q.id, "program": q.program, "name": q.named, "what": q.what,
-                   "asks": asks_name(&q.asks), "role": role})
+                   "asks": asks_name(&q.asks), "role": role, "spaces": spaces})
             })
             .collect();
     json!({"questions": all})
@@ -1615,18 +1692,27 @@ pub fn answer(d: &Daemon, a: &crate::api::AppAnswerArgs) -> anyhow::Result<crate
         Some("writer") => Some(cardinal_space::group::WRITER),
         Some(r) => anyhow::bail!("a role is reader or writer, not {r}"),
     };
-    let tx = {
-        let mut q = lock(&d.apps.questions);
-        let at = q.1.iter().position(|q| q.id == id);
-        let at = at.ok_or_else(|| anyhow::anyhow!("no question {id} is waiting"))?;
-        let q = q.1.remove(at);
-        if let Asks::Share { .. } = q.asks {
-            anyhow::ensure!(!yes || !people.is_empty(), "say whom to share it with");
-        }
-        q.answer
+    let space = match &a.space {
+        None => None,
+        Some(crate::api::typed::Reference::Id(b)) => Some(
+            <[u8; 32]>::try_from(&b[..])
+                .map_err(|_| anyhow::anyhow!("a space is its 32-byte id"))?,
+        ),
+        Some(crate::api::typed::Reference::Typed(t)) => Some(
+            hex::decode(t)
+                .ok()
+                .and_then(|b| <[u8; 32]>::try_from(b).ok())
+                .ok_or_else(|| anyhow::anyhow!("a space is its id, in hex"))?,
+        ),
     };
-    if let Some(tx) = tx {
-        let _ = tx.send(Said { yes, people, role });
+    let tx = take_answer(d, id, yes, !people.is_empty(), &space)?;
+    if let Some((tx, space)) = tx {
+        let _ = tx.send(Said {
+            yes,
+            people,
+            role,
+            space,
+        });
     }
     d.bump();
     Ok(crate::api::Done {})
@@ -1652,36 +1738,86 @@ pub fn answer_by_name(d: &Daemon, req: &Json) -> anyhow::Result<Json> {
         Some("writer") => Some(cardinal_space::group::WRITER),
         Some(r) => anyhow::bail!("a role is reader or writer, not {r}"),
     };
-    let tx = {
-        let mut q = lock(&d.apps.questions);
-        let at = q.1.iter().position(|q| q.id == id);
-        let at = at.ok_or_else(|| anyhow::anyhow!("no question {id} is waiting"))?;
-        let q = q.1.remove(at);
-        if let Asks::Share { .. } = q.asks {
-            anyhow::ensure!(!yes || !people.is_empty(), "say whom to share it with");
-        }
-        q.answer
+    let space = match req["space"].as_str() {
+        None => None,
+        Some(t) => Some(
+            hex::decode(t)
+                .ok()
+                .and_then(|b| <[u8; 32]>::try_from(b).ok())
+                .ok_or_else(|| anyhow::anyhow!("a space is its id, in hex"))?,
+        ),
     };
-    if let Some(tx) = tx {
-        let _ = tx.send(Said { yes, people, role });
+    let tx = take_answer(d, id, yes, !people.is_empty(), &space)?;
+    if let Some((tx, space)) = tx {
+        let _ = tx.send(Said {
+            yes,
+            people,
+            role,
+            space,
+        });
     }
     d.bump();
     Ok(json!({}))
 }
 
-/// The title of a family's root, from a space of it that holds its
-/// document node.
-fn family_title(core: &Core, root: &[u8; 32]) -> Option<(String, String)> {
-    core.spaces.values().find_map(|h| {
-        let sp = h.space.as_ref()?;
-        if sp.profile() != Profile::Named(*root) {
-            return None;
+/// Takes the waiting question `id` for its answer, checking the answer
+/// fits it: a share says whom to; a yes to a space says which, one of
+/// those listed, unless only one was. Gives where to send the answer, and
+/// the space picked.
+#[allow(clippy::type_complexity)]
+fn take_answer(
+    d: &Daemon,
+    id: u64,
+    yes: bool,
+    people: bool,
+    space: &Option<SpaceId>,
+) -> anyhow::Result<Option<(oneshot::Sender<Said>, Option<SpaceId>)>> {
+    let mut q = lock(&d.apps.questions);
+    let at = q.1.iter().position(|q| q.id == id);
+    let at = at.ok_or_else(|| anyhow::anyhow!("no question {id} is waiting"))?;
+    let mut picked = None;
+    match &q.1[at].asks {
+        Asks::Share { .. } => {
+            anyhow::ensure!(!yes || people, "say whom to share it with");
         }
-        application::documents_in(sp.state())
-            .into_iter()
-            .find(|d| d.name == *root)
-            .map(|d| (d.title, d.sentence))
-    })
+        Asks::Space { spaces, .. } if yes => {
+            picked = match space {
+                Some(s) => {
+                    anyhow::ensure!(
+                        spaces.iter().any(|(id, _)| id == s),
+                        "that space is not one this question lists"
+                    );
+                    Some(*s)
+                }
+                // a window from before, which shows no picker: a yes is to
+                // the one space listed, where there is only one
+                None if spaces.len() == 1 => Some(spaces[0].0),
+                None => anyhow::bail!("say which space, of those listed"),
+            };
+        }
+        _ => {}
+    }
+    let q = q.1.remove(at);
+    Ok(q.answer.map(|tx| (tx, picked)))
+}
+
+/// What an approval covers, in words: the person's name for its space, or
+/// that it covers nothing, as one made before approvals were for one space
+/// does (D105). Gives the space where one held has that id.
+fn covers(core: &Core, a: &Approval) -> (String, Option<SpaceId>) {
+    if core.spaces.contains_key(&a.space) {
+        let name = local_name(core, &a.space);
+        let name = if name.is_empty() {
+            hex::encode(&a.space[..8])
+        } else {
+            name
+        };
+        return (name, Some(a.space));
+    }
+    (
+        "nothing: it was made for every space of an application, and covers none now".into(),
+        None,
+    )
 }
 
 /// `approvals`: every approval of the person's, on every device.
@@ -1693,19 +1829,18 @@ pub fn list_approvals(d: &Daemon) -> Vec<crate::api::ApprovalShown> {
         .into_iter()
         .map(|a| {
             let device = acc.and_then(|s| account::device_name(s.state(), &a.device));
-            let covers = family_title(&core, &a.family)
-                .map(|t| t.0)
-                .unwrap_or_else(|| hex::encode(&a.family[..8]));
+            let (covers, space) = covers(&core, &a);
             crate::api::ApprovalShown {
                 change: a.change,
                 covers,
                 device,
-                family: a.family,
+                family: a.space,
                 id: a.node,
                 name: a.named,
                 program: a.program,
                 revoked: a.revoked,
                 this_device: a.device == me,
+                space,
             }
         })
         .collect()
@@ -1722,10 +1857,11 @@ pub fn list_approvals_by_name(d: &Daemon) -> Json {
         .into_iter()
         .map(|a| {
             let device = acc.and_then(|s| account::device_name(s.state(), &a.device));
-            let covers = family_title(&core, &a.family).map(|t| t.0).unwrap_or_else(|| hex::encode(&a.family[..8]));
+            let (covers, space) = covers(&core, &a);
             json!({"id": hex::encode(a.node), "device": device, "program": a.program, "name": a.named,
-                   "covers": covers, "family": hex::encode(a.family), "change": a.change,
-                   "revoked": a.revoked, "this_device": a.device == me})
+                   "covers": covers, "family": hex::encode(a.space), "change": a.change,
+                   "revoked": a.revoked, "this_device": a.device == me,
+                   "space": space.map(hex::encode)})
         })
         .collect();
     json!({"approvals": all})

@@ -1,6 +1,6 @@
 //! Application documents in a space (`profiles.md#applications-normative`):
-//! the document node of the root in the genesis, a child's written once,
-//! on first use; a document node used only when its hash is its name; and
+//! the document node of its one application in the genesis (D105); a
+//! document node used only when its hash is its name; and
 //! the writer's checks of what a program asks to write. State never
 //! depends on any of it.
 
@@ -25,23 +25,20 @@ fn kind(n: u64, name: &str, under: Value, owned: bool, fields: Vec<Value>) -> Va
     )
 }
 
-fn document(title: &str, parent: Option<[u8; 32]>, kinds: Vec<Value>) -> Document {
+fn document(title: &str, kinds: Vec<Value>) -> Document {
     let r = Record::new()
         .with(0, 14u64)
         .with(1, title)
         .with(2, "For the tests")
-        .with_opt(3, parent)
         .with(4, Record::new().with(1, true).with(2, 1u64))
         .with(5, Value::List(kinds))
-        .with(6, "Words.\n")
-        .with(8, "en");
+        .with(6, "Words.\n");
     Document::parse(&r.encode()).unwrap()
 }
 
 fn root() -> Document {
     document(
         "Notes",
-        None,
         vec![
             kind(
                 1,
@@ -61,12 +58,17 @@ fn root() -> Document {
     )
 }
 
-fn child(root: &Document) -> Document {
-    let under = Value::Record(Record::new().with(1, root.name).with(2, 1u64));
+/// Another application, of one kind.
+fn other() -> Document {
     document(
         "Tags",
-        Some(root.name),
-        vec![kind(1, "tag", under, false, vec![field(1, "text", 1)])],
+        vec![kind(
+            1,
+            "tag",
+            Value::from(0u64),
+            false,
+            vec![field(1, "text", 1)],
+        )],
     )
 }
 
@@ -140,7 +142,7 @@ fn the_root_s_document_is_in_the_genesis_and_used_when_its_hash_matches() {
     assert_eq!(held[0].name, root.name);
     // a document node whose bytes are not the name it stands for is
     // in the state, and used by nobody
-    let other = child(&root);
+    let other = other();
     let lie = Record::new()
         .with(0, 32u64)
         .with(1, DOCUMENT_NODE)
@@ -157,49 +159,6 @@ fn the_root_s_document_is_in_the_genesis_and_used_when_its_hash_matches() {
     let held = application::documents_in(a.space.state());
     assert_eq!(held.len(), 1);
     assert_eq!(held[0].bytes, root.bytes);
-}
-
-#[test]
-fn a_child_s_document_node_is_written_once_on_first_use() {
-    let root = root();
-    let tags = child(&root);
-    let family = Family::new(vec![root.clone(), tags.clone()]).unwrap();
-    let mut a = ana(&root);
-    let me = a.log.id();
-    let note = a.write(vec![create(
-        Value::from(1u64),
-        Value::from(ROOT),
-        Record::new().with(1, "hi"),
-    )]);
-    let note = cardinal_space::entry::derived_id(&note, 0);
-    // a note needs no document node of the child
-    let ops = vec![create(Value::from(1u64), Value::from(ROOT), Record::new())];
-    let ops = application::check(&family, a.space.state(), &me, &ops).unwrap();
-    assert!(application::documents_wanted(&family, a.space.state(), &ops).is_empty());
-    // the first tag brings the child's document with it
-    let NodeKind::Named(tag) = tags.node_kind(1) else {
-        panic!("a child's kind is named")
-    };
-    let ops = vec![create(
-        Value::from(tag),
-        Value::from(note),
-        Record::new().with(1, "red"),
-    )];
-    let mut all = application::check(&family, a.space.state(), &me, &ops).unwrap();
-    let wanted = application::documents_wanted(&family, a.space.state(), &all);
-    assert_eq!(wanted.len(), 1);
-    assert_eq!(wanted[0].name, tags.name);
-    all.extend(wanted.iter().map(application::document_node));
-    a.write(all);
-    assert_eq!(a.doc_nodes(), 2);
-    // and the second does not
-    let ops = vec![create(
-        Value::from(tag),
-        Value::from(note),
-        Record::new().with(1, "blue"),
-    )];
-    let all = application::check(&family, a.space.state(), &me, &ops).unwrap();
-    assert!(application::documents_wanted(&family, a.space.state(), &all).is_empty());
 }
 
 #[test]

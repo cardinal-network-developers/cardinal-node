@@ -23,7 +23,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Ask to see your calendars, and with --change to change them too.
+    /// Ask to see one of your calendars, which you pick in Cardinal, and
+    /// with --change to change it too.
     Approve {
         #[arg(long)]
         change: bool,
@@ -156,7 +157,6 @@ pub fn document() -> Vec<u8> {
         .with(4, Record::new().with(1, true).with(2, 0u64))
         .with(5, Value::List(vec![calendar, event, change]))
         .with(6, WORDS)
-        .with(8, "en")
         .encode()
 }
 
@@ -317,18 +317,19 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
         Cmd::Document => unreachable!(),
         Cmd::Approve { change } => {
             eprintln!("Waiting for you to say yes in Cardinal (`cardinal approve`)...");
+            // one calendar, the one the person picks (D105)
             let r = app.ask(
                 Record::new()
                     .with(0, 3u64)
-                    .with(1, app.root)
-                    .with(2, change),
+                    .with(2, change)
+                    .with(3, app.root),
             )?;
             match r.opt_record(2)? {
                 Some(a) if a.opt_bool(2)? == Some(true) => {
-                    println!("Approved to see and change your calendars.")
+                    println!("Approved to see and change a calendar.")
                 }
-                Some(_) => println!("Approved to see your calendars."),
-                None => bail!("you said no"),
+                Some(_) => println!("Approved to see a calendar."),
+                None => bail!("you said no, or there is no calendar to approve"),
             }
         }
         Cmd::New { name } => {

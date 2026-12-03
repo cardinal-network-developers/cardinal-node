@@ -85,7 +85,12 @@ pub mod __private {
 
 /// The version of this interface. A client compares it with `hello`'s.
 /// 2: the base encoding, with numbered fields, in place of lines of JSON.
-pub const VERSION: u64 = 3;
+/// 3: groups made for a call, and ringing some of a group.
+/// 4: the simplified specification (D102 to D110): a program asks for one
+/// space, which `app-questions` lists the choices for (`spaces`) and
+/// `app-answer` names (`space`), and approvals cover one space (`space`). A
+/// service that says 3 asks `family`, and ignores what it does not know.
+pub const VERSION: u64 = 4;
 
 /// The most a message may be, either way (`apps.md`, The local interface).
 pub const MAX_MESSAGE: usize = 256 * 1024;

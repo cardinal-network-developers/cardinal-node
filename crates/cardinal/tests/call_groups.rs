@@ -647,7 +647,7 @@ fn the_mark_is_set_only_by_a_genesis() {
     meet(&ana, &bo);
     meet(&ana, &cy);
     let g = group_with(&ana, &[&bo, &cy], json!({"for_call": true}));
-    assert_eq!(hello_api(&ana), 3);
+    assert!(hello_api(&ana) >= 3, "call groups came with api 3");
     for d in [&ana, &bo] {
         assert_eq!(joined(d, &g).unwrap()["for_call"], true);
     }

@@ -342,7 +342,7 @@ enum Cmd {
         #[command(subcommand)]
         cmd: Option<CallCmd>,
     },
-    /// Answer what a program asks of you: to see or change an
+    /// Answer what a program asks of you: to see or change one of an
     /// application's spaces, to start one, or whom to share one with. With
     /// nothing, lists what is waiting; with its number, says yes, or no
     /// with --no.
@@ -351,6 +351,10 @@ enum Cmd {
         /// Say no.
         #[arg(long)]
         no: bool,
+        /// Which space to approve, by its name or the start of its id, of
+        /// those the question lists.
+        #[arg(long)]
+        space: Option<String>,
         /// Whom to share with, by what you call them.
         #[arg(long = "with", num_args = 1..)]
         with: Vec<String>,
@@ -3783,7 +3787,13 @@ async fn client(cmd: Cmd) -> anyhow::Result<()> {
             }
             Ok(())
         }
-        Cmd::Approve { id, no, with, role } => {
+        Cmd::Approve {
+            id,
+            no,
+            space,
+            with,
+            role,
+        } => {
             let Some(id) = id else {
                 let qs = ask(&paths, api::AppQuestionsArgs::new()).await?.questions;
                 if qs.is_empty() {
@@ -3797,14 +3807,43 @@ async fn client(cmd: Cmd) -> anyhow::Result<()> {
                             "   Answer with --with and the people, and --role reader or writer."
                         );
                     }
+                    for s in q.spaces.iter().flatten() {
+                        println!("   {}  {}", &hex::encode(s.space)[..16], printable(&s.name));
+                    }
+                    if q.asks == "space" {
+                        println!("   Answer with --space and its name or the start of its id.");
+                    }
                 }
                 return Ok(());
+            };
+            // the space picked, of those the question lists
+            let space = match space {
+                None => None,
+                Some(want) => {
+                    let qs = ask(&paths, api::AppQuestionsArgs::new()).await?.questions;
+                    let listed = qs
+                        .iter()
+                        .find(|q| q.id == id)
+                        .and_then(|q| q.spaces.clone())
+                        .unwrap_or_default();
+                    let low = want.to_ascii_lowercase();
+                    let found: Vec<_> = listed
+                        .iter()
+                        .filter(|s| s.name == want || hex::encode(s.space).starts_with(&low))
+                        .collect();
+                    match found.as_slice() {
+                        [one] => Some(api::typed::Reference::Id(one.space.to_vec())),
+                        [] => anyhow::bail!("question {id} lists no space {want}"),
+                        _ => anyhow::bail!("more than one space is {want}: give more of its id"),
+                    }
+                }
             };
             let args = api::AppAnswerArgs {
                 id: Some(id),
                 yes: Some(!no),
                 people: Some(with.iter().map(|w| typed_ref(w)).collect()),
                 role,
+                space,
             };
             ask(&paths, args).await?;
             println!("{}", if no { "Said no." } else { "Said yes." });
@@ -3825,7 +3864,7 @@ async fn client(cmd: Cmd) -> anyhow::Result<()> {
                         a.device.as_deref().unwrap_or("another device").to_owned()
                     };
                     println!(
-                        "{}  {} may {how} every {}, on {here}: {}{off}",
+                        "{}  {} may {how} {}, on {here}: {}{off}",
                         &hex::encode(a.id)[..8],
                         a.name,
                         a.covers,

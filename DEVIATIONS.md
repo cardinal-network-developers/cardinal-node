@@ -61,6 +61,9 @@ what it reads, and what it keeps for data written by 0.1.29 and before:
 - **D104, no extensions.** The identity and space rules, and the model
   port with its copy of `rules.md`, follow `../core` on `simplify`
   ([Identity](#identity-specidentitymd-modelrulesmd-modelworldpy)).
+- **D105, one document, one space.** Children and translations are
+  malformed, an approval covers one space, and the interface is at `api` 4
+  ([Applications](#applications-specprofilesmdapplications-normative-specappsmdthe-application-interface)).
 
 ## Encoding (`spec/encoding.md`)
 
@@ -1436,8 +1439,35 @@ and the application interface at `api` 1 (a draft), driven by
 - **Joining** an offered space of an application writes the account's
   space node only: the question of naming one's hosts there (D75) is not
   asked, and the reach node is left unset.
-- **Translations** are taken in `hello` and checked against their
-  originals, but no document node is written for one.
+- **One document, one space at a time** (D105). A document with field 3,
+  7 or 8, or a place that is not a kind of its own, is malformed, and a
+  program that gives one in `hello` is refused. A program gives the
+  documents it implements, each an application of its own; what it may
+  write in a space is checked against that space's document alone, and
+  what it reads is typed by its own copy of the space's document, or else
+  by the space's document node. No child document node is ever written.
+- **Approvals name a space** (D105). Field 4 of an account approval node
+  is the space's id. `approve` takes `application` (argument 3) and asks
+  the person which of their spaces of it, joined and not left, and not
+  approved as asked already, to approve; with none, nobody is asked and
+  nothing is answered. A program that sends only `family` (argument 1) is
+  answered nothing. `new-space` asks every time, and its yes approves
+  the new space, to change it. `hello` gives `approved` as `{2: change,
+  3: space handle}`, field 1 no longer used. An approval 0.1.29 wrote
+  names an application in field 4: it covers nothing, and `approvals`
+  says so in `covers`.
+- **The picker is the window's** (a reading; the interface's tables have
+  no field for it): `app-questions` gives a `space` question its choices
+  in `spaces` (*app space*: `name`, `space`), and `app-answer` names the
+  one picked in `space` (argument 5). A yes without `space` approves the
+  one space listed where there is only one, as a window made before this
+  sends; otherwise it is refused, saying to choose. `cardinal approve
+  --space`. The interface says `api` 4 for these.
+- **Not decided: the calendar's document.** `basics/calendar.md` on
+  `simplify` still gives the calendar's document a field 8 (`en`), which
+  D105 makes malformed. `cardinal-calendar` gives its document without
+  it, so its name changed: a calendar space started before is of an
+  application no program here implements, and is shown as one.
 - **Sequence numbers** count the entries this device took since the
   service started, above a base that rises with each start, so one from
   before a restart is answered whole.

@@ -1,7 +1,8 @@
 //! Application documents (`profiles.md#applications-normative`): what an
-//! application's spaces hold, named by the hash of the document; families
-//! of a root and its children; document nodes; translations; and the checks
-//! the writer's own service makes of what a program asks to write.
+//! application's spaces hold, named by the hash of the document; document
+//! nodes; and the checks the writer's own service makes of what a program
+//! asks to write. An application is one document (D105): no children, no
+//! translations, and a space names kind `n` of its document as `n`.
 //!
 //! State never depends on any of this. A node that fits no document is in
 //! the state like any other; only the writer's service refuses to sign
@@ -9,7 +10,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use cardinal_encoding::{varint, Record, Value};
+use cardinal_encoding::{Record, Value};
 
 use crate::entry::{NodeId, NodeKind};
 use crate::state::{Node, State, ROOT};
@@ -102,8 +103,6 @@ pub enum Place {
     Root,
     /// Under a node of this document's kind.
     Own(u64),
-    /// Under a node of an ancestor's kind: its name, and the kind.
-    Of([u8; 32], u64),
 }
 
 /// A kind a document declares.
@@ -133,8 +132,6 @@ pub struct Document {
     pub title: String,
     /// Field 2, one sentence.
     pub sentence: String,
-    /// Field 3, the application it adds to.
-    pub parent: Option<[u8; 32]>,
     /// Field 4: whether a space may have members besides its owner, and
     /// the role given to those added.
     pub sharing: Option<(bool, u64)>,
@@ -142,11 +139,12 @@ pub struct Document {
     pub kinds: Vec<KindDef>,
     /// Field 6.
     pub words: String,
-    /// Field 7: the original, for a translation.
-    pub translates: Option<[u8; 32]>,
-    /// Field 8.
-    pub language: Option<String>,
 }
+
+/// Fields of a document that are retired (D105): 3, a parent; 7, what a
+/// translation translates; 8, its language. A document with any of them
+/// is malformed.
+pub const RETIRED_FIELDS: [u64; 3] = [3, 7, 8];
 
 /// The name of a document of these bytes.
 pub fn name_of(bytes: &[u8]) -> [u8; 32] {
@@ -183,17 +181,6 @@ fn text(r: &Record, k: u64, what: &str) -> Result<Option<String>, String> {
     }
 }
 
-fn name32(r: &Record, k: u64, what: &str) -> Result<Option<[u8; 32]>, String> {
-    match r.get(k) {
-        None => Ok(None),
-        Some(v) => v
-            .as_bytes()
-            .and_then(|b| b.try_into().ok())
-            .map(Some)
-            .ok_or_else(|| bad(&format!("{what} is not 32 bytes"))),
-    }
-}
-
 fn opt_bool(r: &Record, k: u64, what: &str) -> Result<bool, String> {
     match r.get(k) {
         None => Ok(false),
@@ -213,20 +200,12 @@ fn list<'a>(r: &'a Record, k: u64, what: &str) -> Result<&'a [Value], String> {
 }
 
 fn place(v: &Value) -> Result<Place, String> {
-    if let Some(n) = v.as_uint() {
-        return Ok(if n == 0 { Place::Root } else { Place::Own(n) });
+    match v.as_uint() {
+        Some(0) => Ok(Place::Root),
+        Some(n) => Ok(Place::Own(n)),
+        // a place that names another document's kind is gone with families
+        None => Err(bad("a place is not a kind of this document")),
     }
-    let r = v
-        .as_record()
-        .ok_or_else(|| bad("a place is neither a kind nor a record"))?;
-    let doc =
-        name32(r, 1, "a place's document")?.ok_or_else(|| bad("a place names no document"))?;
-    let kind = r
-        .get(2)
-        .and_then(Value::as_uint)
-        .filter(|k| *k > 0)
-        .ok_or_else(|| bad("a place names no kind"))?;
-    Ok(Place::Of(doc, kind))
 }
 
 fn field_def(v: &Value) -> Result<FieldDef, String> {
@@ -284,18 +263,22 @@ fn kind_def(v: &Value) -> Result<KindDef, String> {
 }
 
 impl Document {
-    /// Reads a document from its bytes, and checks all that can be checked
-    /// of it alone: everything but the places that name an ancestor, which
-    /// [`Family`] checks.
+    /// Reads a document from its bytes, and checks it: one canonical
+    /// record of kind 14, as `profiles.md#applications-normative` has it,
+    /// or no document at all.
     pub fn parse(bytes: &[u8]) -> Result<Document, String> {
         let r = Record::decode(bytes).map_err(|e| bad(&format!("{e}")))?;
         if r.get(0).and_then(Value::as_uint) != Some(DOCUMENT) {
             return Err(bad("it is not of kind 14"));
         }
+        if let Some(k) = RETIRED_FIELDS.iter().find(|k| r.get(**k).is_some()) {
+            return Err(bad(&format!(
+                "it has field {k}, which is retired: an application is one document"
+            )));
+        }
         let name = name_of(bytes);
         let title = text(&r, 1, "the name")?.ok_or_else(|| bad("it has no name"))?;
         let sentence = text(&r, 2, "the sentence")?.ok_or_else(|| bad("it has no sentence"))?;
-        let parent = name32(&r, 3, "the parent")?;
         let sharing = match r.get(4) {
             None => None,
             Some(v) => {
@@ -324,8 +307,6 @@ impl Document {
         if !words_ok(&words) {
             return Err(bad("its words break the rules for words"));
         }
-        let translates = name32(&r, 7, "what it translates")?;
-        let language = text(&r, 8, "the language")?;
         let mut seen = HashSet::new();
         if !kinds.iter().all(|k| seen.insert(k.kind)) {
             return Err(bad("two kinds have one number"));
@@ -340,73 +321,26 @@ impl Document {
                         )));
                     }
                 }
-                if let Place::Of(doc, _) = p {
-                    if *doc == name || parent.is_none() {
-                        return Err(bad("a place names a document that is not an ancestor"));
-                    }
-                }
             }
-        }
-        if parent == Some(name) {
-            return Err(bad("it is its own parent"));
-        }
-        if translates.is_some() && (language.is_none() || parent.is_some() || sharing.is_some()) {
-            return Err(bad(
-                "a translation has a language, and no parent and no sharing",
-            ));
         }
         Ok(Document {
             name,
             bytes: bytes.to_vec(),
             title,
             sentence,
-            parent,
             sharing,
             kinds,
             words,
-            translates,
-            language,
         })
     }
 
-    /// How a space names this document's kind `n`: the integer of a root,
-    /// `BLAKE3(name || varint(n))` of a child.
+    /// How a space names this document's kind `n`: as the integer `n`.
     pub fn node_kind(&self, n: u64) -> NodeKind {
-        match self.parent {
-            None => NodeKind::Uint(n),
-            Some(_) => {
-                let mut h = blake3::Hasher::new();
-                h.update(&self.name);
-                h.update(&varint(n));
-                NodeKind::Named(*h.finalize().as_bytes())
-            }
-        }
+        NodeKind::Uint(n)
     }
 
     pub fn kind(&self, n: u64) -> Option<&KindDef> {
         self.kinds.iter().find(|k| k.kind == n)
-    }
-
-    /// Whether this is a translation of `original`: the same kinds, places,
-    /// marks, keys, types and lists, and only the names differ.
-    pub fn translates_well(&self, original: &Document) -> bool {
-        if self.translates != Some(original.name) || original.translates.is_some() {
-            return false;
-        }
-        let shape = |d: &Document| {
-            let mut v: Vec<_> = d
-                .kinds
-                .iter()
-                .map(|k| {
-                    let mut f: Vec<_> = k.fields.iter().map(|f| (f.key, f.ty, f.list)).collect();
-                    f.sort_by_key(|x| x.0);
-                    (k.kind, k.places.clone(), k.author_owned, f)
-                })
-                .collect();
-            v.sort_by_key(|x| x.0);
-            v
-        };
-        shape(self) == shape(original)
     }
 }
 
@@ -420,73 +354,32 @@ pub struct Known {
     pub under: Vec<Option<NodeKind>>,
 }
 
-/// The documents a program implements, each with its ancestors, checked
-/// together: every child's parent is among them, and every place that
-/// names an ancestor names one of its kinds.
+/// The documents a program implements, each an application of its own
+/// (D105). Each space is of one of them: narrowed to it with
+/// [`only`](Self::only), the kinds are that document's alone.
 #[derive(Clone, Debug, Default)]
 pub struct Family {
     docs: BTreeMap<[u8; 32], Document>,
-    kinds: HashMap<NodeKind, Known>,
+    kinds: HashMap<([u8; 32], NodeKind), Known>,
 }
 
 impl Family {
-    /// Checks `docs` together. Translations are kept apart, each checked
-    /// against its original.
+    /// The documents, each read on its own.
     pub fn new(docs: Vec<Document>) -> Result<Family, String> {
         let mut all: BTreeMap<[u8; 32], Document> = BTreeMap::new();
-        let mut translations = Vec::new();
-        for d in docs {
-            match d.translates {
-                Some(_) => translations.push(d),
-                None => {
-                    all.insert(d.name, d);
-                }
-            }
-        }
-        // every parent here, and no cycle
-        for d in all.values() {
-            let mut seen = HashSet::from([d.name]);
-            let mut at = d;
-            while let Some(p) = at.parent {
-                at = all
-                    .get(&p)
-                    .ok_or_else(|| format!("{} adds to an application not given", d.title))?;
-                if !seen.insert(at.name) {
-                    return Err(bad("its parents go round in a circle"));
-                }
-            }
-        }
-        for t in &translations {
-            let o = t.translates.expect("a translation");
-            let ok = all.get(&o).is_some_and(|o| t.translates_well(o));
-            if !ok {
-                return Err(format!(
-                    "{} is not a translation of an application given",
-                    t.title
-                ));
-            }
-        }
         let mut kinds = HashMap::new();
-        for d in all.values() {
-            let ancestors = ancestors(&all, d);
+        for d in docs {
             for k in &d.kinds {
-                let mut under = Vec::new();
-                for p in &k.places {
-                    under.push(match p {
+                let under = k
+                    .places
+                    .iter()
+                    .map(|p| match p {
                         Place::Root => None,
                         Place::Own(n) => Some(d.node_kind(*n)),
-                        Place::Of(doc, n) => {
-                            let a = ancestors.iter().find(|a| a.name == *doc).ok_or_else(|| {
-                                bad("a place names a document that is not an ancestor")
-                            })?;
-                            a.kind(*n)
-                                .ok_or_else(|| bad("a place names a kind its document lacks"))?;
-                            Some(a.node_kind(*n))
-                        }
-                    });
-                }
+                    })
+                    .collect();
                 kinds.insert(
-                    d.node_kind(k.kind),
+                    (d.name, d.node_kind(k.kind)),
                     Known {
                         document: d.name,
                         def: k.clone(),
@@ -494,9 +387,7 @@ impl Family {
                     },
                 );
             }
-        }
-        for t in translations {
-            all.insert(t.name, t);
+            all.insert(d.name, d);
         }
         Ok(Family { docs: all, kinds })
     }
@@ -506,32 +397,20 @@ impl Family {
         self.docs.get(name)
     }
 
-    /// Every document given, translations included.
+    /// Every document given.
     pub fn documents(&self) -> impl Iterator<Item = &Document> {
         self.docs.values()
     }
 
-    /// The root of the family `name` is in.
-    pub fn root_of(&self, name: &[u8; 32]) -> Option<[u8; 32]> {
-        let mut at = self.docs.get(name)?;
-        if let Some(o) = at.translates {
-            at = self.docs.get(&o)?;
-        }
-        while let Some(p) = at.parent {
-            at = self.docs.get(&p)?;
-        }
-        Some(at.name)
-    }
-
-    /// What a kind is, if one of these documents declares it.
+    /// What a kind is, if one of these documents declares it: narrowed to
+    /// one document with [`only`](Self::only), that document's.
     pub fn known(&self, kind: &NodeKind) -> Option<&Known> {
-        self.kinds.get(kind)
+        self.docs.keys().find_map(|d| self.kinds.get(&(*d, *kind)))
     }
 
-    /// These documents, but only those of the families whose roots are in
-    /// `roots`.
-    pub fn only(&self, roots: &[[u8; 32]]) -> Family {
-        let keep = |n: &[u8; 32]| self.root_of(n).is_some_and(|r| roots.contains(&r));
+    /// These documents, but only those named in `names`.
+    pub fn only(&self, names: &[[u8; 32]]) -> Family {
+        let keep = |n: &[u8; 32]| names.contains(n);
         Family {
             docs: self
                 .docs
@@ -542,7 +421,7 @@ impl Family {
             kinds: self
                 .kinds
                 .iter()
-                .filter(|(_, k)| keep(&k.document))
+                .filter(|((d, _), _)| keep(d))
                 .map(|(n, k)| (*n, k.clone()))
                 .collect(),
         }
@@ -581,17 +460,6 @@ impl Family {
             .keys()
             .all(|key| (*key == AUTHOR_OWNED && k.def.author_owned) || k.def.field(*key).is_some())
     }
-}
-
-fn ancestors<'a>(all: &'a BTreeMap<[u8; 32], Document>, d: &Document) -> Vec<&'a Document> {
-    let mut out = Vec::new();
-    let mut at = d.parent;
-    while let Some(p) = at {
-        let Some(a) = all.get(&p) else { break };
-        out.push(a);
-        at = a.parent;
-    }
-    out
 }
 
 /// The kind of the node `parent` as a place: `Some(None)` for the root,
@@ -825,29 +693,6 @@ pub fn documents_in(state: &State) -> Vec<Document> {
     out
 }
 
-/// The kinds of `family`'s child documents that the ops create, and whose
-/// documents the space has no document node for yet: the document nodes
-/// the writer's service adds to the entry.
-pub fn documents_wanted(family: &Family, state: &State, ops: &[Record]) -> Vec<Document> {
-    let held: HashSet<[u8; 32]> = documents_in(state).iter().map(|d| d.name).collect();
-    let mut out: Vec<Document> = Vec::new();
-    for op in ops {
-        if op.get(0).and_then(Value::as_uint) != Some(32) {
-            continue;
-        }
-        let Some(k) = op.get(1).and_then(kind_of).and_then(|k| family.known(&k)) else {
-            continue;
-        };
-        let Some(d) = family.document(&k.document) else {
-            continue;
-        };
-        if d.parent.is_some() && !held.contains(&d.name) && !out.iter().any(|o| o.name == d.name) {
-            out.push(d.clone());
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -856,16 +701,14 @@ mod tests {
         Record::new().with(1, key).with(2, name).with(3, ty)
     }
 
-    fn doc(parent: Option<[u8; 32]>, kinds: Vec<Record>) -> Vec<u8> {
+    fn doc(kinds: Vec<Record>) -> Vec<u8> {
         let r = Record::new()
             .with(0, DOCUMENT)
             .with(1, "Notes")
             .with(2, "Notes, kept together")
-            .with_opt(3, parent)
             .with(4, Record::new().with(1, true).with(2, 1u64))
             .with(5, Value::list(kinds.into_iter().map(Value::Record)))
-            .with(6, "A note has a text.\n")
-            .with(8, "en");
+            .with(6, "A note has a text.\n");
         r.encode()
     }
 
@@ -879,7 +722,7 @@ mod tests {
 
     #[test]
     fn a_document_is_named_by_its_hash_and_read_back() {
-        let b = doc(None, vec![note()]);
+        let b = doc(vec![note()]);
         let d = Document::parse(&b).unwrap();
         assert_eq!(d.name, *blake3::hash(&b).as_bytes());
         assert_eq!(d.node_kind(1), NodeKind::Uint(1));
@@ -889,70 +732,60 @@ mod tests {
     #[test]
     fn malformed_documents_are_none() {
         // not canonical: a trailing byte
-        let mut b = doc(None, vec![note()]);
+        let mut b = doc(vec![note()]);
         b.push(0);
         assert!(Document::parse(&b).is_err());
         // key 15 is the shared rules'
         let k = note().with(5, Value::list([Value::Record(field(15, "x", 1))]));
-        assert!(Document::parse(&doc(None, vec![k])).is_err());
+        assert!(Document::parse(&doc(vec![k])).is_err());
         // a type not in the table
         let k = note().with(5, Value::list([Value::Record(field(1, "x", 10))]));
-        assert!(Document::parse(&doc(None, vec![k])).is_err());
+        assert!(Document::parse(&doc(vec![k])).is_err());
         // under a kind it lacks
         let k = note().with(3, Value::list([Value::from(7u64)]));
-        assert!(Document::parse(&doc(None, vec![k])).is_err());
+        assert!(Document::parse(&doc(vec![k])).is_err());
         // two kinds of one number
-        assert!(Document::parse(&doc(None, vec![note(), note()])).is_err());
+        assert!(Document::parse(&doc(vec![note(), note()])).is_err());
         // words with two spaces, or no line feed at the end
         for w in ["a  b\n", "a b", " a\n", "a\r\n"] {
-            let r = Record::decode(&doc(None, vec![note()])).unwrap().with(6, w);
+            let r = Record::decode(&doc(vec![note()])).unwrap().with(6, w);
             assert!(Document::parse(&r.encode()).is_err(), "{w:?}");
         }
     }
 
     #[test]
-    fn a_child_names_its_kinds_by_its_hash_and_needs_its_parent() {
-        let root = Document::parse(&doc(None, vec![note()])).unwrap();
-        let tag = Record::new()
-            .with(1, 1u64)
-            .with(2, "tag")
-            .with(
-                3,
-                Value::list([Value::Record(
-                    Record::new().with(1, root.name).with(2, 1u64),
-                )]),
-            )
-            .with(5, Value::list([Value::Record(field(1, "text", 1))]));
-        let child = Document::parse(&doc(Some(root.name), vec![tag])).unwrap();
-        assert!(matches!(child.node_kind(1), NodeKind::Named(_)));
-        assert!(Family::new(vec![child.clone()]).is_err());
-        let f = Family::new(vec![root.clone(), child.clone()]).unwrap();
-        let k = f.known(&child.node_kind(1)).unwrap();
-        assert_eq!(k.under, vec![Some(NodeKind::Uint(1))]);
-        assert_eq!(f.root_of(&child.name), Some(root.name));
+    fn children_translations_and_their_places_are_malformed() {
+        // D105: fields 3, 7 and 8 are retired, and a place is a kind of
+        // this document or the root
+        let plain = Record::decode(&doc(vec![note()])).unwrap();
+        for (k, v) in [
+            (3, Value::from([7u8; 32])),
+            (7, Value::from([7u8; 32])),
+            (8, Value::from("en")),
+        ] {
+            let mut r = plain.clone();
+            r.insert(k, v);
+            assert!(Document::parse(&r.encode()).is_err(), "field {k}");
+        }
+        let elsewhere = note().with(
+            3,
+            Value::list([Value::Record(
+                Record::new().with(1, [7u8; 32]).with(2, 1u64),
+            )]),
+        );
+        assert!(Document::parse(&doc(vec![elsewhere])).is_err());
     }
 
     #[test]
-    fn a_translation_has_the_original_s_shape() {
-        let root = Document::parse(&doc(None, vec![note()])).unwrap();
-        let t = |kinds: Vec<Record>| {
-            let r = Record::new()
-                .with(0, DOCUMENT)
-                .with(1, "Notizen")
-                .with(2, "Notizen")
-                .with(5, Value::list(kinds.into_iter().map(Value::Record)))
-                .with(6, "Eine Notiz hat einen Text.\n")
-                .with(7, root.name)
-                .with(8, "de");
-            Document::parse(&r.encode()).unwrap()
-        };
-        let good = t(vec![note().with(2, "Notiz")]);
-        assert!(good.translates_well(&root));
-        assert!(Family::new(vec![root.clone(), good]).is_ok());
-        let other = t(vec![
-            note().with(5, Value::list([Value::Record(field(1, "t", 2))]))
-        ]);
-        assert!(!other.translates_well(&root));
-        assert!(Family::new(vec![root, other]).is_err());
+    fn two_documents_of_one_program_keep_their_kinds_apart() {
+        let a = Document::parse(&doc(vec![note()])).unwrap();
+        let other = Record::decode(&doc(vec![note().with(2, "memo")]))
+            .unwrap()
+            .with(1, "Memos");
+        let b = Document::parse(&other.encode()).unwrap();
+        let f = Family::new(vec![a.clone(), b.clone()]).unwrap();
+        let k = NodeKind::Uint(1);
+        assert_eq!(f.only(&[a.name]).known(&k).unwrap().document, a.name);
+        assert_eq!(f.only(&[b.name]).known(&k).unwrap().def.name, "memo");
     }
 }
