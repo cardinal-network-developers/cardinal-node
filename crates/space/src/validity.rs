@@ -67,17 +67,6 @@ pub struct Validity {
     /// Entries whose signing key was in effect at the head they cite and has
     /// been removed since, which no witness or `keep` vouches for (yet).
     pub unwitnessed: HashSet<EntryId>,
-    /// Entries that would be valid and use an extension critical for them,
-    /// which this verifier does not know (`evolution.md#what-a-device-does-with-a-critical-extension-it-does-not-know`):
-    /// they, and everything that descends from them, are not valid here
-    /// until it does. Nothing here knows any extension.
-    pub stalled: HashSet<EntryId>,
-    /// Which of the owner's protocol records count did not settle
-    /// ([`model::settle_declarers`]): the space is frozen, and judged with
-    /// only the records found in every round counting. Not expected: an
-    /// entry's validity turns only on its own causal past, so the records
-    /// settle within [`rounds`] evaluations.
-    pub frozen: bool,
 }
 
 impl Validity {
@@ -117,84 +106,9 @@ enum Class {
     Reach,
     /// `set_policy` and `set_protocol`: the owner only.
     OwnerOnly,
-    /// A control op this implementation does not define, or a malformed op:
-    /// no role.
+    /// A control op this implementation does not define, an op whose key 0
+    /// is not an integer (D104: no extensions), or a malformed op: no role.
     Invalid,
-    /// An extension op, before the protocol records say what it is.
-    Ext([u8; 32]),
-    /// An extension op a protocol record declares: it changes nothing
-    /// about validity, so any member may write it. Where it is marked
-    /// critical, the entry is opaque besides.
-    Declared,
-}
-
-/// The protocol records an entry carries: its `start`'s, and each
-/// `set_protocol`'s.
-fn protocols(e: &SpaceEntry) -> Vec<cardinal_identity::Protocol> {
-    let mut out = Vec::new();
-    for op in e.ops() {
-        let r = match op.body() {
-            SpaceOpBody::Start {
-                protocol: Some(p), ..
-            } => Some(p),
-            SpaceOpBody::SetProtocol => op.record().get(1).and_then(|v| v.as_record()),
-            _ => None,
-        };
-        if let Some(p) = r.and_then(|r| cardinal_identity::Protocol::from_record(r).ok()) {
-            out.push(p);
-        }
-    }
-    out
-}
-
-/// The mark of extension `name` in these records: critical if any marks
-/// it so, ignorable if all that name it say ignorable, `None` where none
-/// declares it (`evolution.md#critical-and-ignorable`).
-fn mark_in(records: &[cardinal_identity::Protocol], name: &[u8; 32]) -> Option<bool> {
-    let mut mark = None;
-    for p in records {
-        for (n, critical) in &p.extensions {
-            if n == name {
-                mark = Some(mark.unwrap_or(false) || *critical);
-            }
-        }
-    }
-    mark
-}
-
-/// The mark of extension `name` for entry `id` of a space: what the
-/// protocol records in its causal past, or in it, say. Only the records
-/// the space's genesis holds, and those in valid entries its owner wrote
-/// (`counts`), count: only the owner may write `set_protocol`
-/// (`evolution.md#declaring-what-you-speak`), so no one else's declares
-/// anything, and nor does an entry of theirs that is not valid, such as one
-/// a removed key signed. The entry's own records count for it where its
-/// author is the owner.
-fn extension_mark(
-    dag: &Dag<SpaceEntry>,
-    genesis: Option<EntryId>,
-    owner: Option<IdentityId>,
-    id: &EntryId,
-    e: &SpaceEntry,
-    name: &[u8; 32],
-    counts: &dyn Fn(&EntryId) -> bool,
-) -> Option<bool> {
-    let past = if e.is_genesis() {
-        HashSet::new()
-    } else {
-        dag.ancestors_of(e.parents())
-    };
-    let mut records = Vec::new();
-    let mine = std::iter::once((*id, e));
-    let earlier = past.iter().filter_map(|x| Some((*x, dag.get(x)?)));
-    for (x, xe) in mine.chain(earlier) {
-        let own = x == *id && (e.is_genesis() || Some(xe.author()) == owner);
-        let owners = Some(xe.author()) == owner && counts(&x);
-        if Some(x) == genesis || own || owners {
-            records.extend(protocols(xe));
-        }
-    }
-    mark_in(&records, name)
 }
 
 /// What an op is to the rules, read from the entry alone
@@ -211,7 +125,6 @@ fn class(e: &SpaceEntry, op: &SpaceOpBody) -> Class {
         SpaceOpBody::Keep { .. } => Class::Keep,
         SpaceOpBody::SetPolicy { .. } | SpaceOpBody::SetProtocol => Class::OwnerOnly,
         SpaceOpBody::Unknown { number } if number.is_none_or(|n| n < 32) => Class::Invalid,
-        SpaceOpBody::Extension { name } => Class::Ext(*name),
         SpaceOpBody::Set { node, .. } if *node == reach_node_id(&e.author()) => Class::Reach,
         _ => Class::App,
     }
@@ -221,7 +134,7 @@ fn class(e: &SpaceEntry, op: &SpaceOpBody) -> Class {
 /// `None` if no role may (the roles table of `spaces.md#members-and-roles`).
 fn least_role(class: Class, op: &SpaceOpBody, has_owner: bool) -> Option<u64> {
     match class {
-        Class::Leave | Class::Keep | Class::Reach | Class::Declared => Some(READER),
+        Class::Leave | Class::Keep | Class::Reach => Some(READER),
         Class::App => Some(WRITER),
         // only a genesis names an owner
         Class::Add => match op {
@@ -229,9 +142,9 @@ fn least_role(class: Class, op: &SpaceOpBody, has_owner: bool) -> Option<u64> {
             _ => None,
         },
         Class::OwnerOnly => Some(OWNER),
-        // the owner's alone; with no owner, every member's
-        Class::Succeed => Some(if has_owner { OWNER } else { READER }),
-        Class::Start | Class::Invalid | Class::Ext(_) => None,
+        // the owner's alone; a space with no owner never ends (D106)
+        Class::Succeed => has_owner.then_some(OWNER),
+        Class::Start | Class::Invalid => None,
     }
 }
 
@@ -243,8 +156,8 @@ struct Genesis {
     formed: bool,
     /// The owner it names, if it names exactly its own author as one.
     owner: Option<IdentityId>,
-    /// Who must name a successor: the owner, or with no owner everyone the
-    /// genesis names.
+    /// Who names a successor: the owner, and nobody where there is none
+    /// (D106).
     deciders: Vec<IdentityId>,
     /// The members it names.
     adds: Vec<(IdentityId, u64)>,
@@ -258,14 +171,8 @@ impl Genesis {
         let mut adds = Vec::new();
         let mut starts = 0;
         let mut others = Vec::new();
-        let records = protocols(e);
         for op in e.ops() {
-            let class = match class(e, op.body()) {
-                Class::Ext(name) if mark_in(&records, &name).is_some() => Class::Declared,
-                Class::Ext(_) => Class::Invalid,
-                c => c,
-            };
-            match (class, op.body()) {
+            match (class(e, op.body()), op.body()) {
                 (Class::Start, _) => starts += 1,
                 (Class::Add, SpaceOpBody::AddMember { identity, role, .. }) => {
                     adds.push((*identity, *role))
@@ -296,13 +203,7 @@ impl Genesis {
                 *class != Class::Succeed
                     && least_role(*class, body, true).is_some_and(|need| need <= top[&author])
             });
-        let deciders = match owner {
-            Some(o) => vec![o],
-            None => {
-                let named: BTreeSet<IdentityId> = adds.iter().map(|(m, _)| *m).collect();
-                named.into_iter().collect()
-            }
-        };
+        let deciders = owner.into_iter().collect();
         Genesis {
             id: *id,
             formed,
@@ -440,11 +341,6 @@ struct Info {
     /// space: its author must name one, its signature counts, and a role
     /// the genesis gave its author may perform all of its ops.
     named: bool,
-    /// It uses an extension critical for it, which this verifier does not
-    /// know: valid by the rules, it is where this verifier stops. Its
-    /// signature witnesses nothing, its `keep` ops keep nothing and its
-    /// `succeed` names nothing here.
-    opaque: bool,
     marked: Option<Box<Marked>>,
 }
 
@@ -478,20 +374,6 @@ pub struct Judge {
     /// The genesis is valid: its signature counts and it is well formed.
     root: bool,
     validity: Validity,
-    /// Entries after the genesis that its owner wrote and that hold a
-    /// protocol record.
-    proto: Vec<EntryId>,
-    /// Those of them whose records count for what descends from them: the
-    /// valid ones ([`extension_mark`]).
-    declarers: HashSet<EntryId>,
-    /// Those of them found valid when the declarers were last settled:
-    /// [`Self::declarers`] where they settled, and otherwise what the
-    /// frozen judgement found. Only a change from these judges again.
-    settled: HashSet<EntryId>,
-    /// An entry here uses an extension.
-    ext_used: bool,
-    /// Judging everything again, as [`Judge::settle_declarers`] does.
-    rebuilding: bool,
 }
 
 impl Default for Judge {
@@ -516,11 +398,6 @@ impl Judge {
             genesis: None,
             root: false,
             validity: Validity::default(),
-            proto: Vec::new(),
-            declarers: HashSet::new(),
-            settled: HashSet::new(),
-            ext_used: false,
-            rebuilding: false,
         }
     }
 
@@ -534,8 +411,8 @@ impl Judge {
         self.genesis.as_ref().filter(|g| g.formed)?.owner
     }
 
-    /// Who must name a successor for the space to end: its owner, or with
-    /// no owner every identity its genesis names.
+    /// Who names a successor for the space to end: its owner, and nobody
+    /// where there is none (D106).
     pub fn deciders(&self) -> &[IdentityId] {
         self.genesis.as_ref().map_or(&[], |g| &g.deciders)
     }
@@ -555,80 +432,7 @@ impl Judge {
     /// If the entry or one of its parents is not in `dag`, or a parent was
     /// never given to this judge.
     pub fn arrive(&mut self, dag: &Dag<SpaceEntry>, id: &EntryId) -> Vec<EntryId> {
-        let changed = self.arrive_one(dag, id);
-        // nothing descends from it yet: its records count from now on if it
-        // is valid
-        if self.proto.last() == Some(id)
-            && self.validity.valid.contains(id)
-            && !self.validity.frozen
-        {
-            self.declarers.insert(*id);
-            self.settled.insert(*id);
-        }
-        self.settle_declarers(dag, changed)
-    }
-
-    /// Where an entry of the owner's that holds a protocol record has come
-    /// to be valid, or stopped being so, since the declarers were last
-    /// settled, and an extension is used here: judges everything again with
-    /// the records of those valid now counting, until that holds of what it
-    /// finds, and frozen where it does not ([`model::settle_declarers`]).
-    /// Where it settles there is one answer, whichever records it starts
-    /// from, so this finds what [`by_rules`] finds. Rare: such an entry is
-    /// the owner's own. Returns `changed` with every entry whose validity
-    /// that changed.
-    fn settle_declarers(&mut self, dag: &Dag<SpaceEntry>, changed: Vec<EntryId>) -> Vec<EntryId> {
-        if self.rebuilding {
-            return changed;
-        }
-        let valid_now = |j: &Judge| -> BTreeSet<EntryId> {
-            let valid = &j.validity.valid;
-            j.proto
-                .iter()
-                .filter(|x| valid.contains(*x))
-                .copied()
-                .collect()
-        };
-        let now = valid_now(self);
-        if now.len() == self.settled.len() && now.iter().all(|x| self.settled.contains(x)) {
-            return changed;
-        }
-        if !self.ext_used {
-            self.declarers = now.iter().copied().collect();
-            self.settled = self.declarers.clone();
-            return changed;
-        }
-        let before = self.validity.valid.clone();
-        let order: Vec<EntryId> = dag
-            .log_order()
-            .iter()
-            .filter(|x| self.info.contains_key(*x))
-            .copied()
-            .collect();
-        let states = self.states.clone();
-        let rebuild = |d: &BTreeSet<EntryId>| {
-            let mut fresh = Judge::new();
-            fresh.states = states.clone();
-            fresh.declarers = d.iter().copied().collect();
-            fresh.rebuilding = true;
-            for x in &order {
-                fresh.arrive_one(dag, x);
-            }
-            fresh.rebuilding = false;
-            fresh
-        };
-        let rounds = rounds(self.proto.len());
-        let (mut fresh, frozen) = model::settle_declarers(now, rounds, rebuild, valid_now);
-        fresh.settled = valid_now(&fresh).into_iter().collect();
-        fresh.validity.frozen = frozen;
-        *self = fresh;
-        let mut out = changed;
-        for x in before.symmetric_difference(&self.validity.valid) {
-            if !out.contains(x) {
-                out.push(*x);
-            }
-        }
-        out
+        self.arrive_one(dag, id)
     }
 
     fn arrive_one(&mut self, dag: &Dag<SpaceEntry>, id: &EntryId) -> Vec<EntryId> {
@@ -646,28 +450,8 @@ impl Judge {
         let mut need = (genesis || !e.is_genesis()).then_some(READER);
         let mut structural = false;
         let mut leave = false;
-        let mut opaque = false;
-        let (gid, owner) = (self.genesis.as_ref().map(|g| g.id), self.owner());
-        let counts = |x: &EntryId| self.declarers.contains(x);
-        let mut ext_used = false;
         for op in e.ops() {
-            // An extension op is what the protocol records say: an op
-            // nobody defined where none declares it, and otherwise nothing
-            // to validity, opaque where marked critical, since nothing
-            // here knows any extension (`evolution.md#critical-and-ignorable`).
-            let class = match class(e, op.body()) {
-                Class::Ext(name) => {
-                    ext_used = true;
-                    match extension_mark(dag, gid, owner, id, e, &name, &counts) {
-                        None => Class::Invalid,
-                        Some(critical) => {
-                            opaque |= critical;
-                            Class::Declared
-                        }
-                    }
-                }
-                c => c,
-            };
+            let class = class(e, op.body());
             need = match (need, least_role(class, op.body(), has_owner)) {
                 (Some(a), Some(b)) => Some(a.max(b)),
                 _ => None,
@@ -688,25 +472,13 @@ impl Judge {
                 _ => {}
             }
         }
-        self.ext_used |= ext_used;
-        if !genesis && owner == Some(author) && !protocols(e).is_empty() {
-            self.proto.push(*id);
-        }
-        if opaque {
-            // what this verifier cannot read vouches for nothing and ends
-            // nothing
-            marked.keeps.clear();
-            marked.names.clear();
-        }
         let past = if e.is_genesis() {
             Arc::new(Bits::default())
         } else {
             self.past_of(e.parents())
         };
-        // a genesis is in every other entry's past, and needs no mark; an
-        // opaque entry has one, so that what descends from it is judged
-        // again when it comes to stop the verifier or stops doing so
-        let rests = !marked.adds.is_empty() || !marked.names.is_empty() || opaque;
+        // a genesis is in every other entry's past, and needs no mark
+        let rests = !marked.adds.is_empty() || !marked.names.is_empty();
         let mark = (rests && !genesis).then(|| {
             self.marks.push(*id);
             (self.marks.len() - 1) as u32
@@ -740,7 +512,6 @@ impl Judge {
                 ok: false,
                 valid: false,
                 named: false,
-                opaque,
                 marked: (!nothing).then(|| Box::new(marked)),
             },
         );
@@ -789,10 +560,7 @@ impl Judge {
                 self.root = self.root_now();
             }
             let named = self.named_now(dag, id);
-            let (valid, stops) = self.judge_now(dag, id);
-            if stops {
-                self.validity.stalled.insert(*id);
-            }
+            let valid = self.valid_now(dag, id);
             let i = self.info.get_mut(id).expect("just added");
             i.named = named;
             i.valid = valid;
@@ -893,9 +661,6 @@ impl Judge {
     /// trusted: the entries of `w`'s author that wait and that `w`, whose
     /// signature counts, witnesses.
     fn witness_from(&mut self, dag: &Dag<SpaceEntry>, w: &EntryId, counted: &mut Vec<EntryId>) {
-        if self.info.get(w).is_some_and(|i| i.opaque) {
-            return;
-        }
         let Some(we) = dag.get(w) else { return };
         let (author, key, head) = (we.author(), we.signer(), we.author_head());
         let (Some(waiting), Some(state)) = (self.waiting.get(&author), self.states.get(&author))
@@ -992,8 +757,7 @@ impl Judge {
             return Vec::new();
         }
         self.states.insert(author, state);
-        let changed = self.recount(dag, &author);
-        self.settle_declarers(dag, changed)
+        self.recount(dag, &author)
     }
 
     /// Works out again, from nothing, which of one author's entries have a
@@ -1037,8 +801,7 @@ impl Judge {
                 let mut kept = Vec::new();
                 for w in &ok {
                     let (wkey, whead) = sig(w);
-                    let opaque = self.info.get(w).is_some_and(|i| i.opaque);
-                    if wkey != k && !opaque && !state.is_removed_at(&k, &whead) {
+                    if wkey != k && !state.is_removed_at(&k, &whead) {
                         built_on.extend_from_slice(dag.parents(w));
                     }
                     for (key, listed) in self.marked(w).map_or(&[][..], |m| m.keeps.as_slice()) {
@@ -1110,31 +873,18 @@ impl Judge {
     }
 
     /// Whether the space had ended in a causal past that holds these marks:
-    /// everyone who must name a successor has named the same one there.
-    fn closed_in(&self, dag: &Dag<SpaceEntry>, past: &Bits) -> bool {
+    /// its owner named a successor there. A space with no owner never ends
+    /// (D106).
+    fn closed_in(&self, past: &Bits) -> bool {
         let Some(g) = &self.genesis else { return false };
         if !self.root || self.succeeds.is_empty() || g.deciders.is_empty() {
             return false;
         }
-        let behind = self.succeeds.iter().filter_map(|m| {
+        // the owner's `succeed`, whichever successor it names
+        self.succeeds.iter().any(|m| {
             let y = &self.marks[*m as usize];
-            (past.get(*m) && self.info[y].named).then_some(y)
-        });
-        if g.deciders.len() == 1 {
-            // the owner's `succeed`, whichever successor it names
-            return behind.count() > 0;
-        }
-        let mut said: HashMap<SpaceId, HashSet<IdentityId>> = HashMap::new();
-        for y in behind {
-            let who = dag
-                .get(y)
-                .expect("marked entries are in the graph")
-                .author();
-            for s in self.marked(y).map_or(&[][..], |m| m.names.as_slice()) {
-                said.entry(*s).or_default().insert(who);
-            }
-        }
-        said.values().any(|who| who.len() >= g.deciders.len())
+            past.get(*m) && self.info[y].named
+        })
     }
 
     /// Whether `id`, which names a successor, counts towards the end of the
@@ -1155,28 +905,6 @@ impl Judge {
         g.deciders.contains(&author)
             && i.need
                 .is_some_and(|need| by_genesis.is_some_and(|r| *r >= need))
-    }
-
-    /// Whether `id` is valid here, and whether it is where this verifier
-    /// stops: valid by the rules and opaque. An entry that stops it, and
-    /// everything descending from one, is not valid here
-    /// (`evolution.md#what-a-device-does-with-a-critical-extension-it-does-not-know`).
-    fn judge_now(&self, dag: &Dag<SpaceEntry>, id: &EntryId) -> (bool, bool) {
-        let by_rules = self.valid_now(dag, id);
-        let Some(i) = self.info.get(id) else {
-            return (false, false);
-        };
-        let gid = self.genesis.as_ref().map(|g| g.id);
-        let behind = self.validity.stalled.iter().any(|s| {
-            s != id
-                && (Some(*s) == gid
-                    || self
-                        .info
-                        .get(s)
-                        .and_then(|x| x.mark)
-                        .is_some_and(|m| i.past.get(m)))
-        });
-        (by_rules && !i.opaque && !behind, by_rules && i.opaque)
     }
 
     /// Whether `id` is valid by the rules, given what is held about its
@@ -1200,7 +928,7 @@ impl Judge {
             .author();
         // a valid entry in its causal past gave its author a role that may
         // perform every op in it
-        self.given(g, &author, need, &i.past) && !self.closed_in(dag, &i.past)
+        self.given(g, &author, need, &i.past) && !self.closed_in(&i.past)
     }
 
     /// Whether a valid entry among these marks, or the genesis, gave `who`
@@ -1249,9 +977,6 @@ impl Judge {
         // to count or stopped. Log order puts them before what descends
         // from them.
         let mut moved = Bits::default();
-        // a genesis that came to stop the verifier, or stopped doing so:
-        // everything after it is judged again
-        let mut all_after = false;
         let mut changed = Vec::new();
         let mut members = all;
         for z in &order[start..] {
@@ -1260,30 +985,15 @@ impl Judge {
             let Some(past) = self.info.get(z).map(|i| &i.past) else {
                 continue;
             };
-            let hit = todo.remove(z)
-                || all
-                || all_after
-                || (!moved.is_empty() && past.intersects(&moved));
+            let hit = todo.remove(z) || all || (!moved.is_empty() && past.intersects(&moved));
             if !hit {
-                if todo.is_empty() && moved.is_empty() && !all_after {
+                if todo.is_empty() && moved.is_empty() {
                     break;
                 }
                 continue;
             }
             let named = self.named_now(dag, z);
-            let (valid, stops) = self.judge_now(dag, z);
-            if stops != self.validity.stalled.contains(z) {
-                if stops {
-                    self.validity.stalled.insert(*z);
-                } else {
-                    self.validity.stalled.remove(z);
-                }
-                // what descends from it is judged again
-                match self.info.get(z).and_then(|i| i.mark) {
-                    Some(m) => moved.set(m),
-                    None => all_after = true,
-                }
-            }
+            let valid = self.valid_now(dag, z);
             let i = self.info.get_mut(z).expect("entries judged are known");
             let (was_valid, was_named) = (i.valid, i.named);
             i.valid = valid;
@@ -1337,20 +1047,20 @@ impl Judge {
     // ---------------------------------------------------------- results
 
     /// Whether the space had ended in the causal past of the entry `id`: it
-    /// descends from the namings of one successor by everyone who must name
-    /// it (`closed` in the rules).
-    pub fn is_closed(&self, dag: &Dag<SpaceEntry>, id: &EntryId) -> bool {
+    /// descends from the owner's naming of a successor (`closed` in the
+    /// rules).
+    pub fn is_closed(&self, _dag: &Dag<SpaceEntry>, id: &EntryId) -> bool {
         let past = self.info.get(id).map(|i| &i.past);
-        past.is_some_and(|past| self.closed_in(dag, past))
+        past.is_some_and(|past| self.closed_in(past))
     }
 
     /// Whether an entry with these parents would be written into a space
     /// that has ended.
-    pub fn closes(&self, dag: &Dag<SpaceEntry>, parents: &[EntryId]) -> bool {
+    pub fn closes(&self, _dag: &Dag<SpaceEntry>, parents: &[EntryId]) -> bool {
         if self.succeeds.is_empty() || parents.iter().any(|p| !self.info.contains_key(p)) {
             return false;
         }
-        self.closed_in(dag, &self.past_of(parents))
+        self.closed_in(&self.past_of(parents))
     }
 
     /// The successors named, in valid entries, by everyone who must name
@@ -1552,15 +1262,6 @@ impl Judge {
 
 // ------------------------------------------------------- the rules, run
 
-/// How many evaluations finding which of the owner's `records` protocol
-/// records count may take. Whether an entry is valid turns only on its own
-/// causal past, so each evaluation settles at least one more record, in
-/// the order they were written: they settle within one evaluation for each
-/// and one more to see it.
-pub fn rounds(records: usize) -> usize {
-    records + 2
-}
-
 /// What the normative `space` program finds.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ByRules {
@@ -1576,9 +1277,6 @@ pub struct ByRules {
     pub candidates: BTreeSet<SpaceId>,
     /// `successor`.
     pub successor: Option<SpaceId>,
-    /// Which of the owner's protocol records count never settles: the
-    /// space is frozen ([`model::settle_declarers`]).
-    pub frozen: bool,
 }
 
 /// Evaluates a space with the normative `space` program, given the identity
@@ -1586,82 +1284,17 @@ pub struct ByRules {
 /// The cost is quadratic in the number of entries: this is the reference
 /// the native evaluation is tested against, not something to run on a
 /// space of any size.
-///
-/// Which of the owner's entries declare extensions for what descends from
-/// them turns on which are valid ([`extension_mark`]): it is evaluated
-/// again with the records of those found valid until that holds of what
-/// it finds, as the native evaluation does.
 pub fn by_rules(dag: &Dag<SpaceEntry>, logs: &[&IdentityLog]) -> Result<ByRules, Error> {
-    let g = dag.log_order().first().and_then(|g| dag.get(g));
-    let g = g.ok_or(Error::Malformed("no genesis"))?;
-    let space = g.id();
-    let first = Genesis::read(&space, g);
-    let owner = first.formed.then_some(first.owner).flatten();
-    let proto: Vec<EntryId> = dag
-        .iter()
-        .filter(|(_, e)| !e.is_genesis() && Some(e.author()) == owner && !protocols(e).is_empty())
-        .map(|(id, _)| *id)
-        .collect();
-    let start: BTreeSet<EntryId> = proto.iter().copied().collect();
-    let mut failed = None;
-    let (r, frozen) = model::settle_declarers(
-        start,
-        rounds(proto.len()),
-        |d| match by_rules_with(dag, logs, Some(&d.iter().copied().collect())) {
-            Ok(r) => r,
-            Err(e) => {
-                failed = Some(e);
-                ByRules::default()
-            }
-        },
-        |r: &ByRules| {
-            proto
-                .iter()
-                .filter(|x| r.valid.contains(*x))
-                .copied()
-                .collect()
-        },
-    );
-    if let Some(e) = failed {
-        return Err(e);
-    }
-    Ok(ByRules { frozen, ..r })
-}
-
-fn by_rules_with(
-    dag: &Dag<SpaceEntry>,
-    logs: &[&IdentityLog],
-    declarers: Option<&HashSet<EntryId>>,
-) -> Result<ByRules, Error> {
-    let counts = |x: &EntryId| declarers.is_none_or(|d| d.contains(x));
     let g = dag.log_order().first().and_then(|g| dag.get(g));
     let g = g.ok_or(Error::Malformed("no genesis"))?;
     let space = g.id();
     let mut w = model_world(logs);
     let sym = |w: &mut model::World, b: &[u8]| w.sym(&hex_encode(b));
     let space_sym = sym(&mut w, &space);
-    let first = Genesis::read(&space, g);
-    let owner = first.formed.then_some(first.owner).flatten();
-    // entries that use an extension critical for them: opaque
-    let mut opaque: Vec<EntryId> = Vec::new();
     for (id, e) in dag.iter() {
         let mut ops = Vec::new();
         for o in e.ops() {
-            let class = match class(e, o.body()) {
-                Class::Ext(name) => {
-                    match extension_mark(dag, Some(space), owner, id, e, &name, &counts) {
-                        None => Class::Invalid,
-                        Some(critical) => {
-                            if critical && !opaque.contains(id) {
-                                opaque.push(*id);
-                            }
-                            Class::Declared
-                        }
-                    }
-                }
-                c => c,
-            };
-            ops.push(match (class, o.body()) {
+            ops.push(match (class(e, o.body()), o.body()) {
                 (_, SpaceOpBody::Start { succession, .. }) => Op::Start {
                     succeeds: succession.succeeds.as_ref().map(|x| sym(&mut w, x)),
                 },
@@ -1679,8 +1312,8 @@ fn by_rules_with(
                 (Class::Leave, _) => Op::Leave,
                 (Class::OwnerOnly, _) => Op::OwnerOnly,
                 // an op that changes nothing, which any member may write
-                (Class::Reach | Class::Declared, _) => Op::Reach,
-                (Class::Invalid | Class::Ext(_), _) => Op::Invalid,
+                (Class::Reach, _) => Op::Reach,
+                (Class::Invalid, _) => Op::Invalid,
                 _ => Op::App,
             });
         }
@@ -1697,32 +1330,8 @@ fn by_rules_with(
             .map_err(|_| Error::Malformed("space entries out of order"))?;
     }
     let ids = w.log_ids(space_sym);
-    let mut r = model::evaluate_space(&w, space_sym, &ids);
-    // As for an identity log (`evolution.md`): evaluated again without
-    // each valid opaque entry and everything that descends from it.
+    let r = model::evaluate_space(&w, space_sym, &ids);
     let id32 = |s: u32| -> [u8; 32] { hex_decode(w.name(s)).try_into().unwrap_or([0; 32]) };
-    let valid: HashSet<EntryId> = r.unary("valid").into_iter().map(id32).collect();
-    let stops: Vec<EntryId> = opaque.into_iter().filter(|x| valid.contains(x)).collect();
-    // A signature counts or not whatever the entry holds: what is left out
-    // keeps what the first evaluation found of it.
-    let mut signed: HashSet<EntryId> = HashSet::new();
-    if !stops.is_empty() {
-        signed = r
-            .unary("author_ok")
-            .into_iter()
-            .map(id32)
-            .filter(|x| stops.iter().any(|o| dag.is_ancestor_or_self(o, x)))
-            .collect();
-        let rest: BTreeSet<_> = ids
-            .iter()
-            .copied()
-            .filter(|s| {
-                let x = id32(*s);
-                !stops.iter().any(|o| dag.is_ancestor_or_self(o, &x))
-            })
-            .collect();
-        r = model::evaluate_space(&w, space_sym, &rest);
-    }
     let unary = |name: &str| r.unary(name).into_iter().map(id32);
     let mut members = Vec::new();
     for t in r.rel("member") {
@@ -1736,11 +1345,10 @@ fn by_rules_with(
     members.sort();
     Ok(ByRules {
         valid: unary("valid").collect(),
-        author_ok: unary("author_ok").chain(signed).collect(),
+        author_ok: unary("author_ok").collect(),
         members,
         closed: unary("closed").collect(),
         candidates: unary("candidate").collect(),
         successor: unary("successor").next(),
-        frozen: false,
     })
 }

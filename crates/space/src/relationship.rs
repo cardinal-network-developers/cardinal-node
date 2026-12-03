@@ -195,10 +195,9 @@ pub fn presence_of(state: &State, who: &IdentityId) -> Vec<[u8; 32]> {
     all
 }
 
-/// The key of an extension field of a base node: the first 7 bytes of the
-/// extension's name, read as an unsigned big-endian integer
-/// (`evolution.md#fields-in-a-base-node`).
-pub fn extension_key(name: &str) -> u64 {
+/// The first 7 bytes of `name`, read as an unsigned big-endian integer:
+/// how the key of `no record` was made when it was an extension's field.
+fn seven_bytes(name: &str) -> u64 {
     let mut b = [0u8; 8];
     for (i, c) in name.as_bytes().iter().take(7).enumerate() {
         b[i + 1] = *c;
@@ -206,20 +205,31 @@ pub fn extension_key(name: &str) -> u64 {
     u64::from_be_bytes(b)
 }
 
-/// The reach node's extension field `no record` (`hosts.md#telling-others-where-to-reach-you`,
-/// D75): `{1: account entry id}`, the entry of the person's account that
-/// records the no the list written beside it rests on ("no hosts here",
-/// or "not this host here"). Only the person's own devices make anything
-/// of it: a host names itself to that list only once its account holds
-/// that entry, whatever order the two spaces arrive in.
+/// The reach node's field `no record` (`profiles.md#reach`,
+/// `hosts.md#telling-others-where-to-reach-you`, D75): `{1: account entry
+/// id}`, the entry of the person's account that records the no the list
+/// written beside it rests on ("no hosts here", or "not this host here").
+/// Only the person's own devices make anything of it: a host names itself
+/// to that list only once its account holds that entry, whatever order the
+/// two spaces arrive in. A field of the base since D104, under the key it
+/// had as an extension's: the bytes of `no reco`.
+pub const NO_RECORD: u64 = 31_084_432_587_055_983;
+
+/// [`NO_RECORD`].
 pub fn no_record_key() -> u64 {
-    extension_key("no record")
+    NO_RECORD
 }
 
 /// The key this implementation wrote the same field under before 0.1.18,
 /// from the name `no-record`: still read, never written.
 pub fn old_no_record_key() -> u64 {
-    extension_key("no-record")
+    seven_bytes("no-record")
+}
+
+#[cfg(test)]
+#[test]
+fn no_record_keeps_its_key() {
+    assert_eq!(seven_bytes("no record"), NO_RECORD);
 }
 
 /// `set` of the `no record` field: the list beside it rests on `entry`

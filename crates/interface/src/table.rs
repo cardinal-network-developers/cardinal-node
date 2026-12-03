@@ -3750,6 +3750,7 @@ typed!(
         2 attached: Option<Vec<AttachedLog>>,
         3 entries: Option<Vec<IdentityEntry>>,
         4 id: Option<[u8; 32]>,
+        /// Always empty: nothing stalls, there being no extensions (D104).
         5 stalled: Option<Vec<[u8; 32]>>,
         6 value: Option<InspectValue>,
         7 more: bool,

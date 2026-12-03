@@ -122,9 +122,6 @@ pub struct IdentityState {
     pub contested: bool,
     /// Valid entries.
     pub valid: HashSet<EntryId>,
-    /// Valid entries using a critical extension this software lacks;
-    /// evaluation stopped there.
-    pub stalled: Vec<EntryId>,
     /// Device and admin keys in effect.
     pub keys: BTreeMap<KeyId, KeyInfo>,
     /// Roots in effect.
@@ -649,18 +646,6 @@ impl IdentityLog {
         conv.state(refs[0])
     }
 
-    /// [`evaluate`](Self::evaluate) with no other log, as a verifier that
-    /// knows the extensions `known` judges it.
-    #[cfg(test)]
-    fn evaluate_knowing(&self, known: &[[u8; 32]]) -> IdentityState {
-        let logs: Vec<&IdentityLog> = vec![self];
-        let plan = gather(&logs);
-        let owned = plan.owned();
-        let refs = plan.refs(&owned);
-        let conv = Conversion::new(&refs);
-        conv.state_knowing(refs[0], known)
-    }
-
     /// Appends an entry signed by `author`, with the current heads as
     /// parents.
     pub fn append(
@@ -1082,66 +1067,10 @@ impl<'a> Gathered<'a> {
 struct Conversion<'a> {
     world: World,
     logs: HashMap<EntryId, &'a IdentityLog>,
-    /// Which protocol records count did not settle: every log here is
-    /// frozen ([`model::settle_declarers`]).
-    unsettled: bool,
 }
 
 impl<'a> Conversion<'a> {
-    /// The logs converted, where the protocol records that count are
-    /// those in valid entries signed by admin and root keys
-    /// (`evolution.md#critical-and-ignorable`): whether an entry is valid
-    /// turns on the records before it, so the logs are converted again with
-    /// the records found to count until that holds of what is found
-    /// ([`model::settle_declarers`]). Only a record after a genesis, by a
-    /// key its log makes an admin or root, can come not to count, and only
-    /// an extension op cares: logs without both are converted once. A
-    /// history that does not settle is frozen.
     fn new(logs: &[&'a IdentityLog]) -> Conversion<'a> {
-        let records: Vec<(&IdentityLog, &IdentityEntry)> = logs
-            .iter()
-            .flat_map(|l| l.entries().map(move |e| (*l, e)))
-            .filter(|(l, e)| {
-                (e.protocol().is_some()
-                    || e.ops()
-                        .iter()
-                        .any(|o| matches!(o.body(), OpBody::SetProtocol { .. })))
-                    && admin_or_root(l, &e.signer())
-            })
-            .collect();
-        let start: BTreeSet<EntryId> = records.iter().map(|(_, e)| e.id()).collect();
-        let later = records.iter().any(|(_, e)| !e.is_genesis());
-        let uses = later
-            && logs.iter().flat_map(|l| l.entries()).any(|e| {
-                e.ops()
-                    .iter()
-                    .any(|o| matches!(o.body(), OpBody::Extension { .. }))
-            });
-        if !uses {
-            let d: HashSet<EntryId> = start.into_iter().collect();
-            return Conversion::with(logs, Some(&d));
-        }
-        let (mut conv, unsettled) = model::settle_declarers(
-            start,
-            model::DECLARER_ROUNDS,
-            |d| Conversion::with(logs, Some(&d.iter().copied().collect())),
-            |conv| {
-                let mut states: HashMap<EntryId, IdentityState> = HashMap::new();
-                let mut found = BTreeSet::new();
-                for (l, e) in &records {
-                    let st = states.entry(l.id).or_insert_with(|| conv.state(l));
-                    if st.valid.contains(&e.id()) {
-                        found.insert(e.id());
-                    }
-                }
-                found
-            },
-        );
-        conv.unsettled = unsettled;
-        conv
-    }
-
-    fn with(logs: &[&'a IdentityLog], declarers: Option<&HashSet<EntryId>>) -> Conversion<'a> {
         let mut world = World::new();
         let all: HashMap<EntryId, (&'a IdentityLog, &'a IdentityEntry)> = logs
             .iter()
@@ -1250,7 +1179,7 @@ impl<'a> Conversion<'a> {
                     }
                     let e = q.pop().expect("entry");
                     let ok = |d: &EntryId| refers(logs[li], e, d);
-                    let entry = convert(&mut world, logs[li], e, &ok, &revealed, declarers);
+                    let entry = convert(&mut world, logs[li], e, &ok, &revealed);
                     world
                         .put(entry)
                         .expect("parents and decisions are placed first");
@@ -1268,14 +1197,13 @@ impl<'a> Conversion<'a> {
                 break;
             };
             let e = queues[li].pop().expect("entry");
-            let entry = convert(&mut world, logs[li], e, &|_| false, &revealed, declarers);
+            let entry = convert(&mut world, logs[li], e, &|_| false, &revealed);
             world.put(entry).expect("parents are placed first");
             placed.insert(e.id());
         }
         Conversion {
             world,
             logs: logs.iter().map(|l| (l.id, *l)).collect(),
-            unsettled: false,
         }
     }
 
@@ -1284,19 +1212,9 @@ impl<'a> Conversion<'a> {
     }
 
     fn state(&self, log: &IdentityLog) -> IdentityState {
-        // no extensions are implemented yet
-        self.state_knowing(log, &[])
-    }
-
-    /// The state as a verifier that knows the extensions `known` judges it.
-    fn state_knowing(&self, log: &IdentityLog, known: &[[u8; 32]]) -> IdentityState {
         let w = &self.world;
         let ident = w.get_sym(&hex_encode(&log.id)).expect("identity");
-        let known: BTreeSet<_> = known
-            .iter()
-            .filter_map(|k| w.get_sym(&hex_encode(k)))
-            .collect();
-        let r = model::evaluate_identity(w, ident, &w.all(), Some(&known));
+        let r = model::evaluate_identity(w, ident, &w.all());
         let pair = |t: &[Val]| match t {
             [Val::Sym(a), Val::Sym(b)] => Some((self.id_of(*a), self.id_of(*b))),
             _ => None,
@@ -1393,10 +1311,9 @@ impl<'a> Conversion<'a> {
         let _ = &self.logs;
         IdentityState {
             identity: log.id,
-            frozen: r.frozen || self.unsettled,
-            contested: r.contested || self.unsettled,
+            frozen: r.frozen,
+            contested: r.contested,
             valid,
-            stalled: r.stalled.iter().map(|s| self.id_of(*s)).collect(),
             keys,
             roots,
             encryption_key,
@@ -1417,63 +1334,15 @@ impl<'a> Conversion<'a> {
     }
 }
 
-/// Whether `key` was added to `log` as an admin or root key.
-fn admin_or_root(log: &IdentityLog, key: &KeyId) -> bool {
-    log.entries().any(|e| {
-        e.ops().iter().any(|o| match o.body() {
-            OpBody::AddKey { key: k, power, .. } => k == key && *power >= 2,
-            OpBody::Recover { root, .. } => root == key,
-            _ => false,
-        })
-    })
-}
-
-/// The mark of extension `name` for entry `e` of `log`: whether a protocol
-/// record in its causal past, or in it, marks it critical; `None` where no
-/// record declares it. With `declarers`, only the records in those entries
-/// of its past count, besides its own.
-fn extension_mark(
-    log: &IdentityLog,
-    e: &IdentityEntry,
-    name: &[u8; 32],
-    declarers: Option<&HashSet<EntryId>>,
-) -> Option<bool> {
-    let dag = log.dag();
-    let past = dag.ancestors_of(e.parents());
-    let records = past
-        .iter()
-        .filter(|x| declarers.is_none_or(|d| d.contains(*x)))
-        .filter_map(|x| dag.get(x))
-        .chain(std::iter::once(e))
-        .flat_map(|x| {
-            let ops = x.ops().iter().filter_map(|o| match o.body() {
-                OpBody::SetProtocol { protocol } => Some(protocol),
-                _ => None,
-            });
-            ops.chain(x.protocol())
-        });
-    let mut mark = None;
-    for p in records {
-        for (n, critical) in &p.extensions {
-            if n == name {
-                mark = Some(mark.unwrap_or(false) || *critical);
-            }
-        }
-    }
-    mark
-}
-
 fn convert(
     w: &mut World,
     log: &IdentityLog,
     e: &IdentityEntry,
     refers: &dyn Fn(&EntryId) -> bool,
     revealed: &HashMap<EntryId, BTreeSet<EntryId>>,
-    declarers: Option<&HashSet<EntryId>>,
 ) -> model::Entry {
     let mut sym = |b: &[u8; 32]| w.sym(&hex_encode(b));
     let id = e.id();
-    let counts = declarers.is_none_or(|d| d.contains(&id));
     let binding = if e.is_genesis() { log.root0 } else { log.id };
     let mut ops = Vec::new();
     for op in e.ops() {
@@ -1543,37 +1412,10 @@ fn convert(
                 }
             }
             OpBody::Object { .. } => Op::Object,
-            // what an entry that does not count declares, it declares to
-            // nothing after it
-            OpBody::SetProtocol { protocol } => Op::Protocol {
-                declares: if counts {
-                    protocol.extensions.iter().map(|(n, _)| sym(n)).collect()
-                } else {
-                    Vec::new()
-                },
-            },
-            // The protocol records in its causal past, or in it, decide:
-            // critical if any marks it so, ignorable if all say ignorable,
-            // and an op nobody defined if none declares it
-            // (`evolution.md#critical-and-ignorable`).
-            OpBody::Extension { name } => match extension_mark(log, e, name, declarers) {
-                Some(critical) => Op::Ext {
-                    name: sym(name),
-                    critical,
-                },
-                None => Op::Invalid,
-            },
+            // it changes nothing the rules read; admins and roots only
+            OpBody::SetProtocol { .. } => Op::Protocol,
+            // an op nobody defined, an extension's included (D104)
             OpBody::Malformed => Op::Invalid,
-        });
-    }
-    if let Some(p) = e.protocol() {
-        // the genesis protocol record declares extensions like set_protocol
-        ops.push(Op::Protocol {
-            declares: if counts {
-                p.extensions.iter().map(|(n, _)| sym(n)).collect()
-            } else {
-                Vec::new()
-            },
         });
     }
     model::Entry {
@@ -1888,17 +1730,14 @@ mod tests {
         assert!(!log.state().is_valid(&e.id()));
     }
 
-    /// `evolution.md#critical-and-ignorable` (designer, 2026-11-22): the
-    /// protocol record marks each extension, and the mark decides on every
-    /// device. Ignorable, its ops change no validity, for a verifier that
-    /// knows the extension as for one that does not, and any key may use
-    /// it. Critical, a device key may not use it, and a verifier that lacks
-    /// it stops at an admin's entry that does, while one that knows it
-    /// judges on; once marked critical it stays so. An extension no record
-    /// declares is an op nobody defined, and a record that names one
-    /// extension twice is malformed.
+    /// D104 (`evolution.md#anything-new-is-named-by-hash`): there are no
+    /// extensions. An op whose key 0 is 32 bytes is an op nobody defined,
+    /// allowed to no key, before or after any protocol record; the record
+    /// names a base and nothing more, and only admin and root keys write
+    /// `set_protocol`. A record written before, with field 2, reads as its
+    /// base.
     #[test]
-    fn the_protocol_record_marks_each_extension_and_the_mark_decides() {
+    fn there_are_no_extension_ops() {
         use cardinal_encoding::Record;
         let d1 = DeviceKeys::generate();
         let Created { mut log, .. } =
@@ -1906,177 +1745,31 @@ mod tests {
         let device = DeviceKeys::generate();
         log.add_key(&d1.signing, &device.request(&log.id(), Power::Device), None)
             .unwrap();
-        let (quiet, loud) = ([0x11u8; 32], [0x22u8; 32]);
-        let ext =
-            |name: [u8; 32]| IdentityOp::from_record(Record::new().with(0, name).with(1, 7u64));
-        let protocol = |exts: &[([u8; 32], bool)]| Protocol {
-            base: [0; 32],
-            extensions: exts.to_vec(),
-        };
-        // undeclared: an op nobody defined, whatever its document says
-        let e = log.append(&d1.signing, vec![ext(quiet)]).unwrap();
+        let ext = IdentityOp::from_record(Record::new().with(0, [0x11u8; 32]).with(1, 7u64));
+        assert_eq!(ext.body(), &OpBody::Malformed);
+        let e = log.append(&d1.signing, vec![ext.clone()]).unwrap();
         assert!(!log.state().is_valid(&e.id()));
-        let p = protocol(&[(quiet, false), (loud, true)]);
-        // the record reads back as written
-        assert_eq!(Protocol::from_record(&p.to_record()).unwrap(), p);
+        let old = Record::new().with(1, [0u8; 32]).with(
+            2,
+            cardinal_encoding::Value::list([cardinal_encoding::Value::Record(
+                Record::new().with(1, [0x11u8; 32]).with(2, true),
+            )]),
+        );
+        let p = Protocol::from_record(&old).unwrap();
+        assert_eq!(p, Protocol::draft());
+        assert_eq!(p.to_record(), Record::new().with(1, [0u8; 32]));
+        let by_device = log
+            .append(&device.signing, vec![IdentityOp::set_protocol(&p)])
+            .unwrap();
+        assert!(!log.state().is_valid(&by_device.id()));
         let declared = log
             .append(&d1.signing, vec![IdentityOp::set_protocol(&p)])
             .unwrap();
         assert!(log.state().is_valid(&declared.id()));
-        // ignorable: a device key may use it, and nobody stops at it
-        let q = log.append(&device.signing, vec![ext(quiet)]).unwrap();
-        for known in [&[][..], &[quiet][..]] {
-            let st = log.evaluate_knowing(known);
-            assert!(st.is_valid(&q.id()) && st.stalled.is_empty(), "{known:?}");
+        for key in [&d1.signing, &device.signing] {
+            let e = log.append(key, vec![ext.clone()]).unwrap();
+            assert!(!log.state().is_valid(&e.id()));
         }
-        // critical: not a device key's to use
-        let bad = log.append(&device.signing, vec![ext(loud)]).unwrap();
-        assert!(!log.state().is_valid(&bad.id()));
-        // an admin's entry with it is where a verifier without it stops
-        let l = log.append(&d1.signing, vec![ext(loud)]).unwrap();
-        let after = DeviceKeys::generate();
-        let added = log
-            .add_key(&d1.signing, &after.request(&log.id(), Power::Device), None)
-            .unwrap();
-        let without = log.evaluate_knowing(&[]);
-        assert_eq!(without.stalled, [l.id()]);
-        assert!(!without.is_valid(&added.id()), "what follows waits");
-        let with = log.evaluate_knowing(&[loud]);
-        assert!(with.stalled.is_empty() && with.is_valid(&added.id()));
-        // marked ignorable later, it stays critical
-        log.append(
-            &d1.signing,
-            vec![IdentityOp::set_protocol(&protocol(&[(loud, false)]))],
-        )
-        .unwrap();
-        let again = log.append(&device.signing, vec![ext(loud)]).unwrap();
-        assert!(!log.evaluate_knowing(&[loud]).is_valid(&again.id()));
-        // a record naming one extension twice
-        let twice = Record::new().with(1, [0u8; 32]).with(
-            2,
-            cardinal_encoding::Value::list([
-                Record::new().with(1, quiet),
-                Record::new().with(1, quiet).with(2, true),
-            ]),
-        );
-        assert!(Protocol::from_record(&twice).is_err());
-        let op = IdentityOp::from_record(Record::new().with(0, 10u32).with(1, twice));
-        assert_eq!(op.body(), &OpBody::Malformed);
-    }
-
-    /// The review of 2026-11-22: only records in valid entries by admin
-    /// and root keys declare. A device key's `set_protocol`, and one an
-    /// admin key writes after its removal, declare nothing to what follows.
-    #[test]
-    fn only_valid_entries_by_admin_keys_declare() {
-        use cardinal_encoding::Record;
-        let d1 = DeviceKeys::generate();
-        let Created { mut log, .. } =
-            IdentityLog::create_with(phrase(9), &d1, HybridKeyPair::generate()).unwrap();
-        let device = DeviceKeys::generate();
-        log.add_key(&d1.signing, &device.request(&log.id(), Power::Device), None)
-            .unwrap();
-        let (a, b, c) = ([0x31u8; 32], [0x32u8; 32], [0x33u8; 32]);
-        let ext =
-            |name: [u8; 32]| IdentityOp::from_record(Record::new().with(0, name).with(1, 7u64));
-        let protocol = |name: [u8; 32]| Protocol {
-            base: [0; 32],
-            extensions: vec![(name, false)],
-        };
-        // a device key's record
-        let theirs = log
-            .append(
-                &device.signing,
-                vec![IdentityOp::set_protocol(&protocol(a))],
-            )
-            .unwrap();
-        let used = log.append(&device.signing, vec![ext(a)]).unwrap();
-        let st = log.state();
-        assert!(!st.is_valid(&theirs.id()) && !st.is_valid(&used.id()));
-        // an admin's, once removed
-        let admin = DeviceKeys::generate();
-        log.add_key(&d1.signing, &admin.request(&log.id(), Power::Admin), None)
-            .unwrap();
-        let root = phrase(9).root_signing_key();
-        log.append(
-            &root,
-            vec![IdentityOp::remove_key(admin.signing.public_key())],
-        )
-        .unwrap();
-        assert!(log.state().power(&admin.signing.public_key()).is_none());
-        let late = log
-            .append(&admin.signing, vec![IdentityOp::set_protocol(&protocol(b))])
-            .unwrap();
-        let used = log.append(&device.signing, vec![ext(b)]).unwrap();
-        let st = log.state();
-        assert!(!st.is_valid(&late.id()) && !st.is_valid(&used.id()));
-        // an admin's in effect declares
-        log.append(&d1.signing, vec![IdentityOp::set_protocol(&protocol(c))])
-            .unwrap();
-        let used = log.append(&device.signing, vec![ext(c)]).unwrap();
-        assert!(log.state().is_valid(&used.id()));
-    }
-
-    /// Records whose counting turns on itself without settling: P, by
-    /// admin A, declares X; Q, by admin B, declares Y. The root's E1 uses X
-    /// and removes B beside Q; its E2 uses Y and removes A beside P. With
-    /// both records counting, both removals stand and neither record is
-    /// valid; with neither, nothing uses X or Y validly and both are. No
-    /// round's answer is taken: the identity is frozen, and an ordinary
-    /// history beside it is not.
-    #[test]
-    fn records_that_never_settle_freeze_the_identity() {
-        use cardinal_encoding::Record;
-        let d1 = DeviceKeys::generate();
-        let Created { mut log, .. } =
-            IdentityLog::create_with(phrase(10), &d1, HybridKeyPair::generate()).unwrap();
-        let root = phrase(10).root_signing_key();
-        let (a, b) = (DeviceKeys::generate(), DeviceKeys::generate());
-        log.add_key(&d1.signing, &a.request(&log.id(), Power::Admin), None)
-            .unwrap();
-        let base = log
-            .add_key(&d1.signing, &b.request(&log.id(), Power::Admin), None)
-            .unwrap();
-        assert!(!log.state().frozen);
-        let (x, y) = ([0x41u8; 32], [0x42u8; 32]);
-        let ext =
-            |name: [u8; 32]| IdentityOp::from_record(Record::new().with(0, name).with(1, 7u64));
-        let declare = |name: [u8; 32]| {
-            IdentityOp::set_protocol(&Protocol {
-                base: [0; 32],
-                extensions: vec![(name, false)],
-            })
-        };
-        let g = log.id();
-        let entry = |parents: &[EntryId], ops: Vec<IdentityOp>, key: &SigningKey| {
-            let mut e = EntryBuilder::new(g, parents);
-            for op in ops {
-                e = e.op(op);
-            }
-            e.sign(key).unwrap()
-        };
-        let p = entry(&[base.id()], vec![declare(x)], &a.signing);
-        let q = entry(&[base.id()], vec![declare(y)], &b.signing);
-        let e1 = entry(
-            &[p.id()],
-            vec![ext(x), IdentityOp::remove_key(b.key())],
-            &root,
-        );
-        let e2 = entry(
-            &[q.id()],
-            vec![ext(y), IdentityOp::remove_key(a.key())],
-            &root,
-        );
-        for e in [p, q, e1.clone()] {
-            log.insert(e).unwrap();
-        }
-        // one side alone settles
-        let st = log.state();
-        assert!(!st.frozen && st.is_valid(&e1.id()));
-        log.insert(e2).unwrap();
-        let st = log.state();
-        assert!(st.frozen && st.contested);
-        assert_eq!(*st, log.evaluate(&[]), "the same each time");
     }
 
     #[test]

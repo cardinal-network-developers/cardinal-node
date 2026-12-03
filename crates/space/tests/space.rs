@@ -800,13 +800,15 @@ fn a_relationship_has_two_writers_no_owner_and_a_conversation() {
     let rules = cardinal_space::validity::by_rules(a.dag(), &all).unwrap();
     assert!(a.validity().valid == rules.valid && a.validity().members == rules.members);
 
-    // Neither can add anyone, and one alone ends nothing.
+    // Neither can add anyone, and neither can end it: a space with no
+    // owner is never succeeded (D106), so a `succeed` in it is allowed to
+    // no role, whoever writes it, and both may go on writing.
     let add = SpaceOp::add_member(stranger.log.id(), cardinal_space::entry::READER);
     let (added, _) = a
         .write_entry(&ana.log, &ana.devices[0].signing, vec![add], None)
         .unwrap();
     assert!(!a.validity().is_valid(&added));
-    let (named, sealed) = a
+    let (named, _) = a
         .write_entry(
             &ana.log,
             &ana.devices[0].signing,
@@ -814,46 +816,30 @@ fn a_relationship_has_two_writers_no_owner_and_a_conversation() {
             None,
         )
         .unwrap();
-    assert!(a.validity().is_valid(&named) && a.successor().is_none() && !a.ended());
-    // When the other names the same successor, it ends, and nothing more
-    // is written in it.
+    assert!(!a.validity().is_valid(&named));
     b.set_identity(bo.log.state());
     for (_, s) in a.sealed_entries() {
         let _ = b.receive(s.clone(), &[&bo.enc]);
     }
-    let _ = sealed;
-    let agreed = b
-        .write(
+    let (theirs, sealed) = b
+        .write_entry(
             &bo.log,
             &bo.devices[0].signing,
             vec![SpaceOp::succeed([5; 32])],
             None,
         )
         .unwrap();
-    a.receive(agreed, &[&ana.enc]).unwrap();
-    assert_eq!(a.successor(), Some([5; 32]));
-    assert!(a.ended() && b.ended());
+    a.receive(sealed, &[&ana.enc]).unwrap();
+    assert!(!a.validity().is_valid(&theirs) && !b.validity().is_valid(&theirs));
+    assert_eq!(a.successor(), None);
+    assert!(!a.ended() && !b.ended());
     let more = relationship::create_message(c, "anyone there?");
-    assert!(a
-        .write(&ana.log, &ana.devices[0].signing, vec![more.clone()], None)
-        .is_err());
-    // What witnesses or keeps a person's own work is still written: an
-    // empty entry, or a `keep`. Those count without being valid there, and
-    // nothing builds on them.
-    let heads = a.heads();
-    let key = ana.devices[0].signing.public_key();
-    let kept = SpaceOp::keep(key, &[named]);
-    for ops in [vec![], vec![kept.clone()], vec![kept.clone(), kept.clone()]] {
-        let (id, _) = a
-            .write_entry(&ana.log, &ana.devices[0].signing, ops, None)
-            .unwrap();
-        assert!(a.validity().author_ok.contains(&id) && !a.validity().is_valid(&id));
-        assert_eq!(a.heads(), heads);
-    }
-    // and nothing else, beside a `keep` or not
-    assert!(a
-        .write(&ana.log, &ana.devices[0].signing, vec![kept, more], None)
-        .is_err());
+    let (id, _) = a
+        .write_entry(&ana.log, &ana.devices[0].signing, vec![more], None)
+        .unwrap();
+    assert!(a.validity().is_valid(&id));
+    let rules = cardinal_space::validity::by_rules(a.dag(), &all).unwrap();
+    assert!(a.validity().valid == rules.valid && rules.closed.is_empty());
 }
 
 #[test]

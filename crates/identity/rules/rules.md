@@ -51,7 +51,7 @@ which comes from guardians' logs.
 | `readd(E)` | E contains `add_key` of a key already named in E's causal past, by an `add_key` or as a recovery's new root |
 | `rem(E,K)` | E contains `remove_key` of K |
 | `selfrep(E,R,N)`, `is_selfrep(E)` | E is a root replacement: signed by R, its ops are exactly `add_key` of root N and `remove_key` of R, and at most one `set_protocol` |
-| `badops(E,P)` | E contains an op that a key of power P may not perform ([table](../spec/identity.md#operations)), adds a key at a power above P or a root, contains `readd`, is a decision, or uses an [extension](../spec/evolution.md) that no protocol record in its causal past or in E declares (extensions marked critical, and `set_protocol`, need admin power). A record in E's past declares only where its entry is valid and signed by an admin or root key: whether it is turns on the records before it, so the log is evaluated again with the records found to count until that holds of what is found, starting from the records whose keys the log makes admins or roots; where it never holds (a set found before is found again, or eight evaluations do not settle it) the identity is `frozen` and `contested`, judged with only the records found in every round (`settle_declarers`). Whether a removal goes down in power is decided by the rules (`bad`) |
+| `badops(E,P)` | E contains an op that a key of power P may not perform ([table](../spec/identity.md#operations)), or one the table does not define; adds a key at a power above P or a root; contains `readd`; or is a decision. `set_protocol` needs admin power. Whether a removal goes down in power is decided by the rules (`bad`) |
 | `policy(E)` | E carries `set_recovery` |
 | `change(D,P)` | D is a `set_recovery` after genesis, naming P as the policy it changes |
 | `guardian(P,G)`, `threshold(P,T)`, `unguarded(P)` | the guardians and threshold of policy P; P names no guardians. The log holds [commitments](../spec/identity.md#hidden-guardians); a verifier learns G when G's confirmation reveals the salt, and a confirmation that does not open a commitment counts for nothing, so the model names guardians directly |
@@ -276,16 +276,11 @@ current_key(E) :- sek_ok(E), not newer_key(E).
   this). The second rule needs care: it compares the controller's two
   replacements against changes of the policy in their own causal pasts,
   which depend only on the shape of entries once the policy is in effect.
-- **Extensions.** An op from an [extension](../spec/evolution.md) has no
-  effect in these rules; it matters only through `badops` (undeclared, or
-  marked critical and below admin power). Whether it is critical is the mark
-  a protocol record in its causal past gives it, never the extension's own
-  document, so verifiers with and without the extension agree on it. A
-  verifier that lacks an extension marked critical evaluates the
-  program once, takes the valid entries that use it as *opaque*, and
-  evaluates again without them and their descendants (`evaluate_identity`
-  with `known`). Each pass is this program, so each has one result; the two
-  together give one result for each set of known extensions.
+- **The protocol record** has no effect in these rules: `set_protocol`
+  matters only through `badops`, which allows it to admin and root keys,
+  and to a root replacement beside its `add_key` and `remove_key`. There
+  are no extensions ([D104](../decisions.md#d104-no-protocol-extensions)):
+  an op the table does not define is allowed to no key.
 
 ## Spaces
 
@@ -309,9 +304,9 @@ its authors.
 | `s_names(X,S)` | X contains `succeed` naming the space S |
 | `s_keep(X,K,E)` | X contains `keep` for key K, listing entry E |
 | `s_structural(X)` | X ends or begins a space: it contains a `succeed`, or it is a genesis whose `start` names a space it succeeds |
-| `s_badops(X,R)` | X contains an op that role R may not perform ([table](../spec/spaces.md#members-and-roles)). Outside a genesis, `start`, and an `add_member` whose role is not 0, 1 or 2, are allowed to no role. `succeed` is allowed to the owner, or, in a space with no owner, to every role |
+| `s_badops(X,R)` | X contains an op that role R may not perform ([table](../spec/spaces.md#members-and-roles)). Outside a genesis, `start`, and an `add_member` whose role is not 0, 1 or 2, are allowed to no role. `succeed` is allowed to the owner only |
 | `s_badgenesis(G)` | the genesis G is not formed as [spaces.md](../spec/spaces.md#members-and-roles) requires: it does not hold exactly one `start`; it does not name its author; it names an owner who is not its author, or names an owner twice; it names a role outside 0 to 3; it names no owner and names an admin; or it holds a `succeed`, or, besides `start` and `add_member`, an op that the highest role it gives its author may not perform |
-| `decider(M)`, `quorum(N)` | who must name a successor, and how many of them: the owner the genesis names, and 1; or, when it names no owner, every identity it names, and their number |
+| `decider(M)` | who names a successor: the owner the genesis names. A space whose genesis names no owner has none, and never ends ([D106](../decisions.md#d106-succession-is-the-owners-and-carries-what-the-cut-holds)) |
 | `id_effective_at(A,K,H)`, `id_removed(A,K)`, `id_removed_at(A,K,H)` | `effective_at`, `removed`, `removed_at` from A's identity log |
 
 Whether an author is frozen is not an input. A frozen member's entries are
@@ -324,7 +319,7 @@ judged like anyone's ([spaces.md](../spec/spaces.md#a-member-who-can-no-longer-b
 
 @input s_entry/1 s_genesis/1 s_anc/2 s_ae/2
 @input author/2 skey/2 cites/2
-@input adds/3 s_names/2 s_keep/3 s_structural/1 s_badops/2 s_badgenesis/1 decider/1 quorum/1
+@input adds/3 s_names/2 s_keep/3 s_structural/1 s_badops/2 s_badgenesis/1 decider/1
 @input id_effective_at/3 id_removed/2 id_removed_at/3
 
 % ---- Layer 1: authors. Depends only on identity logs, never on members.
@@ -344,14 +339,12 @@ root(G) :- s_genesis(G), author_ok(G), not s_badgenesis(G).
 % who named which successor, and which entries have that naming behind them
 named(M,S,Y) :- s_names(Y,S), author(Y,M), decider(M), author_ok(Y), s_genesis(G),
                 adds(G,M,R), not s_badops(Y,R).
-namer(M,S) :- named(M,S,Y).
 named_before(M,S,X) :- named(M,S,Y), s_anc(Y,X).
 
-% ---- Layer 2: the end of the space. A successor is named once everyone who
-% must name it has; what descends from all of those namings is closed.
+% ---- Layer 2: the end of the space. What descends from the owner's naming
+% of a successor is closed.
 @stratum closing
-agreed(S) :- root(G), namer(M,S), quorum(N), count{D : namer(D,S)} >= N.
-closed(X) :- agreed(S), s_entry(X), quorum(N), count{D : named_before(D,S,X)} >= N.
+closed(X) :- root(G), named_before(M,S,X).
 
 % ---- Layer 3: members. Roles are only given, so this layer has no "not"
 % about members: an entry is judged by what its own causal past gave its author.
@@ -363,7 +356,7 @@ vnamer(M,S) :- s_names(Y,S), author(Y,M), decider(M), valid(Y).
 
 % ---- Layer 4: which successor stands.
 @stratum successors
-candidate(S) :- vnamer(M,S), quorum(N), count{D : vnamer(D,S)} >= N.
+candidate(S) :- vnamer(M,S).
 beaten(S) :- candidate(S), candidate(T), T < S.
 
 % ---- Layer 5: results.
@@ -392,15 +385,12 @@ successor(S) :- candidate(S), not beaten(S).
   lowering, so nothing written beside an entry or after it changes what its
   author could do, and this layer needs no "not" about members.
 - **One owner, or none.** Only a genesis names an owner, and only its own
-  author (`s_badgenesis`, `s_badops`). The owner alone names a successor.
-  A genesis that names no owner names no admins either, so nobody can add
-  to it, and all of its members must name a successor (`decider`,
-  `quorum`).
+  author (`s_badgenesis`, `s_badops`). The owner alone names a successor
+  (`decider`). A genesis that names no owner names no admins either, so
+  nobody can add to it, and nobody can end it.
 - **The end of the space** (`closed`). An entry that descends from the
-  namings of one successor by everyone who must name it is invalid. In a
-  space with an owner that is every entry that descends from the owner's
-  `succeed`. Entries that do not descend from it stay valid: their authors
-  had not seen it.
+  owner's `succeed` is invalid. Entries that do not descend from it stay
+  valid: their authors had not seen it.
 - **Two steps, one meaning.** `closed` is worked out from namings whose
   signatures count (`named`), before validity, and the successor from
   namings that are valid (`vnamer`), after it. They differ only in namings
@@ -419,5 +409,6 @@ successor(S) :- candidate(S), not beaten(S).
 - **Leaving** is not in these rules. A `leave` is a member's statement and
   changes nothing about what is valid.
 - **Across spaces.** Whether a device follows a successor, and what it
-  posts again there, is what software does with these results
+  shows of the work the successor did not carry, is what software does with
+  these results
   ([spaces.md](../spec/spaces.md#succession)). The rules judge one space.

@@ -466,7 +466,6 @@ fn compare(judge: &Judge, dag: &Dag<SpaceEntry>, logs: &[&IdentityLog], what: &s
         "candidates, {what}"
     );
     assert_eq!(judge.successor(dag), rules.successor, "successor, {what}");
-    assert_eq!(found.frozen, rules.frozen, "frozen, {what}");
     // what waits for a witness is what its key signed in good time and
     // does not count
     assert!(found.unwitnessed.is_disjoint(&found.author_ok), "{what}");
@@ -1182,42 +1181,28 @@ fn a_successor_s_genesis_is_kept_never_witnessed() {
 }
 
 #[test]
-fn a_space_with_no_owner_ends_when_every_member_says_so() {
+fn a_space_with_no_owner_never_ends() {
+    // D106: only an owner succeeds a space. In one whose genesis names no
+    // owner, a `succeed` is allowed to no role, so nothing names a
+    // successor and nothing is closed, whoever writes one.
     let mut s = Scene::new(ANA, A, &[(ANA, WRITER), (BEN, WRITER)], None);
     assert_eq!(s.judge.owner(), None);
-    assert_eq!(s.judge.deciders().len(), 2);
+    assert!(s.judge.deciders().is_empty());
     s.write("m1", BEN, P, app(), None);
     s.write("add", ANA, A, add(&s, CY, READER), Some(&["m1"]));
     s.write("pa", ANA, A, succeed(7), Some(&["m1"]));
     s.write("m2", ANA, A, app(), Some(&["pa"]));
-    // nobody may add to it, and one member's word ends nothing
-    assert_eq!(
-        s.valid(&["m1", "pa", "m2", "add"]),
-        [true, true, true, false]
-    );
-    assert_eq!(s.successor(), None);
     s.write("pb", BEN, P, succeed(7), Some(&["m2"]));
     s.write("m3", BEN, P, app(), Some(&["pb"]));
-    s.write("m4", ANA, A, app(), Some(&["m2"]));
-    // closed is what descends from both namings; what had seen only one
-    // stands
     assert_eq!(
-        s.valid(&["m2", "pb", "m4", "m3"]),
-        [true, true, true, false]
+        s.valid(&["m1", "add", "pa", "m2", "pb", "m3"]),
+        [true, false, false, true, false, true]
     );
-    assert_eq!(s.successor(), Some([7; 32]));
-    // two heads that have each seen one naming: what is written on both
-    // would descend from the end
-    let (pb, m4) = (s.named["pb"], s.named["m4"]);
-    assert!(s.judge.closes(&s.dag, &[pb]) && !s.judge.closes(&s.dag, &[m4]));
-
-    // naming different successors agrees on none
-    let mut c = Scene::new(ANA, A, &[(ANA, WRITER), (BEN, WRITER)], None);
-    c.write("pa", ANA, A, succeed(1), Some(&["genesis"]));
-    c.write("pb", BEN, P, succeed(2), Some(&["genesis"]));
-    c.write("m", BEN, P, app(), None);
-    assert!(c.all_valid(&["m"]));
-    assert_eq!(c.successor(), None);
+    assert_eq!(s.successor(), None);
+    let (pb, m3) = (s.named["pb"], s.named["m3"]);
+    assert!(!s.judge.closes(&s.dag, &[pb]) && !s.judge.closes(&s.dag, &[m3]));
+    let logs: Vec<&IdentityLog> = s.people.iter().map(|p| &p.log).collect();
+    compare(&s.judge, &s.dag, &logs, "no owner");
 }
 
 #[test]
@@ -1669,144 +1654,42 @@ fn a_form_signed_again_is_told_from_those_kept_by_looking_it_up() {
     assert!(asked.is_some() || end < bound, "{start:?} then {end:?}");
 }
 
-/// `evolution.md#critical-and-ignorable`, in a space as in an identity log:
-/// the protocol record marks each extension, and the mark decides. An
-/// extension no record declares is an op nobody defined; one marked
-/// ignorable changes nothing about validity, so any member may use it; one
-/// marked critical, which nothing here knows, is where the verifier stops:
-/// the entry that uses it, and what descends from it, are not valid here,
-/// while what is beside it is. Only the owner's records declare.
+/// D104: there are no extensions. An op whose key 0 is 32 bytes is an op
+/// nobody defined, allowed to no role, before or after a protocol record of
+/// the owner's that names one in its retired field 2; and the record
+/// itself, `set_protocol`, is the owner's alone.
 #[test]
-fn the_protocol_record_marks_each_extension_in_a_space_too() {
-    let (quiet, loud, other) = ([0x11u8; 32], [0x22u8; 32], [0x33u8; 32]);
-    let ext = |name: [u8; 32]| {
+fn there_are_no_extension_ops_in_a_space_either() {
+    let ext = || {
         vec![SpaceOp::from_record(
-            Record::new().with(0, name).with(1, 7u64),
+            Record::new().with(0, [0x11u8; 32]).with(1, 7u64),
         )]
     };
-    let protocol = |exts: &[([u8; 32], bool)]| {
-        let p = cardinal_identity::Protocol {
-            base: [0; 32],
-            extensions: exts.to_vec(),
-        };
+    let protocol = || {
+        let old = Record::new().with(1, [0u8; 32]).with(
+            2,
+            cardinal_encoding::Value::list([cardinal_encoding::Value::Record(
+                Record::new().with(1, [0x11u8; 32]).with(2, false),
+            )]),
+        );
         vec![SpaceOp::from_record(
-            Record::new().with(0, 9u32).with(1, p.to_record()),
+            Record::new().with(0, 9u32).with(1, old),
         )]
     };
     let mut s = Scene::new(ANA, A, &[(ANA, OWNER), (BEN, WRITER), (CY, READER)], None);
-    s.write("undeclared", BEN, P, ext(quiet), None);
-    s.write(
-        "declared",
-        ANA,
-        A,
-        protocol(&[(quiet, false), (loud, true)]),
-        None,
-    );
-    s.write("quiet", CY, P, ext(quiet), None);
-    // a writer's record declares nothing
-    s.write("theirs", BEN, P, protocol(&[(other, false)]), None);
-    s.write("other", BEN, P, ext(other), None);
+    s.write("before", ANA, A, ext(), None);
+    s.write("declared", ANA, A, protocol(), None);
+    s.write("theirs", BEN, P, protocol(), None);
+    s.write("owner", ANA, A, ext(), None);
+    s.write("writer", BEN, P, ext(), None);
+    s.write("reader", CY, P, ext(), None);
+    s.write("after", BEN, P, app(), None);
     assert_eq!(
-        s.valid(&["undeclared", "declared", "quiet", "theirs", "other"]),
-        [false, true, true, false, false]
+        s.valid(&["before", "declared", "theirs", "owner", "writer", "reader", "after"]),
+        [false, true, false, false, false, false, true]
     );
-    assert!(s.judge.validity().stalled.is_empty());
-    // critical: the verifier stops there
-    s.write("loud", BEN, P, ext(loud), Some(&["quiet"]));
-    s.write("after", ANA, A, app(), Some(&["loud"]));
-    s.write("beside", ANA, A, app(), Some(&["quiet"]));
-    assert_eq!(s.valid(&["loud", "after", "beside"]), [false, false, true]);
-    let stalled = &s.judge.validity().stalled;
-    assert!(stalled.len() == 1 && stalled.contains(&s.named["loud"]));
-    // one that would be invalid anyway stops nothing
-    s.write("stranger", EVE, P, ext(loud), Some(&["quiet"]));
-    s.write("on_it", ANA, A, app(), Some(&["stranger"]));
-    assert_eq!(s.valid(&["stranger", "on_it"]), [false, true]);
-    assert_eq!(s.judge.validity().stalled.len(), 1);
-}
-
-/// The review of 2026-11-22: only the genesis and the owner's valid
-/// entries declare. An entry of the owner's whose signature does not count
-/// declares nothing, whether its key was removed before it was written or
-/// it came to need a witness after and none came; and what used the
-/// extension it declared is judged again when it stops counting.
-#[test]
-fn only_the_owner_s_valid_entries_declare() {
-    let (early, late) = ([0x44u8; 32], [0x55u8; 32]);
-    let ext = |name: [u8; 32]| {
-        vec![SpaceOp::from_record(
-            Record::new().with(0, name).with(1, 7u64),
-        )]
-    };
-    let protocol = |exts: &[([u8; 32], bool)]| {
-        let p = cardinal_identity::Protocol {
-            base: [0; 32],
-            extensions: exts.to_vec(),
-        };
-        vec![SpaceOp::from_record(
-            Record::new().with(0, 9u32).with(1, p.to_record()),
-        )]
-    };
-    let mut s = Scene::new(ANA, A, &[(ANA, OWNER), (CY, READER)], None);
-    // Ana's phone declares one, and Cy uses it: valid while the phone counts
-    s.write("by_phone", ANA, P, protocol(&[(early, false)]), None);
-    s.write("early", CY, P, ext(early), Some(&["by_phone"]));
-    assert_eq!(s.valid(&["by_phone", "early"]), [true, true]);
-    // the phone is removed, and nothing of Ana's under another key built
-    // on its entry: it stops counting, and declares nothing
-    s.remove_phone(ANA);
-    assert_eq!(s.valid(&["by_phone", "early"]), [false, false]);
-    // written by the removed key after, it declares nothing either
-    s.write("removed", ANA, P, protocol(&[(late, false)]), None);
-    s.write("late", CY, P, ext(late), Some(&["removed"]));
-    assert_eq!(s.valid(&["removed", "late"]), [false, false]);
-    // kept, the phone's entry counts again, and so does what it declared
-    s.write("k", ANA, A, keep(&s, ANA, P, &["by_phone"]), None);
-    assert_eq!(s.valid(&["by_phone", "early"]), [true, true]);
-}
-
-/// The review of 2026-11-23: records that settle only after many rounds.
-/// Each of the owner's entries uses the extension the one before declared
-/// and declares the next, so each counts only once the one before does.
-/// Nothing about it is unsettled, however long the chain: an entry's
-/// validity turns only on its own past. Kept late, the first brings back
-/// the whole chain, judged again as the rules judge it, and not frozen.
-#[test]
-fn a_long_chain_of_records_settles_and_is_not_frozen() {
-    let ext = |name: [u8; 32]| SpaceOp::from_record(Record::new().with(0, name).with(1, 7u64));
-    let declare = |name: [u8; 32]| {
-        let p = cardinal_identity::Protocol {
-            base: [0; 32],
-            extensions: vec![(name, false)],
-        };
-        SpaceOp::from_record(Record::new().with(0, 9u32).with(1, p.to_record()))
-    };
-    let name = |i: u8| [0x60 + i; 32];
-    let mut s = Scene::new(ANA, A, &[(ANA, OWNER), (CY, READER)], None);
-    // the phone's first record; the phone is removed before anything of
-    // Ana's builds on it
-    s.write("first", ANA, P, vec![declare(name(0))], None);
-    s.remove_phone(ANA);
-    let mut chain = Vec::new();
-    for i in 1..12u8 {
-        let n: &'static str = Box::leak(format!("p{i}").into_boxed_str());
-        s.write(n, ANA, A, vec![ext(name(i - 1)), declare(name(i))], None);
-        chain.push(n);
-    }
-    s.write("use", CY, P, vec![ext(name(11))], None);
     let logs: Vec<&IdentityLog> = s.people.iter().map(|p| &p.log).collect();
-    compare(&s.judge, &s.dag, &logs, "a chain that counts for nothing");
-    assert!(chain
-        .iter()
-        .all(|n| !s.judge.validity().is_valid(&s.named[n])));
-    assert!(!s.judge.validity().frozen);
-    // kept, the first counts, and with it the chain
-    s.write("k", ANA, A, keep(&s, ANA, P, &["first"]), None);
-    let logs: Vec<&IdentityLog> = s.people.iter().map(|p| &p.log).collect();
-    compare(&s.judge, &s.dag, &logs, "a chain kept");
-    let v = s.judge.validity();
-    assert!(chain.iter().all(|n| v.is_valid(&s.named[n])) && !v.frozen);
-    assert!(v.is_valid(&s.named["use"]));
+    compare(&s.judge, &s.dag, &logs, "no extension ops");
 }
 
 /// The review of 2026-11-22: a `keep` a key writes for itself keeps

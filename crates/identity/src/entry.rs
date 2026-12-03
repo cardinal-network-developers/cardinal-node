@@ -52,54 +52,31 @@ impl Power {
     }
 }
 
-/// A protocol record (`evolution.md#declaring-what-you-speak`).
+/// A protocol record (`evolution.md#declaring-what-you-speak`): the base
+/// a log or a space speaks, and nothing more. Field 2, the extensions it
+/// used, is retired (D104): one written before, which software here wrote
+/// as an empty list, is read as any unknown field is, and is never written.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Protocol {
     /// The base hash; 32 zero bytes for drafts.
     pub base: [u8; 32],
-    /// Extensions this identity uses, each with its mark: true for
-    /// critical, false for ignorable. The mark decides on every device
-    /// (`evolution.md#critical-and-ignorable`).
-    pub extensions: Vec<([u8; 32], bool)>,
 }
 
 impl Protocol {
-    /// The draft base with no extensions.
+    /// The draft base.
     pub fn draft() -> Protocol {
-        Protocol {
-            base: [0; 32],
-            extensions: Vec::new(),
-        }
+        Protocol { base: [0; 32] }
     }
 
     /// The record form.
     pub fn to_record(&self) -> Record {
-        let item = |(name, critical): &([u8; 32], bool)| {
-            Value::Record(Record::new().with(1, *name).with(2, *critical))
-        };
-        Record::new()
-            .with(1, self.base)
-            .with(2, Value::List(self.extensions.iter().map(item).collect()))
+        Record::new().with(1, self.base)
     }
 
-    /// Reads the record form: each extension `{1: name, 2: critical}`,
-    /// the mark false where absent. A record that names one extension twice
-    /// is not written as its table says.
+    /// Reads the record form.
     pub fn from_record(r: &Record) -> Result<Protocol, Error> {
-        let mut extensions: Vec<([u8; 32], bool)> = Vec::new();
-        for v in r.opt_list(2)?.unwrap_or(&[]) {
-            let item = v
-                .as_record()
-                .ok_or(Error::Malformed("an extension is a record"))?;
-            let name = bytes32(item.get(1).ok_or(Error::Malformed("extension name"))?)?;
-            if extensions.iter().any(|(n, _)| *n == name) {
-                return Err(Error::Malformed("an extension named twice"));
-            }
-            extensions.push((name, item.opt_bool(2)?.unwrap_or(false)));
-        }
         Ok(Protocol {
             base: r.bytes_n(1)?,
-            extensions,
         })
     }
 }
@@ -234,13 +211,9 @@ pub enum OpBody {
         /// The protocol record.
         protocol: Protocol,
     },
-    /// An extension op: key 0 is the extension's 32-byte name.
-    Extension {
-        /// The extension's name.
-        name: [u8; 32],
-    },
-    /// An op number this implementation does not define, or an op whose
-    /// fields do not have the required types. No key may sign it.
+    /// An op the table does not define, whatever its key 0 holds (D104:
+    /// there are no extension ops), or an op whose fields do not have the
+    /// required types. No key may sign it.
     Malformed,
 }
 
@@ -302,8 +275,8 @@ impl IdentityOp {
     fn parse(r: &Record) -> Result<OpBody, Error> {
         let n = match r.get(0).and_then(Kind::from_value) {
             Some(Kind::Core(n)) => n,
-            Some(Kind::Named(name)) => return Ok(OpBody::Extension { name }),
-            None => return Ok(OpBody::Malformed),
+            // a 32-byte key 0 named an extension once: no op now
+            Some(Kind::Named(_)) | None => return Ok(OpBody::Malformed),
         };
         Ok(match n {
             1 => OpBody::AddKey {
@@ -804,7 +777,8 @@ mod tests {
         assert_eq!(back.ops()[0].record(), &op);
         assert_eq!(back.ops()[0].body(), &OpBody::RemoveKey { key: [5; 32] });
         assert_eq!(back.ops()[1].body(), &OpBody::Malformed);
-        assert_eq!(back.ops()[2].body(), &OpBody::Extension { name: [9; 32] });
+        // what an extension op would have been is no op (D104)
+        assert_eq!(back.ops()[2].body(), &OpBody::Malformed);
         assert_eq!(back.record().text(12).unwrap(), "future");
         assert_eq!(back.signer(), root.public_key());
         assert_eq!(back.identity(), [7; 32]);

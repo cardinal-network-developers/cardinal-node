@@ -73,18 +73,9 @@ pub enum Op {
     Wrap,
     /// `object` (advisory).
     Object,
-    /// `set_protocol`, declaring extensions.
-    Protocol {
-        /// Extension names declared.
-        declares: Vec<Sym>,
-    },
-    /// An extension op.
-    Ext {
-        /// The extension's name.
-        name: Sym,
-        /// Whether it is critical.
-        critical: bool,
-    },
+    /// `set_protocol`: changes nothing these rules read, and needs admin
+    /// power. There are no extensions (D104).
+    Protocol,
     /// A malformed op (not in the model): no power may sign it.
     Invalid,
     /// `start`: genesis only.
@@ -136,11 +127,7 @@ impl Op {
             Op::Sek => "sek",
             Op::Wrap => "wrap",
             Op::Object => "object",
-            Op::Protocol { .. } => "protocol",
-            Op::Ext { critical: true, .. } => "extc",
-            Op::Ext {
-                critical: false, ..
-            } => "exti",
+            Op::Protocol => "protocol",
             Op::Invalid => "invalid",
             Op::Start { .. } => "start",
             Op::AddMember { .. } => "add_member",
@@ -166,25 +153,14 @@ fn allowed(power: i64, name: &str) -> bool {
                 | "confirm"
                 | "policy"
                 | "protocol"
-                | "exti"
-                | "extc"
                 | "wrap"
                 | "endorse"
         ),
         2 => matches!(
             name,
-            "add"
-                | "rem"
-                | "sek"
-                | "object"
-                | "confirm"
-                | "protocol"
-                | "exti"
-                | "extc"
-                | "wrap"
-                | "endorse"
+            "add" | "rem" | "sek" | "object" | "confirm" | "protocol" | "wrap" | "endorse"
         ),
-        1 => matches!(name, "confirm" | "exti" | "endorse"),
+        1 => matches!(name, "confirm" | "endorse"),
         _ => false,
     }
 }
@@ -223,7 +199,7 @@ pub struct Entry {
     pub head: Option<Sym>,
 }
 
-type CacheKey = (Sym, Vec<Sym>, Option<Vec<Sym>>);
+type CacheKey = (Sym, Vec<Sym>);
 
 /// A global set of entries across logs.
 pub struct World {
@@ -505,17 +481,6 @@ fn graph_facts(
 /// The input facts of the `identity` program for log `ident` over `ids`
 /// (`identity_facts`), without `confirm_ok`.
 pub fn identity_facts(world: &World, ident: Sym, ids: &BTreeSet<Sym>) -> Facts {
-    identity_facts_with(world, ident, ids, None)
-}
-
-/// [`identity_facts`] where only the protocol records in `declarers`, and
-/// in the entry itself, declare (`evolution.md#critical-and-ignorable`).
-pub fn identity_facts_with(
-    world: &World,
-    ident: Sym,
-    ids: &BTreeSet<Sym>,
-    declarers: Option<&BTreeSet<Sym>>,
-) -> Facts {
     let own: BTreeSet<Sym> = ids
         .iter()
         .copied()
@@ -637,22 +602,6 @@ pub fn identity_facts_with(
                 _ => {}
             }
         }
-        // a critical extension is used only after a set_protocol declares it
-        let declared: HashSet<Sym> = anc[&x]
-            .iter()
-            .filter(|a| declarers.is_none_or(|d| d.contains(*a)))
-            .chain(std::iter::once(&x))
-            .flat_map(|a| world.entries[a].ops.iter())
-            .filter_map(|op| match op {
-                Op::Protocol { declares } => Some(declares.iter().copied()),
-                _ => None,
-            })
-            .flatten()
-            .collect();
-        let undeclared = e
-            .ops
-            .iter()
-            .any(|op| matches!(op, Op::Ext { name, critical: true } if !declared.contains(name)));
         let decision = names.contains(&"recover") || names.contains(&"policy");
         if decision && !e.parents.is_empty() && e.ops.len() != 1 {
             f.add("bad_decision", &[s(x)]); // a decision is alone in its entry
@@ -691,7 +640,7 @@ pub fn identity_facts_with(
         // entries; whether a removal targets a lower power is decided by
         // the rules
         for p in 1..=3 {
-            let mut bad = decision || readd || undeclared || names.iter().any(|n| !allowed(p, n));
+            let mut bad = decision || readd || names.iter().any(|n| !allowed(p, n));
             for op in &e.ops {
                 if let Op::Add { power, .. } = op {
                     if *power >= 3 || *power > p {
@@ -709,13 +658,7 @@ pub fn identity_facts_with(
 
 /// `confirm_ok(G, D)`: a confirmation of D, judged in G's log as of its own
 /// causal past.
-fn confirm_facts(
-    world: &World,
-    ident: Sym,
-    ids: &BTreeSet<Sym>,
-    known: Option<&BTreeSet<Sym>>,
-    f: &mut Facts,
-) {
+fn confirm_facts(world: &World, ident: Sym, ids: &BTreeSet<Sym>, f: &mut Facts) {
     let decisions: HashSet<Sym> = ids
         .iter()
         .copied()
@@ -730,58 +673,13 @@ fn confirm_facts(
             if let Op::Confirm { decision } = op {
                 if decisions.contains(decision) {
                     let past = world.closure([c]);
-                    let r = evaluate_identity(world, e.log, &past, known);
+                    let r = evaluate_identity(world, e.log, &past);
                     if r.is_valid(c) && !r.frozen {
                         f.add("confirm_ok", &[s(e.log), s(*decision)]);
                     }
                 }
             }
         }
-    }
-}
-
-/// How many evaluations finding which protocol records count in an
-/// identity log may take before the history is taken as one that does not
-/// settle.
-pub const DECLARER_ROUNDS: usize = 8;
-
-/// Which protocol records count (`evolution.md#critical-and-ignorable`):
-/// whether a record's entry is valid turns on the records before it, so
-/// evaluation runs again with the records found to count until that holds
-/// of what is found. `start` is every record that could count; `eval`
-/// evaluates with those given as counting, and `found` reads which of
-/// `start` count in a result. A history whose found records repeat a set
-/// already seen, or have not settled after `rounds` evaluations, has no
-/// answer that rules can give: it is evaluated once more with only the
-/// records found in every round counting, and the second value is true, so
-/// that the caller freezes what it judges rather than take one round's
-/// answer. Every evaluation of identities and spaces goes through here, so
-/// each finds the same.
-pub fn settle_declarers<T: Ord + Clone, R>(
-    start: BTreeSet<T>,
-    rounds: usize,
-    mut eval: impl FnMut(&BTreeSet<T>) -> R,
-    found: impl Fn(&R) -> BTreeSet<T>,
-) -> (R, bool) {
-    let mut seen = vec![start.clone()];
-    let mut now = start;
-    let mut r = eval(&now);
-    loop {
-        let f = found(&r);
-        if f == now {
-            return (r, false);
-        }
-        let repeats = seen.contains(&f);
-        seen.push(f.clone());
-        if repeats || seen.len() > rounds {
-            let every = seen
-                .iter()
-                .skip(1)
-                .fold(seen[0].clone(), |a, b| a.intersection(b).cloned().collect());
-            return (eval(&every), true);
-        }
-        now = f;
-        r = eval(&now);
     }
 }
 
@@ -815,8 +713,6 @@ pub struct IdentityResult {
     pub frozen: bool,
     /// Whether the identity is contested.
     pub contested: bool,
-    /// Valid entries using a critical extension the verifier lacks.
-    pub stalled: BTreeSet<Sym>,
 }
 
 impl IdentityResult {
@@ -847,28 +743,18 @@ impl IdentityResult {
 }
 
 /// Evaluates identity `ident` over the causally closed set `ids`
-/// (`evaluate_identity`). With `known`, a verifier that knows only those
-/// extensions stops at valid entries using another critical extension.
+/// (`evaluate_identity`).
 ///
 /// # Panics
 ///
 /// If an evaluation recurs, which hash links make impossible.
-pub fn evaluate_identity(
-    world: &World,
-    ident: Sym,
-    ids: &BTreeSet<Sym>,
-    known: Option<&BTreeSet<Sym>>,
-) -> Rc<IdentityResult> {
+pub fn evaluate_identity(world: &World, ident: Sym, ids: &BTreeSet<Sym>) -> Rc<IdentityResult> {
     let ids: BTreeSet<Sym> = ids
         .iter()
         .copied()
         .filter(|x| world.entries.contains_key(x))
         .collect();
-    let key: CacheKey = (
-        ident,
-        ids.iter().copied().collect(),
-        known.map(|k| k.iter().copied().collect()),
-    );
+    let key: CacheKey = (ident, ids.iter().copied().collect());
     if let Some(r) = world.cache.borrow().get(&key) {
         return r.clone();
     }
@@ -879,113 +765,14 @@ pub fn evaluate_identity(
     );
     world.active.borrow_mut().push(key.clone());
     let mut f = identity_facts(world, ident, &ids);
-    confirm_facts(world, ident, &ids, known, &mut f);
+    confirm_facts(world, ident, &ids, &mut f);
     world.active.borrow_mut().pop();
-    // Only records in valid entries signed by admin and root keys declare,
-    // and a record whose key the log never makes an admin or root never
-    // does: evaluated again with those found so, until that holds of what
-    // is found (`world.py`, [`settle_declarers`]).
-    let mighty: HashSet<Sym> = ids
-        .iter()
-        .filter(|x| world.entries[x].log == ident)
-        .flat_map(|x| world.entries[x].ops.iter())
-        .filter_map(|op| match op {
-            Op::Add { key, power } if *power >= 2 => Some(*key),
-            Op::Recover { root, .. } => Some(*root),
-            _ => None,
-        })
-        .collect();
-    let protos: BTreeSet<Sym> = ids
-        .iter()
-        .copied()
-        .filter(|x| world.entries[x].log == ident)
-        .filter(|x| {
-            world.entries[x]
-                .ops
-                .iter()
-                .any(|op| matches!(op, Op::Protocol { .. }))
-        })
-        .filter(|x| mighty.contains(&world.entries[x].signer))
-        .collect();
-    let all_count = protos.len()
-        == ids
-            .iter()
-            .filter(|x| world.entries[x].log == ident)
-            .filter(|x| {
-                world.entries[x]
-                    .ops
-                    .iter()
-                    .any(|op| matches!(op, Op::Protocol { .. }))
-            })
-            .count();
-    let found = |rel: &crate::datalog::Relations| -> BTreeSet<Sym> {
-        let valid = rel.set("valid");
-        let power: HashMap<Sym, i64> = rel
-            .set("kpow")
-            .iter()
-            .filter_map(|t| match &t[..] {
-                [Val::Sym(k), Val::Int(p)] => Some((*k, *p)),
-                _ => None,
-            })
-            .collect();
-        protos
-            .iter()
-            .copied()
-            .filter(|x| valid.contains(&[Val::Sym(*x)][..]))
-            .filter(|x| power.get(&world.entries[x].signer).is_some_and(|p| *p >= 2))
-            .collect()
-    };
-    let (rel, unsettled) = settle_declarers(
-        protos.clone(),
-        DECLARER_ROUNDS,
-        |d| {
-            if all_count && *d == protos {
-                return evaluate(identity_program(), &f, &world.symbols);
-            }
-            let mut g = identity_facts_with(world, ident, &ids, Some(d));
-            confirm_facts(world, ident, &ids, known, &mut g);
-            evaluate(identity_program(), &g, &world.symbols)
-        },
-        found,
-    );
-    let mut r = IdentityResult {
+    let rel = evaluate(identity_program(), &f, &world.symbols);
+    let r = Rc::new(IdentityResult {
         rels: IDENTITY_RESULTS.iter().map(|&k| (k, rel.set(k))).collect(),
-        frozen: unsettled || rel.any("frozen"),
-        contested: unsettled || rel.any("contested"),
-        stalled: BTreeSet::new(),
-    };
-    // A valid entry using a critical extension this verifier does not know
-    // cannot be judged. The verifier stops there: it evaluates again
-    // without that entry and everything descending from it (evolution.md).
-    if let Some(known) = known {
-        let opaque: BTreeSet<Sym> = r
-            .unary("valid")
-            .into_iter()
-            .filter(|x| {
-                world.entries[x].ops.iter().any(
-                    |op| matches!(op, Op::Ext { name, critical: true } if !known.contains(name)),
-                )
-            })
-            .collect();
-        if !opaque.is_empty() {
-            let own: BTreeSet<Sym> = ids
-                .iter()
-                .copied()
-                .filter(|x| world.entries[x].log == ident)
-                .collect();
-            let anc = ancestry(world, &own);
-            let cut: HashSet<Sym> = own
-                .iter()
-                .copied()
-                .filter(|x| opaque.contains(x) || anc[x].iter().any(|a| opaque.contains(a)))
-                .collect();
-            let rest: BTreeSet<Sym> = ids.iter().copied().filter(|x| !cut.contains(x)).collect();
-            let mut r2 = (*evaluate_identity(world, ident, &rest, Some(known))).clone();
-            r2.stalled = opaque;
-            r = r2;
-        }
-    }
-    let r = Rc::new(r);
+        frozen: rel.any("frozen"),
+        contested: rel.any("contested"),
+    });
     world.cache.borrow_mut().insert(key, r.clone());
     r
 }
@@ -1076,22 +863,16 @@ pub fn space_facts(world: &World, space: Sym, ids: &BTreeSet<Sym>) -> (Facts, BT
         "s_badops",
         "s_badgenesis",
         "decider",
-        "quorum",
     ] {
         f.declare(k);
     }
-    let mut owner = None;
     if own.contains(&space) {
         let shape = genesis_shape(world, &world.entries[&space]);
-        owner = shape.owner;
-        let deciders: Vec<Sym> = match owner {
-            Some(o) => vec![o],
-            None => shape.named,
-        };
-        for m in &deciders {
-            f.add("decider", &[s(*m)]);
+        // only the owner names a successor: a space with no owner never
+        // ends (D106)
+        if let Some(o) = shape.owner {
+            f.add("decider", &[s(o)]);
         }
-        f.add("quorum", &[Val::Int(deciders.len() as i64)]);
         if !shape.ok {
             f.add("s_badgenesis", &[s(space)]);
         }
@@ -1128,9 +909,8 @@ pub fn space_facts(world: &World, space: Sym, ids: &BTreeSet<Sym>) -> (Facts, BT
             let mut bad = false;
             for op in &e.ops {
                 match op {
-                    // the owner's alone; with no owner, every member's
-                    Op::Succeed { .. } => bad = bad || (owner.is_some() && r != 3),
-                    // includes a start outside a genesis
+                    // includes a start outside a genesis, and a succeed by
+                    // anyone but the owner
                     _ if !role_allows(r, op.name()) => bad = true,
                     // only a genesis names an owner
                     Op::AddMember { role, .. } if !(0..=2).contains(role) => bad = true,
@@ -1198,7 +978,7 @@ pub fn evaluate_space(world: &World, space: Sym, ids: &BTreeSet<Sym>) -> SpaceRe
     for &a in &authors {
         // the verifier's identity logs: everything it holds about the
         // author, including guardians' confirmations
-        let r = evaluate_identity(world, a, &everything, None);
+        let r = evaluate_identity(world, a, &everything);
         for t in r.rel("effective_at") {
             f.add("id_effective_at", &[s(a), t[0], t[1]]);
         }

@@ -261,17 +261,10 @@ pub enum SpaceOpBody {
     },
     /// 37 `checkpoint`.
     Checkpoint,
-    /// An extension op (`evolution.md#extensions-are-named-by-hash`): key
-    /// `0` is the extension's 32-byte name. What it means is the
-    /// extension's; whether it counts is the protocol records' to say
-    /// (`evolution.md#critical-and-ignorable`).
-    Extension {
-        /// The extension's name.
-        name: [u8; 32],
-    },
     /// An op this implementation does not know, or with malformed fields.
-    /// Control ops (1-31) and malformed ops make an entry invalid; unknown
-    /// profile ops make it not accepted for state.
+    /// Control ops (1-31), malformed ops and ops whose key 0 is not an
+    /// integer, as an extension's 32-byte name once was (D104), make an
+    /// entry invalid; unknown profile ops make it not accepted for state.
     Unknown {
         /// The op number, if it has one.
         number: Option<u64>,
@@ -288,8 +281,7 @@ impl SpaceOpBody {
             | SpaceOpBody::Move { .. }
             | SpaceOpBody::Delete { .. }
             | SpaceOpBody::Restore { .. }
-            | SpaceOpBody::Checkpoint
-            | SpaceOpBody::Extension { .. } => false,
+            | SpaceOpBody::Checkpoint => false,
             _ => true,
         }
     }
@@ -376,12 +368,8 @@ impl SpaceOp {
 
     fn parse(r: &Record, made: &dyn Fn(u64) -> Option<NodeId>) -> Result<SpaceOpBody, Error> {
         let Some(n) = r.get(0).and_then(|v| v.as_uint()) else {
-            // an extension's op is named by its 32-byte name
-            let name = r.get(0).and_then(|v| v.as_bytes());
-            return Ok(match name.and_then(|b| <[u8; 32]>::try_from(b).ok()) {
-                Some(name) => SpaceOpBody::Extension { name },
-                None => SpaceOpBody::Unknown { number: None },
-            });
+            // no op is named but by an integer: there are no extensions
+            return Ok(SpaceOpBody::Unknown { number: None });
         };
         Ok(match n {
             1 => SpaceOpBody::Start {
@@ -1437,24 +1425,19 @@ mod tests {
         not_that_op(op(6), 6, "set_policy with no policy");
         not_that_op(op(9), 9, "set_protocol with no record");
         not_that_op(op(9).with(1, "a protocol"), 9, "set_protocol");
-        let named = |critical: bool| Record::new().with(1, [3u8; 32]).with(2, critical);
-        let twice = Record::new()
-            .with(1, [0u8; 32])
-            .with(2, Value::list([named(false), named(true)]));
-        not_that_op(
-            op(9).with(1, twice.clone()),
-            9,
-            "set_protocol, one extension twice",
-        );
-        not_that_op(start().with(5, twice), 1, "start, one extension twice");
-        let bare = Record::new()
+        // field 2 of a protocol record, the extensions, is retired (D104):
+        // whatever it holds, the record is its base
+        let old = Record::new()
             .with(1, [0u8; 32])
             .with(2, Value::list([[3u8; 32]]));
-        not_that_op(
-            op(9).with(1, bare),
-            9,
-            "set_protocol, an extension unmarked as a record",
-        );
+        assert!(matches!(
+            SpaceOp::from_record(op(9).with(1, old)).body(),
+            SpaceOpBody::SetProtocol
+        ));
+        assert!(matches!(
+            SpaceOp::from_record(Record::new().with(0, [3u8; 32])).body(),
+            SpaceOpBody::Unknown { number: None }
+        ));
         not_that_op(
             op(7).with(2, Value::list([[1u8; 32]])),
             7,

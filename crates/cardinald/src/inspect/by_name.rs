@@ -568,7 +568,7 @@ fn identity(d: &Daemon, req: &Json) -> anyhow::Result<Json> {
         "id": h(&log.id()),
         "entries": entries,
         "attached": attached,
-        "stalled": st.stalled.iter().map(|x| h(x)).collect::<Vec<_>>(),
+        "stalled": Vec::<String>::new(),
     }))
 }
 

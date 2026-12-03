@@ -58,6 +58,9 @@ what it reads, and what it keeps for data written by 0.1.29 and before:
   checked, core kind 10 retired, no front door; restore is the only
   handshake a host takes from an unknown key without a secret
   ([Link](#link-speclinkmd)).
+- **D104, no extensions.** The identity and space rules, and the model
+  port with its copy of `rules.md`, follow `../core` on `simplify`
+  ([Identity](#identity-specidentitymd-modelrulesmd-modelworldpy)).
 
 ## Encoding (`spec/encoding.md`)
 
@@ -405,22 +408,15 @@ what it reads, and what it keeps for data written by 0.1.29 and before:
 - **Spec ambiguity: the wrapped "encryption private key material".** Chose
   the hybrid key pair's 96-byte secret: X25519 private key then the ML-KEM
   seed `d || z` (`HybridKeyPair::secret_bytes`).
-- **The protocol record marks each extension** (designer, ASK 3 = b,
-  2026-11-22; `evolution.md#critical-and-ignorable`). Field 2 is a list of
-  `{1: name, 2: critical}`, the mark false where absent; a record that names
-  one extension twice, or an item that is not such a record, is malformed,
-  and so is the `set_protocol`, `start` or genesis that carries it. An
-  extension op is critical for its entry if a protocol record in its causal
-  past or in it (a genesis's included) marks it so, and stays critical
-  after; ignorable otherwise, on every device, one that knows the extension
-  included. Ignorable, any key may use it and it changes no validity;
-  critical, only admin and root keys, and a verifier that does not know it
-  stops at the valid entries that use it (`IdentityState::stalled`). An
-  extension op no record declares reads as an op nobody defined, so its
-  entry is invalid. Nothing here knows any extension, so every verifier
-  here lacks them all. (Before, every unknown extension was taken for
-  critical.) Tested both ways in
-  `the_protocol_record_marks_each_extension_and_the_mark_decides`.
+- **No extensions** (D104, `evolution.md#anything-new-is-named-by-hash`).
+  An op whose key 0 is not an integer, 32 bytes or anything else, is an op
+  nobody defined, and makes its entry invalid whatever key signs it. The
+  protocol record is its base (field 1); field 2, which 0.1.29 and before
+  wrote as an empty list, is read as an unknown field and never written.
+  Only admin and root keys write `set_protocol`; it changes nothing the
+  rules read. Nothing is evaluated twice, nothing stalls, and no history
+  freezes for want of settling records (`there_are_no_extension_ops`).
+  `inspect-identity` sends `stalled` always empty.
 - **Not checked: wrap completeness.** "`set_encryption_key` MUST include a
   wrap for every device and admin key effective in the entry's causal past"
   is not a validity rule in `model/rules.md`; it is not enforced on
@@ -1030,16 +1026,16 @@ differs or was read:
 - **Model mapping of space ops.** `rotate` and every profile op (32 and up,
   known or not) but the author's own reach node count as `app` (writers and
   up); `set_policy` and `set_protocol` are the owner's alone, in a genesis
-  too; control ops this implementation does not define, extension ops, and
-  malformed ops are allowed to no role. An `add_member` outside a genesis
+  too; control ops this implementation does not define, ops whose key 0 is
+  not an integer (D104), and malformed ops are allowed to no role. An `add_member` outside a genesis
   with a role above admin is allowed to no role, whether it names an owner
   or a role there is not (`rules.md` says so only of an owner; `world.py`
   of both).
 - **Writing into a space that has ended** (`spaces.md#ending-a-space`).
   Once an entry on the valid heads would be closed, `Space::write` refuses
-  anything but an entry with no ops, or with `keep` ops only. In a space
-  with no owner the end is where the heads together hold every member's
-  naming of one successor, though no single head does.
+  anything but an entry with no ops, or with `keep` ops only. A space with
+  no owner never ends: a `succeed` there is allowed to no role (D106), and
+  the model's `quorum` is gone (`a_space_with_no_owner_never_ends`).
 - **Not yet witnessed** (`spaces.md#authors`, `Space::has_unwitnessed`).
   What ends or begins a space is left out of the answer, though it too is
   not yet witnessed until a `keep` lists it: the answer decides whether a
@@ -1059,23 +1055,12 @@ differs or was read:
   records, exactly as carried in sealed-entry field 4.
 - **The cited author log head** written by this implementation is the last
   entry in log order at which the signing key is in effect.
-- **The protocol record marks each extension in a space too**
-  (`evolution.md#critical-and-ignorable`; `validity::extension_mark`,
-  tested in `the_protocol_record_marks_each_extension_in_a_space_too`).
-  An op whose key 0 is 32 bytes is an extension op. Where no protocol
-  record in its entry's causal past, or in the entry, declares it, it is
-  an op nobody defined, allowed to no role. Declared ignorable, it changes
-  nothing about validity, so any member may write it, and its entry is
-  accepted for state with the op ignored. Declared critical, the entry is
-  judged as if the op did nothing; valid so, it is where this verifier
-  stops (`Validity::stalled`), since nothing here knows any extension: it
-  and everything descending from it are not valid here, while what is
-  beside it is, and `by_rules` evaluates again without them, as for an
-  identity log. Two readings: **only the genesis's record and those the
-  owner wrote declare**, since only the owner may write `set_protocol` and
-  a record nobody may write should not make a member's op opaque; and an
-  opaque entry witnesses nothing, keeps nothing and names no successor,
-  valid or not, so what this device cannot read vouches for nothing.
+- **No extensions in a space either** (D104). An op whose key 0 is not an
+  integer is allowed to no role, before or after any protocol record
+  (`there_are_no_extension_ops_in_a_space_either`). The reach node's `no
+  record` is a field of the base, under the key it had
+  (`relationship::NO_RECORD`, 31084432587055983); the key 0.1.17 and
+  before wrote, from `no-record`, is still read.
 - **Not applied: `set_policy` and `set_protocol`.** They are judged, and the
   policy a space runs under is still the one its genesis gave it.
 

@@ -854,7 +854,8 @@ fn identity(
     reply.id = Some(log.id());
     reply.entries = Some(entries);
     reply.attached = Some(attached);
-    reply.stalled = Some(st.stalled.clone());
+    // nothing stalls: there are no extensions (D104)
+    reply.stalled = Some(Vec::new());
     Ok(reply)
 }
 

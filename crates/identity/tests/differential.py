@@ -48,11 +48,9 @@ def main(argv):
         return sorted((tup(t) for t in s), key=lambda t: json.dumps(t))
 
     def ident_json(r):
-        out = {k: rel(v) for k, v in r.items() if isinstance(v, (set, frozenset))
-               and k != "stalled"}
+        out = {k: rel(v) for k, v in r.items() if isinstance(v, (set, frozenset))}
         out["frozen"] = bool(r["frozen"])
         out["contested"] = bool(r["contested"])
-        out["stalled"] = sorted(r["stalled"])
         return out
 
     def space_json(r):
@@ -67,11 +65,10 @@ def main(argv):
 
         orig_ident, orig_sp = W.Builder.ident, W.Builder.sp
 
-        def ident(self, log, ids=None, known=None):
-            r = orig_ident(self, log, ids, known)
+        def ident(self, log, ids=None):
+            r = orig_ident(self, log, ids)
             q = {"type": "identity", "log": log, "n": len(self.w.entries),
                  "ids": sorted(ids) if ids else None,
-                 "known": sorted(known) if known is not None else None,
                  "result": ident_json(r)}
             current.setdefault(id(self), (self, []))[1].append(q)
             return r
@@ -79,7 +76,7 @@ def main(argv):
         def sp(self, space):
             r = orig_sp(self, space)
             q = {"type": "space", "log": space, "n": len(self.w.entries),
-                 "ids": None, "known": None, "result": space_json(r)}
+                 "ids": None, "result": space_json(r)}
             current.setdefault(id(self), (self, []))[1].append(q)
             return r
 
@@ -99,18 +96,14 @@ def main(argv):
     def identity_queries(b, rng, logs):
         w = b.w
         qs = []
-        exts = any(op[0] == "ext" for e in w.entries.values() for op in e.ops)
         for log in logs:
             sets = [None] + [sorted(F.closed_subset(w, rng, [log]))
                              for _ in range(opts["--subsets"])]
             for ids in sets:
-                knowns = [None] + ([[]] if exts else [])
-                for known in knowns:
-                    r = W.evaluate_identity(
-                        w, log, frozenset(ids if ids is not None else w.entries),
-                        frozenset(known) if known is not None else None)
-                    qs.append({"type": "identity", "log": log, "n": len(w.entries),
-                               "ids": ids, "known": known, "result": ident_json(r)})
+                r = W.evaluate_identity(
+                    w, log, frozenset(ids if ids is not None else w.entries))
+                qs.append({"type": "identity", "log": log, "n": len(w.entries),
+                           "ids": ids, "result": ident_json(r)})
         return qs
 
     seed = opts["--seed"]
@@ -139,7 +132,7 @@ def main(argv):
                              for _ in range(opts["--subsets"])]:
             r = W.evaluate_space(w, "S", ids)
             qs.append({"type": "space", "log": "S", "n": len(w.entries),
-                       "ids": sorted(ids), "known": None, "result": space_json(r)})
+                       "ids": sorted(ids), "result": space_json(r)})
         worlds.append({"name": f"space {seed}-{n}", "entries": entries_json(w),
                        "queries": qs})
 

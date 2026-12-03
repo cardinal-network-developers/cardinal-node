@@ -63,13 +63,10 @@ fn op(w: &mut World, v: &J) -> Op {
         },
         "sek" => Op::Sek,
         "object" => Op::Object,
-        "protocol" => Op::Protocol {
-            declares: syms(w, &a[1]),
-        },
-        "ext" => Op::Ext {
-            name: sym(w, &a[1]),
-            critical: a[2].as_bool().unwrap(),
-        },
+        // it names a base, which the rules do not read
+        "protocol" => Op::Protocol,
+        // an op the table does not define
+        "unknown" => Op::Invalid,
         "start" => Op::Start {
             succeeds: match a.get(1) {
                 Some(old) if !old.is_null() => Some(sym(w, old)),
@@ -149,7 +146,6 @@ struct Stats {
     space_queries: usize,
     frozen: usize,
     contested: usize,
-    stalled: usize,
     valid_tuples: usize,
     spaces_succeeded: usize,
     closed_tuples: usize,
@@ -179,12 +175,7 @@ fn run(json: &str, stats: &mut Stats) -> Vec<String> {
             let mut diffs = Vec::new();
             if q["type"] == "identity" {
                 stats.identity_queries += 1;
-                let known: Option<BTreeSet<u32>> = q["known"].as_array().map(|a| {
-                    a.iter()
-                        .map(|x| w.get_sym(x.as_str().unwrap()).unwrap())
-                        .collect()
-                });
-                let r = evaluate_identity(w, log, &ids, known.as_ref());
+                let r = evaluate_identity(w, log, &ids);
                 for (k, v) in expected.as_object().unwrap() {
                     match k.as_str() {
                         "frozen" => {
@@ -195,16 +186,6 @@ fn run(json: &str, stats: &mut Stats) -> Vec<String> {
                         "contested" => {
                             if v.as_bool().unwrap() != r.contested {
                                 diffs.push(format!("contested: python {v}, rust {}", r.contested));
-                            }
-                        }
-                        "stalled" => {
-                            let got: BTreeSet<String> = r
-                                .stalled
-                                .iter()
-                                .map(|s| J::from(w.name(*s)).to_string())
-                                .collect();
-                            if got != expected_rel(v) {
-                                diffs.push(format!("stalled: python {v}, rust {got:?}"));
                             }
                         }
                         rel => {
@@ -222,7 +203,6 @@ fn run(json: &str, stats: &mut Stats) -> Vec<String> {
                 }
                 stats.frozen += r.frozen as usize;
                 stats.contested += r.contested as usize;
-                stats.stalled += (!r.stalled.is_empty()) as usize;
                 stats.valid_tuples += r.rel("valid").count();
             } else {
                 stats.space_queries += 1;
