@@ -32,7 +32,7 @@ use cardinal_identity::{
 use cardinal_space::entry::{ADMIN, OWNER, READER, WRITER};
 use cardinal_space::validity::{by_rules, Judge, Validity};
 use cardinal_space::{
-    group, reach_node_id, EpochKey, NodeKind, Policy, Profile, SealedEntry, Space, SpaceEntry,
+    group, reach_node_id, EpochKey, NodeKind, Profile, SealedEntry, Space, SpaceEntry,
     SpaceEntryBuilder, SpaceOp, State, ROOT,
 };
 use proptest::prelude::*;
@@ -166,7 +166,7 @@ fn history(seed: u64, steps: usize) -> History {
     } else {
         group::GROUP
     };
-    let start = SpaceOp::start(profile, &Policy::default());
+    let start = SpaceOp::start(profile);
     let add = SpaceOp::add_member;
     let mut ops = match shape {
         0..=44 => vec![start, add(ana, OWNER)],
@@ -183,12 +183,7 @@ fn history(seed: u64, steps: usize) -> History {
         94 => vec![start, add(ana, OWNER), SpaceOp::succeed([7; 32])],
         95 => vec![start, add(ana, OWNER), add(ben, 7)],
         96 => vec![start, add(ana, READER), add(ben, READER), folder()],
-        97 => vec![
-            start,
-            add(ana, WRITER),
-            add(ben, WRITER),
-            SpaceOp::set_policy(&Policy::default()),
-        ],
+        97 => vec![start, add(ana, WRITER), add(ben, WRITER), retired(6)],
         98 => vec![add(ana, OWNER)],
         _ => vec![
             start,
@@ -202,7 +197,7 @@ fn history(seed: u64, steps: usize) -> History {
             succeeds: Some([9; 32]),
             ..Default::default()
         };
-        ops[0] = SpaceOp::start_with(profile, &Policy::default(), None, &from);
+        ops[0] = SpaceOp::start_with(profile, None, &from);
     }
     if rng.chance(15) {
         ops.push(reach(&ana));
@@ -351,8 +346,8 @@ fn history(seed: u64, steps: usize) -> History {
                 let listed: Vec<EntryId> = (0..1 + rng.below(2)).map(|_| *rng.pick(from)).collect();
                 vec![SpaceOp::keep(p.keys[rng.below(3)].public_key(), &listed)]
             }
-            81..=83 => vec![SpaceOp::start(profile, &Policy::default())],
-            84..=86 => vec![SpaceOp::set_policy(&Policy::default())],
+            81..=83 => vec![SpaceOp::start(profile)],
+            84..=86 => vec![retired(6)],
             87..=88 => vec![SpaceOp::from_record(Record::new().with(0, 20u32))],
             89..=90 => vec![SpaceOp::from_record(Record::new().with(0, 40u32))],
             91..=92 => vec![SpaceOp::rotate(&[])],
@@ -765,12 +760,7 @@ impl Scene {
             succeeds,
             ..Default::default()
         };
-        let mut ops = vec![SpaceOp::start_with(
-            group::GROUP,
-            &Policy::default(),
-            None,
-            &from,
-        )];
+        let mut ops = vec![SpaceOp::start_with(group::GROUP, None, &from)];
         ops.extend(
             members
                 .iter()
@@ -1228,19 +1218,16 @@ fn a_genesis_names_one_owner_its_author_or_none() {
         (READER, app(), false),
         (READER, vec![reach(&ana_id)], true),
         (READER, vec![reach(&[7; 32])], false),
-        (OWNER, vec![SpaceOp::set_policy(&Policy::default())], true),
-        (WRITER, vec![SpaceOp::set_policy(&Policy::default())], false),
+        // `set_policy` and `set_protocol` are retired (D111, D112)
+        (OWNER, vec![retired(6)], false),
+        (WRITER, vec![retired(6)], false),
         (OWNER, succeed(7), false),
-        (
-            OWNER,
-            vec![SpaceOp::start(group::GROUP, &Policy::default())],
-            false,
-        ),
+        (OWNER, vec![SpaceOp::start(group::GROUP)], false),
     ] {
         let people = people();
         let ana = &people[ANA];
         let mut all = vec![
-            SpaceOp::start(group::GROUP, &Policy::default()),
+            SpaceOp::start(group::GROUP),
             SpaceOp::add_member(ana.log.id(), role),
         ];
         all.extend(ops);
@@ -1456,7 +1443,7 @@ fn an_id_says_who_signed() {
     let head = *people[ANA].log.dag().log_order().last().unwrap();
     let ana_id = people[ANA].log.id();
     let g = SpaceEntryBuilder::genesis(ana_id, head, [1; 16])
-        .op(SpaceOp::start(group::GROUP, &Policy::default()))
+        .op(SpaceOp::start(group::GROUP))
         .op(SpaceOp::add_member(ana_id, OWNER))
         .sign(&people[ANA].keys[A])
         .unwrap();
@@ -1533,7 +1520,6 @@ fn an_entry_signed_twice_has_two_sealed_forms_and_is_judged_once() {
     let enc = member_key();
     let (mut a, genesis) = Space::create(
         group::GROUP,
-        Policy::default(),
         &ana.log,
         &ana.keys[A],
         &[enc.public_key()],
@@ -1600,7 +1586,6 @@ fn a_form_signed_again_is_told_from_those_kept_by_looking_it_up() {
     let enc = member_key();
     let (mut a, genesis) = Space::create(
         group::GROUP,
-        Policy::default(),
         &ana.log,
         &ana.keys[A],
         &[enc.public_key()],
@@ -1720,4 +1705,15 @@ fn a_keep_for_its_own_key_keeps_nothing() {
     assert!(s.judge.validity().author_ok.contains(&s.named["end"]));
     let logs: Vec<&IdentityLog> = s.people.iter().map(|p| &p.log).collect();
     compare(&s.judge, &s.dag, &logs, "a keep for its own key");
+}
+
+/// An op whose number is retired, as earlier software wrote it: `set_policy`
+/// (6, D111) with a policy, or `set_protocol` (9, D112) with a protocol
+/// record naming the draft base.
+fn retired(n: u32) -> SpaceOp {
+    let field = match n {
+        6 => Record::new().with(1, true),
+        _ => Record::new().with(1, [0u8; 32]),
+    };
+    SpaceOp::from_record(Record::new().with(0, n).with(1, field))
 }

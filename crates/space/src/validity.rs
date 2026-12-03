@@ -104,7 +104,7 @@ enum Class {
     App,
     /// The author's own reach node: any role.
     Reach,
-    /// `set_policy` and `set_protocol`: the owner only.
+    /// `set_protocol`: the owner only.
     OwnerOnly,
     /// A control op this implementation does not define, an op whose key 0
     /// is not an integer (D104: no extensions), or a malformed op: no role.
@@ -123,7 +123,7 @@ fn class(e: &SpaceEntry, op: &SpaceOpBody) -> Class {
         SpaceOpBody::Leave => Class::Leave,
         SpaceOpBody::Succeed { .. } => Class::Succeed,
         SpaceOpBody::Keep { .. } => Class::Keep,
-        SpaceOpBody::SetPolicy { .. } | SpaceOpBody::SetProtocol => Class::OwnerOnly,
+        SpaceOpBody::SetProtocol => Class::OwnerOnly,
         SpaceOpBody::Unknown { number } if number.is_none_or(|n| n < 32) => Class::Invalid,
         SpaceOpBody::Set { node, .. } if *node == reach_node_id(&e.author()) => Class::Reach,
         _ => Class::App,
@@ -137,11 +137,11 @@ fn least_role(class: Class, op: &SpaceOpBody, has_owner: bool) -> Option<u64> {
         Class::Leave | Class::Keep | Class::Reach => Some(READER),
         Class::App => Some(WRITER),
         // only a genesis names an owner
+        Class::OwnerOnly => Some(OWNER),
         Class::Add => match op {
             SpaceOpBody::AddMember { role, .. } if *role <= ADMIN => Some(ADMIN),
             _ => None,
         },
-        Class::OwnerOnly => Some(OWNER),
         // the owner's alone; a space with no owner never ends (D106)
         Class::Succeed => has_owner.then_some(OWNER),
         Class::Start | Class::Invalid => None,

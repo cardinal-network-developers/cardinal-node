@@ -1519,10 +1519,9 @@ pub mod typed {
     impl Answer for GroupCreateArgs {
         async fn answer(d: &Arc<Daemon>, a: &Self) -> anyhow::Result<GroupCreateReply> {
             let for_call = a.for_call.unwrap_or(false);
-            let history = a.history.unwrap_or(true);
             let people = a.people.as_deref().unwrap_or_default();
             let name = needed(a.name.as_deref(), "name")?;
-            crate::groups::create(d, name, people, for_call, history)
+            crate::groups::create(d, name, people, for_call)
         }
     }
 
@@ -2505,9 +2504,8 @@ async fn handle(d: &Arc<Daemon>, req: &Value) -> anyhow::Result<Value> {
         #[cfg(any(test, debug_assertions, feature = "by-name"))]
         "group-create" => {
             let for_call = answer_in(req, "for_call")?.unwrap_or(false);
-            let history = answer_in(req, "history")?.unwrap_or(true);
             let people = strings(req, "people");
-            crate::groups::create_by_name(d, arg(req, "name")?, &people, for_call, history)
+            crate::groups::create_by_name(d, arg(req, "name")?, &people, for_call)
         }
         #[cfg(any(test, debug_assertions, feature = "by-name"))]
         "group-add" => {

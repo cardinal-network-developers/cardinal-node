@@ -12,7 +12,7 @@ use cardinal_encoding::Record;
 use cardinal_identity::{Created, DeviceKeys, IdentityLog};
 use cardinal_space::entry::derived_id;
 use cardinal_space::files;
-use cardinal_space::{NodeKind, Policy, Profile, Space, SpaceOp, State, ROOT};
+use cardinal_space::{NodeKind, Profile, Space, SpaceOp, State, ROOT};
 
 struct Counting;
 
@@ -67,7 +67,6 @@ fn many_deletes_of_one_large_folder_are_not_all_held_at_once() {
     .unwrap();
     let (mut space, _) = Space::create(
         Profile::FILES,
-        Policy::default(),
         &log,
         &device.signing,
         &[encryption.public_key()],
@@ -139,7 +138,6 @@ fn the_marks_in_a_long_chain_s_past_are_shared() {
     .unwrap();
     let (space, _) = Space::create(
         Profile::FILES,
-        Policy::default(),
         &log,
         &device.signing,
         &[encryption.public_key()],
@@ -202,7 +200,6 @@ fn files_space(seed: u8) -> (Space, IdentityLog, DeviceKeys) {
     .unwrap();
     let (space, _) = Space::create(
         Profile::FILES,
-        Policy::default(),
         &log,
         &device.signing,
         &[encryption.public_key()],

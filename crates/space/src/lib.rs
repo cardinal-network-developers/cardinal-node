@@ -27,8 +27,8 @@ pub mod succession;
 pub mod validity;
 
 pub use entry::{
-    NodeId, NodeKind, Policy, Profile, SealedEntry, SpaceEntry, SpaceEntryBuilder, SpaceId,
-    SpaceOp, SpaceOpBody,
+    NodeId, NodeKind, Profile, SealedEntry, SpaceEntry, SpaceEntryBuilder, SpaceId, SpaceOp,
+    SpaceOpBody,
 };
 pub use epoch::{EpochId, EpochKey, Keyring};
 pub use error::Error;

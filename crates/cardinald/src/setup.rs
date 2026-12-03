@@ -12,7 +12,7 @@ use cardinal_crypto::RecoveryPhrase;
 use cardinal_identity::{Created, IdentityLog};
 use cardinal_space::account::{self, Retention};
 use cardinal_space::files::created_node;
-use cardinal_space::{Policy, Profile, Space};
+use cardinal_space::{Profile, Space};
 
 use crate::config::Config;
 use crate::core::{create_secret, has_identity, now_ms, Core, DISCOVERY_PURPOSE};
@@ -140,7 +140,6 @@ pub(crate) fn create_spaces(
 
     let (account, acc_genesis) = Space::create(
         Profile::ACCOUNT,
-        Policy::default(),
         &ident.log,
         &keys.device.signing,
         &[&pk],
@@ -148,7 +147,6 @@ pub(crate) fn create_spaces(
     )?;
     let (files, files_genesis) = Space::create(
         Profile::FILES,
-        Policy::default(),
         &ident.log,
         &keys.device.signing,
         &[&pk],

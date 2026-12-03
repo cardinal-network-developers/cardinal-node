@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use cardinal_crypto::{HybridKeyPair, RecoveryPhrase};
 use cardinal_identity::{Created, DeviceKeys, IdentityLog};
 use cardinal_space::validity::by_rules;
-use cardinal_space::{relationship, NodeId, Policy, Profile, SealedEntry, Space, SpaceOp};
+use cardinal_space::{relationship, NodeId, Profile, SealedEntry, Space, SpaceOp};
 
 struct Person {
     log: IdentityLog,
@@ -49,7 +49,6 @@ fn pair() -> Pair {
     let (ana, bo) = (person(61), person(62));
     let (mut a, genesis) = Space::create_with(
         Profile::RELATIONSHIP,
-        Policy::default(),
         &ana.log,
         &ana.device.signing,
         &[ana.enc.public_key(), bo.enc.public_key()],
@@ -261,7 +260,6 @@ fn long_space(
     let keys: Vec<_> = people.iter().map(|p| p.enc.public_key()).collect();
     let (mut sp, _) = Space::create_with(
         profile,
-        Policy::default(),
         &people[0].log,
         &people[0].device.signing,
         &keys,

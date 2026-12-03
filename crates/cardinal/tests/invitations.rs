@@ -383,7 +383,6 @@ fn a_false_genesis_is_taken_for_the_account_space() {
                     ];
                     Space::create_with(
                         Profile::ACCOUNT,
-                        cardinal_space::Policy::default(),
                         &mal.log,
                         &mal.signing,
                         &[&mine, &her_key],

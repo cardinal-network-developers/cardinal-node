@@ -1238,7 +1238,6 @@ impl Holder {
                 &identity.log,
                 &keys.device.signing,
                 &adding,
-                &everyone,
                 ops,
                 Some(now_ms()),
             )?
@@ -2830,7 +2829,6 @@ impl Core {
             .clone();
         let (space, sealed) = Space::create_with(
             cardinal_space::Profile::RELATIONSHIP,
-            cardinal_space::Policy::default(),
             &ident.log,
             &self.keys.device.signing,
             &[&mine, &theirs.public],
@@ -2860,20 +2858,17 @@ impl Core {
         me_as: &str,
         members: &[([u8; 32], String)],
     ) -> anyhow::Result<SpaceId> {
-        self.create_group_with(name, me_as, members, false, true)
+        self.create_group_with(name, me_as, members, false)
     }
 
     /// [`Core::create_group`], and with `for_call` one made for a call (its
-    /// genesis creates the conversation node with field 3 true), and with
-    /// `history` false one whose policy does not share its history with
-    /// those added later (`profiles.md#a-group-made-for-a-call`).
+    /// genesis creates the conversation node with field 3 true).
     pub fn create_group_with(
         &mut self,
         name: &str,
         me_as: &str,
         members: &[([u8; 32], String)],
         for_call: bool,
-        history: bool,
     ) -> anyhow::Result<SpaceId> {
         use cardinal_space::group;
         let ident = self
@@ -2899,9 +2894,6 @@ impl Core {
         let refs: Vec<&HybridPublicKey> = keys.iter().collect();
         let (space, sealed) = Space::create_with(
             group::GROUP,
-            cardinal_space::Policy {
-                history_shared: history,
-            },
             &ident.log,
             &self.keys.device.signing,
             &refs,
@@ -2972,7 +2964,6 @@ impl Core {
         all.extend(ops);
         let (space, sealed) = Space::create_with(
             cardinal_space::Profile::Named(profile),
-            cardinal_space::Policy::default(),
             &ident.log,
             &self.keys.device.signing,
             &[&mine],
@@ -4400,7 +4391,7 @@ mod tests {
     use crate::config::Config;
     use crate::setup;
     use cardinal_space::entry::{ADMIN, OWNER, READER, WRITER};
-    use cardinal_space::{group, relationship, Member, Policy};
+    use cardinal_space::{group, relationship, Member};
 
     /// A person with one device, as `cardinal init` leaves it.
     struct Person {
@@ -4446,17 +4437,6 @@ mod tests {
 
         /// A genesis this person writes, of `profile`, naming `members`.
         fn genesis(&self, profile: Profile, members: &[([u8; 32], u64)], to: &Person) -> Vec<u8> {
-            self.genesis_with(profile, Policy::default(), members, to)
-        }
-
-        /// [`genesis`](Self::genesis), with a policy.
-        fn genesis_with(
-            &self,
-            profile: Profile,
-            policy: Policy,
-            members: &[([u8; 32], u64)],
-            to: &Person,
-        ) -> Vec<u8> {
             let ident = self.core.identity.as_ref().unwrap();
             let mut ops: Vec<SpaceOp> = members
                 .iter()
@@ -4465,7 +4445,6 @@ mod tests {
             ops.extend(relationship::genesis_ops(self.id(), to.id()).split_off(2));
             let (_, sealed) = Space::create_with(
                 profile,
-                policy,
                 &ident.log,
                 &self.core.keys.device.signing,
                 &[&self.enc(), &to.enc()],
@@ -4565,7 +4544,6 @@ mod tests {
             (0..400).find_map(|n| {
                 let (space, sealed) = Space::create_with(
                     profile,
-                    Policy::default(),
                     &ident.log,
                     &ana.core.keys.device.signing,
                     &[&ana.enc(), &his],
@@ -7741,7 +7719,6 @@ mod tests {
         };
         let (forged, genesis) = Space::create_successor(
             group::GROUP,
-            sp.policy().clone(),
             &from,
             epoch,
             empty,

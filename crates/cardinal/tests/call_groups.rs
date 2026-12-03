@@ -636,8 +636,8 @@ fn the_last_call_in_a_group_is_kept_across_a_restart() {
 /// D92: the mark is a genesis's alone. `group-set` `for_call` false keeps
 /// the group, for everyone, and true is refused; on an ordinary group,
 /// false writes nothing. A successor the node makes is a call group where
-/// the group was one, and not otherwise. A group that does not share its
-/// history takes nobody new, and nobody back.
+/// the group was one, and not otherwise. Every group shares its history
+/// (D111), and takes someone new, and someone back.
 #[test]
 fn the_mark_is_set_only_by_a_genesis() {
     let root = tempfile::tempdir().unwrap();
@@ -705,36 +705,30 @@ fn the_mark_is_set_only_by_a_genesis() {
     wait("bo follows", 30, || joined(&bo, &g2).is_some());
     assert_eq!(joined(&bo, &g2).unwrap()["for_call"], false);
 
-    // A group that does not share its history: nobody added, nobody back.
+    // Every group shares its history (D111): none is made that takes
+    // nobody new (`history`, argument 4, is gone).
     let n = ask(
         &ana,
-        json!({"cmd": "group-create", "name": "Quiet", "people": ["Bo"], "history": false}),
+        json!({"cmd": "group-create", "name": "Quiet", "people": ["Bo"]}),
     )["group"]
         .as_str()
         .unwrap()
         .to_owned();
     assert_eq!(joined(&ana, &n).unwrap()["for_call"], false);
-    std::thread::sleep(Duration::from_secs(1));
-    let before = entries(&ana, &n);
-    let why = refused(
+    ask(
         &ana,
         json!({"cmd": "group-add", "group": n, "people": ["Cy"]}),
     );
-    assert!(why.contains("history"), "{why}");
-    std::thread::sleep(Duration::from_secs(1));
-    assert_eq!(entries(&ana, &n), before, "a refused group-add wrote");
+    wait("cy offered quiet", 30, || offer(&cy, &n).is_some());
+    ask(&cy, json!({"cmd": "group-join", "group": n}));
+    wait("cy reads quiet", 30, || joined(&cy, &n).is_some());
     wait("bo offered quiet", 30, || offer(&bo, &n).is_some());
     ask(&bo, json!({"cmd": "group-join", "group": n}));
     ask(
         &ana,
         json!({"cmd": "group-leave", "group": n, "admins": ["Bo"]}),
     );
-    std::thread::sleep(Duration::from_secs(1));
-    let before = entries(&ana, &n);
-    let why = refused(&ana, json!({"cmd": "group-rejoin", "group": n}));
-    assert!(why.contains("history"), "{why}");
-    std::thread::sleep(Duration::from_secs(1));
-    assert_eq!(entries(&ana, &n), before, "a refused group-rejoin wrote");
+    ask(&ana, json!({"cmd": "group-rejoin", "group": n}));
     // the command line makes one
     let out = ana.cli(&["group", "create", "Talk", "Bo", "--for-call"]);
     let _ = out;
@@ -1173,8 +1167,8 @@ fn add_seen(who: &Dev, g: &str, members: u64) {
 }
 
 /// Finding 3: `group-role` is refused, with nothing written, for a member
-/// who has left, in either direction, in a group that shares its history
-/// or not; and `writer` is not a role a client names.
+/// who has left, in either direction, in a group made with others or
+/// alone; and `writer` is not a role a client names.
 #[test]
 fn group_role_refuses_someone_who_left_and_writer() {
     let root = tempfile::tempdir().unwrap();
@@ -1191,7 +1185,7 @@ fn group_role_refuses_someone_who_left_and_writer() {
     assert!(why.contains("reader, member or admin"), "{why}");
     let quiet = ask(
         &ana,
-        json!({"cmd": "group-create", "name": "Quiet", "people": ["Bo"], "history": false}),
+        json!({"cmd": "group-create", "name": "Quiet", "people": ["Bo"]}),
     )["group"]
         .as_str()
         .unwrap()

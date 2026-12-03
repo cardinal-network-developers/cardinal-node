@@ -35,9 +35,8 @@ use crate::api::typed::{Kind, Reference, Scalar};
 use crate::api::{
     AttachedLog, EncryptionKey, EpochShown, IdentityEntry, InspectDevice, InspectEntry,
     InspectEpoch, InspectIdentity, InspectKey, InspectOp, InspectSpace, InspectValue, KindCount,
-    LinkKey, NodeBrief, NodeField, NodeHistory, NodeValue, OtherLog, PolicyShown, ReachNode,
-    RootShown, Shape, SignatureShown, SpaceMember, StartedBy, StatsShown, StoreShown, ValueField,
-    WeighedOp, Weight,
+    LinkKey, NodeBrief, NodeField, NodeHistory, NodeValue, OtherLog, ReachNode, RootShown, Shape,
+    SignatureShown, SpaceMember, StartedBy, StatsShown, StoreShown, ValueField, WeighedOp, Weight,
 };
 
 use crate::core::{Core, Holder};
@@ -1006,13 +1005,7 @@ fn space(
         .collect();
     let root_children = st.children(&ROOT).len();
     let genesis = sp.entry(&sp.id());
-    let policy = sp.policy();
-    out.policy = Some(PolicyShown {
-        history_shared: policy.history_shared,
-        // no longer used (D102), sent for windows made before
-        public: false,
-        rotate_after: 0,
-    });
+    // no policy is sent: the record is retired (D111)
     out.owner = sp.owner();
     out.creator = Some(sp.creator());
     out.created = genesis.and_then(SpaceEntry::time);

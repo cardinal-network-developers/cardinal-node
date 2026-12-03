@@ -9,8 +9,8 @@ use cardinal_identity::dag::{Dag, Inserted};
 use cardinal_identity::{EntryId, IdentityLog, IdentityState, KeyId};
 
 use crate::entry::{
-    IdentityId, Policy, Profile, SealedEntry, SpaceEntry, SpaceEntryBuilder, SpaceId, SpaceOp,
-    SpaceOpBody, Succession, OWNER,
+    IdentityId, Profile, SealedEntry, SpaceEntry, SpaceEntryBuilder, SpaceId, SpaceOp, SpaceOpBody,
+    Succession, OWNER,
 };
 use crate::epoch::{EpochId, EpochKey, Keyring};
 use crate::state::State;
@@ -30,7 +30,6 @@ pub struct UpdateStats {
 pub struct Space {
     id: SpaceId,
     profile: Profile,
-    policy: Policy,
     creator: IdentityId,
     dag: Dag<SpaceEntry>,
     sealed: HashMap<EntryId, SealedEntry>,
@@ -83,14 +82,13 @@ impl Space {
     /// own). Returns the space and the sealed genesis.
     pub fn create(
         profile: Profile,
-        policy: Policy,
         author: &IdentityLog,
         device: &SigningKey,
         recipients: &[&HybridPublicKey],
         time: Option<u64>,
     ) -> Result<(Space, SealedEntry), Error> {
         let ops = vec![SpaceOp::add_member(author.id(), OWNER)];
-        Space::create_with(profile, policy, author, device, recipients, ops, time)
+        Space::create_with(profile, author, device, recipients, ops, time)
     }
 
     /// Creates a successor of a space (`spaces.md#the-successor`): a
@@ -103,7 +101,6 @@ impl Space {
     #[allow(clippy::too_many_arguments)]
     pub fn create_successor(
         profile: Profile,
-        policy: Policy,
         from: &Succession,
         epoch: EpochKey,
         initial: State,
@@ -113,7 +110,7 @@ impl Space {
         ops: Vec<SpaceOp>,
         time: Option<u64>,
     ) -> Result<(Space, SealedEntry), Error> {
-        let start = SpaceOp::start_with(profile, &policy, None, from);
+        let start = SpaceOp::start_with(profile, None, from);
         let initial = Some(Arc::new(initial));
         let made = (start, epoch, initial);
         Space::create_full(made, author, device, recipients, ops, time)
@@ -125,14 +122,13 @@ impl Space {
     /// A genesis that does not name its own author starts nothing.
     pub fn create_with(
         profile: Profile,
-        policy: Policy,
         author: &IdentityLog,
         device: &SigningKey,
         recipients: &[&HybridPublicKey],
         ops: Vec<SpaceOp>,
         time: Option<u64>,
     ) -> Result<(Space, SealedEntry), Error> {
-        let made = (SpaceOp::start(profile, &policy), EpochKey::generate(), None);
+        let made = (SpaceOp::start(profile), EpochKey::generate(), None);
         Space::create_full(made, author, device, recipients, ops, time)
     }
 
@@ -174,16 +170,15 @@ impl Space {
         if !g.is_genesis() {
             return Err(Error::Malformed("not a genesis entry"));
         }
-        let (profile, policy, succession) = g
+        let (profile, succession) = g
             .ops()
             .iter()
             .find_map(|o| match o.body() {
                 SpaceOpBody::Start {
                     profile,
-                    policy,
                     succession,
                     ..
-                } => Some((*profile, policy.clone(), succession)),
+                } => Some((*profile, succession)),
                 _ => None,
             })
             .ok_or(Error::Malformed("genesis without start"))?;
@@ -200,7 +195,6 @@ impl Space {
         let mut space = Space {
             id: g.id(),
             profile,
-            policy,
             creator: g.author(),
             dag: Dag::new(),
             sealed: HashMap::new(),
@@ -305,11 +299,6 @@ impl Space {
     /// The profile.
     pub fn profile(&self) -> Profile {
         self.profile
-    }
-
-    /// The policy from genesis.
-    pub fn policy(&self) -> &Policy {
-        &self.policy
     }
 
     /// The identity that wrote the genesis. It owns the space only if the
@@ -1075,15 +1064,15 @@ impl Space {
     }
 
     /// Adds members in one entry, with the current epoch key wrapped for each
-    /// one added (`spaces.md#distribution`), together with `ops`. A space
-    /// that does not share history with new members rotates instead, for
-    /// `everyone` already in it and those added.
+    /// one added (`spaces.md#distribution`), together with `ops`. Every
+    /// member reads a space's whole history (D111), so an addition starts
+    /// no epoch: the one added walks back from the current key through the
+    /// keys each `rotate` carries.
     pub fn add_members(
         &mut self,
         author: &IdentityLog,
         device: &SigningKey,
         added: &[(IdentityId, u64, &HybridPublicKey)],
-        everyone: &[&HybridPublicKey],
         ops: Vec<SpaceOp>,
         time: Option<u64>,
     ) -> Result<SealedEntry, Error> {
@@ -1092,11 +1081,6 @@ impl Space {
             .map(|(id, role, _)| SpaceOp::add_member(*id, *role))
             .collect();
         all.extend(ops);
-        if !self.policy.history_shared {
-            let mut recipients: Vec<&HybridPublicKey> = everyone.to_vec();
-            recipients.extend(added.iter().map(|(_, _, k)| *k));
-            return Ok(self.rotate(author, device, &recipients, all, time)?.0);
-        }
         let heads = self.heads();
         self.may_write(&heads, false)?;
         let epoch = self.current_epoch().ok_or(Error::NoEpochKey)?;
@@ -1122,8 +1106,8 @@ impl Space {
     }
 
     /// Starts a new epoch wrapped to each member identity's encryption key
-    /// in `recipients`, carrying the keys of the epochs it supersedes when
-    /// history is shared, together with `ops`.
+    /// in `recipients`, carrying the keys of the epochs it supersedes,
+    /// always (D111), together with `ops`.
     pub fn rotate(
         &mut self,
         author: &IdentityLog,
@@ -1159,15 +1143,13 @@ impl Space {
             .copied()
             .collect();
         let mut previous = Vec::new();
-        if self.policy.history_shared {
-            for s in &starters {
-                if starters.iter().any(|t| self.dag.is_ancestor(s, t)) {
-                    continue;
-                }
-                let ep = self.dag.get(s).expect("entry").epoch();
-                if let Some(k) = self.keyring.get(&ep) {
-                    previous.push(k.clone());
-                }
+        for s in &starters {
+            if starters.iter().any(|t| self.dag.is_ancestor(s, t)) {
+                continue;
+            }
+            let ep = self.dag.get(s).expect("entry").epoch();
+            if let Some(k) = self.keyring.get(&ep) {
+                previous.push(k.clone());
             }
         }
         let refs: Vec<&EpochKey> = previous.iter().collect();

@@ -276,7 +276,7 @@ async fn typed_replies_are_the_bytes_they_were_by_name() {
     crate::onefolder::write(&d, local, "Docs/a.txt")
         .await
         .unwrap();
-    let g = crate::groups::create(&d, "Kin", &[], false, true).unwrap();
+    let g = crate::groups::create(&d, "Kin", &[], false).unwrap();
     let group = hex::encode(g.group);
     for path in ["", "Docs", "Docs/inner", "Groups", "Groups/Kin"] {
         same(&d, json!({"cmd": "files", "path": path})).await;
@@ -1085,7 +1085,7 @@ async fn the_one_folder_is_changed_the_same() {
 
     // ---- share, with a group made on each twin ----
     let made = |d: &Arc<Daemon>| {
-        let g = crate::groups::create(d, "Kin", &[], false, true).unwrap();
+        let g = crate::groups::create(d, "Kin", &[], false).unwrap();
         g.group.to_vec()
     };
     let (go, gn) = (made(&t.old), made(&t.new));
@@ -1196,7 +1196,7 @@ async fn a_contact_and_before_are_the_bytes_they_were() {
 
     // `before`, in a group's conversation
     let made = |d: &Arc<Daemon>| {
-        let g = crate::groups::create(d, "Kin", &[], false, true).unwrap();
+        let g = crate::groups::create(d, "Kin", &[], false).unwrap();
         g.group.to_vec()
     };
     let (go, gn) = (made(&t.old), made(&t.new));
@@ -1517,7 +1517,7 @@ fn a_contact(t: &Twins, name: &str, n: u8) -> [u8; 32] {
 /// new one's.
 fn a_group(t: &mut Twins, name: &str) -> (Vec<u8>, Vec<u8>) {
     let made = |d: &Arc<Daemon>| {
-        let g = crate::groups::create(d, name, &[], false, true).unwrap();
+        let g = crate::groups::create(d, name, &[], false).unwrap();
         g.group.to_vec()
     };
     let (go, gn) = (made(&t.old), made(&t.new));
@@ -1777,7 +1777,7 @@ async fn befriended(t: &mut Twins, dir: &std::path::Path, name: &str) -> [Arc<Da
 /// on that twin: its id.
 async fn offered(x: &Arc<Daemon>, twin: &Arc<Daemon>, name: &str) -> [u8; 32] {
     let me = vec![typed::Reference::Typed("Me".into())];
-    let g = crate::groups::create(x, name, &me, false, true).unwrap();
+    let g = crate::groups::create(x, name, &me, false).unwrap();
     until(&format!("the offer of {name}"), || {
         let list = crate::groups::list(twin);
         list.offers.iter().any(|o| o.name == name)
@@ -1824,8 +1824,8 @@ async fn groups_are_changed_the_same() {
     t.same_made::<GroupCreateArgs>(made("Alone", json!({})), made("Alone", json!({})), g32)
         .await;
     t.same_made::<GroupCreateArgs>(
-        made(" Call ", json!({"for_call": true, "history": false})),
-        made(" Call ", json!({"for_call": true, "history": false})),
+        made(" Call ", json!({"for_call": true})),
+        made(" Call ", json!({"for_call": true})),
         g32,
     )
     .await;
@@ -1837,8 +1837,8 @@ async fn groups_are_changed_the_same() {
     };
     t.same_made::<GroupCreateArgs>(mine(0), mine(1), g32).await;
     t.same_made::<GroupCreateArgs>(
-        made("Theirs", json!({"people": ["Bea"], "history": true})),
-        made("Theirs", json!({"people": ["Bea"], "history": true})),
+        made("Theirs", json!({"people": ["Bea"]})),
+        made("Theirs", json!({"people": ["Bea"]})),
         g32,
     )
     .await;
@@ -2592,7 +2592,7 @@ async fn status_and_reaching_are_the_bytes_they_were() {
         c.peers = vec!["192.0.2.1:7171".into(), "host.example.org:7171".into()];
         c.this_run.left_behind = vec!["Docs/x.txt".into()];
     }
-    crate::groups::create(&t.new, "Kin", &[], false, true).unwrap();
+    crate::groups::create(&t.new, "Kin", &[], false).unwrap();
     until("Bea's devices in a session", || {
         t.new
             .core()
@@ -2892,9 +2892,7 @@ async fn the_rest_are_answered_the_same() {
     // a group of Bea's, which introduces its members
     let bea_group = |x: &Arc<Daemon>| {
         let me = vec![typed::Reference::Typed("Me".into())];
-        crate::groups::create(x, "Club", &me, false, true)
-            .unwrap()
-            .group
+        crate::groups::create(x, "Club", &me, false).unwrap().group
     };
     let (co, cn) = (bea_group(&bea[0]), bea_group(&bea[1]));
     t.alike(&co, &cn);

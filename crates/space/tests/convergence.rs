@@ -6,9 +6,7 @@ use cardinal_crypto::{HybridKeyPair, RecoveryPhrase};
 use cardinal_encoding::Value;
 use cardinal_identity::{Created, DeviceKeys, IdentityLog, Power};
 use cardinal_space::files::{self, Content};
-use cardinal_space::{
-    reach_node_id, NodeId, NodeKind, Policy, Profile, Space, SpaceOp, State, ROOT,
-};
+use cardinal_space::{reach_node_id, NodeId, NodeKind, Profile, Space, SpaceOp, State, ROOT};
 use proptest::prelude::*;
 
 struct Rng(u64);
@@ -174,7 +172,6 @@ fn run(seed: u64, replicas: usize, steps: usize) -> [u64; 5] {
     }
     let (first, genesis) = Space::create(
         Profile::FILES,
-        Policy::default(),
         &log,
         &devices[0].signing,
         &[encryption.public_key()],

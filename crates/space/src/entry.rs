@@ -30,7 +30,7 @@ pub const READER: u64 = 0;
 pub const WRITER: u64 = 1;
 /// The admin role: also adds readers, writers and admins.
 pub const ADMIN: u64 = 2;
-/// The owner role: also changes policy and protocol, and succeeds the space.
+/// The owner role: also succeeds the space.
 /// Only a genesis gives it, and only to its own author.
 pub const OWNER: u64 = 3;
 
@@ -104,40 +104,6 @@ impl NodeKind {
     }
 }
 
-/// The space policy record (`spaces.md#control-operations`). Fields 2
-/// (public) and 3 (rotate after so many entries) are retired (D102): a
-/// policy that carries them, as one written before did, means what it
-/// would without them, and they are never written.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Policy {
-    /// History shared with new members.
-    pub history_shared: bool,
-}
-
-impl Default for Policy {
-    fn default() -> Policy {
-        Policy {
-            history_shared: true,
-        }
-    }
-}
-
-impl Policy {
-    /// The record form.
-    pub fn to_record(&self) -> Record {
-        Record::new().with(1, self.history_shared)
-    }
-
-    /// Reads the record form; absent fields take their defaults, and the
-    /// retired ones are read as any unknown field is.
-    pub fn from_record(r: &Record) -> Result<Policy, Error> {
-        let d = Policy::default();
-        Ok(Policy {
-            history_shared: r.opt_bool(1)?.unwrap_or(d.history_shared),
-        })
-    }
-}
-
 /// What a successor's `start` says of the space it succeeds
 /// (`spaces.md#the-successor`): fields 3, 4, 6, 8 and 9. Field 7, the old
 /// space's keys, is retired (D106): one written before is read as any
@@ -161,11 +127,13 @@ pub struct Succession {
 #[derive(Clone, Debug, PartialEq)]
 pub enum SpaceOpBody {
     /// 1 `start` (genesis only, and exactly one).
+    ///
+    /// Field 2, the policy, is retired (D111: every member reads a space's
+    /// whole history): a `start` written before with one means what it
+    /// would without it, whatever it held, and none is written.
     Start {
         /// The profile.
         profile: Profile,
-        /// The policy.
-        policy: Policy,
         /// 5: the protocol record
         /// (`evolution.md#declaring-what-you-speak`).
         protocol: Option<Record>,
@@ -184,15 +152,10 @@ pub enum SpaceOpBody {
     /// 4 `leave`: a member's own statement that it has stopped. It changes
     /// nothing about what is valid.
     Leave,
-    /// 5 `rotate`: the keys of superseded epochs, if history is shared.
+    /// 5 `rotate`: the keys of every epoch it supersedes.
     Rotate {
         /// `(epoch id, key)` pairs.
         previous: Vec<(EpochId, [u8; 32])>,
-    },
-    /// 6 `set_policy`.
-    SetPolicy {
-        /// The policy.
-        policy: Policy,
     },
     /// 7 `keep`.
     Keep {
@@ -367,10 +330,6 @@ impl SpaceOp {
                     .get(1)
                     .and_then(Profile::from_value)
                     .ok_or(Error::Malformed("profile"))?,
-                policy: match r.opt_record(2)? {
-                    Some(p) => Policy::from_record(p)?,
-                    None => Policy::default(),
-                },
                 protocol: match r.opt_record(5)? {
                     // written as its table says, or this is no `start`
                     Some(p) => {
@@ -403,9 +362,6 @@ impl SpaceOp {
             4 => SpaceOpBody::Leave,
             5 => SpaceOpBody::Rotate {
                 previous: epoch_keys(r, 1)?,
-            },
-            6 => SpaceOpBody::SetPolicy {
-                policy: Policy::from_record(r.record(1)?)?,
             },
             7 => SpaceOpBody::Keep {
                 key: r.bytes_n(1)?,
@@ -475,24 +431,14 @@ impl SpaceOp {
     }
 
     /// `start`.
-    pub fn start(profile: Profile, policy: &Policy) -> SpaceOp {
-        SpaceOp::from_record(
-            Record::new()
-                .with(0, 1u32)
-                .with(1, profile.to_value())
-                .with(2, policy.to_record()),
-        )
+    pub fn start(profile: Profile) -> SpaceOp {
+        SpaceOp::from_record(Record::new().with(0, 1u32).with(1, profile.to_value()))
     }
 
     /// `start` of a space that succeeds another, or that declares its
     /// protocol: every field of the op. Lists that are empty and a fresh
     /// start that is not one are left out.
-    pub fn start_with(
-        profile: Profile,
-        policy: &Policy,
-        protocol: Option<Record>,
-        from: &Succession,
-    ) -> SpaceOp {
+    pub fn start_with(profile: Profile, protocol: Option<Record>, from: &Succession) -> SpaceOp {
         let judged = from.judged_with.iter().map(|(who, heads)| {
             Record::new()
                 .with(1, *who)
@@ -502,7 +448,6 @@ impl SpaceOp {
             Record::new()
                 .with(0, 1u32)
                 .with(1, profile.to_value())
-                .with(2, policy.to_record())
                 .with_opt(3, from.succeeds)
                 .with_opt(4, from.initial_state.clone())
                 .with_opt(5, protocol)
@@ -554,11 +499,6 @@ impl SpaceOp {
                 ),
             ),
         )
-    }
-
-    /// `set_policy`.
-    pub fn set_policy(policy: &Policy) -> SpaceOp {
-        SpaceOp::from_record(Record::new().with(0, 6u32).with(1, policy.to_record()))
     }
 
     /// `keep`.
@@ -1178,7 +1118,7 @@ mod tests {
         let epoch = EpochKey::from_bytes([7; 32]);
         let wraps = vec![epoch.wrap(member.public_key())];
         let e = SpaceEntryBuilder::genesis([2; 32], [3; 32], epoch.id())
-            .op(SpaceOp::start(Profile::FILES, &Policy::default()))
+            .op(SpaceOp::start(Profile::FILES))
             .wraps(&wraps)
             .time(5)
             .extra_field(20, "future")
@@ -1236,7 +1176,7 @@ mod tests {
         assert_eq!(padded.open(&ring, &[]), Err(Error::Mismatch("wraps hash")));
         // wraps with nothing in the entry to bind them, and the reverse
         let bare = SpaceEntryBuilder::genesis([2; 32], [3; 32], epoch.id())
-            .op(SpaceOp::start(Profile::FILES, &Policy::default()))
+            .op(SpaceOp::start(Profile::FILES))
             .sign(&device)
             .unwrap();
         let bare = SealedEntry::seal(&bare, &epoch, None).unwrap();
@@ -1258,7 +1198,7 @@ mod tests {
         let device = SigningKey::from_seed(&[1; 32]);
         let epoch = EpochKey::from_bytes([7; 32]);
         let e = SpaceEntryBuilder::genesis([2; 32], [3; 32], epoch.id())
-            .op(SpaceOp::start(Profile::FILES, &Policy::default()))
+            .op(SpaceOp::start(Profile::FILES))
             .sign(&device)
             .unwrap();
         let sealed = SealedEntry::seal(&e, &epoch, None).unwrap();
@@ -1391,10 +1331,8 @@ mod tests {
         let no_key = Record::new().with(1, [2u8; 32]).with(3, 10u32);
         not_that_op(op(37).with(3, no_key), 37, "checkpoint, state blob");
         let start = || op(1).with(1, 2u32);
-        not_that_op(start().with(2, "a policy"), 1, "start, policy");
         not_that_op(start().with(5, 7u32), 1, "start, protocol");
         not_that_op(op(1), 1, "start with no profile");
-        not_that_op(op(6), 6, "set_policy with no policy");
         not_that_op(op(9), 9, "set_protocol with no record");
         not_that_op(op(9).with(1, "a protocol"), 9, "set_protocol");
         // field 2 of a protocol record, the extensions, is retired (D104):
@@ -1493,10 +1431,9 @@ mod tests {
             SpaceOp::rotate(&[&EpochKey::from_bytes([1; 32])]),
             SpaceOp::add_member([7; 32], WRITER),
             SpaceOp::add_agent([7; 32], READER, [8; 32]),
-            SpaceOp::set_policy(&Policy::default()),
             SpaceOp::succeed([9; 32]),
             SpaceOp::succeed_with([9; 32], &[[7; 32]]),
-            SpaceOp::start(Profile::RELATIONSHIP, &Policy::default()),
+            SpaceOp::start(Profile::RELATIONSHIP),
             SpaceOp::set_beside([1; 16], 1, Some(Value::from("x"))),
             SpaceOp::delete_beside([1; 16]),
         ];
@@ -1520,11 +1457,15 @@ mod tests {
             fresh_start: true,
         };
         let protocol = Record::new().with(1, [0u8; 32]);
-        let policy = Policy::default();
-        let op = SpaceOp::start_with(Profile::Core(4), &policy, Some(protocol.clone()), &from);
-        // every field is written under its own key; 7 is retired (D106)
+        let op = SpaceOp::start_with(Profile::Core(4), Some(protocol.clone()), &from);
+        // every field is written under its own key; 2 and 7 are retired
+        // (D111, D106)
         for key in 1..=9 {
-            assert_eq!(op.record().contains(key), key != 7, "field {key}");
+            assert_eq!(
+                op.record().contains(key),
+                key != 2 && key != 7,
+                "field {key}"
+            );
         }
         // one written before, with the old keys, reads as if it had none
         let mut old = op.record().clone();
@@ -1548,8 +1489,8 @@ mod tests {
         assert_eq!((*profile, p.as_ref()), (Profile::Core(4), Some(&protocol)));
         assert_eq!(**succession, from);
         // a space that succeeds nothing says none of it
-        let plain = SpaceOp::start(Profile::FILES, &policy);
-        assert!((3..=9).all(|k| !plain.record().contains(k)));
+        let plain = SpaceOp::start(Profile::FILES);
+        assert!((2..=9).all(|k| !plain.record().contains(k)));
         let SpaceOpBody::Start { succession, .. } = plain.body() else {
             panic!("{plain:?}");
         };

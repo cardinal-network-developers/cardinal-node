@@ -12,9 +12,7 @@ use cardinal_space::files::created_node as created;
 use cardinal_space::group::{self, ADMIN, OWNER, WRITER};
 use cardinal_space::relationship;
 use cardinal_space::succession::{self, Verdict};
-use cardinal_space::{
-    EpochKey, Node, NodeId, NodeKind, Policy, SealedEntry, Space, SpaceOp, State, ROOT,
-};
+use cardinal_space::{EpochKey, Node, NodeId, NodeKind, SealedEntry, Space, SpaceOp, State, ROOT};
 
 struct Person {
     log: IdentityLog,
@@ -108,7 +106,6 @@ fn three_for(for_call: bool) -> Three {
     ops.push(group::create_member(&cy.id(), "Cy", true));
     let (mut a, g) = Space::create_with(
         group::GROUP,
-        Policy::default(),
         &ana.log,
         &ana.device.signing,
         &[
@@ -193,7 +190,6 @@ fn succeed_as(
     }
     let (mut s, g) = Space::create_successor(
         group::GROUP,
-        a.policy().clone(),
         &from,
         EpochKey::generate(),
         State::from_canonical(group::GROUP, &at_cut.canonical()).unwrap(),
@@ -315,7 +311,6 @@ fn a_successor_by_someone_else_or_naming_another_space_is_not_followed() {
     // the space it names is another
     let other = Space::create(
         group::GROUP,
-        Policy::default(),
         &t.ana.log,
         &t.ana.device.signing,
         &[t.bo.enc.public_key()],
@@ -1099,7 +1094,6 @@ fn two() -> (Person, Person, [Space; 2]) {
     let (ana, bo) = (person(1), person(2));
     let (mut a, g) = Space::create_with(
         cardinal_space::Profile::RELATIONSHIP,
-        Policy::default(),
         &ana.log,
         &ana.device.signing,
         &[ana.enc.public_key(), bo.enc.public_key()],

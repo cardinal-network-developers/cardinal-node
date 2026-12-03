@@ -2315,6 +2315,8 @@ typed!(OTHER_LOG "other log" OtherLog {
     3 id: [u8; 32],
     4 name: Option<String>,
 });
+// No longer sent (D111: the policy record is retired): `inspect-space`
+// field 21 is gone. Its rows stay, as the last release had them.
 typed!(POLICY "policy" PolicyShown {
     1 history_shared: bool,
     /// No longer used (D102): always false, sent for windows made before.
@@ -2783,7 +2785,9 @@ typed!(fields GroupCreateArgs {
     1 name: Option<String>,
     2 people: Option<Vec<Reference>>,
     3 for_call: Option<bool>,
-    4 history: Option<bool>,
+    // No longer used (D111): every group shares its history with those
+    // added later, and a service passes it over.
+    4 gone history: Option<bool>,
 });
 typed!(
     fields
@@ -3825,7 +3829,7 @@ typed!(
         18 opened: bool,
         19 owner: Option<[u8; 32]>,
         20 pending: u64,
-        21 policy: Option<PolicyShown>,
+        21 gone policy: PolicyShown,
         22 profile: Option<Kind>,
         23 reach: Option<Vec<ReachNode>>,
         24 rejected: Option<u64>,

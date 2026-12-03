@@ -8,7 +8,7 @@ use cardinal_crypto::{HybridKeyPair, RecoveryPhrase};
 use cardinal_encoding::{Record, Value};
 use cardinal_identity::{Created, DeviceKeys, IdentityLog};
 use cardinal_space::application::{self, Document, Family, DOCUMENT_NODE};
-use cardinal_space::{NodeKind, Policy, Profile, Space, SpaceOp, ROOT};
+use cardinal_space::{NodeKind, Profile, Space, SpaceOp, ROOT};
 
 fn field(key: u64, name: &str, ty: u64) -> Value {
     Value::Record(Record::new().with(1, key).with(2, name).with(3, ty))
@@ -94,7 +94,6 @@ fn ana(root: &Document) -> Ana {
     ];
     let (space, _) = Space::create_with(
         Profile::Named(root.name),
-        Policy::default(),
         &log,
         &dev.signing,
         &[encryption.public_key()],

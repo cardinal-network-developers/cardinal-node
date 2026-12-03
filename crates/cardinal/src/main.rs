@@ -701,10 +701,6 @@ enum GroupCmd {
         /// Make it for a call: listed with calls, not with groups.
         #[arg(long)]
         for_call: bool,
-        /// Do not share its history with anyone added later. Nobody can
-        /// be added to such a group.
-        #[arg(long)]
-        no_history: bool,
     },
     /// Keep a group made for a call as an ordinary group, for everyone in
     /// it. It cannot be made one for a call again.
@@ -4051,13 +4047,11 @@ async fn client(cmd: Cmd) -> anyhow::Result<()> {
                     name,
                     people,
                     for_call,
-                    no_history,
                 } => {
                     let args = api::GroupCreateArgs {
                         name: Some(name.clone()),
                         people: rs(people),
                         for_call: for_call.then_some(true),
-                        history: no_history.then_some(false),
                     };
                     let v = ask(&paths, args).await?;
                     println!("Made {}: {}", printable(&v.name), hex::encode(v.group));

@@ -581,7 +581,6 @@ impl Core {
         }
         let (new, genesis) = Space::create_successor(
             profile,
-            sp.policy().clone(),
             &from,
             epoch,
             initial,

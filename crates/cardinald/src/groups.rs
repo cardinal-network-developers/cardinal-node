@@ -246,15 +246,13 @@ pub(crate) fn offer_to(d: &Arc<Daemon>, id: &SpaceId, who: &[[u8; 32]]) -> anyho
 }
 
 /// Makes a group of this person and `who`, and offers it to each of them.
-/// With `for_call` it is one [made for a call](`profiles.md#a-group-made-for-a-call`),
-/// and with `history` false its policy does not share its history with
-/// those added later; left out, it shares it, as before.
+/// With `for_call` it is one [made for a call](`profiles.md#a-group-made-for-a-call`).
+/// Every group shares its history with those added later (D111).
 pub fn create(
     d: &Arc<Daemon>,
     name: &str,
     who: &[api::typed::Reference],
     for_call: bool,
-    history: bool,
 ) -> anyhow::Result<api::GroupCreateReply> {
     let name = name.trim();
     anyhow::ensure!(!name.is_empty(), "a group needs a name");
@@ -266,7 +264,7 @@ pub fn create(
         .collect();
     let id = d
         .core()
-        .create_group_with(name, &me_as, &members, for_call, history)?;
+        .create_group_with(name, &me_as, &members, for_call)?;
     let genesis = {
         let core = d.core();
         let open = core.spaces.get(&id).and_then(|h| h.space.as_ref());
@@ -302,7 +300,6 @@ pub fn add(
             "only an admin of {} can add people",
             g.name
         );
-        shares_history(sp, &g.name)?;
     }
     let theirs = people(d, who)?;
     let members: Vec<([u8; 32], String)> = theirs
@@ -316,18 +313,6 @@ pub fn add(
     d.push(&g.id, vec![bytes]);
     offer(d, &g.id, &g.name, &theirs)?;
     d.bump();
-    Ok(())
-}
-
-/// Nobody is added to a group whose policy does not share its history, nor
-/// added back (`profiles.md#a-group-made-for-a-call`): someone added
-/// without the history could not judge it.
-fn shares_history(sp: &Space, name: &str) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        sp.policy().history_shared,
-        "{name} does not share its history with those added later, so nobody can be added to \
-         it: make a new group for them instead"
-    );
     Ok(())
 }
 
@@ -896,8 +881,7 @@ pub fn rejoin(
     {
         let core = d.core();
         let sp = core.spaces.get(&g.id).and_then(|h| h.space.as_ref());
-        let sp = sp.ok_or_else(|| anyhow::anyhow!("that group is not open yet"))?;
-        shares_history(sp, &g.name)?;
+        sp.ok_or_else(|| anyhow::anyhow!("that group is not open yet"))?;
     }
     d.write_and_push(&g.id, vec![SpaceOp::add_member(me, group::ADMIN)])?;
     d.bump();
@@ -2844,7 +2828,6 @@ pub fn create_by_name(
     name: &str,
     who: &[String],
     for_call: bool,
-    history: bool,
 ) -> anyhow::Result<Json> {
     let name = name.trim();
     anyhow::ensure!(!name.is_empty(), "a group needs a name");
@@ -2856,7 +2839,7 @@ pub fn create_by_name(
         .collect();
     let id = d
         .core()
-        .create_group_with(name, &me_as, &members, for_call, history)?;
+        .create_group_with(name, &me_as, &members, for_call)?;
     let genesis = {
         let core = d.core();
         let open = core.spaces.get(&id).and_then(|h| h.space.as_ref());
@@ -2890,7 +2873,6 @@ pub fn add_by_name(
             "only an admin of {} can add people",
             g.name
         );
-        shares_history(sp, &g.name)?;
     }
     let theirs = people_by_name(d, who)?;
     let members: Vec<([u8; 32], String)> = theirs
@@ -3175,8 +3157,7 @@ pub fn rejoin_by_name(d: &Arc<Daemon>, group: &str) -> anyhow::Result<Json> {
     {
         let core = d.core();
         let sp = core.spaces.get(&g.id).and_then(|h| h.space.as_ref());
-        let sp = sp.ok_or_else(|| anyhow::anyhow!("that group is not open yet"))?;
-        shares_history(sp, &g.name)?;
+        sp.ok_or_else(|| anyhow::anyhow!("that group is not open yet"))?;
     }
     d.write_and_push(&g.id, vec![SpaceOp::add_member(me, group::ADMIN)])?;
     d.bump();

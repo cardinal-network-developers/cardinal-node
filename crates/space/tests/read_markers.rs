@@ -3,7 +3,7 @@
 use cardinal_crypto::{HybridKeyPair, RecoveryPhrase};
 use cardinal_identity::{Created, DeviceKeys, IdentityLog, Power};
 use cardinal_space::relationship;
-use cardinal_space::{NodeId, Policy, Profile, SealedEntry, Space, SpaceOp};
+use cardinal_space::{NodeId, Profile, SealedEntry, Space, SpaceOp};
 
 struct Person {
     log: IdentityLog,
@@ -52,7 +52,6 @@ struct Pair {
 fn relationship_of(ana: Person, bo: Person) -> Pair {
     let (mut a, genesis) = Space::create_with(
         Profile::RELATIONSHIP,
-        Policy::default(),
         &ana.log,
         &ana.devices[0].signing,
         &[ana.enc.public_key(), bo.enc.public_key()],

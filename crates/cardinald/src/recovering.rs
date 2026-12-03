@@ -2204,7 +2204,7 @@ mod tests {
             all.map(|o| o.space).collect::<Vec<_>>()
         };
         let bo_named = || crate::api::typed::Reference::Typed("Bo".into());
-        let made = crate::groups::create(&d, "Garden", &[bo_named()], false, true).unwrap();
+        let made = crate::groups::create(&d, "Garden", &[bo_named()], false).unwrap();
         let group = made.group;
         let garden = crate::api::typed::Reference::Id(group.to_vec());
         assert_eq!(offered(), [group]);

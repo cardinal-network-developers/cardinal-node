@@ -683,9 +683,6 @@ fn space(d: &Daemon, req: &Json) -> anyhow::Result<Json> {
         .collect();
     let root_children = st.children(&ROOT).len();
     let genesis = sp.entry(&sp.id());
-    let policy = sp.policy();
-    out["policy"] = json!({"history_shared": policy.history_shared, "public": false,
-        "rotate_after": 0});
     out["owner"] = json!(sp.owner().map(|o| h(&o)));
     out["creator"] = json!(h(&sp.creator()));
     out["created"] = json!(genesis.and_then(SpaceEntry::time));

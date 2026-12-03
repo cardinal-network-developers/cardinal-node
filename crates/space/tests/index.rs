@@ -15,7 +15,7 @@ use cardinal_encoding::{Int, Record, Value};
 use cardinal_identity::{Created, DeviceKeys, EntryId, IdentityLog};
 use cardinal_space::entry::derived_id;
 use cardinal_space::files::{self, Content, Files};
-use cardinal_space::{NodeId, NodeKind, Policy, Profile, SealedEntry, Space, SpaceOp, State, ROOT};
+use cardinal_space::{NodeId, NodeKind, Profile, SealedEntry, Space, SpaceOp, State, ROOT};
 
 struct One {
     log: IdentityLog,
@@ -37,7 +37,6 @@ fn one(n: u8) -> One {
     .unwrap();
     let (space, genesis) = Space::create(
         Profile::FILES,
-        Policy::default(),
         &log,
         &device.signing,
         &[encryption.public_key()],
@@ -224,10 +223,7 @@ fn what_names_no_parent() {
         ),
         (
             "a control op",
-            vec![
-                SpaceOp::set_policy(&Policy::default()),
-                folder_under(0, "x"),
-            ],
+            vec![SpaceOp::keep([4; 32], &[]), folder_under(0, "x")],
         ),
         (
             "a `set`",

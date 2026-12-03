@@ -7,7 +7,7 @@ use cardinal_crypto::{HybridKeyPair, RecoveryPhrase};
 use cardinal_encoding::{Record, Value};
 use cardinal_identity::{Created, DeviceKeys, IdentityLog};
 use cardinal_space::relationship::{self, Reach};
-use cardinal_space::{reach_node_id, NodeKind, Policy, Profile, Space, SpaceOp, ROOT};
+use cardinal_space::{reach_node_id, NodeKind, Profile, Space, SpaceOp, ROOT};
 
 fn person(n: u8) -> (IdentityLog, HybridKeyPair, DeviceKeys) {
     let d = DeviceKeys::generate();
@@ -44,7 +44,6 @@ fn two() -> Two {
     let (bo, bo_enc, bo_dev) = person(32);
     let (mut space, _) = Space::create_with(
         Profile::RELATIONSHIP,
-        Policy::default(),
         &ana,
         &ana_dev.signing,
         &[ana_enc.public_key(), bo_enc.public_key()],

@@ -476,13 +476,15 @@ fn calendar_at(d: &Dev) -> std::process::Command {
     c
 }
 
-/// The simplified specification (D102 to D110) against a store the release
+/// The simplified specification (D102 to D112) against a store the release
 /// before wrote: a grant this device made to itself as a host (D107), a
 /// group succeeded with the old space's keys in its genesis (`start` field
-/// 7, D106), and an approval for every space of an application (D105).
-/// Updated, the device opens all of it, says it is still a host, writes
-/// its device node in place of the grant once, lists the approval as
-/// covering nothing, and keeps going without a panic.
+/// 7, D106), an approval for every space of an application (D105), and a
+/// group made not to share its history (`start` field 2, D111), which Bo
+/// joined. Updated, the device opens all of it, says it is still a host,
+/// writes its device node in place of the grant once, lists the approval
+/// as covering nothing, writes in both groups, and keeps going without a
+/// panic; and Bo, updated too, reads what it wrote in the second.
 #[test]
 fn a_store_the_old_version_wrote_runs_here() {
     let Some(old) = old_bin() else { return };
@@ -516,6 +518,29 @@ fn a_store_the_old_version_wrote_runs_here() {
         &json!({"cmd": "group-remove", "group": g, "who": "Bo"}),
     );
     let g2 = moved["group"].as_str().unwrap_or(&g).to_owned();
+    // a group that does not share its history with those added later,
+    // which Bo joins: its genesis has a policy (`start` field 2). The old
+    // command line makes it: `history` is no number this build sends.
+    let made = ana.cli(&["group", "create", "Quiet", "Bo", "--no-history"]);
+    let quiet = made.trim().rsplit(": ").next().unwrap().to_owned();
+    assert_eq!(quiet.len(), 64, "{made}");
+    common::ask(
+        &ana,
+        &json!({"cmd": "say", "group": quiet, "text": "quiet before"}),
+    );
+    let offered = |d: &Dev| {
+        let v = common::ask(d, &json!({"cmd": "groups"}));
+        v["offers"]
+            .as_array()
+            .is_some_and(|o| o.iter().any(|o| o["group"] == quiet))
+    };
+    wait("bo is offered quiet", 60, || offered(&bo));
+    common::ask(&bo, &json!({"cmd": "group-join", "group": quiet}));
+    let said = |d: &Dev, text: &str| {
+        let m = common::ask(d, &json!({"cmd": "messages", "group": quiet}));
+        m.to_string().contains(text)
+    };
+    wait("bo reads quiet", 60, || said(&bo, "quiet before"));
     // an approval for every calendar: the old service records the family
     let mut started = calendar_at(&ana)
         .args(["new", "Ana's calendar"])
@@ -574,8 +599,15 @@ fn a_store_the_old_version_wrote_runs_here() {
     let groups = common::ask(&ana, &json!({"cmd": "groups"}));
     assert!(groups.to_string().contains("Family"), "{groups}");
     common::ask(&ana, &json!({"cmd": "say", "group": g2, "text": "after"}));
-    let said = common::ask(&ana, &json!({"cmd": "messages", "group": g2}));
-    assert!(said.to_string().contains("after"), "{said}");
+    let shown = common::ask(&ana, &json!({"cmd": "messages", "group": g2}));
+    assert!(shown.to_string().contains("after"), "{shown}");
+    // the group made not to share its history opens and is written in
+    // (D111: its policy is read as an unknown field)
+    common::ask(
+        &ana,
+        &json!({"cmd": "say", "group": quiet, "text": "quiet after"}),
+    );
+    assert!(said(&ana, "quiet before") && said(&ana, "quiet after"));
     // the approval for every calendar covers nothing now (D105)
     let approvals = common::ask(&ana, &json!({"cmd": "approvals"}));
     let a = &approvals["approvals"][0];
@@ -583,9 +615,20 @@ fn a_store_the_old_version_wrote_runs_here() {
     let listed = calendar_at(&ana).arg("list").output().unwrap();
     assert!(listed.status.success());
     assert!(String::from_utf8_lossy(&listed.stdout).trim().is_empty());
+    // Bo, updated, reads it there, and writes back
+    bo.bin = BIN.into();
+    bo.start_with(&["--no-mount"]);
+    wait("bo reads quiet after", 90, || said(&bo, "quiet after"));
+    common::ask(
+        &bo,
+        &json!({"cmd": "say", "group": quiet, "text": "bo after"}),
+    );
+    wait("ana reads bo", 90, || said(&ana, "bo after"));
     // and once more, from what it wrote itself
     ana.stop();
     ana.start_with(&["--no-mount"]);
     wait("a host after a restart", 30, || status(&ana)["hosts"] == 1);
+    assert!(said(&ana, "bo after"));
     no_panic(&ana);
+    no_panic(&bo);
 }

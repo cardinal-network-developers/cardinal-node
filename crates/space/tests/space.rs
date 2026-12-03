@@ -7,7 +7,7 @@ use cardinal_identity::{Created, DeviceKeys, IdentityLog, Power};
 use cardinal_space::account::{self, Retention};
 use cardinal_space::files::{self, Content, FileKind, Files};
 use cardinal_space::relationship;
-use cardinal_space::{NodeKind, Policy, Profile, SealedEntry, Space, SpaceOp, ROOT};
+use cardinal_space::{NodeKind, Profile, SealedEntry, Space, SpaceOp, ROOT};
 
 struct Person {
     log: IdentityLog,
@@ -66,7 +66,6 @@ fn files_space_across_two_devices() {
     let (d0, d1) = (&p.devices[0], &p.devices[1]);
     let (mut a, genesis) = Space::create(
         Profile::FILES,
-        Policy::default(),
         &p.log,
         &d0.signing,
         &[p.enc.public_key()],
@@ -270,7 +269,6 @@ fn removed_device_and_rotation() {
     };
     let (mut a, _) = Space::create(
         Profile::FILES,
-        Policy::default(),
         &p.log,
         &d0.signing,
         &[p.enc.public_key()],
@@ -355,7 +353,6 @@ fn an_answer_an_earlier_version_kept_in_the_account_is_not_read() {
     let d0 = &p.devices[0];
     let (mut acct, _) = Space::create(
         Profile::ACCOUNT,
-        Policy::default(),
         &p.log,
         &d0.signing,
         &[p.enc.public_key()],
@@ -391,7 +388,6 @@ fn account_space_devices_and_placements() {
     let d0 = &p.devices[0];
     let (mut acct, _) = Space::create(
         Profile::ACCOUNT,
-        Policy::default(),
         &p.log,
         &d0.signing,
         &[p.enc.public_key()],
@@ -523,7 +519,6 @@ fn a_node_of_any_kind_anywhere_is_kept_and_not_shown() {
     let d0 = &p.devices[0];
     let (mut a, genesis) = Space::create(
         Profile::FILES,
-        Policy::default(),
         &p.log,
         &d0.signing,
         &[p.enc.public_key()],
@@ -686,7 +681,6 @@ fn display_names_are_unique() {
     let d0 = &p.devices[0];
     let (mut a, _) = Space::create(
         Profile::FILES,
-        Policy::default(),
         &p.log,
         &d0.signing,
         &[p.enc.public_key()],
@@ -717,7 +711,6 @@ fn a_relationship_has_two_writers_no_owner_and_a_conversation() {
     let stranger = person(13, 0);
     let (mut a, genesis) = Space::create_with(
         Profile::RELATIONSHIP,
-        Policy::default(),
         &ana.log,
         &ana.devices[0].signing,
         &[ana.enc.public_key(), bo.enc.public_key()],
@@ -853,7 +846,6 @@ fn the_canonical_state_says_in_what_order_and_when_nodes_were_made() {
     let d0 = &p.devices[0];
     let (mut a, _) = Space::create(
         Profile::FILES,
-        Policy::default(),
         &p.log,
         &d0.signing,
         &[p.enc.public_key()],
@@ -908,7 +900,6 @@ fn a_restore_brings_back_what_its_delete_took_and_nothing_else() {
     let (d0, d1) = (&p.devices[0], &p.devices[1]);
     let (mut a, genesis) = Space::create(
         Profile::FILES,
-        Policy::default(),
         &p.log,
         &d0.signing,
         &[p.enc.public_key()],
@@ -1000,7 +991,6 @@ fn a_delete_of_what_is_deleted_does_nothing() {
     let (d0, d1) = (&p.devices[0], &p.devices[1]);
     let (mut a, genesis) = Space::create(
         Profile::FILES,
-        Policy::default(),
         &p.log,
         &d0.signing,
         &[p.enc.public_key()],
@@ -1108,7 +1098,6 @@ fn written_beside_supersedes_and_deletes_nothing() {
     let d0 = &p.devices[0];
     let (mut a, _) = Space::create(
         Profile::FILES,
-        Policy::default(),
         &p.log,
         &d0.signing,
         &[p.enc.public_key()],
@@ -1181,24 +1170,12 @@ fn written_beside_supersedes_and_deletes_nothing() {
 
 #[test]
 fn no_space_is_public() {
-    // D102: policy fields 2 (public) and 3 (rotate after so many entries)
-    // are retired. A policy that carries them, as one written before did,
-    // means what it would without them; no entry carries its epoch key in
-    // the clear, and one that does is rejected by any holder.
+    // D102: no entry carries its epoch key in the clear, and one that does
+    // is rejected by any holder.
     let p = person(22, 0);
     let d0 = &p.devices[0];
-    let old = Record::new().with(1, false).with(2, true).with(3, 5u32);
-    let read = Policy::from_record(&old).unwrap();
-    assert_eq!(
-        read,
-        Policy {
-            history_shared: false
-        }
-    );
-    assert_eq!(Policy::default().to_record(), Record::new().with(1, true));
     let (mut a, genesis) = Space::create(
         Profile::FILES,
-        Policy::default(),
         &p.log,
         &d0.signing,
         &[p.enc.public_key()],
@@ -1206,15 +1183,11 @@ fn no_space_is_public() {
     )
     .unwrap();
     assert!(!Record::decode(&genesis.encode()).unwrap().contains(5));
-    // the owner's `set_policy` with the retired fields is valid, and says
-    // only what field 1 says
     let (set, sealed_set) = a
         .write_entry(
             &p.log,
             &d0.signing,
-            vec![SpaceOp::from_record(
-                Record::new().with(0, 6u32).with(1, old),
-            )],
+            vec![files::create_folder(ROOT, "x")],
             None,
         )
         .unwrap();
@@ -1227,6 +1200,118 @@ fn no_space_is_public() {
     let mut b = Space::open_genesis(&genesis, &[&p.enc], Some(p.log.state())).unwrap();
     b.receive(sealed_set, &[&p.enc]).unwrap();
     assert!(b.validity().is_valid(&set));
+}
+
+/// D111 (`spaces.md#distribution`): every member reads a space's whole
+/// history. A `start` with field 2, the retired policy, as 0.1.29 wrote for
+/// a group that was not to share its history, means what it would without
+/// it. An addition starts no epoch, every `rotate` carries the keys it
+/// supersedes, and someone added after a rotation walks back to the
+/// genesis. `set_policy` (op 6) is allowed to no role, the owner's
+/// included.
+#[test]
+fn history_is_always_shared() {
+    use cardinal_space::{EpochKey, SpaceEntryBuilder};
+    let ana = person(31, 0);
+    let ben = person(32, 0);
+    let cy = person(33, 0);
+    let dev = &ana.devices[0];
+    // a group 0.1.29 made with history false
+    let start = Record::new()
+        .with(0, 1u32)
+        .with(1, 4u32)
+        .with(2, Record::new().with(1, false));
+    let epoch0 = EpochKey::generate();
+    let wraps = vec![epoch0.wrap(ana.enc.public_key())];
+    let g = SpaceEntryBuilder::genesis(
+        ana.log.id(),
+        cardinal_space::space::author_head(&ana.log, &dev.key()),
+        epoch0.id(),
+    )
+    .op(SpaceOp::from_record(start))
+    .op(SpaceOp::add_member(
+        ana.log.id(),
+        cardinal_space::group::OWNER,
+    ))
+    .wraps(&wraps)
+    .sign(&dev.signing)
+    .unwrap();
+    let genesis = SealedEntry::seal(&g, &epoch0, Some(wraps)).unwrap();
+    let mut a = Space::open_genesis(&genesis, &[&ana.enc], Some(ana.log.state())).unwrap();
+    assert!(a.validity().is_valid(&a.id()));
+    a.write(
+        &ana.log,
+        &dev.signing,
+        vec![files::create_folder(ROOT, "before")],
+        None,
+    )
+    .unwrap();
+    // adding Ben wraps the current key for him, and starts no epoch
+    let writer = cardinal_space::group::WRITER;
+    let added = a
+        .add_members(
+            &ana.log,
+            &dev.signing,
+            &[(ben.log.id(), writer, ben.enc.public_key())],
+            vec![],
+            None,
+        )
+        .unwrap();
+    assert_eq!(added.epoch(), epoch0.id());
+    assert_eq!(a.current_epoch(), Some(epoch0.id()));
+    let held: Vec<SealedEntry> = a
+        .dag()
+        .log_order()
+        .iter()
+        .map(|x| a.sealed(x).unwrap().clone())
+        .collect();
+    let ring = Space::keys_in(&held, &[&ben.enc]);
+    assert!(Space::open_genesis_with(&genesis, ring, None).is_ok());
+    // a rotation carries the key it supersedes, so Cy, added after it,
+    // opens the genesis too
+    let (_, k1) = a
+        .rotate(
+            &ana.log,
+            &dev.signing,
+            &[ana.enc.public_key(), ben.enc.public_key()],
+            vec![],
+            None,
+        )
+        .unwrap();
+    a.add_members(
+        &ana.log,
+        &dev.signing,
+        &[(cy.log.id(), writer, cy.enc.public_key())],
+        vec![],
+        None,
+    )
+    .unwrap();
+    assert_eq!(a.current_epoch(), Some(k1.id()));
+    let held: Vec<SealedEntry> = a
+        .dag()
+        .log_order()
+        .iter()
+        .map(|x| a.sealed(x).unwrap().clone())
+        .collect();
+    let ring = Space::keys_in(&held, &[&cy.enc]);
+    assert!(ring.get(&epoch0.id()).is_some());
+    let mut c = Space::open_genesis_with(&genesis, ring.clone(), None).unwrap();
+    c.set_identities([ana.log.state(), ben.log.state(), cy.log.state()]);
+    for s in &held[1..] {
+        c.receive(s.clone(), &[&cy.enc]).unwrap();
+    }
+    assert_eq!(c.validity().valid, a.validity().valid);
+    assert_eq!(c.state().canonical(), a.state().canonical());
+    // the owner's `set_policy`, as it was written, is allowed to no role
+    let old = SpaceOp::from_record(
+        Record::new()
+            .with(0, 6u32)
+            .with(1, Record::new().with(1, true)),
+    );
+    let (set, _) = a
+        .write_entry(&ana.log, &dev.signing, vec![old], None)
+        .unwrap();
+    assert!(!a.validity().is_valid(&set));
 }
 
 /// D70 (`profiles.md#reach`). Two of a person's devices are both hosts,
@@ -1252,7 +1337,6 @@ fn every_token_given_is_known_however_the_entries_arrive() {
     let me = p.log.id();
     let (mut a, genesis) = Space::create_with(
         Profile::RELATIONSHIP,
-        Policy::default(),
         &p.log,
         &p.devices[0].signing,
         &[p.enc.public_key(), other.enc.public_key()],
@@ -1312,7 +1396,6 @@ fn two_hosts_setting_the_reach_list_at_once_are_each_one_host() {
     let me = p.log.id();
     let (mut space, _) = Space::create_with(
         Profile::RELATIONSHIP,
-        Policy::default(),
         &p.log,
         &d0.signing,
         &[p.enc.public_key(), other.enc.public_key()],
@@ -1383,7 +1466,6 @@ fn the_lowest_self_node_counts_and_a_petname_may_be_none() {
     let d0 = &p.devices[0];
     let (mut acct, _) = Space::create(
         Profile::ACCOUNT,
-        Policy::default(),
         &p.log,
         &d0.signing,
         &[p.enc.public_key()],
@@ -1466,7 +1548,6 @@ fn a_no_for_a_space_holds_for_its_successor() {
     let d0 = &p.devices[0];
     let (mut acct, _) = Space::create(
         Profile::ACCOUNT,
-        Policy::default(),
         &p.log,
         &d0.signing,
         &[p.enc.public_key()],
@@ -1516,7 +1597,6 @@ fn two_nodes_for_one_contact_are_judged_together() {
     let d0 = &p.devices[0];
     let (mut acct, _) = Space::create(
         Profile::ACCOUNT,
-        Policy::default(),
         &p.log,
         &d0.signing,
         &[p.enc.public_key()],
@@ -1560,7 +1640,6 @@ fn two_records_of_one_contact_merge_and_a_race_stays_safe() {
     let (d0, d1) = (&p.devices[0], &p.devices[1]);
     let (mut a, genesis) = Space::create(
         Profile::ACCOUNT,
-        Policy::default(),
         &p.log,
         &d0.signing,
         &[p.enc.public_key()],
@@ -1617,7 +1696,6 @@ fn two_records_of_one_contact_merge_and_a_race_stays_safe() {
     let mut a2 = {
         let (s, g) = Space::create(
             Profile::ACCOUNT,
-            Policy::default(),
             &p.log,
             &d0.signing,
             &[p.enc.public_key()],
@@ -1683,7 +1761,6 @@ fn a_guardians_node_names_each_commitment() {
     let d0 = &p.devices[0];
     let (mut acct, _) = Space::create(
         Profile::ACCOUNT,
-        Policy::default(),
         &p.log,
         &d0.signing,
         &[p.enc.public_key()],
@@ -1723,7 +1800,6 @@ fn what_comes_back_gives_way_to_what_is_there() {
     let d0 = &p.devices[0];
     let (mut a, _) = Space::create(
         Profile::FILES,
-        Policy::default(),
         &p.log,
         &d0.signing,
         &[p.enc.public_key()],
@@ -1849,7 +1925,6 @@ fn what_comes_back_gives_way_to_what_is_there() {
     };
     let (mut s, _) = Space::create_successor(
         Profile::FILES,
-        Policy::default(),
         &from,
         EpochKey::generate(),
         back,

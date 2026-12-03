@@ -47,10 +47,10 @@ never created, and when to rotate. This implementation follows those
 answers now, and the readings it had to choose in doing so are recorded
 below, each under its section.
 
-## The simplified specification (D102 to D110)
+## The simplified specification (D102 to D112)
 
 `../core` simplified the specification on its branch `simplify` (decisions
-D102 to D110). This implementation follows it as each section below says;
+D102 to D112). This implementation follows it as each section below says;
 what it reads, and what it keeps for data written by 0.1.29 and before:
 
 - **D102, no public spaces.** Nothing is public, and nothing written before
@@ -1017,11 +1017,26 @@ differs or was read:
   field 4 that lists no wraps is still a field 4.
 - **No space is public** (D102). A sealed entry with a field 5, the epoch
   key in the clear, is rejected by any holder as one with any other field
-  its table does not give (`SealedEntry::decode`). Policy fields 2 and 3
-  are read as unknown fields, so a policy written before, which carried
-  `public = 0` and `rotate after = 10000`, means what field 1 says; they
-  are never written, and nothing rotates by count (`tests/space.rs`,
-  `no_space_is_public`). `succeed` field 3 is read as unknown too.
+  its table does not give (`SealedEntry::decode`), and nothing rotates by
+  count (`tests/space.rs`, `no_space_is_public`). `succeed` field 3 is
+  read as unknown.
+- **History is always shared** (D111, `spaces.md#distribution`). `start`
+  field 2, the policy, is read as an unknown field whatever it holds, and
+  never written; `set_policy` (op 6) is an op nobody defined, allowed to
+  no role, the owner's included. An addition wraps the current key for
+  whoever it adds and starts no epoch; a `rotate` carries the key of each
+  epoch current in its causal past that this device holds
+  (`tests/space.rs`, `history_is_always_shared`).
+- **Reading: a group 0.1.29 made not to share its history.** Its rotations
+  carried no older keys, and its additions rotated, so its members hold
+  every key from when they came. It opens and takes new entries here as
+  any group does. `group-add` and `group-rejoin` no longer refuse it
+  (`interface.md`): someone added to it now is given the current key, and
+  can open nothing from before the last epoch 0.1.29 started there, its
+  genesis included, so their device never opens the group. The
+  specification leaves it to the owner to succeed such a group before
+  adding anyone (D111, Cost); nothing here tells the owner so, or
+  succeeds it for them.
 - **A reader's one op.** A `set` whose node is `reach_node_id(author)`
   (`validity.rs`, `class`), of any field, in any profile, an account space
   included.
@@ -1037,8 +1052,8 @@ differs or was read:
 - **Reading: which fields an op must have** (`spaces.md#control-operations`,
   "An op is what its table says only if it is written as the table says").
   The tables do not mark them. Here an op must have: `start` its profile;
-  `add_member` the identity and the role; `set_policy` the policy;
-  `set_protocol` the protocol record; `keep` the key; `succeed` the
+  `add_member` the identity and the role; `set_protocol` the protocol
+  record; `keep` the key; `succeed` the
   successor; `create` the kind and the parent; `set` the node and the key;
   `move`, `delete` and `restore` the node. A name that is absent is the
   empty name, a bool that is absent is false, and a list that is absent
@@ -1053,8 +1068,7 @@ differs or was read:
   field. (What 0.1.13 wrote as `remove_member` reads this way.)
 - **Model mapping of space ops.** `rotate` and every profile op (32 and up,
   known or not) but the author's own reach node count as `app` (writers and
-  up); `set_policy` and `set_protocol` are the owner's alone, in a genesis
-  too; control ops this implementation does not define, ops whose key 0 is
+  up); `set_protocol` is the owner's alone, in a genesis too; control ops this implementation does not define, ops whose key 0 is
   not an integer (D104), and malformed ops are allowed to no role. An `add_member` outside a genesis
   with a role above admin is allowed to no role, whether it names an owner
   or a role there is not (`rules.md` says so only of an owner; `world.py`
@@ -1089,8 +1103,8 @@ differs or was read:
   record` is a field of the base, under the key it had
   (`relationship::NO_RECORD`, 31084432587055983); the key 0.1.17 and
   before wrote, from `no-record`, is still read.
-- **Not applied: `set_policy` and `set_protocol`.** They are judged, and the
-  policy a space runs under is still the one its genesis gave it.
+- **Not applied: `set_protocol`.** It is judged, and the protocol a space
+  speaks is still the one its genesis gave it.
 
 ## Succession (`spec/spaces.md#succession`)
 
@@ -1152,7 +1166,7 @@ What is not built:
   sees of a successor's initial state is shown as anything else is.
 - **What is not counted is not shown.** An addition the cut did not
   carry is not shown to whoever made it, nor a `rotate`, `keep` or change
-  of policy left in the old space; and when a key is removed, nothing
+  of protocol left in the old space; and when a key is removed, nothing
   shows the person what that device wrote that a successor carried, or
   offers to delete it there.
 
@@ -1224,9 +1238,8 @@ Readings:
   with the lower role for whoever is lowered. A member who had left is
   not named, and is among those field 2 of the `succeed` lists as left
   out: the next key would not have been theirs either.
-- **What else the genesis says.** The policy of the old space's genesis
-  (field 1 only); no protocol record; `start` field 7 with the
-  key of the old space's current epoch, where history is shared.
+- **What else the genesis says.** No policy (D111), no protocol record,
+  and no `start` field 7 (D106).
 - **Not sent until the space is known to be open**
   (`spaces.md#ending-a-space`). The space is reconciled with every peer
   in touch that holds it before the `succeed` is written, not before it is
