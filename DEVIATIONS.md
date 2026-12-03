@@ -21,8 +21,9 @@ spaces as far as a group's succession goes. What still differs:
   again ([The store's format](#daemon-mount-and-cli-cardinald-cardinal),
   `docs/install.md`, "Upgrading").
 - **Succession** is built for groups: the owner writes one to take
-  someone out or lower a role, members' devices follow it, post again
-  what it did not carry, and move to the successor that stands when two
+  someone out or lower a role, members' devices follow it, count what of
+  their person's work it did not carry, and move to the successor that
+  stands when two
   conflict ([Succession](#succession-specspacesmdsuccession), below,
   which says what is still missing: above all, nothing keeps a
   succession made by a device that is then removed, and a relationship
@@ -64,6 +65,11 @@ what it reads, and what it keeps for data written by 0.1.29 and before:
 - **D105, one document, one space.** Children and translations are
   malformed, an approval covers one space, and the interface is at `api` 4
   ([Applications](#applications-specprofilesmdapplications-normative-specappsmdthe-application-interface)).
+- **D106, succession is the owner's.** A space with no owner never ends;
+  `start` field 7 and `create` field 5 are not written, and are read as
+  unknown where 0.1.29 wrote them; nothing is posted again on its own, and
+  what a successor did not carry is counted for its author to send again
+  ([Succession](#succession-specspacesmdsuccession)).
 
 ## Encoding (`spec/encoding.md`)
 
@@ -1094,31 +1100,29 @@ What is not built:
   nothing kept fall, and those kept before the loss stand (see
   Guardians). Validity already says that an unkept one by a removed
   key does not count; a device then finds that no successor stands, takes
-  the old space for current again and posts there what it wrote in the
-  successor. Tested after a recovery (`guardians.rs`,
+  the old space for current again and counts there what it wrote in the
+  successor, for its person to send again. Tested after a recovery (`guardians.rs`,
   `a_recovery_undoes_the_lost_devices_successions`): the old group stands
   again for the person, for the member who followed, and for the one
   taken out.
-- **Relationships, and spaces with no owner.** Nothing here writes a
-  `succeed` in one, and no request asks to: a relationship is never
-  started afresh. A device that holds one whose members all named one
-  successor follows nothing, and notes "its members proposed to start it
-  afresh"; a proposal by the other member alone is not shown at all
-  (`spaces.md#following`, "No owner").
+- **Relationships, and spaces with no owner** (D106). Nothing here writes
+  a `succeed` in one, and no request asks to. One written anyway, by
+  0.1.29 or anyone, is allowed to no role: the space never ends, and
+  nothing follows from it.
 - **Offers.** A successor handed on, written by an owner
   this device knows to be frozen, or that does not match the space it
   ends is not followed, as the specification says, and is shown only as
   the group's `ended` reason: not as an offer that can be accepted.
 - **Fresh starts.** Nothing writes a successor marked a fresh start (one
-  that arrives is followed, and nothing is posted again into it).
+  that arrives is followed, and nothing is counted as not carried there).
 - **History** (`spaces.md#what-comes-across`, "History"). The old space
   is kept as any space is; nothing keeps it until every member named has
   written in the successor, or drops it after, and the old history is not
   shown behind the successor's (what the cut carried is in the
   successor's state, which is what clients show). `start` field 7 is
-  written, with the key of the old space's current epoch, and not read:
-  a member added to a successor later reads its initial state and
-  nothing of the history before.
+  retired (D106): not written, and read as an unknown field where
+  0.1.29 wrote it. A member added to a successor later reads its initial
+  state and nothing of the history before.
 - **Light holders** ask nobody for the state at a cut, and **storage
   labels** at hosts are not carried (the old space's chunks stay under
   its label; the successor's entries get one as any space does).
@@ -1127,7 +1131,7 @@ What is not built:
   others saw, and what they wrote before shows them by it. Display only.
 - **Carried over** is not shown: what a member who holds no space before
   sees of a successor's initial state is shown as anything else is.
-- **What is not posted again is not shown.** An addition the cut did not
+- **What is not counted is not shown.** An addition the cut did not
   carry is not shown to whoever made it, nor a `rotate`, `keep` or change
   of policy left in the old space; and when a key is removed, nothing
   shows the person what that device wrote that a successor carried, or
@@ -1243,50 +1247,38 @@ Readings:
   offer, a token, names the successor that stands here
   (`Core::current`). A successor this device followed that no longer
   stands names the one that does, or the old space if none does.
-- **Posting again** (`spaces.md#what-the-successor-does-not-carry`).
-  - What is posted is each valid entry of the old space, accepted for
-    state, that this identity wrote with this device's key and the
-    state at the cut did not accept; and each one it wrote in a
-    successor that no longer stands, but its genesis and what was itself
-    posted again, whose origin is posted instead. Into a fresh start,
-    nothing.
-  - Never what the space it goes into carried, by the entry the work was
-    first written as, from wherever it comes: work a device posted again
-    in a successor that did not stand is not posted again where the one
-    that stands carried it. A successor whose cut cannot be worked out
-    here (a pinned log missing) has nothing posted into it.
-  - In log order, each in one entry; one that has to wait waits, and the
-    rest go on. A node made by someone who is in the successor and may no
-    longer write there counts as gone, and is not waited for. What holds
-    nothing to post again is noted and not looked at again, and nothing
-    is gone through again while neither space changed.
-  - Which entry stands for which is kept in `succession.json` beside the
-    successor, and before an entry is written, the hash of its ops is
-    noted there: after a crash, an entry of this device's with those ops
-    is taken for it, and the work is not posted twice.
-  - Work not posted because the person's role there no longer allows it
-    is counted, and `groups` gives the count as `not_posted`.
-  - Nothing is posted again into a successor until this device has
-    reconciled it with a peer that holds it since it followed, or since
-    it started: who is there is known only then, since someone added
-    after the genesis may not have come with it. Entries of control ops
-    alone (a `succeed`, a `rotate`), and the owner's first entry in a
-    successor written before the genesis set the admin-only values, are
-    nobody's work, and are neither posted nor held back.
-  - "All were members of the space the work was written in" is read as:
-    every member of the space that stands was ever a member of that space.
-    Otherwise the work is held back, `groups` says how much, and
-    `group-post-again` posts it.
-  - A `delete` is posted beside where any node at or beneath it has a
-    value, or a position, written by an entry the original had not seen.
-    A carried node whose position was never moved is not counted by its
-    position.
-  - A field that holds a node id is remapped where the profile declares
-    one, which is the relationship profile alone: a group's "in reply to"
-    keeps the id it had, which names the message if the cut carried it.
+- **Work not carried** (D106, `spaces.md#what-the-successor-does-not-carry`).
+  Nothing is posted again on its own. What is counted, as `held_back` in
+  `groups`, is each valid entry, accepted for state and holding work,
+  that this identity wrote with this device's key in the space a
+  successor stands in place of (or in a successor of it that no longer
+  stands) and that the one standing neither holds nor carried, nor that
+  was sent again already. Into a fresh start, nothing. Entries of
+  control ops alone, and the owner's first entry in a successor, are
+  nobody's work. A successor whose cut cannot be worked out here (a
+  pinned log missing) counts nothing. Where the person's role there no
+  longer lets them write, the count is `not_posted` instead.
+  - **Reading: one device's work.** Each device counts and sends what it
+    wrote itself, so that two of a person's devices never send one piece
+    of work twice; the person sees all of theirs across their devices.
+  - `group-post-again` sends it again, the person having said so
+    (`Core::send_again`, `space::succession::send_again`): each entry as
+    one new entry written now, its application ops as the space that
+    stands can take them. A node it has is named as it is; a `create`
+    whose parent it lacks goes under the nearest node above that it has,
+    or the root; a field naming a node it lacks is left out, and so is an
+    op on such a node. Nothing is written beside, and `create` field 5 is
+    never written. The ops' hash is noted in `succession.json` before the
+    entry is written, so that one written just before a crash is found
+    and not sent twice; which entry stands for which is kept there too,
+    and 0.1.29's notes of what it posted again are read the same way, so
+    work it posted is not counted again.
+  - `create` field 5, written by 0.1.29 when it posted work again, is
+    read as an unknown field: the node is a new node, and an op naming
+    the id it had names nothing (`State::now_called`).
 - **Two successions** (`spaces.md#ending-a-space`, "One successor
   stands"). A device that followed one that no longer stands follows the
-  one that does, and posts again there what it wrote in the other; the
+  one that does, and counts there what it wrote in the other; the
   owner's devices note each successor of theirs that did not stand, which
   `groups` gives as `did_not_stand`, for the person to do again what it
   was for. Nothing asks before following, so a member left out of the one
@@ -1414,8 +1406,8 @@ Readings:
 - **Written beside.** A `set` written beside adds its value and supersedes
   none; a `delete` written beside deletes nothing and flags the node delete
   conflict, and does nothing on a node that is already deleted. They are
-  written for work posted again after a succession, and for a local change
-  of what came from elsewhere and was not shown yet
+  written for a local change of what came from elsewhere and was not shown
+  yet
   ([Daemon](#daemon-mount-and-cli-cardinald-cardinal), "What a local change
   has seen").
 ## Applications (`spec/profiles.md#applications-normative`, `spec/apps.md#the-application-interface`)
@@ -2220,8 +2212,7 @@ Not implemented yet (the next milestone):
   it was untouched (a delete that yields would have taken that). **Readings:**
   where the version this device had seen is still a value beside the unseen
   one (two that were in conflict), the `set` beside leaves it too, a
-  conflict of three; and "beside" is widened from posting again after a
-  succession to this. (Before, such ops went in an entry of their own with
+  conflict of three. (Before, such ops went in an entry of their own with
   older parents, `Space::write_concurrent`, and were written normally, with
   a warning, where an epoch had begun since; that is gone, and
   `write_concurrent` is left to tests, which play another device with it.)
@@ -2886,9 +2877,6 @@ asks for around that is not built yet.
 - **Of two member nodes for one person**, the one read is the one with the
   smaller id, as before. Nothing in the specification says which; a `move`
   must not change it.
-- A delete posted again (`plan_repost`) is written beside for what is beneath
-  its node as a delete sees it: not for a placeless node put there, nor for
-  where one was put.
 
 ### Calls with several people (D92 to D94, `profiles.md#a-group-made-for-a-call`)
 
@@ -3036,7 +3024,7 @@ Readings chosen where the specification is silent, and what is not built:
     host here" (`account::successor_ops`).
   - **Reading: a no said after the cut** (`core/succession.rs`
     `say_no_again`). The successor carries the list as it was at the
-    cut, and no `set` of a reach node is posted again, so a no said in
+    cut, and no `set` of a reach node is sent again, so a no said in
     the old space on a device that had not followed yet would leave the
     successor naming the hosts. Where the person's list in the old space
     was set after the cut and the record still says the no, their device

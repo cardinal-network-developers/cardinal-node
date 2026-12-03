@@ -11,7 +11,7 @@ use cardinal_space::entry::Succession;
 use cardinal_space::files::created_node as created;
 use cardinal_space::group::{self, ADMIN, OWNER, WRITER};
 use cardinal_space::relationship;
-use cardinal_space::succession::{self, Plan, Verdict};
+use cardinal_space::succession::{self, Verdict};
 use cardinal_space::{
     EpochKey, Node, NodeId, NodeKind, Policy, SealedEntry, Space, SpaceOp, State, ROOT,
 };
@@ -330,7 +330,7 @@ fn a_successor_by_someone_else_or_naming_another_space_is_not_followed() {
 }
 
 #[test]
-fn what_the_cut_left_behind_is_posted_again_beside_what_its_writer_had_not_seen() {
+fn what_the_cut_left_behind_is_sent_again_as_new_work() {
     let mut t = three();
     // Bo, an admin, writes, and edits the group's name, before he hears of
     // the end.
@@ -373,37 +373,30 @@ fn what_the_cut_left_behind_is_posted_again_beside_what_its_writer_had_not_seen(
     let [a, b, _] = &mut t.spaces;
     sync(a, b, &t.bo.enc);
     assert!(said(&s).iter().all(|m| m != "written before he heard"));
-    // Bo's device posts again what it wrote that the cut left behind.
-    let none = |_: &EntryId| None;
-    let plan = succession::plan_repost(b, &bo_said, &s, &none);
-    let Plan::Post(r) = plan else {
-        panic!("{plan:?}")
-    };
-    s.write(&t.bo.log, &t.bo.device.signing, r.ops, Some(5))
+    // Nothing is posted again on its own (D106): Bo's work stays in the
+    // old space, valid there. He sends it again when he says so, as new
+    // entries written now.
+    let ops = succession::send_again(b, &bo_said, &s).expect("a message");
+    assert!(ops.iter().all(|op| !op.record().contains(5)), "no field 5");
+    s.write(&t.bo.log, &t.bo.device.signing, ops, Some(5))
         .unwrap();
     assert!(said(&s).iter().any(|m| m == "written before he heard"));
-    // His rename had not seen Ana's: it stands beside it, in conflict.
-    let Plan::Post(r) = succession::plan_repost(b, &bo_named, &s, &none) else {
-        panic!()
-    };
-    assert!(r.ops.iter().all(|op| op.record().get(4).is_some()));
-    s.write(&t.bo.log, &t.bo.device.signing, r.ops, Some(6))
+    // His rename is written now: plain, never beside, and it replaces
+    // what is there as any rename he writes there does.
+    let ops = succession::send_again(b, &bo_named, &s).expect("a rename");
+    assert!(ops.iter().all(|op| op.record().get(4).is_none()));
+    s.write(&t.bo.log, &t.bo.device.signing, ops, Some(6))
         .unwrap();
     let c = relationship::conversation(&s).unwrap();
-    assert!(s.state().node(&c).unwrap().in_conflict(1));
-    // A message's own `create` lists the id it had, and a reply to it
-    // waits for nothing.
-    let posted = relationship::messages(&s);
-    let again = posted
-        .iter()
-        .find(|m| m.text == "written before he heard")
-        .unwrap();
+    assert!(!s.state().node(&c).unwrap().in_conflict(1));
+    // The message sent again is a new node: the old id names nothing
+    // there.
     let old = relationship::messages(b);
     let was = old
         .iter()
         .find(|m| m.text == "written before he heard")
         .unwrap();
-    assert_eq!(s.state().now_called(&was.id), Some(again.id));
+    assert_eq!(s.state().now_called(&was.id), None);
 }
 
 #[test]
@@ -1381,7 +1374,7 @@ fn a_canonical_state_that_is_no_tree_is_refused() {
 }
 
 #[test]
-fn a_node_whose_maker_can_no_longer_write_is_not_waited_for() {
+fn work_on_a_node_the_successor_lacks_goes_to_the_nearest_it_has() {
     let mut t = three();
     // Cy writes, Bo reacts to it, and neither reaches Ana before she
     // makes Cy a reader.
@@ -1416,16 +1409,12 @@ fn a_node_whose_maker_can_no_longer_write_is_not_waited_for() {
     ];
     let refs: Vec<_> = keys.iter().collect();
     let (s, _, _) = succeed(&mut t, &named, &refs);
-    // Cy cannot post his message again there: Bo's reaction goes ahead
-    // without it, at the nearest node the successor has.
-    let none = |_: &EntryId| None;
-    let plan = succession::plan_repost(&t.spaces[1], &reaction, &s, &none);
-    let Plan::Post(r) = plan else {
-        panic!("{plan:?}")
-    };
+    // Cy's message is not in the successor: Bo's reaction, sent again,
+    // goes at the nearest node the successor has.
+    let ops = succession::send_again(&t.spaces[1], &reaction, &s).expect("a reaction");
     let c = relationship::conversation(&s).unwrap();
     assert_eq!(
-        r.ops[0].record().get(2).and_then(|v| v.as_bytes()),
+        ops[0].record().get(2).and_then(|v| v.as_bytes()),
         Some(&c[..])
     );
 }

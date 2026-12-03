@@ -1367,6 +1367,9 @@ typed!(
         /// Why it ended, where nothing stands in its place.
         4 ended: Option<String>,
         5 group: [u8; 32],
+        /// How many entries of this device's work the group did not carry
+        /// when it was succeeded, which `group-post-again` sends again on
+        /// the person's word (D106: nothing is posted again on its own).
         6 held_back: u64,
         7 introductions: bool,
         8 last: Option<Last>,
@@ -1374,6 +1377,8 @@ typed!(
         /// Who moved it here, and what that changed.
         10 moved: Option<GroupChange>,
         11 name: String,
+        /// As `held_back`, where the person's role in the group no longer
+        /// lets them send it again.
         12 not_posted: u64,
         /// No longer used (D102: no space is public): always false, and
         /// sent only so that windows made for api 3 read the reply.

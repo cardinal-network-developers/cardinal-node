@@ -513,14 +513,14 @@ pub async fn set_role(
     })
 }
 
-/// Posts again in a group what this device wrote before it moved on and
-/// held back, because someone is there it was written without: its person
-/// says to (`spaces.md#what-the-successor-does-not-carry`).
+/// Sends again in a group the work this device wrote that it did not
+/// carry: its person says to (`spaces.md#what-the-successor-does-not-carry`,
+/// D106). Each is a new entry written now.
 pub fn post_again(d: &Arc<Daemon>, group: Ref<'_>) -> anyhow::Result<api::GroupPostAgainReply> {
     let g = joined_ref(d, group)?;
     let held = d.core().held_back(&g.id);
-    anyhow::ensure!(held > 0, "nothing of yours is held back from {}", g.name);
-    let n = crate::following::post_held_back(d, &g.id);
+    anyhow::ensure!(held > 0, "nothing of yours was left out of {}", g.name);
+    let n = crate::following::post_held_back(d, &g.id)?;
     Ok(api::GroupPostAgainReply { posted: n as u64 })
 }
 
@@ -1634,7 +1634,7 @@ pub fn list_of(core: &Core) -> api::GroupsReply {
             did_not_stand: lost,
             did_not_stand_changes,
             held_back: core.held_back(id) as u64,
-            not_posted: core.spaces.get(id).map_or(0, |h| h.notes().not_posted) as u64,
+            not_posted: core.not_sendable(id) as u64,
             was: sp.succeeds(),
             group: *id,
             name,
@@ -3820,7 +3820,7 @@ pub fn list_of_by_name(core: &Core) -> Json {
             "did_not_stand": lost_ids,
             "did_not_stand_changes": lost,
             "held_back": core.held_back(id),
-            "not_posted": core.spaces.get(id).map_or(0, |h| h.notes().not_posted),
+            "not_posted": core.not_sendable(id),
             "was": sp.succeeds().map(hex::encode),
             "group": hex::encode(id),
             "name": name,
@@ -3895,8 +3895,8 @@ fn rejoinable_json_by_name(core: &Core, me: &[u8; 32]) -> Vec<Json> {
 pub fn post_again_by_name(d: &Arc<Daemon>, group: &str) -> anyhow::Result<Json> {
     let g = joined_by_name(d, group)?;
     let held = d.core().held_back(&g.id);
-    anyhow::ensure!(held > 0, "nothing of yours is held back from {}", g.name);
-    let n = crate::following::post_held_back(d, &g.id);
+    anyhow::ensure!(held > 0, "nothing of yours was left out of {}", g.name);
+    let n = crate::following::post_held_back(d, &g.id)?;
     Ok(json!({"posted": n}))
 }
 

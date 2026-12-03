@@ -15,8 +15,8 @@ use cardinal_space::SpaceId;
 use crate::core::{short, Succeeded};
 use crate::daemon::Daemon;
 
-/// Follows every successor that stands and can be checked, posts again
-/// what is to be posted again, and sends what that wrote.
+/// Follows every successor that stands and can be checked, and sends
+/// what that wrote.
 ///
 /// What this device holds of a space it has just followed is fetched from
 /// the members in touch, whatever they wrote there before it came; and so
@@ -56,8 +56,8 @@ pub fn follow(d: &Arc<Daemon>) {
             }
         });
     }
-    // A successor is reconciled with a peer before anything is posted
-    // again there: who is in it is known only then.
+    // A successor is reconciled with a peer once it is followed: who is in
+    // it is known only then.
     let unsynced = d.core().unsynced_successors();
     for space in unsynced {
         {
@@ -86,7 +86,7 @@ pub fn follow(d: &Arc<Daemon>) {
     }
 }
 
-/// The successors being reconciled before posting again.
+/// The successors being reconciled once followed.
 static SYNCING: std::sync::Mutex<Vec<SpaceId>> = std::sync::Mutex::new(Vec::new());
 
 /// The successors whose initial state is being fetched.
@@ -143,18 +143,17 @@ fn fetch_blob(d: &Arc<Daemon>, reference: &cardinal_encoding::Record) -> anyhow:
     Err(last)
 }
 
-/// Posts again the work held back from `space`, its person having said so.
-pub fn post_held_back(d: &Arc<Daemon>, space: &SpaceId) -> usize {
-    let written = d.core().post_again_all(true);
-    let mut n = 0;
-    for (into, entries) in written {
-        if into == *space {
-            n += entries.len();
-        }
-        d.push(&into, entries);
+/// Sends again into `space` the work of this device's that it did not
+/// carry, its person having said so (D106). Gives how many entries it
+/// wrote.
+pub fn post_held_back(d: &Arc<Daemon>, space: &SpaceId) -> anyhow::Result<usize> {
+    let written = d.core().send_again(space)?;
+    let n = written.len();
+    if n > 0 {
+        d.push(space, written);
     }
     d.bump();
-    n
+    Ok(n)
 }
 
 /// Reconciles `space` with every peer in touch that holds it: this

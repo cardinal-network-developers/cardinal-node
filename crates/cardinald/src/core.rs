@@ -625,9 +625,10 @@ pub struct Holder {
     /// What following was last judged on here, while nothing it rests on
     /// has changed: the verdict noted stands.
     pub(crate) follow_checked: Option<[u8; 32]>,
-    /// By source space: how things stood when this device last posted
-    /// again from it into this one, and found nothing more to do.
-    pub(crate) post_marks: HashMap<SpaceId, [u64; 4]>,
+    /// How many entries of this device's work this space did not carry,
+    /// which its person may send again here, and how many their role here
+    /// no longer lets them send (D106): as last counted.
+    pub(crate) uncarried: (usize, usize),
     /// Where the initial state of a successor is kept, as its canonical
     /// state, once it was checked or written here.
     initial_at: PathBuf,
@@ -738,7 +739,7 @@ impl Holder {
             foreign_ids: Default::default(),
             foreign_opened: HashMap::new(),
             follow_checked: None,
-            post_marks: HashMap::new(),
+            uncarried: (0, 0),
             initial_at: Self::dir(paths, &id).join("initial-state.bin"),
             notes: Notes::default(),
             notes_at: Self::dir(paths, &id).join("succession.json"),
@@ -7264,7 +7265,7 @@ mod tests {
     }
 
     #[test]
-    fn a_member_away_follows_later_and_posts_again_what_it_wrote() {
+    fn a_member_away_follows_later_and_sends_again_what_it_wrote() {
         let ([mut ana, mut bo, mut cy], g) = family();
         let stores = [(); 3].map(|_| cardinal_blob::MemStore::new());
         // A file in the group, before.
@@ -7315,10 +7316,15 @@ mod tests {
         bo.takes(&s, &ana.set_of(&s));
         bo.core.follow(&stores[1]);
         assert!(bo.said(&s).contains(&"while bo was away".to_owned()));
-        // What he wrote that the cut did not carry is posted again there,
-        // once, and reaches Ana.
+        // What he wrote that the cut did not carry is not posted again on
+        // its own (D106): he is told, and sends it again, once, and it
+        // reaches Ana.
+        assert!(!bo.said(&s).contains(&"written while away".to_owned()));
+        assert_eq!(bo.core.held_back(&s), 1);
+        bo.core.send_again(&s).unwrap();
         assert!(bo.said(&s).contains(&"written while away".to_owned()));
         bo.core.follow(&stores[1]);
+        assert!(bo.core.send_again(&s).unwrap().is_empty());
         let n = bo
             .said(&s)
             .iter()
@@ -7327,7 +7333,7 @@ mod tests {
         assert_eq!(n, 1);
         ana.syncs(&bo, &s, &stores[0]);
         assert!(ana.said(&s).contains(&"written while away".to_owned()));
-        // and was posted by Bo's own device, which wrote it
+        // and was sent by Bo's own device, which wrote it
         let again = relationship::messages(ana.space(&s));
         let m = again
             .iter()
@@ -7406,8 +7412,8 @@ mod tests {
         assert_ne!(goes.core.current(&g), win);
         let (why, _) = goes.core.succession_news(&g);
         assert!(why.unwrap().contains("left out"));
-        // What Ana wrote in the one that did not stand is not posted
-        // where someone is that it was written without, until she says.
+        // What Ana wrote in the one that did not stand is not posted again
+        // on its own (D106): it is counted for her, who may send it again.
         let (writer, lost_text) = if win == s1 {
             (&mut ana2, "ana in the second")
         } else {
@@ -7423,8 +7429,8 @@ mod tests {
             1,
             "{listed}"
         );
-        let posted = writer.core.post_again_all(true);
-        assert!(!posted.is_empty());
+        let posted = writer.core.send_again(&win).unwrap();
+        assert_eq!(posted.len(), 1);
         assert!(writer.said(&win).contains(&lost_text.to_owned()));
         assert_eq!(writer.core.held_back(&win), 0);
     }
@@ -7470,10 +7476,12 @@ mod tests {
     }
 
     #[test]
-    fn work_the_standing_cut_carried_is_not_posted_again_from_a_rival() {
+    fn work_the_standing_cut_carried_is_not_counted_again_from_a_rival() {
         // Two of Ana's devices each take Cy out; one held Bo's message,
-        // the other did not. Bo follows the one without it and posts it
-        // there; when the one with it stands, it is not posted again.
+        // the other did not. Bo follows the one without it, where his
+        // message is counted as not carried, and sends it again; when the
+        // one with it stands, it is not counted again, and what he wrote
+        // in the first is.
         for _ in 0..40 {
             let ([mut ana, mut bo, _cy], g) = family();
             let stores = [(); 3].map(|_| cardinal_blob::MemStore::new());
@@ -7512,13 +7520,21 @@ mod tests {
             let n = |p: &Person, sp: &SpaceId| {
                 p.said(sp).iter().filter(|m| *m == "bo's before").count()
             };
-            assert_eq!(n(&bo, &s1), 1, "posted again where it was not carried");
-            let later = bo.says(&s1, "bo's in the first");
-            let _ = later;
+            assert_eq!(n(&bo, &s1), 0, "nothing is posted again on its own");
+            assert_eq!(bo.core.held_back(&s1), 1);
+            assert_eq!(bo.core.send_again(&s1).unwrap().len(), 1);
+            assert_eq!(n(&bo, &s1), 1);
+            assert_eq!(bo.core.held_back(&s1), 0);
+            bo.says(&s1, "bo's in the first");
             bo.syncs(&ana2, &g, &stores[1]);
             assert_eq!(bo.core.current(&g), s2);
             assert!(bo.holds(&s2));
             bo.core.follow(&stores[1]);
+            // carried there, and not counted again; what he wrote in the
+            // first is
+            assert_eq!(n(&bo, &s2), 1, "{:?}", bo.said(&s2));
+            assert_eq!(bo.core.held_back(&s2), 1);
+            bo.core.send_again(&s2).unwrap();
             assert_eq!(n(&bo, &s2), 1, "{:?}", bo.said(&s2));
             assert!(bo.said(&s2).contains(&"bo's in the first".to_owned()));
             return;
@@ -7527,7 +7543,7 @@ mod tests {
     }
 
     #[test]
-    fn a_posting_again_written_before_a_crash_is_not_written_twice() {
+    fn work_sent_again_before_a_crash_is_not_written_twice() {
         let ([mut ana, mut bo, _cy], g) = family();
         let store = cardinal_blob::MemStore::new();
         bo.says(&g, "unheard");
@@ -7538,6 +7554,8 @@ mod tests {
             .new;
         bo.syncs(&ana, &g, &store);
         let n = |p: &Person| p.said(&s).iter().filter(|m| *m == "unheard").count();
+        assert_eq!(n(&bo), 0);
+        bo.core.send_again(&s).unwrap();
         assert_eq!(n(&bo), 1);
         // As if it stopped after writing and before noting it.
         let h = bo.core.spaces.get_mut(&s).unwrap();
@@ -7553,12 +7571,14 @@ mod tests {
             .ops()
             .to_vec();
         h.notes.pending.insert(origin, ops_hash(&ops));
-        h.post_marks.clear();
         bo.core.follow(&store);
+        assert_eq!(n(&bo), 1, "nothing is posted again on its own");
+        bo.core.send_again(&s).unwrap();
         assert_eq!(n(&bo), 1);
         let h = &bo.core.spaces[&s];
         assert!(h.notes.pending.is_empty());
         assert_eq!(h.notes.posted.len(), 1);
+        assert_eq!(bo.core.held_back(&s), 0);
     }
 
     #[test]
@@ -7649,7 +7669,7 @@ mod tests {
     }
 
     #[test]
-    fn work_is_held_back_until_the_successor_is_heard_from() {
+    fn work_not_carried_is_counted_and_never_posted_on_its_own() {
         let ([mut ana, bo, mut cy], g) = family();
         let stores = [(); 3].map(|_| cardinal_blob::MemStore::new());
         let mut dee = Person::new();
@@ -7666,22 +7686,20 @@ mod tests {
         let _ = bo;
         let dee_shown = [(dee.id(), "Dee".to_owned())];
         ana.core.add_to_group(&s, &dee_shown).unwrap();
-        // Cy hears of the end and follows, with the genesis alone: nothing
-        // is posted again before he has heard from someone holding it.
+        // Cy hears of the end and follows: his work stays where he wrote
+        // it, and is counted for him (D106).
         cy.core.ingest_space(g, &ana.set_of(&g)).unwrap();
         cy.core.follow(&stores[2]);
         assert!(cy.holds(&s));
         assert!(!cy.said(&s).contains(&"cy, unheard".to_owned()));
-        assert_eq!(cy.core.held_back(&s), 0);
-        assert_eq!(cy.core.unsynced_successors(), [s]);
-        // Then he does, and Dee is there: his work waits for him.
+        assert_eq!(cy.core.held_back(&s), 1);
         cy.takes(&s, &ana.set_of(&s));
         cy.core.mark_synced(&s);
         cy.core.follow(&stores[2]);
         assert!(!cy.said(&s).contains(&"cy, unheard".to_owned()));
         assert_eq!(cy.core.held_back(&s), 1);
-        // The owner has nothing of hers held back: her `succeed` is no
-        // work of anyone's.
+        // The owner has nothing of hers counted: her `succeed` is no work
+        // of anyone's.
         ana.core.mark_synced(&s);
         ana.core.follow(&stores[0]);
         assert_eq!(ana.core.held_back(&s), 0);

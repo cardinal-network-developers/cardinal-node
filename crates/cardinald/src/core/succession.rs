@@ -15,17 +15,17 @@
 //!   account whose field 4 names the old space ([`Core::follow`]). Its own
 //!   check of the initial state is the blob it makes of the state at the
 //!   cut as it works it out: the same reference, or not what it says.
-//! - **Posting again.** The device posts again, into the space that
-//!   stands, what it wrote that the successor does not carry, and what it
-//!   wrote in a successor that no longer stands; never into a space with
-//!   someone the work was written without, unless its person says so.
+//! - **What was not carried** (D106). Nothing is posted again on its own:
+//!   the work this device wrote that the space that stands did not carry
+//!   stays valid where it was written, and is counted for its person, who
+//!   may send it again as new entries written now ([`Core::send_again`]).
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use cardinal_blob::{ConvergenceSecret, ObjectStore};
 use cardinal_space::entry::{Succession, OWNER};
 use cardinal_space::relationship::{self, Reach};
-use cardinal_space::succession::{self as plan, Plan, Verdict};
+use cardinal_space::succession::{self as plan, Verdict};
 use cardinal_space::{EpochKey, SpaceOpBody, State};
 
 use super::*;
@@ -33,18 +33,12 @@ use super::*;
 /// What a device noted of succession in one space.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Notes {
-    /// Entries here that post work again, in hex, each with the entry it
-    /// stands for in the space that work was first written in.
+    /// Entries here that send work again, in hex, each with the entry it
+    /// stands for in the space that work was first written in: written by
+    /// [`Core::send_again`], or by a version before D106 posting it again
+    /// on its own. What they stand for is not counted again.
     #[serde(default)]
     pub posted: BTreeMap<String, String>,
-    /// Work of this device's from another space, in hex, with that space:
-    /// held back from being posted here until its person says, since
-    /// someone is here it was written without.
-    #[serde(default)]
-    pub held_back: BTreeMap<String, String>,
-    /// Work looked at and found to hold nothing to post again here.
-    #[serde(default)]
-    pub nothing: BTreeSet<String>,
     /// What this device made of the successor that stands, where it does
     /// not follow it: shown to the person.
     #[serde(default)]
@@ -53,22 +47,18 @@ pub struct Notes {
     /// stand, in hex: shown to them, who do again what each was for.
     #[serde(default)]
     pub did_not_stand: BTreeSet<String>,
-    /// Work being posted again here, by the entry it stands for (hex),
-    /// with the hash of the ops written for it: noted before the entry is
+    /// Work being sent again here, by the entry it stands for (hex), with
+    /// the hash of the ops written for it: noted before the entry is
     /// written, so that one written just before a crash is found and not
-    /// posted twice.
+    /// sent twice.
     #[serde(default)]
     pub pending: BTreeMap<String, String>,
-    /// Work of this device's not posted here because its person's role
-    /// here no longer allows it: shown to them.
-    #[serde(default)]
-    pub not_posted: usize,
     /// A successor opened on an initial state fetched from someone, which
     /// this device had nothing to check against: checked as soon as the
     /// space it succeeds is held here.
     #[serde(default)]
     pub unchecked: bool,
-    /// Entries here that are nobody's work to post again: the owner's
+    /// Entries here that are nobody's work to send again: the owner's
     /// first entry in a successor, which sets again what the old space
     /// resolved, and concerned the succession alone.
     #[serde(default)]
@@ -124,7 +114,7 @@ pub struct Succeeded {
 /// Entries written in one space, to send.
 type Written = (SpaceId, Vec<Vec<u8>>);
 
-/// What identifies the ops of a posting again: the hash of their records.
+/// What identifies the ops of work sent again: the hash of their records.
 pub(crate) fn ops_hash(ops: &[SpaceOp]) -> String {
     let mut h = blake3::Hasher::new();
     for op in ops {
@@ -501,12 +491,17 @@ impl Core {
         }
     }
 
-    /// How much work of this device's is held back from `space`, until its
-    /// person says to post it there.
+    /// How many entries of this device's work `space` did not carry, which
+    /// its person may send again there (D106), as last counted.
     pub fn held_back(&self, space: &SpaceId) -> usize {
-        self.spaces
-            .get(space)
-            .map_or(0, |h| h.notes.held_back.len())
+        self.spaces.get(space).map_or(0, |h| h.uncarried.0)
+    }
+
+    /// How many entries of this device's work `space` did not carry that
+    /// its person's role there no longer lets them send again, as last
+    /// counted.
+    pub fn not_sendable(&self, space: &SpaceId) -> usize {
+        self.spaces.get(space).map_or(0, |h| h.uncarried.1)
     }
 
     /// The owner succeeds `space` with a successor naming `named`, each
@@ -552,19 +547,12 @@ impl Core {
         let at_cut = sp.state_at(&cut, states, &ids)?;
         let epoch = EpochKey::generate();
         let (initial, canonical) = initial_ref(store, &epoch, &at_cut)?;
-        let mut old_keys = Vec::new();
-        if sp.policy().history_shared {
-            if let Some(e) = sp.current_epoch() {
-                if let Some(k) = sp.keyring().get(&e) {
-                    old_keys.push((e, *k.bytes()));
-                }
-            }
-        }
+        // `start` field 7, the old space's keys, is retired (D106): members
+        // added to the successor read only the successor
         let from = Succession {
             succeeds: Some(*space),
             initial_state: Some(initial),
             cut,
-            old_keys,
             judged_with: judged,
             fresh_start: false,
         };
@@ -662,8 +650,8 @@ impl Core {
     }
 
     /// Follows every successor that stands, as far as this device can
-    /// check each, and posts again what is to be posted again. Returns
-    /// what was written, by space, to send.
+    /// check each, and counts the work each did not carry. Returns what
+    /// was written, by space, to send.
     pub fn follow<S: ObjectStore>(&mut self, store: &S) -> Vec<(SpaceId, Vec<Vec<u8>>)> {
         let mut out = Vec::new();
         if self.identity.is_none() {
@@ -691,7 +679,7 @@ impl Core {
         out.extend(self.account_for_followed());
         out.extend(self.say_no_again());
         self.note_did_not_stand();
-        out.extend(self.post_again_all(false));
+        self.count_uncarried();
         out
     }
 
@@ -1123,30 +1111,35 @@ impl Core {
         Some(carried)
     }
 
-    /// Posts again, into every space that stands here, what this device
-    /// wrote that is to be posted again there
-    /// (`spaces.md#what-the-successor-does-not-carry`). With `asked`, the
-    /// work held back from a space with someone it was written without is
-    /// posted too: its person said so.
-    pub fn post_again_all(&mut self, asked: bool) -> Vec<(SpaceId, Vec<Vec<u8>>)> {
-        let mut out = Vec::new();
+    /// Counts, for every space that stands here, this device's work that it
+    /// did not carry ([`Self::uncarried`]), and how much of it its person's
+    /// role there no longer lets them send again.
+    fn count_uncarried(&mut self) {
         let held: Vec<SpaceId> = self.spaces.keys().copied().collect();
+        let me = self.me();
         for into in held {
-            // nothing is written where another stands, or nothing does
             let ended = self.spaces[&into].space.as_ref().is_none_or(|s| s.ended());
-            if ended || self.is_superseded(&into) {
-                continue;
-            }
-            match self.post_again_into(&into, asked) {
-                Ok(written) if !written.is_empty() => out.push((into, written)),
-                Ok(_) => {}
-                Err(e) => tracing::debug!("space {}: posting again: {e:#}", short(&into)),
+            let n = if ended || self.is_superseded(&into) {
+                0
+            } else {
+                self.uncarried(&into).len()
+            };
+            let may = self.spaces[&into]
+                .space
+                .as_ref()
+                .zip(me)
+                .is_some_and(|(sp, me)| {
+                    sp.role_of(&me)
+                        .is_some_and(|r| r >= cardinal_space::group::WRITER)
+                });
+            let counted = if may { (n, 0) } else { (0, n) };
+            if self.spaces[&into].uncarried != counted {
+                self.spaces.get_mut(&into).expect("held").uncarried = counted;
             }
         }
-        out
     }
 
-    /// The spaces whose work posts again into `into`: the space it
+    /// The spaces whose work `into` stands in place of: the space it
     /// succeeds, unless it is a fresh start, and every successor of that
     /// space, or of `into` itself, that no longer stands.
     fn sources_of(&self, into: &SpaceId) -> Vec<SpaceId> {
@@ -1172,150 +1165,105 @@ impl Core {
         out
     }
 
-    fn post_again_into(&mut self, into: &SpaceId, asked: bool) -> anyhow::Result<Vec<Vec<u8>>> {
-        let mut written = Vec::new();
+    /// The work this device wrote that `into`, the space that stands, did
+    /// not carry (`spaces.md#what-the-successor-does-not-carry`, D106): in
+    /// each space it stands in place of, this device's own valid entries
+    /// that hold work, in log order, that `into` neither holds nor carried,
+    /// and that were not sent again already. Empty where `into` is a fresh
+    /// start, or a successor whose cut cannot be worked out here.
+    pub fn uncarried(&mut self, into: &SpaceId) -> Vec<(SpaceId, EntryId)> {
+        let mut out = Vec::new();
         let sources = self.sources_of(into);
+        let Some(me) = self.me() else {
+            return out;
+        };
         if sources.is_empty() {
-            return Ok(written);
+            return out;
         }
-        // What `into` carried, by the entry it was first written as: never
-        // posted again, from wherever it comes. A successor whose cut
-        // cannot be worked out here posts nothing: what it carried would
-        // be posted twice.
         let is_successor = self.spaces[into]
             .space
             .as_ref()
             .is_some_and(|s| s.succeeds().is_some());
         let carried = match self.carried_into(into) {
             Some(c) => c,
-            None if is_successor => return Ok(written),
+            None if is_successor => return out,
             None => HashSet::new(),
         };
+        let here = self.keys.key();
+        let ih = &self.spaces[into];
+        let Some(is) = ih.space.as_ref() else {
+            return out;
+        };
+        let done: HashSet<String> = ih.notes.posted.values().cloned().collect();
         for from in sources {
-            written.extend(self.post_again_from(&from, into, &carried, asked)?);
+            let fh = &self.spaces[&from];
+            let Some(fs) = fh.space.as_ref() else {
+                continue;
+            };
+            let origin = |x: &EntryId| -> EntryId {
+                fh.notes
+                    .posted
+                    .get(&hex::encode(x))
+                    .and_then(|o| hex32(o))
+                    .unwrap_or(*x)
+            };
+            let valid = &fs.validity().valid;
+            for x in fs.dag().log_order() {
+                let ok = *x != fs.id()
+                    && valid.contains(x)
+                    && fs
+                        .entry(x)
+                        .is_some_and(|e| e.author() == me && e.signer() == here && !e.is_genesis())
+                    && fs.state().is_accepted(x)
+                    && !fh.notes.not_work.contains(&hex::encode(x))
+                    // control ops alone, a `succeed` among them, are
+                    // nobody's work
+                    && fs.entry(x).is_some_and(plan::has_work);
+                if !ok {
+                    continue;
+                }
+                let o = origin(x);
+                if !is.dag().contains(&o)
+                    && !carried.contains(&o)
+                    && !done.contains(&hex::encode(o))
+                {
+                    out.push((from, *x));
+                }
+            }
         }
-        Ok(written)
+        out
     }
 
-    /// How `from` and `into` stand for posting again: when this is what
-    /// it was the last time nothing was left to do, nothing is.
-    fn post_mark(&self, from: &SpaceId, into: &SpaceId) -> [u64; 4] {
-        let f = &self.spaces[from];
-        let i = &self.spaces[into];
-        let n = &i.notes;
-        let notes = (n.posted.len() + n.held_back.len() + n.nothing.len()) as u64;
-        [
-            f.set_len() as u64,
-            i.set_len() as u64,
-            notes,
-            f.notes.posted.len() as u64,
-        ]
-    }
-
-    /// Posts again into `into` what this device wrote in `from` and `into`
-    /// neither holds nor carried: in log order, each entry whole; one that
-    /// has to wait waits, and the rest go on.
-    fn post_again_from(
-        &mut self,
-        from: &SpaceId,
-        into: &SpaceId,
-        carried: &HashSet<EntryId>,
-        asked: bool,
-    ) -> anyhow::Result<Vec<Vec<u8>>> {
+    /// Sends again into `into` the work of this device's that it did not
+    /// carry, its person having said so (D106): each entry as one new entry
+    /// written now, its application ops as `into` can take them
+    /// ([`plan::send_again`]). Returns what was written, to send.
+    pub fn send_again(&mut self, into: &SpaceId) -> anyhow::Result<Vec<Vec<u8>>> {
         let me = self.me().ok_or_else(|| anyhow::anyhow!("no identity"))?;
         let here = self.keys.key();
         let mut out = Vec::new();
-        let mark = self.post_mark(from, into);
-        if !asked && self.spaces[into].post_marks.get(from) == Some(&mark) {
-            return Ok(out);
+        {
+            let is = self.spaces.get(into).and_then(|h| h.space.as_ref());
+            let is = is.ok_or_else(|| anyhow::anyhow!("that space is not open here"))?;
+            anyhow::ensure!(
+                is.role_of(&me)
+                    .is_some_and(|r| r >= cardinal_space::group::WRITER),
+                "your role there no longer lets you write"
+            );
         }
-        // Who is there is known only once the space was reconciled with
-        // someone who holds it, since this device followed: an addition
-        // after its genesis may not have come yet, and work would go
-        // where someone is that it was written without.
-        if !asked && !self.synced.contains(into) {
-            return Ok(out);
-        }
-        let (Some(fh), Some(ih)) = (self.spaces.get(from), self.spaces.get(into)) else {
-            return Ok(out);
-        };
-        let (Some(fs), Some(is)) = (fh.space.as_ref(), ih.space.as_ref()) else {
-            return Ok(out);
-        };
-        // Who is in `into` that the work was written without.
-        let was_in: HashSet<[u8; 32]> = fs.validity().identities().into_iter().collect();
-        let strangers = is
-            .validity()
-            .identities()
-            .iter()
-            .any(|w| !was_in.contains(w));
-        let origin_in = |n: &Notes, x: &EntryId| -> EntryId {
-            n.posted
+        for (from, x) in self.uncarried(into) {
+            let (fh, ih) = (&self.spaces[&from], &self.spaces[into]);
+            let (Some(fs), Some(is)) = (fh.space.as_ref(), ih.space.as_ref()) else {
+                continue;
+            };
+            let origin = fh
+                .notes
+                .posted
                 .get(&hex::encode(x))
                 .and_then(|o| hex32(o))
-                .unwrap_or(*x)
-        };
-        let done: HashSet<String> = ih.notes.posted.values().cloned().collect();
-        let valid = &fs.validity().valid;
-        let candidates: Vec<EntryId> = fs
-            .dag()
-            .log_order()
-            .iter()
-            .filter(|x| **x != fs.id() && valid.contains(*x))
-            .filter(|x| {
-                fs.entry(x)
-                    .is_some_and(|e| e.author() == me && e.signer() == here && !e.is_genesis())
-            })
-            .filter(|x| fs.state().is_accepted(x) && !fh.notes.not_work.contains(&hex::encode(x)))
-            // control ops alone, a `succeed` among them, are nobody's work
-            .filter(|x| fs.entry(x).is_some_and(plan::has_work))
-            // what `into` holds itself, as when everyone returns to the old
-            // space, or carried, or had posted again already
-            .filter(|x| {
-                let o = origin_in(&fh.notes, x);
-                !is.dag().contains(&o) && !carried.contains(&o) && !done.contains(&hex::encode(o))
-            })
-            .filter(|x| {
-                let o = hex::encode(origin_in(&fh.notes, x));
-                !ih.notes.nothing.contains(&o)
-            })
-            .copied()
-            .collect();
-        if candidates.is_empty() {
-            self.spaces
-                .get_mut(into)
-                .expect("held")
-                .post_marks
-                .insert(*from, mark);
-            return Ok(out);
-        }
-        if !plan::may_post(is, &me) {
-            // the person is told: their role there no longer allows it
-            let h = self.spaces.get_mut(into).expect("held");
-            if h.notes.not_posted != candidates.len() {
-                h.notes.not_posted = candidates.len();
-                h.save_notes();
-            }
-            return Ok(out);
-        }
-        let mut waiting = false;
-        for x in candidates {
-            let (fh, ih) = (&self.spaces[from], &self.spaces[into]);
-            let (fs, is) = (fh.space.as_ref().unwrap(), ih.space.as_ref().unwrap());
-            let origin = origin_in(&fh.notes, &x);
+                .unwrap_or(x);
             let origin_hex = hex::encode(origin);
-            if strangers && !asked {
-                let h = self.spaces.get_mut(into).expect("held");
-                if h.notes
-                    .held_back
-                    .insert(hex::encode(x), hex::encode(from))
-                    .is_none()
-                {
-                    h.save_notes();
-                }
-                continue;
-            }
-            // One written just before this device stopped, and not noted.
+            // one written just before this device stopped, and not noted
             if let Some(hash) = ih.notes.pending.get(&origin_hex) {
                 let mine = is.dag().iter().find(|(_, e)| {
                     let ops = e.ops();
@@ -1328,43 +1276,30 @@ impl Core {
                     let h = self.spaces.get_mut(into).expect("held");
                     h.notes.posted.insert(hex::encode(id), origin_hex.clone());
                     h.notes.pending.remove(&origin_hex);
-                    h.notes.held_back.remove(&hex::encode(x));
                     h.save_notes();
                     continue;
                 }
             }
-            let notes = &ih.notes;
-            let origin_of = |e: &EntryId| notes.posted.get(&hex::encode(e)).and_then(|o| hex32(o));
-            match plan::plan_repost(fs, &x, is, &origin_of) {
-                Plan::Wait => waiting = true,
-                Plan::Nothing => {
-                    let h = self.spaces.get_mut(into).expect("held");
-                    h.notes.nothing.insert(origin_hex);
-                    h.save_notes();
-                }
-                Plan::Post(r) => {
-                    let ident = self.identity.as_ref().expect("an identity");
-                    let h = self.spaces.get_mut(into).expect("held");
-                    h.notes.pending.insert(origin_hex.clone(), ops_hash(&r.ops));
-                    h.save_notes();
-                    let (id, bytes) = h.write_one(ident, &self.keys, r.ops)?;
-                    h.notes.posted.insert(hex::encode(id), origin_hex.clone());
-                    h.notes.pending.remove(&origin_hex);
-                    h.notes.held_back.remove(&hex::encode(x));
-                    h.save_notes();
-                    self.settle(into);
-                    out.push(bytes);
-                }
-            }
+            let Some(ops) = plan::send_again(fs, &x, is) else {
+                // nothing of it can be taken there: noted, and not offered
+                // again
+                let h = self.spaces.get_mut(into).expect("held");
+                h.notes.posted.insert(origin_hex.clone(), origin_hex);
+                h.save_notes();
+                continue;
+            };
+            let ident = self.identity.as_ref().expect("an identity");
+            let h = self.spaces.get_mut(into).expect("held");
+            h.notes.pending.insert(origin_hex.clone(), ops_hash(&ops));
+            h.save_notes();
+            let (id, bytes) = h.write_one(ident, &self.keys, ops)?;
+            h.notes.posted.insert(hex::encode(id), origin_hex.clone());
+            h.notes.pending.remove(&origin_hex);
+            h.save_notes();
+            self.settle(into);
+            out.push(bytes);
         }
-        if !waiting && out.is_empty() {
-            let mark = self.post_mark(from, into);
-            self.spaces
-                .get_mut(into)
-                .expect("held")
-                .post_marks
-                .insert(*from, mark);
-        }
+        self.count_uncarried();
         Ok(out)
     }
 }

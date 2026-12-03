@@ -139,7 +139,9 @@ impl Policy {
 }
 
 /// What a successor's `start` says of the space it succeeds
-/// (`spaces.md#the-successor`): fields 3, 4 and 6 to 9.
+/// (`spaces.md#the-successor`): fields 3, 4, 6, 8 and 9. Field 7, the old
+/// space's keys, is retired (D106): one written before is read as any
+/// unknown field, and members added to a successor read only it.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Succession {
     /// 3: the space this one succeeds.
@@ -148,8 +150,6 @@ pub struct Succession {
     pub initial_state: Option<Record>,
     /// 6: the cut, entries of the space this one succeeds.
     pub cut: Vec<EntryId>,
-    /// 7: the keys of that space's current epochs, if history is shared.
-    pub old_keys: Vec<(EpochId, [u8; 32])>,
     /// 8: the identity logs the state at the cut was judged with: for each
     /// identity, the heads its writer held.
     pub judged_with: Vec<(IdentityId, Vec<EntryId>)>,
@@ -221,9 +221,6 @@ pub enum SpaceOpBody {
         name: String,
         /// Initial fields.
         fields: Record,
-        /// The ids this node has had, when the op is posted again in a
-        /// successor.
-        was: Vec<NodeId>,
     },
     /// 33 `set` (value absent to clear).
     Set {
@@ -321,13 +318,6 @@ fn epoch_keys(r: &Record, key: u64) -> Result<Vec<(EpochId, [u8; 32])>, Error> {
     Ok(out)
 }
 
-fn epoch_keys_value(keys: &[(EpochId, [u8; 32])]) -> Value {
-    Value::list(
-        keys.iter()
-            .map(|(id, k)| Record::new().with(1, *id).with(2, *k)),
-    )
-}
-
 fn id_list<const N: usize>(ids: &[[u8; N]]) -> Value {
     Value::list(ids.iter().map(|x| Value::from(x.to_vec())))
 }
@@ -394,7 +384,6 @@ impl SpaceOp {
                     succeeds: r.opt_bytes_n(3)?,
                     initial_state: r.opt_record(4)?.cloned(),
                     cut: ids(r, 6, "cut")?,
-                    old_keys: epoch_keys(r, 7)?,
                     judged_with: {
                         let mut out = Vec::new();
                         for v in r.opt_list(8)?.unwrap_or(&[]) {
@@ -441,7 +430,6 @@ impl SpaceOp {
                 parent: parent_of(r, made)?,
                 name: r.opt_text(3)?.unwrap_or("").to_owned(),
                 fields: r.opt_record(4)?.cloned().unwrap_or_default(),
-                was: ids(r, 5, "was")?,
             },
             33 => SpaceOpBody::Set {
                 node: id16(r, 1)?,
@@ -519,10 +507,6 @@ impl SpaceOp {
                 .with_opt(4, from.initial_state.clone())
                 .with_opt(5, protocol)
                 .with_opt(6, (!from.cut.is_empty()).then(|| id_list(&from.cut)))
-                .with_opt(
-                    7,
-                    (!from.old_keys.is_empty()).then(|| epoch_keys_value(&from.old_keys)),
-                )
                 .with_opt(
                     8,
                     (!from.judged_with.is_empty()).then(|| Value::list(judged)),
@@ -602,28 +586,16 @@ impl SpaceOp {
         )
     }
 
-    /// `create`.
+    /// `create`. Field 5, the ids a node posted again had had, is retired
+    /// (D106): never written.
     pub fn create(kind: NodeKind, parent: NodeId, name: &str, fields: Record) -> SpaceOp {
-        SpaceOp::create_was(kind, parent, name, fields, &[])
-    }
-
-    /// `create` posted again in a successor: `was` lists every id the node
-    /// has had.
-    pub fn create_was(
-        kind: NodeKind,
-        parent: NodeId,
-        name: &str,
-        fields: Record,
-        was: &[NodeId],
-    ) -> SpaceOp {
         SpaceOp::from_record(
             Record::new()
                 .with(0, 32u32)
                 .with(1, kind.to_value())
                 .with(2, parent)
                 .with(3, name)
-                .with(4, fields)
-                .with_opt(5, (!was.is_empty()).then(|| id_list(was))),
+                .with(4, fields),
         )
     }
 
@@ -1525,7 +1497,6 @@ mod tests {
             SpaceOp::succeed([9; 32]),
             SpaceOp::succeed_with([9; 32], &[[7; 32]]),
             SpaceOp::start(Profile::RELATIONSHIP, &Policy::default()),
-            SpaceOp::create_was(NodeKind::Uint(2), [0; 16], "b", Record::new(), &[[3; 16]]),
             SpaceOp::set_beside([1; 16], 1, Some(Value::from("x"))),
             SpaceOp::delete_beside([1; 16]),
         ];
@@ -1545,17 +1516,23 @@ mod tests {
             succeeds: Some([1; 32]),
             initial_state: Some(Record::new().with(1, 5u32)),
             cut: vec![[2; 32], [3; 32]],
-            old_keys: vec![([4; 16], [5; 32])],
             judged_with: vec![([6; 32], vec![[7; 32], [8; 32]]), ([9; 32], vec![])],
             fresh_start: true,
         };
         let protocol = Record::new().with(1, [0u8; 32]);
         let policy = Policy::default();
         let op = SpaceOp::start_with(Profile::Core(4), &policy, Some(protocol.clone()), &from);
-        // every field is written under its own key
+        // every field is written under its own key; 7 is retired (D106)
         for key in 1..=9 {
-            assert!(op.record().contains(key), "field {key}");
+            assert_eq!(op.record().contains(key), key != 7, "field {key}");
         }
+        // one written before, with the old keys, reads as if it had none
+        let mut old = op.record().clone();
+        old.insert(7, Value::list([Value::from("anything")]));
+        let SpaceOpBody::Start { succession, .. } = SpaceOp::from_record(old).body().clone() else {
+            panic!("a start with field 7 is a start");
+        };
+        assert_eq!(*succession, from);
         let bytes = op.record().encode();
         let back = SpaceOp::from_record(Record::decode(&bytes).unwrap());
         assert_eq!(back.record().encode(), bytes);
@@ -1603,10 +1580,16 @@ mod tests {
                 left_out: vec![[5; 32], [6; 32]],
             }
         );
-        let again = SpaceOp::create_was(NodeKind::Uint(2), [0; 16], "a", Record::new(), &[[7; 16]]);
-        assert!(matches!(again.body(), SpaceOpBody::Create { was, .. } if *was == [[7u8; 16]]));
+        // field 5 of a create, which a version before D106 wrote when it
+        // posted work again, is read as unknown: the node is a new node
         let plain = SpaceOp::create(NodeKind::Uint(2), [0; 16], "a", Record::new());
         assert!(!plain.record().contains(5));
+        let mut again = plain.record().clone();
+        again.insert(5, Value::list([Value::from([7u8; 16])]));
+        assert!(matches!(
+            SpaceOp::from_record(again).body(),
+            SpaceOpBody::Create { name, .. } if name == "a"
+        ));
         assert!(matches!(
             SpaceOp::set_beside([1; 16], 1, None).body(),
             SpaceOpBody::Set {

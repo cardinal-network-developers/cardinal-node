@@ -326,11 +326,6 @@ pub struct State {
     /// space: the genesis counts as descending from each of them
     /// (`spaces.md#the-successor`).
     carried: HashMap<NodeId, u64>,
-    /// Each earlier id a node posted again has had (`create` field 5), and
-    /// the node that has it now: what a device posting again an op that
-    /// named the node by one of them writes in its place
-    /// (`spaces.md#what-the-successor-does-not-carry`).
-    was: HashMap<NodeId, NodeId>,
     /// The placeless nodes, and the same by kind, in the order they were
     /// created: what a group's member nodes, and the conversation, are
     /// found by, wherever they are.
@@ -690,7 +685,6 @@ impl State {
             rejected: HashSet::new(),
             applied: Vec::new(),
             carried: HashMap::new(),
-            was: HashMap::new(),
             placeless: HashMap::new(),
             by_kind: HashMap::new(),
         }
@@ -847,7 +841,6 @@ impl State {
             rejected: HashSet::new(),
             applied: Vec::new(),
             carried: self.carried.clone(),
-            was: self.was.clone(),
             placeless: self.placeless.clone(),
             by_kind: self.by_kind.clone(),
         }
@@ -872,26 +865,11 @@ impl State {
         self.carried.get(node).copied()
     }
 
-    /// The node that has, or has had, the id `id`: itself, or one posted
-    /// again whose `create` lists it as an id it had
-    /// (`spaces.md#what-the-successor-does-not-carry`).
+    /// The node of the id `id`, if there is one. A node has one id: field
+    /// 5 of a `create`, the ids a node posted again had had, is retired
+    /// (D106), and names nothing.
     pub fn now_called(&self, id: &NodeId) -> Option<NodeId> {
-        if self.nodes.contains_key(id) {
-            return Some(*id);
-        }
-        self.was.get(id).copied()
-    }
-
-    /// The ids a node has had before this one, when it was posted again.
-    pub fn was_of(&self, node: &NodeId) -> Vec<NodeId> {
-        let mut out: Vec<NodeId> = self
-            .was
-            .iter()
-            .filter(|(_, now)| *now == node)
-            .map(|(was, _)| *was)
-            .collect();
-        out.sort();
-        out
+        self.nodes.contains_key(id).then_some(*id)
     }
 
     /// The profile.
@@ -1305,13 +1283,8 @@ impl State {
                     parent,
                     name,
                     fields,
-                    was,
                 } => {
                     let nid = derived_id(&id, i as usize);
-                    for w in was {
-                        // the first node to say it had an id keeps it
-                        self.was.entry(*w).or_insert(nid);
-                    }
                     let has_them =
                         !self.admins_fields(*kind) || *admins.get_or_insert_with(|| counts(&id));
                     let fields = fields

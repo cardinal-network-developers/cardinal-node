@@ -1,6 +1,7 @@
 //! Succession across two spaces (`spaces.md#succession`): the identity
 //! logs a cut is judged with, whether a device follows a successor, and
-//! what it posts again there.
+//! how work the successor did not carry is sent again there, when its
+//! author says so (D106).
 //!
 //! What one space's validity needs of a succession (a `succeed` closes what
 //! descends from it, one successor stands) is in [`crate::validity`]; the
@@ -14,7 +15,7 @@ use std::sync::Arc;
 use cardinal_encoding::{Record, Value};
 use cardinal_identity::{EntryId, IdentityLog, IdentityState};
 
-use crate::entry::{derived_id, IdentityId, NodeId, SpaceOpBody, OWNER, WRITER};
+use crate::entry::{derived_id, IdentityId, NodeId, SpaceOpBody, OWNER};
 use crate::space::Space;
 use crate::state::{node_field, reach_node_id, State, ROOT};
 use crate::SpaceOp;
@@ -144,8 +145,8 @@ pub enum Verdict {
     /// `succeed` that names it: the device tells its person, and follows
     /// nothing.
     NotWhatItSays(&'static str),
-    /// The old space has no owner: its members end it together, each by
-    /// hand, and nothing follows on its own.
+    /// The old space has no owner: it never ends (D106), so no successor
+    /// of it stands, and nothing is followed.
     NoOwner,
 }
 
@@ -210,128 +211,42 @@ pub fn carried_entries(state: &State) -> HashSet<EntryId> {
     out
 }
 
-/// An entry to post again: the ops to write, in one new entry, and the
-/// original it stands for.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Repost {
-    /// The entry posted again, in the space it was written in.
-    pub source: EntryId,
-    /// The ops of the new entry: its application ops, in their order, with
-    /// node ids as the successor has them.
-    pub ops: Vec<SpaceOp>,
-}
-
-/// What posting an entry again comes to, as things stand.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Plan {
-    /// Post these ops.
-    Post(Repost),
-    /// It names a node someone in the successor created, whose `create`
-    /// has not come there yet: try again when it has.
-    Wait,
-    /// Nothing in it is posted again: it holds control ops alone, or a
-    /// `set` of a reach node, which each member sets afresh.
-    Nothing,
-}
-
-/// Plans the posting again of `entry`, written in `from`, into `into`
-/// (`spaces.md#what-the-successor-does-not-carry`).
+/// The ops that send again, into `into`, the work of `entry`, written in
+/// `from`, which `into` did not carry
+/// (`spaces.md#what-the-successor-does-not-carry`, D106): a new entry
+/// written now, like any other its author writes there. `None` where
+/// nothing of it can be taken there.
 ///
-/// - Control ops, a `set` of a reach node and a `checkpoint` are left out.
-/// - A `create` carries in field 5 every id its node has had, and an op
-///   that named a node by any of them names it by the id it has in `into`.
-///   A parent created earlier in the same entry is named by its index in
-///   the new entry.
-/// - A node someone else created, and that `into` neither carried nor
-///   has had posted again, is waited for while its creator is a member of
-///   `into`. Otherwise what stands is posted without it: a `create` goes
-///   under the nearest node above it that `into` has, a field naming it is
-///   left out, and an op on it is left out.
-/// - A `set` is posted beside unless every value the field has in `into`
-///   was written by an entry the original had seen; a `delete` is posted
-///   beside if anything the original had not seen touches the node there.
-///
-/// `origin` gives, for an entry of `into` that is a posting again, the
-/// entry it stands for: such an entry was seen by the original if what it
-/// stands for was.
-pub fn plan_repost(
-    from: &Space,
-    entry: &EntryId,
-    into: &Space,
-    origin: &dyn Fn(&EntryId) -> Option<EntryId>,
-) -> Plan {
-    let Some(e) = from.entry(entry) else {
-        return Plan::Nothing;
-    };
-    let carried_from = from
-        .initial_state()
-        .map(carried_entries)
-        .unwrap_or_default();
-    // Whether the original had seen what `x` wrote.
-    let seen_in_from = |x: &EntryId| -> bool {
-        if from.dag().contains(x) {
-            from.dag().is_ancestor_or_self(x, entry)
-        } else {
-            carried_from.contains(x)
-        }
-    };
-    let seen = |x: &EntryId| -> bool {
-        if into.dag().contains(x) {
-            origin(x).is_some_and(|o| seen_in_from(&o))
-        } else {
-            seen_in_from(x)
-        }
-    };
-    // Who in `into` may write a `create`: whoever is there but cannot will
-    // never post theirs again, and counts as gone.
-    let mut writers: HashSet<IdentityId> = genesis_members(into)
-        .into_iter()
-        .filter(|(_, r)| *r >= WRITER)
-        .map(|(w, _)| w)
-        .collect();
-    for m in &into.validity().members {
-        if m.role >= WRITER {
-            writers.insert(m.identity);
-        }
-    }
+/// - Control ops, a `set` of the author's own reach node and a
+///   `checkpoint` are left out.
+/// - A node `into` has is named as it is; one made earlier in the same
+///   entry by its index in the new entry. A `create` whose parent `into`
+///   does not have goes under the nearest node above it that `into` has,
+///   or the root; a field naming a node `into` does not have is left out;
+///   and an op on such a node is left out.
+pub fn send_again(from: &Space, entry: &EntryId, into: &Space) -> Option<Vec<SpaceOp>> {
+    let e = from.entry(entry)?;
     let target = into.state();
     let source = from.state();
     let profile = into.profile();
     // places of creates of this entry that are kept, by their old place
     let mut made_here: HashMap<NodeId, u32> = HashMap::new();
     let mut ops: Vec<SpaceOp> = Vec::new();
-    enum Named {
-        Is(Value),
-        Gone,
-        Wait,
-    }
-    let name = |n: &NodeId, made_here: &HashMap<NodeId, u32>| -> Named {
+    let name = |n: &NodeId, made_here: &HashMap<NodeId, u32>| -> Option<Value> {
         if *n == ROOT {
-            return Named::Is(Value::from(ROOT));
+            return Some(Value::from(ROOT));
         }
         if let Some(i) = made_here.get(n) {
-            return Named::Is(Value::from(*i as u64));
+            return Some(Value::from(*i as u64));
         }
-        if let Some(now) = target.now_called(n) {
-            return Named::Is(Value::from(now));
-        }
-        let creator = source.node(n).map(|x| x.creator);
-        match creator {
-            // someone there who can still write it: it comes
-            Some(c) if writers.contains(&c) => Named::Wait,
-            Some(_) => Named::Gone,
-            None => Named::Gone,
-        }
+        target.node(n).map(|_| Value::from(*n))
     };
     // the nearest node above `n` in `from` that `into` has, or the root
     let nearest = |n: &NodeId, made_here: &HashMap<NodeId, u32>| -> Value {
         let mut cur = *n;
         for _ in 0..=source.len() {
-            if let Some(i) = made_here.get(&cur) {
-                return Value::from(*i as u64);
-            }
-            if let Some(now) = target.now_called(&cur) {
-                return Value::from(now);
+            if let Some(v) = name(&cur, made_here) {
+                return v;
             }
             match source.node(&cur) {
                 Some(x) if x.parent != ROOT => cur = x.parent,
@@ -339,37 +254,6 @@ pub fn plan_repost(
             }
         }
         Value::from(ROOT)
-    };
-    let all_seen = |node: &NodeId, key: u64| -> bool {
-        let vals = match target.node(node) {
-            Some(n) => n.values(key),
-            None => return true,
-        };
-        vals.iter().all(|v| seen(&v.entry))
-    };
-    let touched_unseen = |node: &NodeId| -> bool {
-        let mut todo = vec![*node];
-        let mut n = 0;
-        while let Some(x) = todo.pop() {
-            n += 1;
-            if n > target.len() + 1 {
-                break;
-            }
-            let Some(nd) = target.node(&x) else { continue };
-            // putting a placeless node somewhere touches nothing
-            let placed = !target.is_placeless(&x)
-                && (!target.is_carried(&x) || nd.position_writer != nd.created_in);
-            if placed && !seen(&nd.position_writer) && !seen(&nd.created_in) {
-                return true;
-            }
-            if nd.fields.values().flatten().any(|v| !seen(&v.entry)) {
-                return true;
-            }
-            // a placeless node is beneath no other
-            let beneath = target.children(&x).into_iter().map(|c| c.id);
-            todo.extend(beneath.filter(|c| !target.is_placeless(c)));
-        }
-        false
     };
     let own_reach = reach_node_id(&e.author());
     for (i, op) in e.ops().iter().enumerate() {
@@ -384,107 +268,71 @@ pub fn plan_repost(
                 kind,
                 parent,
                 fields,
-                was,
                 ..
             } => {
-                let parent = match name(parent, &made_here) {
-                    Named::Is(v) => v,
-                    Named::Wait => return Plan::Wait,
-                    Named::Gone => nearest(parent, &made_here),
-                };
+                let parent =
+                    name(parent, &made_here).unwrap_or_else(|| nearest(parent, &made_here));
                 let mut fields = fields.clone();
                 if let Some(f) = node_field(profile, *kind) {
                     if let Some(id) = fields.get(f).and_then(node_of) {
                         match name(&id, &made_here) {
-                            Named::Is(v) if v.as_bytes().is_some() => fields = fields.with(f, v),
-                            Named::Wait => return Plan::Wait,
+                            Some(v) if v.as_bytes().is_some() => fields = fields.with(f, v),
                             _ => fields = without(fields, f),
                         }
                     }
                 }
-                let mut had: Vec<NodeId> = was.clone();
-                had.push(derived_id(entry, i));
-                had.sort();
-                had.dedup();
-                let ids = Value::list(had.iter().map(|x| Value::from(*x)));
                 made_here.insert(derived_id(entry, i), at);
-                ops.push(SpaceOp::from_record(
-                    record.with(2, parent).with(4, fields).with(5, ids),
-                ));
+                // field 5, the ids a node had, is retired: never written
+                ops.push(SpaceOp::from_record(without(
+                    record.with(2, parent).with(4, fields),
+                    5,
+                )));
             }
             SpaceOpBody::Set {
-                node,
-                key,
-                value,
-                beside,
+                node, key, value, ..
             } => {
-                // a reach node: each member sets its own afresh
+                // a reach node: each member sets its own
                 if *node == own_reach {
                     continue;
                 }
-                let now = match name(node, &made_here) {
-                    Named::Is(v) => v,
-                    Named::Wait => return Plan::Wait,
-                    Named::Gone => continue,
-                };
-                let Some(now_id) = node_of(&now) else {
+                let Some(now) = name(node, &made_here) else {
                     continue;
                 };
                 let mut value = value.clone();
-                let kind = target
-                    .node(&now_id)
+                let kind = node_of(&now)
+                    .and_then(|n| target.node(&n))
                     .or_else(|| source.node(node))
                     .map(|n| n.kind);
                 if kind.and_then(|k| node_field(profile, k)) == Some(*key) {
                     if let Some(id) = value.as_ref().and_then(node_of) {
-                        match name(&id, &made_here) {
-                            Named::Is(v) if v.as_bytes().is_some() => value = Some(v),
-                            Named::Wait => return Plan::Wait,
-                            _ => value = None,
-                        }
+                        value = name(&id, &made_here).filter(|v| v.as_bytes().is_some());
                     }
                 }
-                let beside = *beside || !all_seen(&now_id, *key);
-                let mut r = record.with(1, now).with_opt(3, value.clone());
-                if value.is_none() {
-                    r = without(r, 3);
-                }
-                if beside {
-                    r = r.with(4, true);
-                }
+                // written now: plain, never beside
+                let mut r = without(record.with(1, now), 4);
+                r = match value {
+                    Some(v) => r.with(3, v),
+                    None => without(r, 3),
+                };
                 ops.push(SpaceOp::from_record(r));
             }
-            SpaceOpBody::Delete { node, beside } => {
-                let now = match name(node, &made_here) {
-                    Named::Is(v) => v,
-                    Named::Wait => return Plan::Wait,
-                    Named::Gone => continue,
+            SpaceOpBody::Delete { node, .. } => {
+                let Some(now) = name(node, &made_here) else {
+                    continue;
                 };
-                let beside = *beside || node_of(&now).is_some_and(|n| touched_unseen(&n));
-                let mut r = record.with(1, now);
-                if beside {
-                    r = r.with(2, true);
-                }
-                ops.push(SpaceOp::from_record(r));
+                ops.push(SpaceOp::from_record(without(record.with(1, now), 2)));
             }
             SpaceOpBody::Move { node, parent, .. } => {
-                let now = match name(node, &made_here) {
-                    Named::Is(v) => v,
-                    Named::Wait => return Plan::Wait,
-                    Named::Gone => continue,
+                let Some(now) = name(node, &made_here) else {
+                    continue;
                 };
-                let parent = match name(parent, &made_here) {
-                    Named::Is(v) => v,
-                    Named::Wait => return Plan::Wait,
-                    Named::Gone => nearest(parent, &made_here),
-                };
+                let parent =
+                    name(parent, &made_here).unwrap_or_else(|| nearest(parent, &made_here));
                 ops.push(SpaceOp::from_record(record.with(1, now).with(2, parent)));
             }
             SpaceOpBody::Restore { node } => {
-                let now = match name(node, &made_here) {
-                    Named::Is(v) => v,
-                    Named::Wait => return Plan::Wait,
-                    Named::Gone => continue,
+                let Some(now) = name(node, &made_here) else {
+                    continue;
                 };
                 ops.push(SpaceOp::from_record(record.with(1, now)));
             }
@@ -492,13 +340,7 @@ pub fn plan_repost(
             _ => ops.push(SpaceOp::from_record(record)),
         }
     }
-    if ops.is_empty() {
-        return Plan::Nothing;
-    }
-    Plan::Post(Repost {
-        source: *entry,
-        ops,
-    })
+    (!ops.is_empty()).then_some(ops)
 }
 
 /// The node a value names, if it is a node id.
@@ -517,7 +359,7 @@ fn without(r: Record, key: u64) -> Record {
     out
 }
 
-/// Whether an entry holds any work to post again: an application op that
+/// Whether an entry holds any work to send again: an application op that
 /// is not a `checkpoint` nor a `set` of its author's own reach node. An
 /// entry of control ops alone, such as a `succeed`, holds none.
 pub fn has_work(e: &crate::entry::SpaceEntry) -> bool {
@@ -527,11 +369,6 @@ pub fn has_work(e: &crate::entry::SpaceEntry) -> bool {
         let reach = matches!(op.body(), SpaceOpBody::Set { node, .. } if *node == own_reach);
         n >= 32 && n != 37 && !reach
     })
-}
-
-/// Whether `who` may post work again in `into`: a writer or above there.
-pub fn may_post(into: &Space, who: &IdentityId) -> bool {
-    into.role_of(who).is_some_and(|r| r >= WRITER)
 }
 
 /// Who a successor leaves out, and whose role it changes, from what to

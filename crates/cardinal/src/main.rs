@@ -784,8 +784,8 @@ enum GroupCmd {
         /// reader, member or admin.
         role: String,
     },
-    /// Post in a group what you wrote before it moved on and was held
-    /// back, because someone is there now it was written without.
+    /// Send again in a group what you wrote, on this device, that it did
+    /// not carry when it moved on: nothing is sent again on its own.
     PostAgain {
         /// The group, by name or id.
         group: String,
@@ -3755,6 +3755,21 @@ async fn client(cmd: Cmd) -> anyhow::Result<()> {
                 );
                 tell_last_call(g.last_call.as_ref());
                 tell_who_reads_reach(g);
+                if g.held_back > 0 {
+                    println!(
+                        "    {} of what you wrote here was not carried when it moved on: \
+                         cardinal group post-again {}",
+                        g.held_back,
+                        &hex::encode(g.group)[..16]
+                    );
+                }
+                if g.not_posted > 0 {
+                    println!(
+                        "    {} of what you wrote here was not carried, and your role no longer \
+                         lets you send it again.",
+                        g.not_posted
+                    );
+                }
             }
             for o in &v.offers {
                 let what = match o.for_call == Some(true) {
@@ -4146,7 +4161,8 @@ async fn client(cmd: Cmd) -> anyhow::Result<()> {
                     let args = api::GroupPostAgainArgs {
                         group: Some(r(group)),
                     };
-                    ask(&paths, args).await?;
+                    let v = ask(&paths, args).await?;
+                    println!("Sent again: {}.", v.posted);
                 }
                 GroupCmd::Members { group } => {
                     let args = api::GroupMembersArgs {
