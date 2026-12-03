@@ -31,10 +31,15 @@ fn list(args: &[String], name: &str, default: &str) -> Vec<String> {
 }
 
 /// Symbols in a first batch: an eighth of a round trip at the link's rate,
-/// 128 to 65,536.
+/// but no more than three quarters of a fresh session's window (room for
+/// headers), 128 to 65,536.
 pub fn auto_first(p: &Profile) -> usize {
-    ((p.rate * p.rtt / 8.0 / 43.0) as usize).clamp(128, 65_536)
+    ((p.rate * p.rtt / 8.0).min(0.75 * INITIAL_WINDOW) / 43.0).clamp(128.0, 65_536.0) as usize
 }
+
+/// The link's initial congestion window: what a fresh session can send in
+/// its first round trip.
+const INITIAL_WINDOW: f64 = 32.0 * 1232.0;
 
 #[allow(clippy::too_many_arguments)]
 fn one(
@@ -62,7 +67,7 @@ fn one(
         method,
         want_window: window,
         first_symbols: first,
-        rtt_bytes: p.rate * p.rtt,
+        rtt_bytes: (p.rate * p.rtt).min(256.0 * 1024.0),
     };
     let label = *blake3::hash(b"bench label").as_bytes();
     let mut nodes = vec![Node::new(0, label, cfg, c.receiver.clone(), size)];

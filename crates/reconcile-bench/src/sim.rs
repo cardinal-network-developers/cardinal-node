@@ -158,6 +158,7 @@ struct Dir {
     acks: u64,
     cwnd: f64,
     ss_cap: f64,
+    next_cut: Ns,
     in_flight: u64,
     stream_inflight: HashMap<StreamId, u64>,
     session_inflight: u64,
@@ -283,6 +284,7 @@ impl Sim {
                     lost: 0,
                     acks: 0,
                     cwnd: INITIAL_WINDOW,
+                    next_cut: 0,
                     ss_cap: profile.rate * profile.rtt * 1.25 + 16.0 * 1232.0,
                     in_flight: 0,
                     stream_inflight: HashMap::new(),
@@ -393,6 +395,8 @@ impl Sim {
             }
             if lost > 0 {
                 self.dirs[d].lost += lost;
+                self.on_loss(d);
+                self.on_loss(d);
                 unit.packets = lost;
                 self.at(end + rtt + ns(0.010), Ev::Retx { dir: d, unit });
             } else {
@@ -498,12 +502,26 @@ impl Sim {
         };
         if lost > 0 {
             self.dirs[d].lost += lost;
+            self.on_loss(d);
             self.at(end + rtt + ns(0.010), Ev::Retx { dir: d, unit });
         } else {
             self.credit_at(d, end + delay + delay, &unit);
             self.at(end + delay, Ev::Arrive { dir: d, unit });
         }
         self.at(end, Ev::Free(d));
+    }
+
+    /// A loss, as the link's controller takes one on a quiet path: the
+    /// background window to 0.8, once a round trip, and slow start ends.
+    fn on_loss(&mut self, d: usize) {
+        let now = self.now;
+        let dir = &mut self.dirs[d];
+        if !self.cc || now < dir.next_cut {
+            return;
+        }
+        dir.cwnd = (dir.cwnd * 0.8).max(4.0 * 1232.0);
+        dir.ss_cap = 0.0;
+        dir.next_cut = now + dir.rtt;
     }
 
     fn credit_at(&mut self, d: usize, t: Ns, unit: &Unit) {
@@ -522,7 +540,12 @@ impl Sim {
         let dir = &mut self.dirs[d];
         dir.in_flight -= wire;
         if dir.cwnd < dir.ss_cap {
+            // Slow start.
             dir.cwnd = (dir.cwnd + wire as f64).min(dir.ss_cap);
+        } else if dir.cwnd < dir.rate * dir.rtt as f64 / 1e9 * 1.25 + 16.0 * 1232.0 {
+            // After a loss: a packet and a sixteenth more per round trip,
+            // as the link's `growth` with no queue.
+            dir.cwnd += wire as f64 / dir.cwnd * (1232.0 + dir.cwnd / 16.0);
         }
         if let Some(u) = dir.stream_inflight.get_mut(&stream) {
             *u -= bytes;

@@ -312,12 +312,13 @@ async fn main() {
     };
     let c = case(&case_name).expect("case");
     let target = union_len(&c);
-    let first = ((p.rate * p.rtt / 8.0 / 43.0) as usize).clamp(128, 65_536);
+    let first =
+        ((p.rate * p.rtt / 8.0).min(0.75 * 32.0 * 1232.0) / 43.0).clamp(128.0, 65_536.0) as usize;
     let cfg = Config {
         method,
         want_window: window,
         first_symbols: first,
-        rtt_bytes: p.rate * p.rtt,
+        rtt_bytes: (p.rate * p.rtt).min(256.0 * 1024.0),
     };
     let label = *blake3::hash(b"bench label").as_bytes();
     let link = Link {

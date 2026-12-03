@@ -69,7 +69,9 @@ pub struct Config {
     /// Symbols in a first RIBLT batch.
     pub first_symbols: usize,
     /// What a round trip is worth, in bytes: the link's rate times its
-    /// round trip. A RIBLT responder weighs a round trip against bytes.
+    /// round trip, but no more than 256 KiB, as a session's window early on
+    /// carries little more. A RIBLT responder weighs a round trip against
+    /// bytes.
     pub rtt_bytes: f64,
 }
 
@@ -815,9 +817,13 @@ impl Node {
             // it lists, we lack.
             ids_in.extend(ids);
             if end {
-                let lack = std::mem::take(ids_in);
+                let ids = std::mem::take(ids_in);
+                if status == Status::PushMe {
+                    // It lacks these, which we hold: push them.
+                    return self.objects_outs(from, st, &ids);
+                }
                 self.convs.insert(st, Conv::Done);
-                return self.learn(from, lack);
+                return self.learn(from, ids);
             }
             return out;
         }
@@ -876,6 +882,12 @@ impl Node {
                     .filter(|i| !theirs.contains(i))
                     .copied()
                     .collect();
+                // With one peer, pushing goes both ways; with several, what
+                // this side lacks is spread over them as wants.
+                let ask_push = push && self.peers.len() == 1 && !lack.is_empty();
+                if ask_push {
+                    out.extend(self.answer_outs(from, st, Status::PushMe, &lack));
+                }
                 if push {
                     out.extend(self.objects_outs(from, st, &they_lack));
                     out.extend(self.answer_outs(from, st, Status::Decoded, &[]));
@@ -883,9 +895,11 @@ impl Node {
                     out.extend(self.answer_outs(from, st, Status::Decoded, &they_lack));
                 }
                 out.push(Node::fin(from, st));
-                // Pushes stripes are not used on this path: nothing to defer.
+                // Push stripes are not used on this path: nothing to defer.
                 self.push_done.insert(from);
-                out.extend(self.learn(from, lack));
+                if !ask_push {
+                    out.extend(self.learn(from, lack));
+                }
                 out.extend(self.flush_deferred());
             }
             Status::YourIds => {
