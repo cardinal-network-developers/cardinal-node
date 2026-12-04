@@ -5,8 +5,8 @@
   ],
   events: [
     {fields: [{gone: 0, n: 1, name: "seq", optional: 0, type: {is: "uint"}}], n: 1, name: "changed"},
-    {fields: [{gone: 0, n: 1, name: "identity", optional: 0, type: {is: "bytes", size: 32}}, {gone: 0, n: 2, name: "name", optional: 0, type: {is: "text"}}], n: 2, name: "reached"},
-    {fields: [{gone: 0, n: 1, name: "identity", optional: 0, type: {is: "bytes", size: 32}}, {gone: 0, n: 2, name: "name", optional: 0, type: {is: "text"}}, {gone: 0, n: 3, name: "suggested", optional: 1, type: {is: "text"}}, {gone: 0, n: 4, name: "meant_for", optional: 1, type: {is: "text"}}], n: 3, name: "new contact"},
+    {fields: [{gone: 0, n: 1, name: "identity", optional: 0, type: {is: "bytes", size: 8}}, {gone: 0, n: 2, name: "name", optional: 0, type: {is: "text"}}], n: 2, name: "reached"},
+    {fields: [{gone: 0, n: 1, name: "identity", optional: 0, type: {is: "bytes", size: 8}}, {gone: 0, n: 2, name: "name", optional: 0, type: {is: "text"}}, {gone: 0, n: 3, name: "suggested", optional: 1, type: {is: "text"}}, {gone: 0, n: 4, name: "meant_for", optional: 1, type: {is: "text"}}], n: 3, name: "new contact"},
   ],
   frames: [
     {fields: [{gone: 0, n: 1, name: "audio", optional: 0, type: {is: "bytes"}}, {gone: 0, n: 3, name: "from", optional: 1, type: {is: "bytes", size: 8}}], n: 1, name: "audio"},

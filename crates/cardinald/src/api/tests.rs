@@ -136,7 +136,7 @@ fn events_and_frames() {
         json!({"event": "changed", "seq": 7})
     );
     let r = Event::Reached(Reached {
-        identity: [1; 32],
+        identity: [1; 8],
         name: "Ana".into(),
     })
     .message();

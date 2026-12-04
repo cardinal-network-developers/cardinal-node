@@ -4528,7 +4528,9 @@ typed!(
     /// new relationship, and nothing to ask. A window says "Reached `name`
     /// again". Only a window watching at that moment hears it.
     Reached {
-        1 identity: [u8; 32],
+        /// The start of their identity, as `contacts` and `conversations`
+        /// give it.
+        1 identity: [u8; 8],
         /// The contact's name, as this person sees them.
         2 name: String,
     }
@@ -4541,7 +4543,9 @@ typed!(
     /// meant this for Bob. They call themselves Thunder." Only a window
     /// watching at that moment hears it; `contacts` lists them anyway.
     NewContact {
-        1 identity: [u8; 32],
+        /// The start of their identity, as `contacts` and `conversations`
+        /// give it.
+        1 identity: [u8; 8],
         /// The petname recorded: the name it was meant for, where there
         /// was one, or the one they suggest, or the one given.
         2 name: String,

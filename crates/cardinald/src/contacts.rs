@@ -894,7 +894,7 @@ async fn again_as_inviter(
 fn reached(d: &Daemon, who: &[u8; 32], name: &str) {
     tracing::info!("reached {name} ({}) again", short(who));
     d.tell(crate::api::Event::Reached(crate::api::Reached {
-        identity: *who,
+        identity: crate::api::short_id(who),
         name: name.to_owned(),
     }));
 }
@@ -1145,7 +1145,7 @@ fn made_contact(
     meant_for: Option<String>,
 ) {
     d.tell(crate::api::Event::NewContact(crate::api::NewContact {
-        identity: *who,
+        identity: crate::api::short_id(who),
         name: name.to_owned(),
         suggested: suggested.map(str::to_owned),
         meant_for,
@@ -3090,11 +3090,17 @@ mod tests {
         let by_bo = tokio::time::timeout(Duration::from_secs(10), reached_by(&mut told_bo))
             .await
             .expect("bo is told");
-        assert_eq!((by_bo.identity, by_bo.name.as_str()), (ana_id, "Ana"));
+        assert_eq!(
+            (by_bo.identity, by_bo.name.as_str()),
+            (crate::api::short_id(&ana_id), "Ana")
+        );
         let by_ana = tokio::time::timeout(Duration::from_secs(10), reached_by(&mut told_ana))
             .await
             .expect("ana is told");
-        assert_eq!((by_ana.identity, by_ana.name.as_str()), (bo_id, "Me"));
+        assert_eq!(
+            (by_ana.identity, by_ana.name.as_str()),
+            (crate::api::short_id(&bo_id), "Me")
+        );
         // one contact each, in the space they had, and no other made
         for (x, other) in [(ana, bo_id), (bo, ana_id)] {
             let contacts = x.core().contacts();
@@ -3305,11 +3311,14 @@ mod tests {
         let by_bo = tokio::time::timeout(Duration::from_secs(10), reached_by(&mut told_bo))
             .await
             .expect("bo is told");
-        assert_eq!((by_bo.identity, by_bo.name.as_str()), (ana_id, "Ana again"));
+        assert_eq!(
+            (by_bo.identity, by_bo.name.as_str()),
+            (crate::api::short_id(&ana_id), "Ana again")
+        );
         let by_ana = tokio::time::timeout(Duration::from_secs(10), reached_by(&mut told_ana))
             .await
             .expect("ana is told");
-        assert_eq!(by_ana.identity, bo_id);
+        assert_eq!(by_ana.identity, crate::api::short_id(&bo_id));
         let c = known(&bo, &ana_id).expect("bo has ana again");
         assert_eq!((c.space, c.petname.as_str()), (shared, "Ana again"));
         assert_eq!(known(&ana, &bo_id).unwrap().space, shared);
@@ -3359,11 +3368,17 @@ mod tests {
         let by_bo = tokio::time::timeout(Duration::from_secs(10), reached_by(&mut told_bo))
             .await
             .expect("bo is told");
-        assert_eq!((by_bo.identity, by_bo.name.as_str()), (ana_id, "Ana"));
+        assert_eq!(
+            (by_bo.identity, by_bo.name.as_str()),
+            (crate::api::short_id(&ana_id), "Ana")
+        );
         let by_ana = tokio::time::timeout(Duration::from_secs(10), reached_by(&mut told_ana))
             .await
             .expect("ana is told");
-        assert_eq!((by_ana.identity, by_ana.name.as_str()), (bo_id, "Me"));
+        assert_eq!(
+            (by_ana.identity, by_ana.name.as_str()),
+            (crate::api::short_id(&bo_id), "Me")
+        );
         let c = known(&ana, &bo_id).expect("ana has bo again");
         assert_eq!(c.space, shared, "the space they share, and not the new one");
         assert_eq!(known(&bo, &ana_id).unwrap().space, shared);
@@ -3422,7 +3437,8 @@ mod tests {
         .await
         .expect("ana is told");
         let bo_id = bo.core().identity.as_ref().unwrap().id();
-        assert_eq!(heard.identity, bo_id);
+        // named as `contacts` names them, so a window can match the two
+        assert_eq!(heard.identity, crate::api::short_id(&bo_id));
         assert_eq!(heard.name, "Bob");
         assert_eq!(heard.meant_for.as_deref(), Some("Bob"));
         assert_eq!(

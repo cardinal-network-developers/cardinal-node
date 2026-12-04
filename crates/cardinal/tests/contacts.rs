@@ -483,6 +483,11 @@ fn contacts_reach_each_other_again_by_an_invitation() {
     assert_eq!(heard["name"], "bo", "{heard}");
     let heard = reached(&mut bo_hears, &bo, 20);
     assert_eq!(heard["name"], "Ana", "{heard}");
+    // named as the list names them, so a window can match the two
+    let listed = ask(&bo, &serde_json::json!({"cmd": "contacts"}));
+    let id = heard["identity"].as_str().unwrap_or_default();
+    assert_eq!(id.len(), 16, "{heard}");
+    assert_eq!(listed["contacts"][0]["identity"], id, "{heard} {listed}");
 
     // One contact each, as before, and no space made.
     assert_eq!(ana.cli(&["contacts", "--all"]).lines().count(), 1);
@@ -550,6 +555,10 @@ fn an_invitation_meant_for_bob_names_thunder_bob() {
     assert_eq!(list[0]["name"], "Bob", "{all}");
     assert_eq!(list[0]["suggested"], "Thunder", "{all}");
     assert_eq!(list[0]["own"], true, "{all}");
+    // The event names them as the list does, so a window can match them.
+    let id = heard["identity"].as_str().unwrap_or_default();
+    assert_eq!(id.len(), 16, "{heard}");
+    assert_eq!(list[0]["identity"], id, "{heard} {all}");
     assert!(ana.cli(&["contacts"]).contains("Bob"));
     // Nothing of it reached bo.
     assert!(!bo.log().contains("Bob"));
