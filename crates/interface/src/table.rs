@@ -1118,9 +1118,9 @@ typed!(
         /// so.
         2 covers: String,
         3 device: Option<String>,
-        /// No longer used (D105): what field 4 of the approval holds, as
-        /// `space` gives it, sent for windows made before.
-        4 family: [u8; 32],
+        // No longer used (D105): what field 4 of the approval holds is
+        // `space` now.
+        4 gone family: [u8; 32],
         5 id: [u8; 16],
         6 name: String,
         7 program: String,
@@ -1384,9 +1384,8 @@ typed!(
         /// As `held_back`, where the person's role in the group no longer
         /// lets them send it again.
         12 not_posted: u64,
-        /// No longer used (D102: no space is public): always false, and
-        /// sent only so that windows made for api 3 read the reply.
-        13 public: bool,
+        // No longer used (D102: no space is public).
+        13 gone public: bool,
         14 reach: GroupReach,
         15 role: Option<Cow<'static, str>>,
         16 unread: u64,
@@ -1416,9 +1415,8 @@ typed!(
     GROUP_REACH "group reach" GroupReach {
         1 added: Vec<String>,
         2 ask: bool,
-        /// No longer used (D102: no space is public): always false, and
-        /// sent only so that windows made for api 3 read the reply.
-        3 public: bool,
+        // No longer used (D102: no space is public).
+        3 gone public: bool,
         4 said_no: bool,
         5 set: bool,
         6 shared: bool,
@@ -1730,9 +1728,8 @@ typed!(
         2 group: [u8; 32],
         3 members: u64,
         4 name: String,
-        /// No longer used (D102: no space is public): always false, and
-        /// sent only so that windows made for api 3 read the reply.
-        5 public: bool,
+        // No longer used (D102: no space is public).
+        5 gone public: bool,
         6 reach: GroupReach,
         7 for_call: Option<bool>,
         8 last_call: Option<CallEnded>,
@@ -2322,11 +2319,9 @@ typed!(OTHER_LOG "other log" OtherLog {
 // No longer sent (D111: the policy record is retired): `inspect-space`
 // field 21 is gone. Its rows stay, as the last release had them.
 typed!(POLICY "policy" PolicyShown {
-    1 history_shared: bool,
-    /// No longer used (D102): always false, sent for windows made before.
-    2 public: bool,
-    /// No longer used (D102): always 0, sent for windows made before.
-    3 rotate_after: u64,
+    1 gone history_shared: bool,
+    2 gone public: bool,
+    3 gone rotate_after: u64,
 });
 typed!(REACH_NODE "reach node" ReachNode {
     1 bytes: u64,
@@ -4276,7 +4271,6 @@ pub static NODE_ONLY: &[&str] = &[
     "remove-device",
     "contacts",
     "read-markers",
-    "group-post-again",
     "group-moved-seen",
     "mount",
     "unmount",

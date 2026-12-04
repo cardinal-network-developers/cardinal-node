@@ -406,6 +406,21 @@ fn always_sent() -> String {
     out
 }
 
+/// Fields the last release always sent that `interface.md` marks no longer
+/// used, and so are no longer sent ("What is no longer used is no longer
+/// sent, and its number stays taken"): a window of that release which
+/// reads one strictly refuses the reply that lacks it, so a window must be
+/// updated with its service.
+const RETIRED: &[&str] = &[
+    "*approval*\t4\tfamily\tbytes32",
+    "*group*\t13\tpublic\tbool",
+    "*group reach*\t3\tpublic\tbool",
+    "*offer*\t5\tpublic\tbool",
+    "*policy*\t1\thistory_shared\tbool",
+    "*policy*\t2\tpublic\tbool",
+    "*policy*\t3\trotate_after\tuint",
+];
+
 /// What the last release always sent is always sent still, by the same
 /// number, name and type (`released-always.txt`, written from the tables of
 /// that release's source with `CARDINAL_API_RELEASED=write cargo test -p
@@ -422,7 +437,10 @@ fn what_the_last_release_sent_always_is_still_sent_always() {
     let had = std::fs::read_to_string(&path).expect("released-always.txt");
     let now = always_sent();
     let now: HashSet<&str> = now.lines().collect();
-    let lost: Vec<&str> = had.lines().filter(|l| !now.contains(l)).collect();
+    let lost: Vec<&str> = had
+        .lines()
+        .filter(|l| !now.contains(l) && !RETIRED.contains(l))
+        .collect();
     assert!(
         lost.is_empty(),
         "fields the last release always sent are no longer always sent, by the same number, \

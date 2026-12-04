@@ -479,7 +479,6 @@ fn a_full_call_is_what_its_tree_was() {
         reach: Some(GroupReach {
             added: vec!["A".into()],
             ask: true,
-            public: false,
             said_no: false,
             set: true,
             shared: false,
@@ -514,7 +513,7 @@ fn a_full_call_is_what_its_tree_was() {
             "caller": member_json(2),
             "admins": [member_json(1), member_json(3)],
             "joins": true,
-            "reach": {"added": ["A"], "ask": true, "public": false, "said_no": false,
+            "reach": {"added": ["A"], "ask": true, "said_no": false,
                       "set": true, "shared": false, "waiting": false, "what": ["1.2.3.4:5"],
                       "who": ["B", "C"]},
             "for_call": true,

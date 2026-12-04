@@ -2974,9 +2974,11 @@ asks for around that is not built yet.
   two as a writer, and the space is not held already. Other ops in the
   genesis are not looked at: the conversation is one, and nothing says
   there may be no others. `public` in `groups`, on each group, each
-  offer and each `reach`, is always false (D102): the field is no longer
-  used, and is sent only because windows made for api 3 read it as one
-  always sent (`released-always.txt`). It goes when they are updated.
+  offer and each `reach`, and an approval's `family`, are no longer used
+  (D102, D105) and no longer sent, as `interface.md` says of what is no
+  longer used. A window made for api 3 that reads one as always sent
+  (`released-always.txt`) refuses `groups` or `approvals`: it is updated
+  with its service.
 - **Leaving a group** (`spaces.md#members-and-roles`). `group-leave` writes
   `leave`, and in the same entry sets this person's reach node to an empty
   list (`relationship::leave_ops`). From then on the device finds no such

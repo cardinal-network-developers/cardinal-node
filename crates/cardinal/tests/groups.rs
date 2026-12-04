@@ -449,9 +449,9 @@ fn nobody_learns_where_a_host_is_unasked() {
         json!({"cmd": "group-reach", "group": g, "share": false}),
     );
     assert_eq!(reach_in(&ana, &g)["shared"], false);
-    // Nothing made here is public, and every group and offer says so.
+    // Nothing is public, and `public`, no longer used, is no longer sent.
     for d in [&ana, &bo, &cy] {
-        assert!(groups(d).iter().all(|x| x["public"] == false));
+        assert!(groups(d).iter().all(|x| x.get("public").is_none()));
     }
 }
 
@@ -485,7 +485,8 @@ fn an_answer_about_hosts_is_kept_and_a_later_arrival_is_told_of() {
     // names his host there afterwards, whatever his devices do unasked.
     let offer = offers(&bo)[0].clone();
     assert_eq!(offer["reach"]["ask"], false, "{offer}");
-    assert_eq!(offer["public"], false, "{offer}");
+    assert!(offer.get("public").is_none(), "{offer}");
+    assert!(offer["reach"].get("public").is_none(), "{offer}");
     ask(
         &bo,
         json!({"cmd": "group-join", "group": g, "reach": false}),

@@ -350,7 +350,6 @@ mod tests {
         let reach = cardinal_interface::new!(api::GroupReach {
             added: Vec::new(),
             ask: false,
-            public: false,
             said_no: false,
             set: false,
             shared: false,
@@ -370,7 +369,6 @@ mod tests {
                 members,
                 name: name.to_owned(),
                 not_posted: 0,
-                public: false,
                 reach,
                 unread
             })

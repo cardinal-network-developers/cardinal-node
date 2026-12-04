@@ -1834,7 +1834,6 @@ pub fn list_approvals(d: &Daemon) -> Vec<crate::api::ApprovalShown> {
                 change: a.change,
                 covers,
                 device,
-                family: a.space,
                 id: a.node,
                 name: a.named,
                 program: a.program,
@@ -1859,7 +1858,7 @@ pub fn list_approvals_by_name(d: &Daemon) -> Json {
             let device = acc.and_then(|s| account::device_name(s.state(), &a.device));
             let (covers, space) = covers(&core, &a);
             json!({"id": hex::encode(a.node), "device": device, "program": a.program, "name": a.named,
-                   "covers": covers, "family": hex::encode(a.space), "change": a.change,
+                   "covers": covers, "change": a.change,
                    "revoked": a.revoked, "this_device": a.device == me,
                    "space": space.map(hex::encode)})
         })
