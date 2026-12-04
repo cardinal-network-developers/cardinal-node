@@ -2433,6 +2433,49 @@ mod tests {
         assert!(platform_name(&"a".repeat(MOST_PLATFORM_NAME + 1)).is_none());
     }
 
+    /// A yes to a `space` question without `space` approves the one space
+    /// listed where only one is, as a window made for api 3 answers, and is
+    /// otherwise refused, saying to choose, the question still waiting
+    /// (`interface.md`, `app-questions`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_yes_without_a_space_is_to_the_one_listed_or_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let (paths, config) = crate::testing::set_up(dir.path());
+        let d = Daemon::start(paths, config).await.unwrap();
+        let space = |spaces: Vec<(SpaceId, String)>| Asks::Space {
+            root: [5; 32],
+            change: false,
+            spaces,
+        };
+        let one = ask_for_test(&d, "/p", "P", space(vec![([8; 32], "A".into())]), "q");
+        let both = vec![([8; 32], "A".into()), ([9; 32], "B".into())];
+        let two = ask_for_test(&d, "/p", "P", space(both), "q");
+        let yes = |id: u64, space: Option<SpaceId>| crate::api::AppAnswerArgs {
+            id: Some(id),
+            yes: Some(true),
+            people: None,
+            role: None,
+            space: space.map(|s| crate::api::typed::Reference::Id(s.to_vec())),
+        };
+        let ids: Vec<u64> = questions(&d).iter().map(|q| q.id).collect();
+        let [first, second] = ids[..] else {
+            panic!("two questions: {ids:?}")
+        };
+        answer(&d, &yes(first, None)).unwrap();
+        assert_eq!(one.await.unwrap().space, Some([8; 32]));
+        let e = answer(&d, &yes(second, None)).unwrap_err().to_string();
+        assert!(e.contains("say which space"), "{e}");
+        assert_eq!(questions(&d).len(), 1, "the question still waits");
+        let e = answer(&d, &yes(second, Some([7; 32])))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("not one this question lists"), "{e}");
+        answer(&d, &yes(second, Some([9; 32]))).unwrap();
+        let said = two.await.unwrap();
+        assert!(said.yes);
+        assert_eq!(said.space, Some([9; 32]));
+    }
+
     /// File handles go with the connections that had them, and are bounded.
     #[test]
     fn file_handles_go_with_their_connections() {
