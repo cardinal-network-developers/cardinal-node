@@ -776,7 +776,29 @@ fn title(conn: &Conn, root: &[u8; 32]) -> String {
         .unwrap_or_else(|| "an application".into())
 }
 
-const UNISOLATED: &str = "Any program on this computer could read all of your Cardinal data.";
+/// What a question adds where the platform does not isolate programs: said
+/// of a device, as a phone and a computer alike are.
+const UNISOLATED: &str = "Any program on this device could read all of your Cardinal data.";
+
+/// An application's title after "a", as a question says it: "a calendar",
+/// "an event list". The first letter is made small where the first word is
+/// an ordinary capitalised one ("Calendar"), and left as it is in a name
+/// written otherwise ("TV guide", "WhatsApp", "iCal").
+fn a_title(title: &str) -> String {
+    let first = title.split_whitespace().next().unwrap_or("");
+    let mut chars = first.chars();
+    let ordinary = chars.next().is_some_and(char::is_uppercase) && chars.all(|c| !c.is_uppercase());
+    let t = match ordinary {
+        true => {
+            let mut c = title.chars();
+            let head: String = c.next().into_iter().flat_map(char::to_lowercase).collect();
+            head + c.as_str()
+        }
+        false => title.to_owned(),
+    };
+    let vowel = t.chars().next().is_some_and(|c| "aeiouAEIOU".contains(c));
+    format!("{} {t}", if vowel { "an" } else { "a" })
+}
 
 fn root_given(conn: &Conn, rec: &Record, k: u64) -> Result<[u8; 32], No> {
     let root: [u8; 32] = bytes_arg(rec, k, "an application")?;
@@ -828,7 +850,7 @@ async fn approve(d: &Arc<Daemon>, conn: &Conn, rec: &Record) -> Answer {
     if spaces.is_empty() {
         return Ok(Record::new());
     }
-    let t = title(conn, &root);
+    let t = a_title(&title(conn, &root));
     let names: Vec<String> = spaces
         .iter()
         .map(|(_, n)| {
@@ -841,12 +863,12 @@ async fn approve(d: &Arc<Daemon>, conn: &Conn, rec: &Record) -> Answer {
         .collect();
     let what = match change {
         true => format!(
-            "{} wants to see and change a {t}: {}. Only the one you pick. {UNISOLATED}",
+            "{} wants to see and change {t}: {}. Only the one you pick. {UNISOLATED}",
             conn.named,
             names.join(", ")
         ),
         false => format!(
-            "{} wants to see a {t}: {}. Only the one you pick. {UNISOLATED}",
+            "{} wants to see {t}: {}. Only the one you pick. {UNISOLATED}",
             conn.named,
             names.join(", ")
         ),
@@ -877,9 +899,9 @@ async fn new_space(d: &Arc<Daemon>, conn: &Conn, rec: &Record) -> Answer {
         return Err(no(err::FAILED, "a space's name is one line, not empty"));
     }
     // asked every time: the yes approves this new space, and no other
-    let t = title(conn, &root);
+    let t = a_title(&title(conn, &root));
     let what = format!(
-        "{} wants to start a {t}: {name}. It will be able to see and change it, and no other. {UNISOLATED}",
+        "{} wants to start {t}: {name}. It will be able to see and change it, and no other. {UNISOLATED}",
         conn.named
     );
     let asks = Asks::NewSpace {
@@ -2103,6 +2125,20 @@ mod tests {
             given(Some(&t), &Value::from("hi"), &member, &mut file),
             Some(Value::from("hi"))
         );
+    }
+
+    /// A question says "a calendar" of an application called "Calendar",
+    /// as the specification's examples do, and leaves a name alone.
+    #[test]
+    fn a_question_names_an_application_in_lower_case() {
+        assert_eq!(a_title("Calendar"), "a calendar");
+        assert_eq!(a_title("calendar"), "a calendar");
+        assert_eq!(a_title("Event list"), "an event list");
+        assert_eq!(a_title("TV guide"), "a TV guide");
+        assert_eq!(a_title("WhatsApp"), "a WhatsApp");
+        assert_eq!(a_title("iCal"), "an iCal");
+        assert_eq!(a_title("Über"), "a über");
+        assert!(!UNISOLATED.contains("computer"));
     }
 
     #[test]
