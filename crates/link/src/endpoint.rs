@@ -1195,7 +1195,14 @@ impl EndpointInner {
     /// a newer session from the same initiator replaces the older one; of
     /// two simultaneous sessions (established within 10 seconds of each
     /// other), the one initiated by the device with the smaller static key
-    /// survives (`link.md#identity-binding`).
+    /// survives (`link.md#identity-binding`), unless one of them was opened
+    /// with a secret. Its initiator opened it on purpose while the other
+    /// was open, to take up an invitation (D109, two contacts reaching each
+    /// other again), and both ends know a secret was used: of one such and
+    /// an ordinary one, it survives, whatever the keys; of two, the one
+    /// whose initiation came later by its counter (milliseconds since 1970
+    /// by its initiator's clock), as both ends read it, and of two with one
+    /// counter, the smaller key's.
     /// Returns whether `new` survives.
     fn supersede(&self, new: &Arc<SessionInner>) -> bool {
         let others: Vec<Arc<SessionInner>> = lock(&self.state)
@@ -1220,16 +1227,29 @@ impl EndpointInner {
                 2
             }
         };
-        let (new_at, new_rank) = {
+        let secret = |c: &Conn| matches!(c.admission, Admission::Secret { .. });
+        let (new_at, new_rank, new_secret, new_counter) = {
             let c = new.lock();
-            (c.established_at, rank(&c.path))
+            (
+                c.established_at,
+                rank(&c.path),
+                secret(&c),
+                c.initiation_counter,
+            )
         };
         let mut survives = true;
         for o in others {
-            let (o_est, o_at, o_rank) = {
+            let (o_est, o_at, o_rank, o_secret, o_counter) = {
                 let c = o.lock();
                 let established = c.established && !c.is_closed();
-                (established, c.established_at, rank(&c.path))
+                let at = c.established_at;
+                (
+                    established,
+                    at,
+                    rank(&c.path),
+                    secret(&c),
+                    c.initiation_counter,
+                )
             };
             if !o_est {
                 continue;
@@ -1249,6 +1269,24 @@ impl EndpointInner {
                     new.clone()
                 } else {
                     o.clone()
+                }
+            } else if simultaneous && o_secret != new_secret {
+                // A session opened with a secret is not one of two that
+                // crossed: an ordinary one set up just before it would
+                // otherwise close it, and the invitation it carries with
+                // it, by the order of the keys.
+                if new_secret {
+                    o.clone()
+                } else {
+                    new.clone()
+                }
+            } else if simultaneous && new_secret && o_counter != new_counter {
+                // Two invitations taken up one after the other, each way:
+                // the later is the one its person is waiting on.
+                if o_counter < new_counter {
+                    o.clone()
+                } else {
+                    new.clone()
                 }
             } else if simultaneous {
                 if initiator_static(&o) < initiator_static(new) {

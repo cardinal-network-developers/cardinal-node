@@ -576,6 +576,94 @@ async fn reconnect_replaces_and_simultaneous_resolves() {
     assert_eq!(eb.sessions().iter().filter(|s| !s.is_closed()).count(), 1);
 }
 
+/// D109: two devices with a session between them take up an invitation,
+/// the invitee opening a second session with the secret seconds after the
+/// inviter opened the first. That is no pair of handshakes that crossed:
+/// whatever the order of their keys, the invitation's session survives on
+/// both ends and the ordinary one closes.
+#[tokio::test]
+async fn an_invitation_session_outlives_an_ordinary_one_just_opened() {
+    for a_invites in [true, false] {
+        let (ea, eb, a, b) = two(|_| {}).await;
+        let ((inviter, inviter_dev), (invitee, invitee_dev)) = match a_invites {
+            true => ((&ea, &a), (&eb, &b)),
+            false => ((&eb, &b), (&ea, &a)),
+        };
+        let ordinary = Target::new(
+            invitee.tcp_addr().unwrap(),
+            CarrierKind::Tcp,
+            invitee_dev.key.public_key(),
+        );
+        let (so, so_peer) = tokio::join!(inviter.connect(ordinary), invitee.accept());
+        let (so, so_peer) = (so.unwrap(), so_peer.unwrap());
+        let secret = [0x5e; 16];
+        inviter.add_secret(SecretEntry::new(&secret));
+        let t = Target::invitation(
+            inviter.tcp_addr().unwrap(),
+            CarrierKind::Tcp,
+            *inviter_dev.key.public_key().x25519(),
+            &secret,
+        );
+        let both = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(invitee.connect(t), inviter.accept())
+        })
+        .await;
+        let (si, si_peer) = both.expect("the inviter takes the invitation's session");
+        let si = si.expect("the invitee keeps the invitation's session");
+        let si_peer = si_peer.unwrap();
+        assert!(matches!(si.admission(), Admission::Secret { .. }));
+        assert!(matches!(si_peer.admission(), Admission::Secret { .. }));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            !si.is_closed() && !si_peer.is_closed(),
+            "a_invites {a_invites}"
+        );
+        assert_eq!(so.close_reason(), Some(CloseReason::Replaced));
+        assert_eq!(so_peer.close_reason(), Some(CloseReason::Replaced));
+        assert_eq!(ea.sessions().iter().filter(|s| !s.is_closed()).count(), 1);
+        assert_eq!(eb.sessions().iter().filter(|s| !s.is_closed()).count(), 1);
+    }
+}
+
+/// D109: invitations taken up one after the other, one each way, between
+/// two devices: each new session is opened while the one before, the other
+/// way, is still open. The later survives on both ends, whatever the order
+/// of the keys, and the one before closes.
+#[tokio::test]
+async fn the_later_of_two_invitation_sessions_survives() {
+    let (ea, eb, a, b) = two(|_| {}).await;
+    let mut before: Option<(cardinal_link::Session, cardinal_link::Session)> = None;
+    for (n, a_invites) in [true, false, true, false].into_iter().enumerate() {
+        let ((inviter, inviter_dev), invitee) = match a_invites {
+            true => ((&ea, &a), &eb),
+            false => ((&eb, &b), &ea),
+        };
+        let secret = [n as u8 + 1; 16];
+        inviter.add_secret(SecretEntry::new(&secret));
+        let t = Target::invitation(
+            inviter.tcp_addr().unwrap(),
+            CarrierKind::Tcp,
+            *inviter_dev.key.public_key().x25519(),
+            &secret,
+        );
+        let both = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(invitee.connect(t), inviter.accept())
+        })
+        .await;
+        let (si, si_peer) = both.unwrap_or_else(|_| panic!("{n}: the inviter takes it"));
+        let (si, si_peer) = (si.unwrap_or_else(|e| panic!("{n}: {e}")), si_peer.unwrap());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!si.is_closed() && !si_peer.is_closed(), "{n}");
+        if let Some((p, q)) = before {
+            assert_eq!(p.close_reason(), Some(CloseReason::Replaced), "{n}");
+            assert_eq!(q.close_reason(), Some(CloseReason::Replaced), "{n}");
+        }
+        assert_eq!(ea.sessions().iter().filter(|s| !s.is_closed()).count(), 1);
+        assert_eq!(eb.sessions().iter().filter(|s| !s.is_closed()).count(), 1);
+        before = Some((si, si_peer));
+    }
+}
+
 /// Many request/reply streams at once, as blob fetching does: every
 /// request must be answered promptly (a flow-control credit leak used to
 /// starve the session after a while).

@@ -3154,6 +3154,108 @@ mod tests {
         }
     }
 
+    /// Opens an ordinary session from `from` to `to`, as a device dials a
+    /// contact's, and waits until each has it as its session with the
+    /// other. A session the other opened moments before, or an
+    /// invitation's, may outlive it by the link's rule for two at once;
+    /// it is dialled again until it is the one they keep.
+    async fn open_ordinary(from: &Arc<Daemon>, to: &Arc<Daemon>) {
+        use cardinal_link::{Admission, Role};
+        let addr = to.endpoint.tcp_addr().unwrap();
+        let link = to.endpoint.link_key().clone();
+        let (from_key, to_key) = (*from.endpoint.link_key().x25519(), *link.x25519());
+        for _ in 0..30 {
+            if let Ok(s) = from.dial(|c| Target::new(addr, c, &link)).await {
+                from.on_session(s.clone());
+                for _ in 0..100 {
+                    let theirs = to.session(&from_key).is_some_and(|t| {
+                        t.handshake_hash() == s.handshake_hash()
+                            && t.role() == Role::Responder
+                            && t.admission() == Admission::Known
+                    });
+                    let ours = from
+                        .session(&to_key)
+                        .is_some_and(|m| m.handshake_hash() == s.handshake_hash());
+                    if theirs && ours {
+                        return;
+                    }
+                    if s.is_closed() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        panic!("no ordinary session from one to the other");
+    }
+
+    /// D109 with a session open between the two, opened moments before:
+    /// the invitation's session is a second one between the same two
+    /// devices, and it reaches the other again whoever invites, whatever
+    /// the order of their keys, whether the open one is an ordinary
+    /// session that either opened or the session of an invitation just
+    /// taken up the other way.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn contacts_with_a_session_open_reach_each_other_again() {
+        let (_dirs, ana, bo, shared) = met_once().await;
+        let key = |x: &Arc<Daemon>| *x.endpoint.link_key().x25519();
+        let (low, high) = match key(&ana) < key(&bo) {
+            true => (&ana, &bo),
+            false => (&bo, &ana),
+        };
+        let id = |x: &Arc<Daemon>| x.core().identity.as_ref().unwrap().id();
+        let spaces = |x: &Arc<Daemon>| x.core().spaces.len();
+        let before = (spaces(&ana), spaces(&bo));
+        // (inviter, invitee, who opens an ordinary session first, if
+        // anyone: without, the one open is the last case's invitation's,
+        // the other way)
+        let cases = [
+            (low, high, Some(low)),
+            (low, high, Some(high)),
+            (high, low, Some(high)),
+            (high, low, Some(low)),
+            (low, high, None),
+            (high, low, None),
+            (low, high, None),
+            (high, low, None),
+        ];
+        for (n, (inviter, invitee, opener)) in cases.into_iter().enumerate() {
+            if let Some(opener) = opener {
+                let other = if Arc::ptr_eq(opener, inviter) {
+                    invitee
+                } else {
+                    inviter
+                };
+                open_ordinary(opener, other).await;
+            }
+            let code = invite(inviter, None, Some("Again"), Regard::default(), None)
+                .unwrap()
+                .code;
+            let again = accept(
+                invitee,
+                &code,
+                None,
+                Regard::default(),
+                their_invitation(),
+                true,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("case {n}: {e:#}"));
+            assert_eq!(again.again, Some(true), "case {n}");
+            for (x, y) in [(inviter, invitee), (invitee, inviter)] {
+                let contacts = x.core().contacts();
+                let nodes: Vec<_> = contacts.iter().filter(|c| c.identity == id(y)).collect();
+                assert_eq!(nodes.len(), 1, "case {n}");
+                assert_eq!(nodes[0].space, shared, "case {n}");
+            }
+        }
+        assert_eq!((spaces(&ana), spaces(&bo)), before, "no space was made");
+        for x in [ana, bo] {
+            let _ = x.stopping.send(true);
+        }
+    }
+
     /// Takes out `x`'s contact record for `who`, as a lost account would
     /// have it.
     fn take_out(x: &Arc<Daemon>, who: &[u8; 32]) {

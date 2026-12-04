@@ -1661,6 +1661,30 @@ Readings of ambiguous text:
   same peer initiated by different sides are established within 10 seconds
   of each other; otherwise the newer session replaces the older (a
   reconnect).
+- **Reading: an invitation's session beside an ordinary one** (the spec
+  is silent; needs the author's word). Two contacts with a session open
+  reach each other again by an invitation (D109): the invitee opens a
+  second session with the inviter's device, with the secret. Where the
+  open one was opened by the inviter within 10 seconds, the rule above
+  took the two for simultaneous handshakes and closed whichever the
+  larger key had initiated, and so the invitation's in one direction of
+  each pair: "Could not reach them ... (session closed: replaced by a
+  newer session)". The open one is as often the session of an invitation
+  just taken up the other way, which stays open as their session. A
+  session opened with a secret (an invitation, a token, pairing) was
+  opened on purpose while the other was open, so it is no pair of
+  handshakes that crossed, and both ends know a secret was used. Of two
+  such sessions, now: where only one was opened with a secret, that one
+  survives on both ends, whatever the keys; where both were, the one
+  whose initiation counter is larger (milliseconds since 1970 by its
+  initiator's clock), a number both ends read alike, and with equal
+  counters the smaller key's, as before. Two devices whose clocks differ
+  by more than the time between two invitations taken up each way still
+  lose the later one. Outside those 10 seconds nothing changed, and a
+  direct session still beats one through a host or over Bluetooth first
+  (`an_invitation_session_outlives_an_ordinary_one_just_opened`,
+  `the_later_of_two_invitation_sessions_survives`,
+  `contacts_with_a_session_open_reach_each_other_again`).
 - **Paths.** A packet that authenticates from a new path triggers a path
   challenge there (retried up to 3 times, a second apart); the session
   moves when the response arrives from that path. `observed address` is
