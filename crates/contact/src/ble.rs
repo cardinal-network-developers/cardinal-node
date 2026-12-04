@@ -257,6 +257,8 @@ impl BleAddr {
         Some(BleAddr { bytes, random })
     }
 
+    /// As the directory radio, Unix only, names a device in its files.
+    #[cfg(any(unix, test))]
     fn hex(&self) -> String {
         let mut s: String = self.bytes.iter().map(|b| format!("{b:02x}")).collect();
         if self.random {
@@ -265,6 +267,7 @@ impl BleAddr {
         s
     }
 
+    #[cfg(any(unix, test))]
     fn from_hex(s: &str) -> Option<BleAddr> {
         let s = s.trim();
         let (h, random) = match s.strip_suffix('r') {
