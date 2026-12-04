@@ -19,6 +19,15 @@ pub enum Received {
     TooLarge,
 }
 
+/// Who is at the other end of a connection, as far as the platform says:
+/// on Linux and Android its process and its user (`SO_PEERCRED`), on
+/// Windows its process (`GetNamedPipeClientProcessId`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Peer {
+    pub pid: Option<u32>,
+    pub uid: Option<u32>,
+}
+
 fn too_large() -> std::io::Error {
     std::io::Error::new(
         std::io::ErrorKind::InvalidInput,
@@ -28,9 +37,10 @@ fn too_large() -> std::io::Error {
 
 #[cfg(unix)]
 mod imp {
-    use super::{too_large, Path, Received, MAX_MESSAGE};
+    use super::{too_large, Path, Peer, Received, MAX_MESSAGE};
     use socket2::{Domain, SockAddr, Socket, Type};
     use std::io;
+    use std::os::fd::OwnedFd;
     use std::os::unix::fs::PermissionsExt;
     use std::sync::Arc;
     use tokio::io::unix::AsyncFd;
@@ -120,6 +130,23 @@ mod imp {
                 }
             }
         }
+
+        /// The next message of at most `room` bytes, with the descriptors
+        /// it carried (`SCM_RIGHTS`), or `None` once the other side has
+        /// gone. One larger, or with more than a few descriptors, is an
+        /// error.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        pub async fn recv_with_fds(
+            &mut self,
+            room: usize,
+        ) -> io::Result<Option<(Vec<u8>, Vec<OwnedFd>)>> {
+            loop {
+                let mut guard = self.0.readable().await?;
+                if let Ok(r) = guard.try_io(|s| next_with_fds(s.get_ref(), room)) {
+                    return r;
+                }
+            }
+        }
     }
 
     impl Writer {
@@ -171,9 +198,9 @@ mod imp {
         SockAddr::unix(path).is_ok_and(|a| s.connect(&a).is_ok())
     }
 
-    /// The process id of a connected socket's peer.
+    /// The process and the user of a connected socket's peer.
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    fn peer_pid(s: &Socket) -> Option<u32> {
+    fn peer_of(s: &Socket) -> Peer {
         use std::os::fd::AsRawFd;
         let mut cred = libc::ucred {
             pid: 0,
@@ -192,12 +219,98 @@ mod imp {
                 &mut len,
             )
         };
-        (r == 0 && cred.pid > 0).then_some(cred.pid as u32)
+        if r != 0 {
+            return Peer::default();
+        }
+        Peer {
+            pid: (cred.pid > 0).then_some(cred.pid as u32),
+            uid: Some(cred.uid),
+        }
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    fn peer_pid(_: &Socket) -> Option<u32> {
-        None
+    fn peer_of(_: &Socket) -> Peer {
+        Peer::default()
+    }
+
+    /// A connection whose descriptor came from elsewhere, such as one
+    /// passed over a socket (`SCM_RIGHTS`): it must be a connected socket
+    /// of the same kind as one accepted here, a Unix `SOCK_SEQPACKET`.
+    pub fn adopt(fd: OwnedFd) -> io::Result<(Reader, Writer)> {
+        let s = Socket::from(fd);
+        let unix = s.local_addr().is_ok_and(|a| a.is_unix());
+        if !unix || s.r#type()? != Type::SEQPACKET || s.peer_addr().is_err() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "not a connected Unix socket of type SOCK_SEQPACKET",
+            ));
+        }
+        ready(&s)?;
+        halves(s)
+    }
+
+    /// The most descriptors a message may carry here; more are closed and
+    /// the message refused.
+    const MOST_FDS: usize = 4;
+
+    /// Takes the next message and the descriptors that came with it from a
+    /// socket that has one waiting: `None` at the end. A message larger
+    /// than `room`, or with more than [`MOST_FDS`] descriptors, is an error,
+    /// and the descriptors it carried are closed.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn next_with_fds(s: &Socket, room: usize) -> io::Result<Option<(Vec<u8>, Vec<OwnedFd>)>> {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        let mut buf = vec![0u8; room + 1];
+        // SAFETY: CMSG_SPACE only computes a size.
+        let space =
+            unsafe { libc::CMSG_SPACE((MOST_FDS * std::mem::size_of::<libc::c_int>()) as u32) };
+        let mut control = vec![0u8; space as usize];
+        let mut iov = libc::iovec {
+            iov_base: buf.as_mut_ptr().cast(),
+            iov_len: buf.len(),
+        };
+        // SAFETY: all zeros is a valid msghdr, filled in below.
+        let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = control.as_mut_ptr().cast();
+        msg.msg_controllen = control.len() as _;
+        // SAFETY: `msg` points at `iov` and `control`, which outlive the
+        // call; the kernel writes at most their lengths.
+        let n = unsafe { libc::recvmsg(s.as_raw_fd(), &mut msg, libc::MSG_CMSG_CLOEXEC) };
+        if n < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut fds = Vec::new();
+        // SAFETY: the kernel filled `msg_control` with `msg_controllen`
+        // bytes of control messages, which these macros walk; each
+        // SCM_RIGHTS one holds descriptors now ours, taken once each.
+        unsafe {
+            let mut c = libc::CMSG_FIRSTHDR(&msg);
+            while !c.is_null() {
+                if (*c).cmsg_level == libc::SOL_SOCKET && (*c).cmsg_type == libc::SCM_RIGHTS {
+                    let data = libc::CMSG_DATA(c).cast::<libc::c_int>();
+                    let len = (*c).cmsg_len as usize - libc::CMSG_LEN(0) as usize;
+                    for i in 0..len / std::mem::size_of::<libc::c_int>() {
+                        let fd = std::ptr::read_unaligned(data.add(i));
+                        fds.push(OwnedFd::from_raw_fd(fd));
+                    }
+                }
+                c = libc::CMSG_NXTHDR(&msg, c);
+            }
+        }
+        let cut = msg.msg_flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC) != 0;
+        if cut || n as usize > room || fds.len() > MOST_FDS {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "a message too large, or with too many descriptors",
+            ));
+        }
+        if n == 0 && fds.is_empty() {
+            return Ok(None);
+        }
+        buf.truncate(n as usize);
+        Ok(Some((buf, fds)))
     }
 
     pub struct Listener(AsyncFd<Socket>);
@@ -228,17 +341,17 @@ mod imp {
             Ok((r, w))
         }
 
-        /// [`accept`](Self::accept), and the process id of the peer where
-        /// the platform tells it (`SO_PEERCRED`).
-        pub async fn accept_peer(&mut self) -> io::Result<(Reader, Writer, Option<u32>)> {
+        /// [`accept`](Self::accept), and who the peer is, where the
+        /// platform tells it (`SO_PEERCRED`).
+        pub async fn accept_peer(&mut self) -> io::Result<(Reader, Writer, Peer)> {
             loop {
                 let mut guard = self.0.readable().await?;
                 if let Ok(r) = guard.try_io(|s| s.get_ref().accept()) {
                     let (s, _) = r?;
                     ready(&s)?;
-                    let pid = peer_pid(&s);
+                    let peer = peer_of(&s);
                     let (r, w) = halves(s)?;
-                    return Ok((r, w, pid));
+                    return Ok((r, w, peer));
                 }
             }
         }
@@ -253,26 +366,38 @@ mod imp {
     //! messages and a thread that writes them, so that both directions run
     //! at once, as a watch or a call's media needs.
 
-    use super::{too_large, Path, Received, MAX_MESSAGE};
+    use super::{too_large, Path, Peer, Received, MAX_MESSAGE};
     use std::ffi::OsStr;
     use std::io;
     use std::os::windows::ffi::OsStrExt;
     use std::sync::Arc;
     use tokio::sync::{mpsc, oneshot};
+    use windows_sys::Win32::Foundation::LocalFree;
     use windows_sys::Win32::Foundation::{
         CloseHandle, GetLastError, ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_MORE_DATA,
         ERROR_OPERATION_ABORTED, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED,
         GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
+    };
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+        SDDL_REVISION_1,
+    };
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, TokenUser, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY,
+        TOKEN_USER,
     };
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED,
         OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
     };
     use windows_sys::Win32::System::Pipes::{
-        ConnectNamedPipe, CreateNamedPipeW, SetNamedPipeHandleState, PIPE_READMODE_MESSAGE,
-        PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_MESSAGE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+        ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientProcessId, SetNamedPipeHandleState,
+        PIPE_READMODE_MESSAGE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_MESSAGE,
+        PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
     };
-    use windows_sys::Win32::System::Threading::CreateEventW;
+    use windows_sys::Win32::System::Threading::{
+        CreateEventW, GetCurrentProcess, OpenProcessToken,
+    };
     use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
     /// What the pipe holds for a reader that is slower than its writer.
@@ -537,17 +662,102 @@ mod imp {
         }
     }
 
-    fn instance(path: &Path, first: bool) -> io::Result<Pipe> {
+    /// A security descriptor that lets this process's user, and nobody
+    /// else, open the pipe: an access list with that user's SID alone,
+    /// protected from what the folder would add. Freed when dropped.
+    struct OwnOnly(PSECURITY_DESCRIPTOR);
+
+    // SAFETY: the descriptor is only read, by CreateNamedPipeW, once made.
+    unsafe impl Send for OwnOnly {}
+    unsafe impl Sync for OwnOnly {}
+
+    impl Drop for OwnOnly {
+        fn drop(&mut self) {
+            // SAFETY: made by ConvertStringSecurityDescriptor..., which
+            // says to free it so; nothing uses it after this.
+            unsafe { LocalFree(self.0) };
+        }
+    }
+
+    /// This process's user, as a string SID ("S-1-5-21-...").
+    fn own_sid() -> io::Result<String> {
+        let mut token: HANDLE = std::ptr::null_mut();
+        // SAFETY: the pseudo-handle of this process; `token` is written.
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let token = Pipe(token); // closed when done
+        let mut len = 0u32;
+        // SAFETY: asks the size only.
+        unsafe { GetTokenInformation(token.0, TokenUser, std::ptr::null_mut(), 0, &mut len) };
+        // u64s, so that the TOKEN_USER at its start is aligned
+        let mut buf = vec![0u64; (len as usize).div_ceil(8).max(1)];
+        // SAFETY: `buf` holds `len` bytes at least.
+        if unsafe {
+            GetTokenInformation(token.0, TokenUser, buf.as_mut_ptr().cast(), len, &mut len)
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: the call filled a TOKEN_USER at the start of `buf`, whose
+        // SID points within `buf`.
+        let sid = unsafe { (*buf.as_ptr().cast::<TOKEN_USER>()).User.Sid };
+        let mut text: *mut u16 = std::ptr::null_mut();
+        // SAFETY: `sid` is valid while `buf` is; `text` is written, and
+        // freed below with LocalFree, as the call says.
+        if unsafe { ConvertSidToStringSidW(sid, &mut text) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: a NUL-terminated wide string from the call.
+        let out = unsafe {
+            let n = (0..).take_while(|&i| *text.add(i) != 0).count();
+            String::from_utf16_lossy(std::slice::from_raw_parts(text, n))
+        };
+        // SAFETY: allocated by ConvertSidToStringSidW.
+        unsafe { LocalFree(text.cast()) };
+        Ok(out)
+    }
+
+    fn own_only() -> io::Result<OwnOnly> {
+        // D: the access list, P: protected from inheritance; GA, generic
+        // all, to this user alone.
+        let sddl: Vec<u16> = format!("D:P(A;;GA;;;{})", own_sid()?)
+            .encode_utf16()
+            .chain(Some(0))
+            .collect();
+        let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        // SAFETY: `sddl` is NUL-terminated; `sd` is written.
+        let ok = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl.as_ptr(),
+                SDDL_REVISION_1,
+                &mut sd,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(OwnOnly(sd))
+    }
+
+    fn instance(path: &Path, first: bool, own: &OwnOnly) -> io::Result<Pipe> {
         let name = wide(path);
         let mut open_mode = PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED;
         if first {
             open_mode |= FILE_FLAG_FIRST_PIPE_INSTANCE;
         }
-        // The default security lets only this user and administrators write,
-        // and anyone read, which here only ties up an instance. It does not
-        // stop another account from taking the name while no daemon runs
-        // (DEVIATIONS.md, Clients).
-        // SAFETY: `name` is a NUL-terminated wide string.
+        // Only this user may open it (`interface.md`: "a named pipe in
+        // message mode that only the person's account can open"). It does
+        // not stop another account from taking the name while no daemon
+        // runs (DEVIATIONS.md, Clients).
+        let sa = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: own.0,
+            bInheritHandle: 0,
+        };
+        // SAFETY: `name` is a NUL-terminated wide string, and `sa` and the
+        // descriptor it points at outlive the call.
         let h = unsafe {
             CreateNamedPipeW(
                 name.as_ptr(),
@@ -557,7 +767,7 @@ mod imp {
                 BUFFER,
                 BUFFER,
                 0,
-                std::ptr::null(),
+                &sa,
             )
         };
         if h == INVALID_HANDLE_VALUE {
@@ -585,22 +795,32 @@ mod imp {
     pub struct Listener {
         path: std::path::PathBuf,
         next: Option<Pipe>,
+        own: OwnOnly,
     }
 
     impl Listener {
         pub fn bind(path: &Path) -> anyhow::Result<Listener> {
-            let next = instance(path, true)
+            let own =
+                own_only().map_err(|e| anyhow::anyhow!("cannot say who may open the pipe: {e}"))?;
+            let next = instance(path, true, &own)
                 .map_err(|e| anyhow::anyhow!("a cardinal daemon may already be running: {e}"))?;
             Ok(Listener {
                 path: path.to_owned(),
                 next: Some(next),
+                own,
             })
         }
 
         pub async fn accept(&mut self) -> io::Result<(Reader, Writer)> {
+            let (r, w, _) = self.accept_peer().await?;
+            Ok((r, w))
+        }
+
+        /// [`accept`](Self::accept), and the process of the client.
+        pub async fn accept_peer(&mut self) -> io::Result<(Reader, Writer, Peer)> {
             let pipe = match self.next.take() {
                 Some(p) => p,
-                None => instance(&self.path, false)?,
+                None => instance(&self.path, false, &self.own)?,
             };
             let (tx, rx) = oneshot::channel();
             // Not a blocking task of the runtime's: one that waits for a
@@ -611,10 +831,20 @@ mod imp {
             let pipe = rx
                 .await
                 .map_err(|_| io::Error::other("the pipe's waiting thread ended"))??;
-            self.next = Some(instance(&self.path, false)?);
-            halves(pipe)
+            self.next = Some(instance(&self.path, false, &self.own)?);
+            let mut pid = 0u32;
+            // SAFETY: a connected server end; `pid` is written.
+            let known = unsafe { GetNamedPipeClientProcessId(pipe.0, &mut pid) } != 0;
+            let peer = Peer {
+                pid: (known && pid != 0).then_some(pid),
+                uid: None,
+            };
+            let (r, w) = halves(pipe)?;
+            Ok((r, w, peer))
         }
     }
 }
 
+#[cfg(unix)]
+pub use imp::adopt;
 pub use imp::{answers, connect, Listener, Reader, Writer};

@@ -475,3 +475,152 @@ fn another_application_s_members_are_handles_and_a_question_goes_with_its_asker(
             .is_some_and(|q| q.is_empty())
     });
 }
+
+/// Sends `msg` on `s` with the descriptors `fds` (`SCM_RIGHTS`), as the
+/// Android app does on the bridge.
+fn send_with_fds(s: &socket2::Socket, msg: &[u8], fds: &[std::os::fd::RawFd]) {
+    use std::os::fd::AsRawFd;
+    let mut iov = libc::iovec {
+        iov_base: msg.as_ptr() as *mut libc::c_void,
+        iov_len: msg.len(),
+    };
+    let bytes = std::mem::size_of_val(fds);
+    // SAFETY: CMSG_SPACE only computes a size.
+    let mut control = vec![0u8; unsafe { libc::CMSG_SPACE(bytes as u32) } as usize];
+    // SAFETY: all zeros is a valid msghdr, filled in below.
+    let mut m: libc::msghdr = unsafe { std::mem::zeroed() };
+    m.msg_iov = &mut iov;
+    m.msg_iovlen = 1;
+    if !fds.is_empty() {
+        m.msg_control = control.as_mut_ptr().cast();
+        m.msg_controllen = control.len() as _;
+        // SAFETY: `control` has room for one header and `fds`.
+        unsafe {
+            let c = libc::CMSG_FIRSTHDR(&m);
+            (*c).cmsg_level = libc::SOL_SOCKET;
+            (*c).cmsg_type = libc::SCM_RIGHTS;
+            (*c).cmsg_len = libc::CMSG_LEN(bytes as u32) as _;
+            std::ptr::copy_nonoverlapping(fds.as_ptr(), libc::CMSG_DATA(c).cast(), fds.len());
+        }
+    }
+    // SAFETY: `m` points at `iov` and `control`, which outlive the call.
+    let n = unsafe { libc::sendmsg(s.as_raw_fd(), &m, 0) };
+    assert_eq!(n, msg.len() as isize, "{}", std::io::Error::last_os_error());
+}
+
+fn seqpacket_recv(s: &socket2::Socket) -> Record {
+    let mut buf = vec![std::mem::MaybeUninit::<u8>::uninit(); 256 * 1024];
+    let n = s.recv(&mut buf).unwrap();
+    // SAFETY: `recv` initialised the first `n` bytes.
+    let got: Vec<u8> = buf[..n]
+        .iter()
+        .map(|b| unsafe { b.assume_init() })
+        .collect();
+    Record::decode(&got).unwrap()
+}
+
+/// On Android a program of another app reaches the service through the
+/// app, which names it (`apps.rs`, The bridge): the service serves the
+/// connection the app hands over, for that program, isolated, and its
+/// questions do not say that any program could read everything. What is
+/// not one connection and one name is refused, and the connection closed.
+#[test]
+fn a_program_through_the_bridge_is_named_by_the_app_and_isolated() {
+    use socket2::{Domain, SockAddr, Socket, Type};
+    use std::os::fd::AsRawFd;
+    let root = tempfile::tempdir().unwrap();
+    let mut ana = Dev::new(root.path(), "ana", free_port());
+    let bridge = ana.home.join("bridge.sock");
+    ana.env.push((
+        "CARDINAL_APP_BRIDGE".into(),
+        bridge.to_string_lossy().into_owned(),
+    ));
+    ana.start_with(&["--no-mount"]);
+    ana.cli(&["init", "--yes", "--name", "Ana"]);
+    wait("the bridge listens", 30, || bridge.exists());
+    let app = Socket::new(Domain::UNIX, Type::SEQPACKET, None).unwrap();
+    app.connect(&SockAddr::unix(&bridge).unwrap()).unwrap();
+    app.set_read_timeout(Some(std::time::Duration::from_secs(30)))
+        .unwrap();
+    let name = "org.example.calendar 3f2a9c";
+
+    // a name without a connection, a connection without a name, and a
+    // name of two lines: each refused as malformed
+    let named = Record::new().with(1, name).encode();
+    send_with_fds(&app, &named, &[]);
+    assert_eq!(seqpacket_recv(&app).uint(0).unwrap(), 2);
+    let (_, spare) = Socket::pair(Domain::UNIX, Type::SEQPACKET, None).unwrap();
+    send_with_fds(&app, &Record::new().encode(), &[spare.as_raw_fd()]);
+    assert_eq!(seqpacket_recv(&app).uint(0).unwrap(), 2);
+    let two_lines = Record::new().with(1, "a\nb").encode();
+    send_with_fds(&app, &two_lines, &[spare.as_raw_fd()]);
+    assert_eq!(seqpacket_recv(&app).uint(0).unwrap(), 2);
+    // a stream is not a connection of the interface's kind
+    let (_, stream) = Socket::pair(Domain::UNIX, Type::STREAM, None).unwrap();
+    send_with_fds(&app, &named, &[stream.as_raw_fd()]);
+    assert_eq!(seqpacket_recv(&app).uint(0).unwrap(), 1);
+
+    // the app hands one end of a pair over, with the program's name, and
+    // the program the other
+    let (program, theirs) = Socket::pair(Domain::UNIX, Type::SEQPACKET, None).unwrap();
+    send_with_fds(&app, &named, &[theirs.as_raw_fd()]);
+    let r = seqpacket_recv(&app);
+    assert_eq!(r.uint(0).unwrap(), 0, "{r}");
+    drop(theirs);
+    program
+        .set_read_timeout(Some(std::time::Duration::from_secs(60)))
+        .unwrap();
+    let doc = calendar(&ana).arg("document").output().unwrap().stdout;
+    let cal_root = cardinal_space::application::name_of(&doc);
+    let hello = Record::new()
+        .with(0, 1u64)
+        .with(1, "Calendar")
+        .with(2, Value::list([Value::from(doc)]));
+    program.send(&hello.encode()).unwrap();
+    let r = seqpacket_recv(&program);
+    assert_eq!(r.uint(0).unwrap(), 0, "{r}");
+    assert_eq!(r.text(5).unwrap(), name, "{r}");
+    assert_eq!(r.opt_bool(6).unwrap(), Some(true), "isolated: {r}");
+
+    // it asks for a new calendar: the question names the application as
+    // apps.md does, and says nothing of other programs
+    let new = Record::new()
+        .with(0, 4u64)
+        .with(1, cal_root)
+        .with(2, "Garden club");
+    program.send(&new.encode()).unwrap();
+    let mut q = Json::Null;
+    wait("a question for the person", 30, || {
+        let v = ask(&ana, &json!({"cmd": "app-questions"}));
+        q = v["questions"][0].clone();
+        !q.is_null()
+    });
+    assert_eq!(q["program"], name, "{q}");
+    let what = q["what"].as_str().unwrap();
+    assert!(
+        what.contains("wants to start a calendar: Garden club"),
+        "{q}"
+    );
+    assert!(!what.contains("Any program"), "{q}");
+    ask(
+        &ana,
+        &json!({"cmd": "app-answer", "id": q["id"], "yes": false}),
+    );
+    let r = seqpacket_recv(&program);
+    assert_eq!(r.uint(0).unwrap(), 5, "the person said no: {r}");
+
+    // a program that connects itself, as on Linux, is named by what it
+    // runs, and not isolated: its questions say so
+    let mut p = Raw::new(&ana);
+    let doc = calendar(&ana).arg("document").output().unwrap().stdout;
+    let r = p.hello(&doc);
+    assert_eq!(r.opt_bool(6).unwrap(), None, "{r}");
+    let me = std::env::current_exe().unwrap();
+    assert_eq!(r.text(5).unwrap(), me.to_string_lossy(), "{r}");
+    let said = cal(&ana, &["program"]);
+    let bin = calendar_bin();
+    assert_eq!(
+        said.trim(),
+        format!("{}  (not isolated)", bin.to_string_lossy())
+    );
+}

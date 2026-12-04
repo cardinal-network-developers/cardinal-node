@@ -10,10 +10,40 @@
 //! question the person's interface lists (`app-questions`) and answers
 //! (`app-answer`), as `cardinal approve` does.
 //!
-//! On a plain Linux desktop a program is named by the executable its
-//! connection's peer runs. Every program there runs as the person and can
-//! read this service's files, so an approval records what the person
-//! chose, and protects nothing.
+//! How a program is named (`apps.md#approvals`, "A device knows a program
+//! by what its platform says of it"):
+//!
+//! - **Linux**: by the executable its connection's peer runs
+//!   (`/proc/<pid>/exe` of the peer, `SO_PEERCRED`). Every program there
+//!   runs as the person and can read this service's files, so an approval
+//!   records what the person chose, and protects nothing, and the question
+//!   says so.
+//! - **Windows**: by the image its process runs, the pipe's client
+//!   (`GetNamedPipeClientProcessId`, `QueryFullProcessImageNameW`); only
+//!   the person's own account may open the pipe. Not isolated either.
+//! - **Android**: the socket is in the app's own folder, which no other
+//!   app can reach. A process of the app's own, of this service's user
+//!   (`SO_PEERCRED`), is named by its executable, as on Linux, and one of
+//!   another user is refused. A program of another app reaches the service
+//!   through the app ([the bridge](#the-bridge)): the app, asked over
+//!   Binder, knows the caller's user and so its package and signing
+//!   certificate, which it names; such a program is isolated.
+//!
+//! ## The bridge
+//!
+//! Where `CARDINAL_APP_BRIDGE` names a socket (on Android; elsewhere only
+//! in a debug build, for tests), the service listens there too: a Unix
+//! `SOCK_SEQPACKET` socket of mode 0600, whose peer must be of this
+//! service's own user, else the connection is closed. Each message on it
+//! is one record, `{1: program}`, the program's name as the platform gives
+//! it (one line, at most [`MOST_PLATFORM_NAME`] bytes; on Android its
+//! package, a space, and the SHA-256 of its signing certificate in hex),
+//! with exactly one descriptor (`SCM_RIGHTS`): one end of a connected Unix
+//! `SOCK_SEQPACKET` pair, whose other end the app hands the program. The
+//! service serves the application interface on it, for that program,
+//! isolated, and answers on the bridge `{0: 0}`, or `{0: error, 1: why}`
+//! with the descriptor closed: 1 when it could not, 2 for a malformed
+//! message.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -32,7 +62,7 @@ use tokio::sync::oneshot;
 
 use crate::core::{now_ms, Core};
 use crate::daemon::Daemon;
-use crate::transport::{Listener, Reader, Received, Writer, MAX_MESSAGE};
+use crate::transport::{Listener, Peer, Reader, Received, Writer, MAX_MESSAGE};
 
 /// The version of this interface: 1, a draft until it is published.
 pub const API: u64 = 1;
@@ -442,6 +472,9 @@ struct Conn {
     /// This connection's number, for the file handles it was given.
     id: u64,
     program: String,
+    /// Whether the platform isolates the program, so that an approval
+    /// protects something (`hello`'s `isolated`).
+    isolated: bool,
     named: String,
     family: Option<Family>,
 }
@@ -454,13 +487,100 @@ impl Conn {
     }
 }
 
-/// How the platform names the program at the other end of a connection:
-/// `None` when it cannot tell, and then the connection is refused.
-fn program_of(pid: Option<u32>) -> Option<String> {
-    let exe = std::fs::read_link(format!("/proc/{}/exe", pid?)).ok()?;
+/// A program, as the platform names it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Program {
+    name: String,
+    isolated: bool,
+}
+
+/// The executable a process runs, by `/proc`.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn exe_of(pid: u32) -> Option<String> {
+    let exe = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
     let p = exe.to_string_lossy();
     let p = p.strip_suffix(" (deleted)").unwrap_or(&p);
     (!p.is_empty()).then(|| p.to_owned())
+}
+
+/// How the platform names the program at the other end of a connection:
+/// `None` when it cannot tell, and then the connection is refused.
+#[cfg(target_os = "linux")]
+fn program_of(peer: Peer) -> Option<Program> {
+    Some(Program {
+        name: exe_of(peer.pid?)?,
+        isolated: false,
+    })
+}
+
+/// On Android only the app's own processes reach the socket, which is in
+/// the app's folder: of this service's user, and named by their executable,
+/// which the platform lets the app's own read. One of another user, which
+/// could only have come some other way, is refused: another app's program
+/// comes through the bridge, named by the app.
+#[cfg(target_os = "android")]
+fn program_of(peer: Peer) -> Option<Program> {
+    // SAFETY: getuid cannot fail.
+    if peer.uid? != unsafe { libc::getuid() } {
+        return None;
+    }
+    Some(Program {
+        name: exe_of(peer.pid?)?,
+        isolated: false,
+    })
+}
+
+/// On Windows the image the pipe's client runs: every program there runs
+/// as the person, as on Linux.
+#[cfg(windows)]
+fn program_of(peer: Peer) -> Option<Program> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    let pid = peer.pid?;
+    // SAFETY: plain call; the handle is closed below.
+    let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if h.is_null() {
+        return None;
+    }
+    let mut buf = vec![0u16; 32 * 1024];
+    let mut len = buf.len() as u32;
+    // SAFETY: `buf` holds `len` wide characters, and `len` is written.
+    let ok =
+        unsafe { QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut len) };
+    // SAFETY: opened above, used no more.
+    unsafe { CloseHandle(h) };
+    if ok == 0 || len == 0 {
+        return None;
+    }
+    Some(Program {
+        name: String::from_utf16_lossy(&buf[..len as usize]),
+        isolated: false,
+    })
+}
+
+/// Elsewhere nothing here names a program, and every one is refused.
+#[cfg(not(any(target_os = "linux", target_os = "android", windows)))]
+fn program_of(_: Peer) -> Option<Program> {
+    None
+}
+
+/// The most bytes of a program's name as the bridge gives it.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub const MOST_PLATFORM_NAME: usize = 512;
+
+/// A program's name as the bridge gives it, if it is one: one line, not
+/// empty, no control characters, no space at either end, at most
+/// [`MOST_PLATFORM_NAME`] bytes. Anything else is refused, not cleaned.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn platform_name(given: &str) -> Option<&str> {
+    let ok = !given.is_empty()
+        && given.len() <= MOST_PLATFORM_NAME
+        && given.trim() == given
+        && !given.chars().any(char::is_control);
+    ok.then_some(given)
 }
 
 /// The most characters of the name a program gives itself that the person
@@ -479,34 +599,152 @@ fn plain_name(named: &str) -> String {
     out
 }
 
-/// Starts serving the application interface.
-#[cfg(unix)]
+/// Starts serving the application interface, and the bridge where there
+/// is one.
 pub fn serve(d: Arc<Daemon>) -> anyhow::Result<tokio::task::JoinHandle<()>> {
     let path = d.paths.app_socket();
     let mut listener =
         Listener::bind(&path).map_err(|e| anyhow::anyhow!("{e:#} for {}", path.display()))?;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let bridge = match bridge_path() {
+        Some(p) => Some(bridge::serve(d.clone(), &p)?),
+        None => None,
+    };
     Ok(tokio::spawn(async move {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let _bridge = bridge.map(AbortOnDrop);
         loop {
-            let Ok((r, w, pid)) = listener.accept_peer().await else {
+            let Ok((r, w, peer)) = listener.accept_peer().await else {
                 continue;
             };
             // A program this device cannot name is not one it can approve.
-            let Some(program) = program_of(pid) else {
-                tracing::info!("refused a program at the application interface: it cannot be told");
+            let Some(program) = program_of(peer) else {
+                tracing::info!(
+                    "refused a program at the application interface: it cannot be told ({peer:?})"
+                );
                 continue;
             };
-            let conn = Conn {
-                id: d
-                    .apps
-                    .conns
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-                program,
-                named: String::new(),
-                family: None,
-            };
-            tokio::spawn(connection(d.clone(), conn, r, w));
+            start(&d, program, r, w);
         }
     }))
+}
+
+/// Serves a connection for `program`.
+fn start(d: &Arc<Daemon>, program: Program, r: Reader, w: Writer) {
+    let conn = Conn {
+        id: d
+            .apps
+            .conns
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        program: program.name,
+        isolated: program.isolated,
+        named: String::new(),
+        family: None,
+    };
+    tokio::spawn(connection(d.clone(), conn, r, w));
+}
+
+/// Ends a task when dropped: the bridge goes with the interface.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Where the bridge listens: `CARDINAL_APP_BRIDGE`, on Android, and
+/// elsewhere only in a debug build, for tests. On a Linux desktop every
+/// program runs as the person, so any of them could name itself anything
+/// there.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn bridge_path() -> Option<std::path::PathBuf> {
+    let p = std::env::var_os("CARDINAL_APP_BRIDGE").filter(|p| !p.is_empty())?;
+    if cfg!(target_os = "android") || cfg!(debug_assertions) {
+        return Some(p.into());
+    }
+    tracing::warn!("CARDINAL_APP_BRIDGE is for Android, and is not used here");
+    None
+}
+
+/// The bridge (see the module's documentation).
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod bridge {
+    use super::*;
+
+    /// The most bytes of a message on the bridge.
+    const MOST: usize = 4096;
+
+    pub fn serve(
+        d: Arc<Daemon>,
+        path: &std::path::Path,
+    ) -> anyhow::Result<tokio::task::JoinHandle<()>> {
+        let mut listener =
+            Listener::bind(path).map_err(|e| anyhow::anyhow!("{e:#} for {}", path.display()))?;
+        // SAFETY: getuid cannot fail.
+        let me = unsafe { libc::getuid() };
+        Ok(tokio::spawn(async move {
+            loop {
+                let Ok((r, w, peer)) = listener.accept_peer().await else {
+                    continue;
+                };
+                if peer.uid != Some(me) {
+                    tracing::info!("refused a connection to the bridge: not this user ({peer:?})");
+                    continue;
+                }
+                tokio::spawn(conn(d.clone(), r, w));
+            }
+        }))
+    }
+
+    async fn conn(d: Arc<Daemon>, mut r: Reader, mut w: Writer) {
+        loop {
+            let said = match r.recv_with_fds(MOST).await {
+                Ok(Some((msg, fds))) => take(&d, &msg, fds),
+                Ok(None) => return,
+                Err(e) => Err(no(err::MALFORMED, e.to_string())),
+            };
+            let answer = match said {
+                Ok(()) => Record::new().with(0, 0u64),
+                Err(n) => {
+                    tracing::info!("the bridge was given no program: {}", n.why);
+                    Record::new().with(0, n.code).with(1, n.why.as_str())
+                }
+            };
+            if w.send(&answer.encode()).await.is_err() {
+                return;
+            }
+        }
+    }
+
+    /// Serves the connection a message hands over, for the program it
+    /// names. What it carried is closed where it is refused.
+    fn take(d: &Arc<Daemon>, msg: &[u8], mut fds: Vec<std::os::fd::OwnedFd>) -> Result<(), No> {
+        let rec =
+            Record::decode(msg).map_err(|_| no(err::MALFORMED, "not one canonical record"))?;
+        let given = match rec.get(1) {
+            Some(v) => v
+                .as_text()
+                .ok_or_else(|| no(err::MALFORMED, "a program's name is text"))?,
+            None => return Err(no(err::MALFORMED, "the program's name is missing")),
+        };
+        let name = platform_name(given)
+            .ok_or_else(|| no(err::MALFORMED, "a program's name is one line, not empty"))?;
+        if fds.len() != 1 {
+            return Err(no(err::MALFORMED, "one connection goes with each program"));
+        }
+        let (pr, pw) =
+            crate::transport::adopt(fds.remove(0)).map_err(|e| no(err::FAILED, e.to_string()))?;
+        tracing::info!("a program through the bridge: {name}");
+        let program = Program {
+            name: name.to_owned(),
+            isolated: true,
+        };
+        start(d, program, pr, pw);
+        Ok(())
+    }
 }
 
 fn reply(r: Answer) -> Vec<u8> {
@@ -764,6 +1002,7 @@ fn hello(d: &Arc<Daemon>, conn: &mut Conn, rec: &Record) -> Answer {
         .with(3, env!("CARGO_PKG_VERSION"))
         .with(4, Value::List(names))
         .with(5, conn.program.as_str())
+        .with_opt(6, conn.isolated.then_some(true))
         .with(7, Value::List(approved)))
 }
 
@@ -779,6 +1018,15 @@ fn title(conn: &Conn, root: &[u8; 32]) -> String {
 /// What a question adds where the platform does not isolate programs: said
 /// of a device, as a phone and a computer alike are.
 const UNISOLATED: &str = "Any program on this device could read all of your Cardinal data.";
+
+/// What a question to this program ends with: [`UNISOLATED`], with a space
+/// before it, where the platform does not isolate it, and else nothing.
+fn caveat(conn: &Conn) -> String {
+    match conn.isolated {
+        true => String::new(),
+        false => format!(" {UNISOLATED}"),
+    }
+}
 
 /// An application's title after "a", as a question says it: "a calendar",
 /// "an event list". The first letter is made small where the first word is
@@ -863,14 +1111,16 @@ async fn approve(d: &Arc<Daemon>, conn: &Conn, rec: &Record) -> Answer {
         .collect();
     let what = match change {
         true => format!(
-            "{} wants to see and change {t}: {}. Only the one you pick. {UNISOLATED}",
+            "{} wants to see and change {t}: {}. Only the one you pick.{}",
             conn.named,
-            names.join(", ")
+            names.join(", "),
+            caveat(conn)
         ),
         false => format!(
-            "{} wants to see {t}: {}. Only the one you pick. {UNISOLATED}",
+            "{} wants to see {t}: {}. Only the one you pick.{}",
             conn.named,
-            names.join(", ")
+            names.join(", "),
+            caveat(conn)
         ),
     };
     let asks = Asks::Space {
@@ -901,8 +1151,9 @@ async fn new_space(d: &Arc<Daemon>, conn: &Conn, rec: &Record) -> Answer {
     // asked every time: the yes approves this new space, and no other
     let t = a_title(&title(conn, &root));
     let what = format!(
-        "{} wants to start {t}: {name}. It will be able to see and change it, and no other. {UNISOLATED}",
-        conn.named
+        "{} wants to start {t}: {name}. It will be able to see and change it, and no other.{}",
+        conn.named,
+        caveat(conn)
     );
     let asks = Asks::NewSpace {
         root,
@@ -2154,8 +2405,32 @@ mod tests {
 
     #[test]
     fn a_program_that_cannot_be_told_is_not_named() {
-        assert_eq!(program_of(None), None);
-        assert!(program_of(Some(std::process::id())).is_some());
+        assert_eq!(program_of(Peer::default()), None);
+        let me = Peer {
+            pid: Some(std::process::id()),
+            // SAFETY: getuid cannot fail.
+            uid: Some(unsafe { libc::getuid() }),
+        };
+        let named = program_of(me).expect("this process is named");
+        assert!(!named.isolated);
+        assert_eq!(
+            Some(named.name),
+            std::env::current_exe()
+                .ok()
+                .map(|p| p.to_string_lossy().into_owned())
+        );
+    }
+
+    /// A name the bridge gives is taken as it is, or refused: never cleaned.
+    #[test]
+    fn a_platform_name_is_one_line() {
+        let ok = "org.example.calendar 3f2a";
+        assert_eq!(platform_name(ok), Some(ok));
+        for bad in ["", " x", "x ", "a\nb", "a\u{7}b"] {
+            assert_eq!(platform_name(bad), None, "{bad:?}");
+        }
+        assert!(platform_name(&"a".repeat(MOST_PLATFORM_NAME)).is_some());
+        assert!(platform_name(&"a".repeat(MOST_PLATFORM_NAME + 1)).is_none());
     }
 
     /// File handles go with the connections that had them, and are bounded.

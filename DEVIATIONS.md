@@ -1505,9 +1505,24 @@ and the application interface at `api` 1 (a draft), driven by
 
 - **Not built:** `send` and real-time channels, `open` and `preview`,
   `persona`, handlers and formats of plain files, the "accept without
-  asking" rule, and a sandbox: every program is named by its executable
-  (`/proc/<pid>/exe` of the peer, `SO_PEERCRED`), and the questions say
-  that this protects nothing.
+  asking" rule, and a sandbox of its own.
+- **How a program is named** (`apps.rs`). On Linux by its executable
+  (`/proc/<pid>/exe` of the peer, `SO_PEERCRED`); on Windows by the image
+  its process runs (the pipe's client, `GetNamedPipeClientProcessId` and
+  `QueryFullProcessImageNameW`), on a pipe only the person's account may
+  open. Neither is isolated, and the questions say so ("Any program on
+  this device could read all of your Cardinal data"). On Android the
+  socket is in the app's folder: a process of the app's own (this
+  service's user) is named by its executable, one of another user is
+  refused, and a program of another app comes through the app, over the
+  bridge (`CARDINAL_APP_BRIDGE`, `apps.rs`, The bridge), named as the app
+  says, by its package and signing certificate, and isolated: `hello`
+  says `isolated`, and its questions leave the sentence out. The bridge is
+  this implementation's, between the service and its own app, as the
+  Bluetooth bridge is; `apps.md` says the service "learns the program
+  from its peer", which on Android is the app that hands the connection
+  over. A packaged Windows program (a package family) is not named: an
+  app container cannot open the pipe.
 - **Questions are in memory.** A program's `approve`, `new-space` or
   `share` waits on its connection until the person answers
   (`cardinal approve`); a restart, or the program going, drops it.
@@ -2908,8 +2923,9 @@ asks for around that is not built yet.
     run on Linux.
 - **On Windows the client's pipe trusts whoever holds its name.** Another account
   on the machine could take the name while no daemon runs, and the client would
-  talk to it, recovery words included. The cure is a pipe with its own access
-  list and a client that checks its owner, which needs a Windows machine to test.
+  talk to it, recovery words included. The service's pipes, the person's and the
+  application interface's, have their own access list (this user alone); the
+  rest of the cure is a client that checks the pipe's owner.
 - **Read markers are always written.** `profiles.md` has no setting to keep them
   back, so reading a conversation tells the other person. Messages written
   before 0.1.13 lack the author-owned field, so anyone in the space could change

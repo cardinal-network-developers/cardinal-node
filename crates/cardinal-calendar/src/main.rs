@@ -4,7 +4,8 @@
 //! whose document it carries and gives the service in `hello`.
 //!
 //! It finds the service's application socket at `$CARDINAL_APP_SOCKET`,
-//! else `$XDG_RUNTIME_DIR/cardinal-apps.sock`.
+//! else `$XDG_RUNTIME_DIR/cardinal-apps.sock`. On Windows it is a named
+//! pipe, which `$CARDINAL_APP_SOCKET` must name.
 
 use anyhow::{bail, Context};
 use cardinal_encoding::{Record, Value};
@@ -59,6 +60,9 @@ enum Cmd {
     Share { calendar: String },
     /// Print the calendar application's document, as bytes.
     Document,
+    /// How Cardinal names this program, and whether this platform isolates
+    /// it, as it said in hello.
+    Program,
 }
 
 /// The words of `basics/calendar.md`, draft 1.
@@ -207,13 +211,73 @@ mod client {
     }
 }
 
-#[cfg(unix)]
+#[cfg(windows)]
+mod client {
+    use cardinal_encoding::Record;
+    use std::io::{Read, Write};
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::Pipes::{SetNamedPipeHandleState, PIPE_READMODE_MESSAGE};
+
+    /// The service's pipe, in message mode.
+    pub struct Client(std::fs::File);
+
+    impl Client {
+        pub fn connect() -> anyhow::Result<Client> {
+            let Some(p) = std::env::var_os("CARDINAL_APP_SOCKET") else {
+                anyhow::bail!("CARDINAL_APP_SOCKET names the service's application pipe");
+            };
+            let f = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&p)
+                .map_err(|e| {
+                    anyhow::anyhow!(
+                        "Cardinal is not running here ({}): {e}",
+                        p.to_string_lossy()
+                    )
+                })?;
+            let mode = PIPE_READMODE_MESSAGE;
+            // SAFETY: a pipe handle the file owns; `mode` outlives the call.
+            let ok = unsafe {
+                SetNamedPipeHandleState(
+                    f.as_raw_handle(),
+                    &mode,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                )
+            };
+            anyhow::ensure!(ok != 0, "{}", std::io::Error::last_os_error());
+            Ok(Client(f))
+        }
+
+        pub fn send(&mut self, r: &Record) -> anyhow::Result<()> {
+            let b = r.encode();
+            // one write, one message
+            let n = self.0.write(&b)?;
+            anyhow::ensure!(n == b.len(), "part of a message was sent");
+            Ok(())
+        }
+
+        pub fn recv(&mut self) -> anyhow::Result<Record> {
+            let mut buf = vec![0u8; 256 * 1024 + 1];
+            let n = self.0.read(&mut buf)?;
+            anyhow::ensure!(n > 0, "Cardinal closed the connection");
+            Ok(Record::decode(&buf[..n])?)
+        }
+    }
+}
+
+#[cfg(any(unix, windows))]
 struct App {
     c: client::Client,
     root: [u8; 32],
+    /// What hello said: how the service names this program, and whether
+    /// this platform isolates it.
+    program: String,
+    isolated: bool,
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl App {
     /// Connects, and says hello with the calendar's document.
     fn start() -> anyhow::Result<App> {
@@ -230,7 +294,14 @@ impl App {
             .and_then(|v| v.as_bytes())
             .and_then(|b| b.try_into().ok())
             .context("the service named no application")?;
-        Ok(App { c, root })
+        let program = r.opt_text(5)?.unwrap_or("").to_owned();
+        let isolated = r.opt_bool(6)? == Some(true);
+        Ok(App {
+            c,
+            root,
+            program,
+            isolated,
+        })
     }
 
     fn ask(&mut self, r: Record) -> anyhow::Result<Record> {
@@ -305,7 +376,7 @@ fn uid() -> String {
     format!("{}@cardinal", hex::encode(b))
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn run(cmd: Cmd) -> anyhow::Result<()> {
     if let Cmd::Document = cmd {
         use std::io::Write;
@@ -315,6 +386,14 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
     let mut app = App::start()?;
     match cmd {
         Cmd::Document => unreachable!(),
+        Cmd::Program => {
+            let isolated = if app.isolated {
+                "isolated"
+            } else {
+                "not isolated"
+            };
+            println!("{}  ({isolated})", app.program);
+        }
         Cmd::Approve { change } => {
             eprintln!("Waiting for you to say yes in Cardinal (`cardinal approve`)...");
             // one calendar, the one the person picks (D105)
@@ -456,9 +535,9 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn run(_: Cmd) -> anyhow::Result<()> {
-    bail!("the application interface is reached through a Unix socket, which this platform lacks")
+    bail!("the application interface is reached through a socket or a pipe, which this platform lacks")
 }
 
 fn main() {

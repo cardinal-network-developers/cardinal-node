@@ -251,6 +251,69 @@ fn a_new_device_with_an_old_host() {
     no_panic(&ana);
 }
 
+/// Whether `devices` on `d` says its device `name` runs software from
+/// before D113 (`old_software`).
+fn says_old(d: &Dev, name: &str) -> bool {
+    let all = control(d, serde_json::json!({"cmd": "devices"}));
+    all["devices"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|x| x["name"] == name && x["old_software"] == true)
+}
+
+/// A device on the release before D113 that pairs with this one cannot
+/// join (it reconciles nothing with it), and `devices` on this one says
+/// so: `old_software` (`interface.md`, `status`), from the pairing on,
+/// and across a restart of this one.
+#[test]
+fn an_old_device_that_pairs_is_said_to_run_older_software() {
+    let Some(old) = old_bin() else { return };
+    let root = tempfile::tempdir().unwrap();
+    let mut new = Dev::new(root.path(), "new", free_port());
+    let mut joins = old_device(root.path(), "joins-old", &old);
+    first(&mut new);
+    joins.start();
+    let mut shower = joins
+        .cmd()
+        .args(["pair"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut out = std::io::BufReader::new(shower.stdout.take().unwrap());
+    let (mut code, mut at) = (None, None);
+    let mut line = String::new();
+    while code.is_none() || at.is_none() {
+        line.clear();
+        let n = std::io::BufRead::read_line(&mut out, &mut line).unwrap();
+        assert!(n > 0, "pair ended early");
+        let l = line.trim();
+        if let Some(c) = l.strip_prefix("cardinal pair ") {
+            code = Some(c.to_owned());
+        }
+        if let Some(i) = l.find("--at ") {
+            let shown = l[i + 5..].trim_end_matches(|c: char| !c.is_ascii_digit());
+            let port = shown.rsplit(':').next().unwrap();
+            at = Some(format!("127.0.0.1:{port}"));
+        }
+    }
+    let typed = new.cli(&["pair", &code.unwrap(), "--at", &at.unwrap()]);
+    assert!(typed.contains("Added"), "{typed}");
+    wait("new says joins-old runs older software", 60, || {
+        says_old(&new, "joins-old")
+    });
+    // and after a restart, before they meet again
+    joins.stop();
+    let _ = shower.kill();
+    let _ = shower.wait();
+    new.stop();
+    new.start();
+    new.wait_mounted();
+    assert!(says_old(&new, "joins-old"), "{}", new.log());
+    no_panic(&new);
+}
+
 /// What `contacts` on `d` lists for the one contact it has, as JSON.
 fn only_contact(d: &Dev) -> serde_json::Value {
     let v = control(d, serde_json::json!({"cmd": "contacts"}));

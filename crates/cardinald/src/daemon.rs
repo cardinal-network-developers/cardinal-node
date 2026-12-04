@@ -2522,7 +2522,6 @@ impl Daemon {
             false => Some(crate::control::serve(self.clone())?),
         };
         // the application interface (`apps.md#the-application-interface`)
-        #[cfg(unix)]
         let apps = match helper {
             true => None,
             false => Some(crate::apps::serve(self.clone())?),
@@ -2701,9 +2700,9 @@ impl Daemon {
             drop(control);
             let _ = std::fs::remove_file(&self.paths.socket);
         }
-        #[cfg(unix)]
         if let Some(apps) = apps {
             apps.abort();
+            #[cfg(unix)]
             let _ = std::fs::remove_file(self.paths.app_socket());
         }
         if !helper {

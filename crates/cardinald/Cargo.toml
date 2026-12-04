@@ -55,6 +55,8 @@ windows-sys = { version = "0.61", features = [
     "Win32_Networking_WinSock",
     # The local interface's named pipe, in message mode (transport.rs).
     "Win32_Security",
+    # Who may open the pipes: this user alone (transport.rs).
+    "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
     "Win32_System_IO",
     "Win32_System_Pipes",
