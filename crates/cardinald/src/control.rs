@@ -249,11 +249,19 @@ async fn connection(d: Arc<Daemon>, mut r: Reader, mut w: Writer) {
             };
             // A window watching: "on while open" is on while it does.
             let _window = (a.window == Some(true)).then(|| crate::bluetooth::window(&d));
+            // and it is told what was kept while no window watched
+            let (_watching, notices, kept) = match a.window {
+                Some(true) => {
+                    let (watching, notices, kept) = d.window();
+                    (Some(watching), notices, kept)
+                }
+                _ => (None, d.notices.subscribe(), Vec::new()),
+            };
             if w.send(&api::typed::reply_message("watch", &api::Done {}))
                 .await
                 .is_ok()
             {
-                watch(&d, r, w).await;
+                watch(&d, r, w, notices, kept).await;
             }
             return;
         }
@@ -2128,11 +2136,21 @@ fn capitalized(cmd: &str, e: anyhow::Error) -> anyhow::Error {
 /// is missed, or two that come as one, lose nothing.
 ///
 /// What happened (`reached`, [`Daemon::tell`]) is told as it happens, to a
-/// client watching then.
-async fn watch(d: &Daemon, mut r: Reader, mut w: Writer) {
+/// client watching then, and to a window first what was `kept` for it.
+async fn watch(
+    d: &Daemon,
+    mut r: Reader,
+    mut w: Writer,
+    mut notices: tokio::sync::broadcast::Receiver<api::Event>,
+    kept: Vec<api::Event>,
+) {
     let mut changed = d.changed.subscribe();
-    let mut notices = d.notices.subscribe();
     let mut stopping = d.stopping.subscribe();
+    for event in kept {
+        if w.send(&event.message()).await.is_err() {
+            return;
+        }
+    }
     loop {
         let seq = *changed.borrow_and_update();
         if w.send(&api::event_message(seq)).await.is_err() {

@@ -2472,13 +2472,19 @@ asks for around that is not built yet.
   tells event 3, `new contact`, on each device that ran the exchange, with
   the name recorded, `suggested`, and on the inviter's `meant_for`; a
   window shows "You meant this for Bob. They call themselves Thunder."
-  where the two differ. Nothing keeps that event either: `contacts`, with
-  `own` and `suggested`, is what lasts, and it does not say that the name
-  came from the invitation. A contact reached again (D109) keeps its name.
+  where the two differ. That event is kept as `reached` is (below):
+  `contacts`, with `own` and `suggested`, is what lasts, and it does not
+  say that the name came from the invitation. A contact reached again
+  (D109) keeps its name.
 - **Telling the person "Reached Ana again".** `watch` carries event 2,
   `reached`, with the contact's identity and the name this person sees
-  them by, when it happens: a window not watching then does not hear it,
-  and nothing keeps it. `accept`'s reply says `again` true, with that
+  them by, when it happens. One told while no window watched (no `watch`
+  with `window`), event 2 or 3, is kept in memory and sent to the next
+  window that watches, after the reply and before event 1, then
+  forgotten, as interface.md says. Interface.md sets no limit: at most 64
+  are kept, the oldest forgotten first, so that a device no window opens
+  does not grow without end. A watch that is no window hears it as it
+  happens and does not take it. `accept`'s reply says `again` true, with that
   name, and `cardinal accept` prints "Reached Ana again.". The inviter's
   command line is not running then; the service's log says "reached bo
   (...) again".

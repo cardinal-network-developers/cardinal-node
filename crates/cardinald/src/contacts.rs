@@ -3396,6 +3396,61 @@ mod tests {
         }
     }
 
+    /// `reached` and `new contact` told while no window watched are kept
+    /// for the next window that watches, then forgotten; one told while a
+    /// window watches is not kept (`interface.md`, Watching).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn what_no_window_heard_is_kept_for_the_next() {
+        use crate::api::{Event, NewContact, Reached};
+        let dir = tempfile::tempdir().unwrap();
+        let (paths, config) = crate::testing::set_up(dir.path());
+        let d = Daemon::start(paths, config).await.unwrap();
+        let reached = |name: &str| {
+            Event::Reached(Reached {
+                identity: [1; 8],
+                name: name.into(),
+            })
+        };
+        let names = |events: &[Event]| -> Vec<String> {
+            events
+                .iter()
+                .map(|e| match e {
+                    Event::Reached(r) => r.name.clone(),
+                    Event::NewContact(c) => c.name.clone(),
+                    _ => String::new(),
+                })
+                .collect()
+        };
+        // a watch that is no window hears it, and it is still kept
+        let mut plain = d.notices.subscribe();
+        d.tell(reached("Ana"));
+        d.tell(Event::NewContact(NewContact {
+            identity: [2; 8],
+            name: "Bob".into(),
+            suggested: None,
+            meant_for: None,
+        }));
+        assert!(matches!(plain.try_recv(), Ok(Event::Reached(_))));
+
+        let (first, mut hears, kept) = d.window();
+        assert_eq!(names(&kept), ["Ana", "Bob"], "in the order told");
+        // told while a window watches: heard, and not kept
+        d.tell(reached("Cy"));
+        assert!(matches!(hears.try_recv(), Ok(Event::Reached(r)) if r.name == "Cy"));
+        let (second, _, kept) = d.window();
+        assert!(kept.is_empty(), "forgotten once a window had them");
+        drop((first, second));
+
+        // with no window again, kept again, and no more than the most
+        for n in 0..100 {
+            d.tell(reached(&n.to_string()));
+        }
+        let (_third, _, kept) = d.window();
+        assert_eq!(kept.len(), 64);
+        assert_eq!(names(&kept)[0], "36", "the oldest forgotten first");
+        let _ = d.stopping.send(true);
+    }
+
     /// An invitation meant for someone (D110): the inviter's device keeps
     /// whom, records them by that name when it is used, and tells the name
     /// they suggest beside it. The invitee is not told.

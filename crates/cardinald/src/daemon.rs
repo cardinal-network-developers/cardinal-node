@@ -277,9 +277,11 @@ pub struct Daemon {
     pub(crate) connecting: Mutex<HashSet<KeyId>>,
     /// Bumped on every change to the identity or a space.
     pub changed: watch::Sender<u64>,
-    /// What a `watch` tells beside `changed`, as it happens: only a window
-    /// watching then hears it ([`Daemon::tell`]).
+    /// What a `watch` tells beside `changed`, as it happens ([`Daemon::tell`]).
     pub notices: tokio::sync::broadcast::Sender<crate::api::Event>,
+    /// The windows watching now, and what was told while none was, kept for
+    /// the next one (`interface.md`, Watching): in memory only.
+    told: Mutex<Kept>,
     /// News waiting to be passed on.
     pub news: Mutex<crate::news::Waiting>,
     /// Static keys of restore sessions that proved the root key.
@@ -421,6 +423,29 @@ struct LinkState {
 
 pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The windows watching, and the events told while none was
+/// (`interface.md`, Watching).
+#[derive(Default)]
+struct Kept {
+    windows: usize,
+    events: std::collections::VecDeque<crate::api::Event>,
+}
+
+impl Kept {
+    /// The most kept: past it the oldest is forgotten, so that nothing
+    /// grows without end on a device no window opens.
+    const MOST: usize = 64;
+}
+
+/// A window watching ([`Daemon::window`]), until dropped.
+pub struct Watching(Arc<Daemon>);
+
+impl Drop for Watching {
+    fn drop(&mut self) {
+        lock(&self.0.told).windows -= 1;
+    }
 }
 
 /// Waits for the system to ask this process to end.
@@ -605,6 +630,7 @@ impl Daemon {
             connecting: Mutex::new(HashSet::new()),
             changed: watch::channel(0).0,
             notices: tokio::sync::broadcast::channel(16).0,
+            told: Mutex::new(Kept::default()),
             pairing: Mutex::new(PairState::Idle),
             call: Mutex::new(None),
             call_ended: Mutex::new(None),
@@ -1482,10 +1508,38 @@ impl Daemon {
 
     /// After the identity log changed.
     /// Tells the windows watching now (`watch`) of something that happened,
-    /// such as a contact reached again (`reached`).
+    /// such as a contact reached again (`reached`). With no window watching
+    /// (`window`), it is kept for the next one to watch ([`Daemon::window`]).
     pub fn tell(&self, event: crate::api::Event) {
-        // none watching: nobody to tell
+        let mut told = lock(&self.told);
+        if told.windows == 0 {
+            if told.events.len() == Kept::MOST {
+                told.events.pop_front();
+            }
+            told.events.push_back(event.clone());
+        }
+        // whoever watches now hears it; a watch that is no window may
+        // hear it too, and it is still kept
         let _ = self.notices.send(event);
+    }
+
+    /// A window starting to watch: it hears from now on what is told, and
+    /// is handed what was kept while no window watched, which is then
+    /// forgotten. It watches until the [`Watching`] is dropped.
+    pub fn window(
+        self: &Arc<Self>,
+    ) -> (
+        Watching,
+        tokio::sync::broadcast::Receiver<crate::api::Event>,
+        Vec<crate::api::Event>,
+    ) {
+        let mut told = lock(&self.told);
+        told.windows += 1;
+        // subscribed under the lock: an event is either kept, before
+        // this, or heard, after it, and never both
+        let hears = self.notices.subscribe();
+        let kept = told.events.drain(..).collect();
+        (Watching(self.clone()), hears, kept)
     }
 
     pub fn identity_changed(&self) {

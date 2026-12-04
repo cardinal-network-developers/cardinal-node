@@ -509,6 +509,59 @@ fn contacts_reach_each_other_again_by_an_invitation() {
     });
 }
 
+/// A `new contact` no window was watching for is kept on the device and
+/// told to the next window that watches, after the reply, and only to it.
+#[test]
+fn a_new_contact_no_window_saw_is_told_to_the_next() {
+    if !fuse_available() {
+        eprintln!("skipping: /dev/fuse or fusermount3 is not available");
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let ana = person(root.path(), "ana");
+    let bo = person(root.path(), "bo");
+    let code = invitation(&ana, "Ana");
+    // a watch that is no window: it hears it, and it is still kept
+    let mut plain = watching(&ana);
+    let said = bo.cli(&["accept", &code, "--name", "Ana"]);
+    assert!(said.contains("Connected to Ana."), "{said}");
+    wait("ana lists bo", 20, || !listing(&ana, "bo").is_empty());
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        assert!(std::time::Instant::now() < until, "{}", ana.log());
+        match plain.event() {
+            Ok(Some(e)) if e["event"] == "new contact" => break,
+            Ok(None) => panic!("the watch ended"),
+            _ => {}
+        }
+    }
+    drop(plain);
+
+    let window = |d: &Dev| {
+        let mut w = d.connect();
+        w.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let r = w
+            .ask(&serde_json::json!({"cmd": "watch", "window": true}))
+            .unwrap();
+        assert_eq!(r["ok"], true, "{r}");
+        w
+    };
+    let mut first = window(&ana);
+    let e = first.event().unwrap().expect("an event");
+    assert_eq!(e["event"], "new contact", "first after the reply: {e}");
+    assert_eq!(e["name"], "bo", "{e}");
+    // forgotten once told: the next window hears only of changes
+    let mut second = window(&ana);
+    for _ in 0..3 {
+        match second.event() {
+            Ok(Some(e)) => assert_eq!(e["event"], "changed", "{e}"),
+            Ok(None) => panic!("the watch ended"),
+            Err(_) => break,
+        }
+    }
+}
+
 /// An invitation meant for someone (D110): the inviter's device names them
 /// by the name it was meant for, and tells the name they suggest beside it.
 #[test]
