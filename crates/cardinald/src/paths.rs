@@ -248,6 +248,10 @@ impl Paths {
     pub fn copies(&self) -> PathBuf {
         self.home.join("copies.json")
     }
+    /// The devices seen running software from before D113 (`exchange.rs`).
+    pub fn old_software(&self) -> PathBuf {
+        self.home.join("old-software")
+    }
     /// When old versions stopped being current (`cleanup.rs`).
     pub fn old_versions(&self) -> PathBuf {
         self.home.join("old-versions.json")

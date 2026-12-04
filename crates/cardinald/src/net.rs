@@ -404,7 +404,11 @@ async fn handle_stream(d: &Arc<Daemon>, s: &Session, mut st: Stream) -> anyhow::
         }
     };
     match m {
-        m @ Message::Symbols(_) => crate::exchange::answer(d, s, st, kind, m).await?,
+        m @ Message::Symbols(_) => {
+            // it speaks D113
+            d.exchanges.note_new(s.peer_static());
+            crate::exchange::answer(d, s, st, kind, m).await?
+        }
         Message::Answer(_) => {
             // An answer opens nothing.
             st.reset(0);

@@ -333,7 +333,14 @@ what it reads, and what it keeps for data written by 0.1.29 and before:
   1, 5 or another unknown op is read on, its messages ignored, until the
   peer ends it or is quiet for that patience; an unknown op within an
   exchange is skipped. A peer that sends op 1 or 5 is noted as running
-  software from before D113.
+  software from before D113, and so is one that resets an exchange this
+  device opened (reason 0, its software giving up) before saying anything:
+  what 0.1.29 does with op 6, and the only sign a device being added on
+  0.1.29 gives, since it opens nothing until it has the log. The note is
+  kept on disk (`old-software`), so `devices` says `old_software` across a
+  restart, and is dropped when the peer sends op 6 or 7. `interface.md`
+  says "seen ... since this one started": kept, it is said from the
+  pairing on, and until the device is seen updated.
 - **Reading: spreading `want`s** (`sync.md#fetching-objects`). The daemon
   keeps, per set, each id it lacks, which peers' exchanges showed it
   held there, and which peer is being asked (`cardinal_sync::Spread`).

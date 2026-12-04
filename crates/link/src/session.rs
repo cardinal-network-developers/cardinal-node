@@ -446,6 +446,13 @@ impl Stream {
         self.inner.lock().stream_reset(self.id, reason);
     }
 
+    /// The reason the peer gave for resetting the stream, if it did: 0
+    /// from a peer's software that gave up on it, 1 from a link refusing a
+    /// stream beyond its limit.
+    pub fn reset_by_peer(&self) -> Option<u64> {
+        self.inner.lock().stream_reset_by_peer(self.id)
+    }
+
     /// Sends `fin` after the data written so far.
     pub fn finish(&mut self) {
         self.inner.lock().stream_finish(self.id);

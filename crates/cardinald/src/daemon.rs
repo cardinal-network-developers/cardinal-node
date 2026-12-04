@@ -661,6 +661,7 @@ impl Daemon {
         });
         d.restore_counters();
         crate::outside::load(&d);
+        d.exchanges.load(d.paths.old_software());
         if crate::outside::serving(&d) {
             crate::mailbox::open(&d);
         }

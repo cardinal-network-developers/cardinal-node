@@ -35,7 +35,7 @@ const LOCAL: [&str; 2] = ["local", "local-shared"];
 
 /// The files the node writes there. Each may have a `.tmp` beside it, left
 /// by a write that was interrupted.
-const STATE: [&str; 12] = [
+const STATE: [&str; 13] = [
     "link.json",
     "guarding.json",
     "recovering.json",
@@ -46,6 +46,7 @@ const STATE: [&str; 12] = [
     "copies.json",
     "old-versions.json",
     "outside.json",
+    "old-software",
     "control.sock",
     "bluetooth.sock",
 ];
@@ -217,6 +218,7 @@ mod tests {
         }
         put("old-versions.json", b"{}");
         put("outside.json", b"{}");
+        put("old-software", b"");
         put("pictures/ab.png", b"a face");
         put("bluetooth.sock", b"");
         put("peers.tmp", b"{");
@@ -253,7 +255,7 @@ mod tests {
         assert_eq!(f, all);
         assert!(f.anything(false));
         // nothing was touched
-        assert_eq!(names(&paths.home).len(), 22);
+        assert_eq!(names(&paths.home).len(), 23);
         let empty = tempfile::tempdir().unwrap();
         let none = found(&Paths::at(empty.path()));
         assert_eq!(none, Found::default());

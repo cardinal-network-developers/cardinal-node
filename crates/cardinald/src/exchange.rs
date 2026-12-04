@@ -23,7 +23,13 @@
 //!
 //! A peer that sends op 1 or 5 runs software from before D113: this device
 //! notes it ([`Exchanges::old_software`]) and ignores the message, as any
-//! op it does not know, without ending the stream.
+//! op it does not know, without ending the stream. So does one that resets,
+//! as its software gave up on it (reason 0), an exchange this device opened
+//! before saying anything: what software from before D113 does with op 6,
+//! and the only sign of it a device being added gives, since it opens no
+//! exchange until it has the log. The note is kept on disk
+//! ([`Exchanges::load`]), so that it is said across a restart, until the
+//! peer is seen speaking D113 (op 6 or 7).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -65,6 +71,8 @@ const STRIPE_CAP: (u64, u64) = (16 << 10, 8 << 20);
 pub struct Exchanges {
     state: Mutex<State>,
     changed: tokio::sync::Notify,
+    /// Where the devices seen running older software are kept.
+    old_file: Mutex<Option<std::path::PathBuf>>,
 }
 
 /// An id an exchange listed, and the peer whose push it waits for.
@@ -79,8 +87,8 @@ struct State {
     deferred: HashMap<u64, (Label, Vec<Waiting>)>,
     /// The next exchange's number.
     next: u64,
-    /// Devices that sent op 1 or 5, and when last.
-    old: HashMap<[u8; 32], Instant>,
+    /// Devices seen running software from before D113, by link key.
+    old: HashSet<[u8; 32]>,
     /// How each peer is asked for what this device lacks.
     flows: HashMap<[u8; 32], Flow>,
 }
@@ -258,16 +266,60 @@ impl Exchanges {
         }
     }
 
-    /// `peer` sent op 1 or 5.
+    /// Reads the devices seen running older software, kept in `path`, and
+    /// keeps them there from now on. Called once, at start.
+    pub fn load(&self, path: std::path::PathBuf) {
+        let saved = std::fs::read(&path)
+            .ok()
+            .and_then(|b| cardinal_encoding::Record::decode(&b).ok())
+            .and_then(|r| r.opt_list(1).ok().flatten().map(<[_]>::to_vec))
+            .unwrap_or_default();
+        let keys = saved
+            .iter()
+            .filter_map(|v| <[u8; 32]>::try_from(v.as_bytes()?).ok());
+        self.lock().old.extend(keys);
+        *self.old_file.lock().unwrap_or_else(|e| e.into_inner()) = Some(path);
+    }
+
+    fn save(&self) {
+        let path = self
+            .old_file
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let Some(path) = path else { return };
+        let mut keys: Vec<[u8; 32]> = self.lock().old.iter().copied().collect();
+        keys.sort_unstable();
+        let rec = cardinal_encoding::Record::new().with(
+            1,
+            cardinal_encoding::Value::List(keys.iter().map(|k| (*k).into()).collect()),
+        );
+        if let Err(e) = crate::paths::write_private(&path, &rec.encode(), 0o600) {
+            tracing::warn!("cannot keep which devices run older software: {e}");
+        }
+    }
+
+    /// `peer` runs software from before D113: it sent op 1 or 5, or reset
+    /// an exchange this device opened before answering.
     fn note_old(&self, peer: [u8; 32]) {
-        self.lock().old.insert(peer, Instant::now());
+        if self.lock().old.insert(peer) {
+            tracing::info!("{} runs software from before D113", short(&peer));
+            self.save();
+        }
+    }
+
+    /// `peer` spoke D113 (op 6 or 7): it no longer runs older software.
+    pub(crate) fn note_new(&self, peer: [u8; 32]) {
+        if self.lock().old.remove(&peer) {
+            self.save();
+        }
     }
 
     /// Whether `peer` (its link key) was seen running software from before
-    /// D113 since this device started: it sent op 1 or 5, which it sends
-    /// to open every reconciliation, and reconciles nothing with this one.
+    /// D113, and not since seen running newer: it reconciles nothing with
+    /// this one.
     pub fn old_software(&self, peer: &[u8; 32]) -> bool {
-        self.lock().old.contains_key(peer)
+        self.lock().old.contains(peer)
     }
 }
 
@@ -396,7 +448,12 @@ async fn next(
             .map_err(|_| anyhow::anyhow!("timed out"))??;
         let Some(v) = v else { return Ok(None) };
         match from_value(v) {
-            Ok(m) => return Ok(Some(m)),
+            Ok(m) => {
+                if matches!(m, Message::Symbols(_) | Message::Answer(_)) {
+                    d.exchanges.note_new(s.peer_static());
+                }
+                return Ok(Some(m));
+            }
             Err(e) => match e.downcast_ref::<SyncError>() {
                 Some(SyncError::UnknownOp(op)) => {
                     if RETIRED_OPS.contains(op) {
@@ -544,8 +601,11 @@ async fn opening(
     let wait = patience(s);
     let mut arrived = Arrived::new();
     let mut asked_of_me = false;
+    // whether the peer said anything on this exchange
+    let mut heard = false;
     let r: anyhow::Result<()> = async {
         while let Some(m) = next(d, s, st, wait).await? {
+            heard = true;
             if let Message::Objects { objects, .. } = m {
                 if let Err(e) = opener.on_objects(&sized(d, label, access, &objects)) {
                     st.reset(0);
@@ -603,6 +663,11 @@ async fn opening(
         Ok(())
     }
     .await;
+    // Reset by the peer's software (reason 0) before it said anything: an
+    // exchange it cannot read, as software from before D113 does with op 6.
+    if r.is_err() && !heard && st.reset_by_peer() == Some(0) {
+        d.exchanges.note_old(peer);
+    }
     let taken = arrived.take_in(d, s, label, access, true).await;
     r?;
     taken
@@ -804,5 +869,26 @@ mod tests {
         assert!(!x.old_software(&[1; 32]));
         x.note_old([1; 32]);
         assert!(x.old_software(&[1; 32]));
+        x.note_new([1; 32]);
+        assert!(!x.old_software(&[1; 32]));
+    }
+
+    /// What is noted is kept, across a start, until the peer is seen
+    /// speaking D113.
+    #[test]
+    fn old_software_is_kept_until_seen_newer() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("old-software");
+        let x = Exchanges::default();
+        x.load(file.clone());
+        x.note_old([1; 32]);
+        x.note_old([2; 32]);
+        let y = Exchanges::default();
+        y.load(file.clone());
+        assert!(y.old_software(&[1; 32]) && y.old_software(&[2; 32]));
+        y.note_new([1; 32]);
+        let z = Exchanges::default();
+        z.load(file);
+        assert!(!z.old_software(&[1; 32]) && z.old_software(&[2; 32]));
     }
 }

@@ -1829,6 +1829,11 @@ impl Conn {
         self.gc_streams();
     }
 
+    /// The reason the peer gave for resetting stream `id`, if it did.
+    pub fn stream_reset_by_peer(&self, id: u64) -> Option<u64> {
+        self.streams.get(&id).and_then(|s| s.reset_remote)
+    }
+
     pub fn stream_dropped(&mut self, id: u64) {
         let Some(s) = self.streams.get_mut(&id) else {
             return;
