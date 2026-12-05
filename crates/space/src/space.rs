@@ -954,6 +954,9 @@ impl Space {
         }
         let st = self.state_before(frontier)?;
         let root = st.root_hash();
+        // The state there as a device starting from it reads it: every
+        // node carried, as from a successor's initial state.
+        let st = State::from_canonical(self.profile, &st.canonical())?;
         let mut frontier = frontier.to_vec();
         frontier.sort();
         frontier.dedup();
@@ -1021,9 +1024,6 @@ impl Space {
             valid_before,
             unchecked: false,
         });
-        // The state there as a device starting from it reads it: every
-        // node carried, as from a successor's initial state.
-        let st = State::from_canonical(self.profile, &st.canonical())?;
         self.initial = Some(Arc::new(st));
         self.taint_all();
         self.start_over();
@@ -1061,18 +1061,32 @@ impl Space {
     /// [`check_light`](Self::check_light) finds whether what came before
     /// is still valid as it was.
     pub fn restore_light(&mut self, parts: LightParts) -> Result<(), Error> {
+        // Everything is checked before anything changes: refused, the
+        // space is as it was.
         let st = State::from_canonical(self.profile, &parts.state)?;
-        for e in parts.skeletons {
-            if e.space() != self.id {
-                return Err(Error::WrongSpace);
-            }
-            self.insert_entry(e);
+        if parts.skeletons.iter().any(|e| e.space() != self.id) {
+            return Err(Error::WrongSpace);
         }
         let mut frontier = parts.frontier;
         frontier.sort();
         frontier.dedup();
-        if frontier.is_empty() || frontier.iter().any(|x| !self.dag.contains(x)) {
+        // here, or waiting here for what came before it, or a skeleton
+        let named = |x: &EntryId| {
+            self.dag.contains(x)
+                || self.dag.is_held(x)
+                || parts.skeletons.iter().any(|e| e.id() == *x)
+        };
+        if frontier.is_empty() || !frontier.iter().all(named) {
             return Err(Error::NotAllowed("the frontier is not all here"));
+        }
+        for e in parts.skeletons {
+            self.insert_entry(e);
+        }
+        if frontier.iter().any(|x| !self.dag.contains(x)) {
+            // a skeleton waits for a parent nothing here holds
+            return Err(Error::NotAllowed(
+                "the history before the frontier is not all here",
+            ));
         }
         let before = self.dag.ancestors_of(&frontier);
         self.light = Some(Light {

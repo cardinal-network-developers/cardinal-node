@@ -883,7 +883,8 @@ impl Holder {
             let by_id = parts.by_id.clone();
             if let Err(e) = space.restore_light(parts) {
                 // What it kept does not fit what it holds: it fetches the
-                // history it held by id, as a device that never had it.
+                // history it held by id, as a device that never had it,
+                // and starts again from what it holds whole.
                 tracing::warn!(
                     "space {}: cannot start from its checkpoint again: {e}",
                     short(&self.id)
@@ -895,6 +896,8 @@ impl Holder {
                 }
                 self.fetching = false;
                 let _ = std::fs::remove_file(&self.light_at);
+                self.space = Some(space);
+                return self.rebuild(Vec::new(), keys, logs);
             }
         }
         space.set_identities(logs.iter().cloned());
@@ -9192,6 +9195,36 @@ mod tests {
         let paths = Paths::at(ana._dir.path());
         let again = Core::load(&paths, ana.core.keys.clone()).unwrap();
         assert!(again.spaces[&id].light().is_none());
+    }
+
+    #[test]
+    fn a_light_file_that_does_not_fit_is_dropped_and_the_history_fetched() {
+        let (mut ana, bo, id) = talked(60);
+        ana.core.go_light(&id).unwrap();
+        let by_id = ana.core.spaces[&id].space.as_ref().unwrap().held_by_id();
+        // what it kept is lost, as on a damaged disk: the frontier's own
+        // entry is no longer in the file
+        let at = ana.core.spaces[&id].light_at.clone();
+        let bytes = std::fs::read(&at).unwrap();
+        let mut parts = cardinal_space::LightParts::decode(&bytes, id).unwrap();
+        parts.frontier = vec![[7; 32]];
+        std::fs::write(&at, parts.encode()).unwrap();
+        let paths = Paths::at(ana._dir.path());
+        let mut again = Core::load(&paths, ana.core.keys.clone()).unwrap();
+        let h = &again.spaces[&id];
+        assert!(h.light().is_none());
+        assert!(!at.exists());
+        for sid in &by_id {
+            assert!(!again.has(&id, sid), "it fetches what it held by id");
+        }
+        let lacking: Vec<Vec<u8>> = bo
+            .all_of(&id)
+            .into_iter()
+            .filter(|b| by_id.contains(blake3::hash(b).as_bytes()))
+            .collect();
+        again.ingest_space(id, &lacking).unwrap();
+        let sp = again.spaces[&id].space.as_ref().unwrap();
+        assert_eq!(sp.state().canonical(), bo.space(&id).state().canonical());
     }
 
     #[test]
