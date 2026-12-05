@@ -20,6 +20,7 @@ mod error;
 pub mod files;
 pub mod grant;
 pub mod group;
+pub mod light;
 pub mod relationship;
 pub mod space;
 pub mod state;
@@ -33,6 +34,6 @@ pub use entry::{
 pub use epoch::{EpochId, EpochKey, Keyring};
 pub use error::Error;
 pub use files::Files;
-pub use space::Space;
+pub use space::{Checked, LightParts, LightStatus, Space, Stale};
 pub use state::{reach_node_id, Arrived, Node, State, ROOT};
 pub use validity::{Judge, Member, Validity};

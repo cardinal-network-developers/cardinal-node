@@ -37,6 +37,7 @@ space/convergence               quick   all             1
 space/cost                      quick   all             1
 space/hosting                   quick   all,reach       1
 space/index                     quick   all,files       1
+space/light                     quick   all,groups      2
 space/messages                  quick   all,basics      1
 space/reach                     quick   all,reach       1
 space/read_markers              quick   all,basics      1
