@@ -646,6 +646,13 @@ pub struct Holder {
     /// The initial state this successor waits for while it is not here:
     /// its profile, the space it succeeds, and the blob reference.
     wants_initial: Option<(Profile, Option<SpaceId>, Record)>,
+    /// Where a light holder keeps what it holds of the history before its
+    /// checkpoint (`state.md#light-holders`): [`cardinal_space::LightParts`].
+    light_at: PathBuf,
+    /// A light holder is fetching the whole history back: what it holds
+    /// by id only is out of its set until then, so that reconciling
+    /// fetches it.
+    pub(crate) fetching: bool,
 }
 
 /// A space's notes, to be written to disk where nothing waits on it, as
@@ -747,6 +754,8 @@ impl Holder {
             notes_written: Arc::new(std::sync::Mutex::new(0)),
             carried: None,
             wants_initial: None,
+            light_at: Self::dir(paths, &id).join("light.bin"),
+            fetching: false,
         };
         if let Ok(bytes) = std::fs::read(&h.notes_at) {
             h.notes = serde_json::from_slice(&bytes).unwrap_or_default();
@@ -773,8 +782,29 @@ impl Holder {
                 Err(e) => tracing::warn!("space {}: bad stored entry: {e}", short(&id)),
             }
         }
+        // A light holder holds the history before its checkpoint by id.
+        if let Some(parts) = h.light_from_disk() {
+            for sid in &parts.by_id {
+                h.set.insert(*sid);
+            }
+        }
         h.rebuild(sealed, keys, logs);
         Ok(h)
+    }
+
+    /// What this device kept as a light holder, if it is one.
+    fn light_from_disk(&self) -> Option<cardinal_space::LightParts> {
+        let bytes = std::fs::read(&self.light_at).ok()?;
+        match cardinal_space::LightParts::decode(&bytes, self.id) {
+            Ok(p) => Some(p),
+            Err(e) => {
+                tracing::warn!(
+                    "space {}: what it kept as a light holder: {e}",
+                    short(&self.id)
+                );
+                None
+            }
+        }
     }
 
     /// Starts again from nothing with `extra` added: opens the genesis, adds
@@ -789,6 +819,11 @@ impl Holder {
         let mut all: Vec<SealedEntry> = std::mem::take(&mut self.pending);
         all.extend(std::mem::take(&mut self.foreign));
         self.foreign_ids.clear();
+        // A light holder's skeletons go with it (`state.md#light-holders`).
+        let mut light = match &self.space {
+            Some(sp) => sp.light_parts(),
+            None => self.light_from_disk(),
+        };
         if let Some(sp) = self.space.take() {
             all.extend(sp.sealed_entries().map(|(_, s)| s.clone()));
         }
@@ -844,9 +879,180 @@ impl Holder {
             }
         }
         self.pending = rest;
+        if let Some(parts) = light.take() {
+            let by_id = parts.by_id.clone();
+            if let Err(e) = space.restore_light(parts) {
+                // What it kept does not fit what it holds: it fetches the
+                // history it held by id, as a device that never had it.
+                tracing::warn!(
+                    "space {}: cannot start from its checkpoint again: {e}",
+                    short(&self.id)
+                );
+                for sid in &by_id {
+                    if !self.locs.contains_key(sid) {
+                        self.set.remove(sid);
+                    }
+                }
+                self.fetching = false;
+                let _ = std::fs::remove_file(&self.light_at);
+            }
+        }
         space.set_identities(logs.iter().cloned());
+        space.check_light();
         self.space = Some(space);
+        self.whole_again();
         self.version += 1;
+    }
+
+    // ---------------------------------------------------- light holders
+
+    /// What this device is as a light holder of the space, if it is one.
+    pub fn light(&self) -> Option<cardinal_space::LightStatus> {
+        self.space.as_ref()?.light()
+    }
+
+    /// Makes this device a light holder of the space
+    /// (`state.md#light-holders`): it writes a checkpoint of the state at
+    /// its valid heads, where its person may write here, and starts from
+    /// it, keeping of the history before it what [`Space::go_light`]
+    /// keeps. A light holder starts again from a new checkpoint the same
+    /// way. Returns the sealed entries written, to send to the person's
+    /// other devices and the space's holders.
+    pub fn go_light(&mut self, identity: &Identity, keys: &Keys) -> anyhow::Result<Vec<Vec<u8>>> {
+        let Some(sp) = self.space.as_ref() else {
+            anyhow::bail!("the space is not open here yet");
+        };
+        if sp.light().is_some_and(|l| l.stale.is_some()) || self.fetching {
+            anyhow::bail!("the space is fetching its whole history first");
+        }
+        let me = identity.id();
+        let writes = sp
+            .role_of(&me)
+            .is_some_and(|r| r >= cardinal_space::entry::WRITER)
+            && sp.accepted_by(&me)
+            && !sp.has_left(&me)
+            && !sp.ended();
+        let mut written = Vec::new();
+        let (frontier, checkpoint) = if writes {
+            may_sign(identity, keys)?;
+            // a new epoch that is due starts before the checkpoint
+            if let Some(b) = self.rotate_if_due(identity, keys)? {
+                written.push(b);
+            }
+            let sp = self.space.as_mut().expect("open");
+            let (id, sealed, _) =
+                sp.write_checkpoint(&identity.log, &keys.device.signing, Some(now_ms()))?;
+            let bytes = sealed.encode();
+            self.persist(&[(sealed.sealed_id(), bytes.clone())])?;
+            written.push(bytes);
+            let sp = self.space.as_ref().expect("open");
+            let (frontier, _) = sp.checkpoint_in(&id).expect("just written");
+            (frontier, Some(id))
+        } else {
+            // One whose person may not write here keeps a checkpoint of
+            // its own, written nowhere (DEVIATIONS: a reader cannot write
+            // op 37).
+            (sp.heads(), None)
+        };
+        let sp = self.space.as_mut().expect("open");
+        sp.go_light(&frontier, checkpoint)?;
+        self.save_light()?;
+        self.version += 1;
+        Ok(written)
+    }
+
+    /// Starts fetching the whole history back: what is held by id only
+    /// leaves the set, so that reconciling with any holder fetches it. For
+    /// a light holder whose state may no longer be the space's, or one
+    /// that is to be full again.
+    pub fn fetch_whole(&mut self) {
+        let Some(sp) = self.space.as_ref() else {
+            return;
+        };
+        if self.fetching || sp.light().is_none() {
+            return;
+        }
+        for sid in sp.held_by_id() {
+            self.set.remove(&sid);
+        }
+        self.fetching = true;
+        tracing::info!(
+            "space {}: fetching its whole history ({:?})",
+            short(&self.id),
+            sp.light().and_then(|l| l.stale)
+        );
+        self.version += 1;
+        // nothing to fetch: everything before the checkpoint is here whole
+        self.whole_again();
+    }
+
+    /// Goes back to being a full holder once the whole history is here
+    /// again. Returns whether it did.
+    fn whole_again(&mut self) -> bool {
+        let Some(sp) = self.space.as_mut() else {
+            return false;
+        };
+        if !sp.whole_again() {
+            return false;
+        }
+        if let Err(e) = sp.go_full() {
+            tracing::warn!("space {}: {e}", short(&self.id));
+            return false;
+        }
+        self.fetching = false;
+        let _ = std::fs::remove_file(&self.light_at);
+        tracing::info!("space {}: the whole history is here again", short(&self.id));
+        self.version += 1;
+        true
+    }
+
+    /// Keeps what a light holder holds: its file, written whole first, and
+    /// then the log of sealed entries, written again with only what is
+    /// held whole. A crash between the two leaves the whole history in the
+    /// log, which the next start finds and goes on from.
+    fn save_light(&mut self) -> anyhow::Result<()> {
+        let Some(sp) = self.space.as_ref() else {
+            return Ok(());
+        };
+        let Some(parts) = sp.light_parts() else {
+            let _ = std::fs::remove_file(&self.light_at);
+            return Ok(());
+        };
+        crate::paths::write_private(&self.light_at, &parts.encode(), 0o600)?;
+        let mut keep: Vec<Vec<u8>> = sp.sealed_entries().map(|(_, s)| s.encode()).collect();
+        keep.extend(self.pending.iter().map(SealedEntry::encode));
+        keep.extend(self.foreign.iter().map(SealedEntry::encode));
+        let path = Self::dir_of(&self.light_at).join("entries.log");
+        let mut buf = Vec::new();
+        for b in &keep {
+            buf.extend_from_slice(&(b.len() as u32).to_le_bytes());
+            buf.extend_from_slice(b);
+        }
+        crate::paths::write_private(&path, &buf, 0o600)?;
+        let (file, records) = AppendLog::open(&path)?;
+        self.file = file;
+        self.locs.clear();
+        self.set = MemSet::new();
+        for (loc, bytes) in records {
+            let sid = *blake3::hash(&bytes).as_bytes();
+            self.locs.insert(sid, loc);
+            self.set.insert(sid);
+        }
+        for sid in &parts.by_id {
+            self.set.insert(*sid);
+        }
+        Ok(())
+    }
+
+    fn dir_of(file: &Path) -> PathBuf {
+        file.parent().map(Path::to_path_buf).unwrap_or_default()
+    }
+
+    /// Bytes this space takes on this device: the log of sealed entries,
+    /// and a light holder's file.
+    pub fn bytes_here(&self) -> u64 {
+        let size = |p: &Path| std::fs::metadata(p).map_or(0, |m| m.len());
+        size(&Self::dir_of(&self.light_at).join("entries.log")) + size(&self.light_at)
     }
 
     /// A space this identity was added to after it began: the key comes in
@@ -1013,7 +1219,19 @@ impl Holder {
             out.complete += self.open_pending(keys);
             self.version += 1;
         }
-        out.missing_parents = self.is_waiting();
+        // A light holder that fetched back the whole history is full again;
+        // one whose state may no longer be the space's fetches it.
+        let started = if self.fetching {
+            self.whole_again();
+            false
+        } else if self.light().is_some_and(|l| l.stale.is_some()) {
+            self.fetch_whole();
+            true
+        } else {
+            false
+        };
+        // fetching starts by reconciling with the sender again
+        out.missing_parents = self.is_waiting() || started;
         Ok(out)
     }
 
@@ -3615,6 +3833,33 @@ impl Core {
         let out = h.ingest(objects, &refs, &self.logs);
         self.settle(&space);
         out
+    }
+
+    /// Makes this device a light holder of `space`, or one again from a
+    /// new checkpoint (`state.md#light-holders`). Returns the entries
+    /// written, to push.
+    pub fn go_light(&mut self, space: &SpaceId) -> anyhow::Result<Vec<Vec<u8>>> {
+        let ident = self
+            .identity
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("this device has no identity yet"))?;
+        let h = self
+            .spaces
+            .get_mut(space)
+            .ok_or_else(|| anyhow::anyhow!("space not held"))?;
+        let written = h.go_light(ident, &self.keys);
+        self.settle(space);
+        written
+    }
+
+    /// Starts fetching back the whole history of a space this device is a
+    /// light holder of. Says whether it is fetching.
+    pub fn fetch_whole(&mut self, space: &SpaceId) -> bool {
+        let Some(h) = self.spaces.get_mut(space) else {
+            return false;
+        };
+        h.fetch_whole();
+        h.fetching
     }
 
     /// Writes ops to a space. Returns the entries written.
@@ -8837,5 +9082,145 @@ mod tests {
         let rel = *kids.core.spaces.keys().find(|k| **k != g).unwrap();
         kids.core.note_relayed(&rel, &daniel.id(), &claude.id());
         assert!(kids.core.relayed_for(&rel).is_empty());
+    }
+
+    // ---- light holders (`state.md#light-holders`) ----
+
+    /// Ana and Bo, who have said `n` things to each other.
+    fn talked(n: usize) -> (Person, Person, SpaceId) {
+        let (mut ana, mut bo) = (Person::new(), Person::new());
+        ana.meets(&bo);
+        bo.meets(&ana);
+        let (id, genesis) = ana.core.create_relationship(&bo.id()).unwrap();
+        bo.core.accept_relationship(&genesis, &ana.id()).unwrap();
+        for i in 0..n {
+            let (from, to) = if i % 2 == 0 {
+                (&mut ana, &mut bo)
+            } else {
+                (&mut bo, &mut ana)
+            };
+            let e = from.says(&id, &format!("message {i}, with a little more to it"));
+            to.core.ingest_space(id, &[e]).unwrap();
+        }
+        (ana, bo, id)
+    }
+
+    fn log_bytes(p: &Person, id: &SpaceId) -> u64 {
+        p.core.spaces[id].bytes_here()
+    }
+
+    #[test]
+    fn a_light_device_keeps_less_and_starts_again_where_it_was() {
+        let (mut ana, mut bo, id) = talked(300);
+        let before = log_bytes(&ana, &id);
+        let said = ana.said(&id);
+        let written = ana.core.go_light(&id).unwrap();
+        // its checkpoint goes to Bo like any entry, and holds for him
+        assert_eq!(written.len(), 1);
+        bo.core.ingest_space(id, &written).unwrap();
+        let h = &ana.core.spaces[&id];
+        let l = h.light().unwrap();
+        assert!(l.skeletons > 250, "{l:?}");
+        assert_eq!(l.stale, None);
+        let cp = l.checkpoint.unwrap();
+        assert_eq!(
+            bo.space(&id).check_checkpoint(&cp),
+            cardinal_space::Checked::Holds
+        );
+        let after = log_bytes(&ana, &id);
+        assert!(after < before, "{after} against {before}");
+        assert_eq!(ana.said(&id), said);
+        // what it holds by id stays in its set, and is not given out
+        let by_id = h.space.as_ref().unwrap().held_by_id();
+        assert_eq!(by_id.len(), l.by_id);
+        for sid in &by_id {
+            assert!(ana.core.has(&id, sid));
+            assert!(ana.core.get(&id, sid).is_none());
+        }
+        // a restart reads it back as it was
+        let paths = Paths::at(ana._dir.path());
+        let again = Core::load(&paths, ana.core.keys.clone()).unwrap();
+        let back = &again.spaces[&id];
+        assert_eq!(back.light(), ana.core.spaces[&id].light());
+        let a = back.space.as_ref().unwrap();
+        let b = ana.space(&id);
+        assert_eq!(a.state().canonical(), b.state().canonical());
+        assert_eq!(a.validity().valid, b.validity().valid);
+        assert_eq!(a.heads(), b.heads());
+        assert_eq!(back.set_len(), ana.core.spaces[&id].set_len());
+        // and it goes on: what Bo says next is applied on the checkpoint
+        let e = bo.says(&id, "after the checkpoint");
+        ana.core.ingest_space(id, &[e]).unwrap();
+        assert_eq!(ana.said(&id).last().unwrap(), "after the checkpoint");
+        assert_eq!(ana.said(&id), bo.said(&id));
+        let mine = ana.says(&id, "light, and talking");
+        bo.core.ingest_space(id, &[mine]).unwrap();
+        assert_eq!(ana.said(&id), bo.said(&id));
+        assert_eq!(
+            ana.space(&id).state().canonical(),
+            bo.space(&id).state().canonical()
+        );
+    }
+
+    #[test]
+    fn a_light_device_fetches_its_whole_history_back() {
+        let (mut ana, bo, id) = talked(100);
+        ana.core.go_light(&id).unwrap();
+        let set_before = ana.core.spaces[&id].set_len();
+        assert!(ana.core.fetch_whole(&id));
+        let h = &ana.core.spaces[&id];
+        let by_id = h.space.as_ref().unwrap().held_by_id();
+        assert_eq!(h.set_len(), set_before - by_id.len());
+        // reconciling with Bo gives it what it lacks
+        let lacking: Vec<Vec<u8>> = bo
+            .all_of(&id)
+            .into_iter()
+            .filter(|b| by_id.contains(blake3::hash(b).as_bytes()))
+            .collect();
+        assert_eq!(lacking.len(), by_id.len());
+        ana.core.ingest_space(id, &lacking).unwrap();
+        let h = &ana.core.spaces[&id];
+        assert!(h.light().is_none());
+        assert!(!h.fetching);
+        assert!(!h.light_at.exists());
+        assert_eq!(h.set_len(), set_before);
+        assert_eq!(
+            ana.space(&id).state().canonical(),
+            bo.space(&id).state().canonical()
+        );
+        // a restart finds it full
+        let paths = Paths::at(ana._dir.path());
+        let again = Core::load(&paths, ana.core.keys.clone()).unwrap();
+        assert!(again.spaces[&id].light().is_none());
+    }
+
+    #[test]
+    fn a_late_entry_makes_a_light_device_fetch() {
+        let (mut ana, mut bo, id) = talked(40);
+        // Bo writes while away from Ana, who says something too, and goes
+        // light meanwhile
+        let late = bo.says(&id, "written while away");
+        let hers = ana.says(&id, "and meanwhile");
+        ana.core.go_light(&id).unwrap();
+        bo.core.ingest_space(id, &[hers]).unwrap();
+        let out = ana.core.ingest_space(id, &[late]).unwrap();
+        let h = &ana.core.spaces[&id];
+        assert!(matches!(
+            h.light().unwrap().stale,
+            Some(cardinal_space::Stale::NotAfter(_))
+        ));
+        // it fetches at once: reconciling with the sender again
+        assert!(h.fetching);
+        assert!(out.missing_parents);
+        let by_id = h.space.as_ref().unwrap().held_by_id();
+        let lacking: Vec<Vec<u8>> = bo
+            .all_of(&id)
+            .into_iter()
+            .filter(|b| by_id.contains(blake3::hash(b).as_bytes()))
+            .collect();
+        ana.core.ingest_space(id, &lacking).unwrap();
+        assert!(ana.core.spaces[&id].light().is_none());
+        assert_eq!(ana.said(&id), bo.said(&id));
+        assert!(ana.said(&id).contains(&"written while away".to_owned()));
     }
 }

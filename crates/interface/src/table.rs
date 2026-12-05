@@ -3369,6 +3369,47 @@ typed!(fields HistoryEmptyReply {
 });
 asks!(HISTORY_EMPTY: 141 "history-empty" HistoryEmptyArgs -> HistoryEmptyReply, writes);
 
+typed!(fields LightArgs {
+    1 space: Option<Reference>,
+    /// This device a light holder of the space (`state.md#light-holders`),
+    /// or a full one again; left out, only what it is now.
+    2 on: Option<bool>,
+});
+typed!(
+    fields
+    /// What this device is to one space: whether its person made it a
+    /// light holder there, whether it has started from a checkpoint, what
+    /// it holds, and whether any of the person's devices holds the space
+    /// whole.
+    LightReply {
+        2 space: [u8; 32],
+        /// Its person made it a light holder there, as the account says.
+        3 light: bool,
+        /// It holds a checkpoint and what follows it now.
+        4 started: bool,
+        /// The checkpoint entry it started from, where one was written.
+        5 checkpoint: Option<[u8; 32]>,
+        /// Entries held whole.
+        6 entries: u64,
+        /// Entries before the checkpoint held as a skeleton.
+        7 skeletons: u64,
+        /// Sealed forms held by id only.
+        8 by_id: u64,
+        /// Bytes the space takes on this device, content aside.
+        9 bytes: u64,
+        /// Why it fetches the whole history: `not after`, `validity` or
+        /// `succeeded`.
+        10 stale: Option<String>,
+        /// It is fetching the whole history.
+        11 fetching: bool,
+        /// The names of the person's devices that hold the space whole.
+        12 full_holders: Vec<String>,
+        /// None of them does: the person's software warns.
+        13 no_full_holder: bool,
+    }
+);
+asks!(LIGHT: 142 "light" LightArgs -> LightReply, writes);
+
 // ---- Reaching a contact ----
 
 typed!(fields ContactStatusArgs {
@@ -4169,6 +4210,7 @@ macro_rules! each_request {
         ask FreeSpaceArgs,
         ask SpaceUsageArgs,
         ask HistoryEmptyArgs,
+        ask LightArgs,
         // ---- Guardians and recovery: 150 to 179 ----
         ask GuardiansArgs,
         ask GuardiansSetArgs,
@@ -4283,6 +4325,7 @@ pub static NODE_ONLY: &[&str] = &[
     "free-space",
     "space-usage",
     "history-empty",
+    "light",
     "guardians",
     "guardians-set",
     "guardians-object",

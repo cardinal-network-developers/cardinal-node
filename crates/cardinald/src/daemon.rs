@@ -1712,6 +1712,8 @@ impl Daemon {
             // turned off while it was not running, is acted on.
             crate::outside::tick(&d);
             crate::contacts::admit_invitations(&d);
+            // light holders: started, fetching, or started again
+            crate::light::tick(&d);
             // Mounting blocks, and may wait for another mount or unmount.
             let d2 = d.clone();
             let _ = tokio::task::spawn_blocking(move || d2.ensure_mounted()).await;

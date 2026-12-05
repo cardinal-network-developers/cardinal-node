@@ -526,6 +526,16 @@ enum Cmd {
         #[arg(long)]
         space: Option<String>,
     },
+    /// Keep less of a space's history on this device: it starts from a
+    /// checkpoint of its own and holds what came before by id only,
+    /// fetching it back when it must (a light holder). `off` makes it hold
+    /// everything again. With neither, what it is there now.
+    Light {
+        /// The space: its id, or the start of it.
+        space: String,
+        /// `on` or `off`.
+        state: Option<String>,
+    },
     /// List the versions of a file, yours or in a folder you share, such
     /// as `People/Ana/notes.txt`.
     History {
@@ -4705,6 +4715,58 @@ async fn client(cmd: Cmd) -> anyhow::Result<()> {
                     k => format!("for {k}"),
                 }
             );
+            Ok(())
+        }
+        Cmd::Light { space, state } => {
+            let on = match state.as_deref() {
+                None => None,
+                Some("on") => Some(true),
+                Some("off") => Some(false),
+                Some(other) => anyhow::bail!("`{other}`: say on or off"),
+            };
+            let args = api::LightArgs {
+                space: Some(typed_ref(&space)),
+                on,
+            };
+            let v = ask(&paths, args).await?;
+            let id = hex::encode(&v.space[..8]);
+            match (v.light, v.started) {
+                (true, true) => println!(
+                    "This device is a light holder of {id}: it holds {} entries whole, and {} \
+                     before its checkpoint by id ({}).",
+                    v.entries,
+                    v.by_id,
+                    human_size(v.bytes)
+                ),
+                (true, false) => println!(
+                    "This device is to be a light holder of {id}; it has not started from a \
+                     checkpoint yet ({} here).",
+                    human_size(v.bytes)
+                ),
+                (false, true) => println!(
+                    "This device is to hold all of {id} again; it holds {} before its \
+                     checkpoint by id still.",
+                    v.by_id
+                ),
+                (false, false) => println!(
+                    "This device holds all of {id} ({} entries, {}).",
+                    v.entries,
+                    human_size(v.bytes)
+                ),
+            }
+            if v.fetching {
+                println!("It is fetching the whole history.");
+            } else if let Some(why) = v.stale.as_deref() {
+                println!("It will fetch the whole history ({why}).");
+            }
+            if v.no_full_holder {
+                println!(
+                    "None of your devices holds this space whole. If nobody else does, its \
+                     history is lost."
+                );
+            } else {
+                println!("Held whole on: {}.", v.full_holders.join(", "));
+            }
             Ok(())
         }
         Cmd::Restore { path, version } => {

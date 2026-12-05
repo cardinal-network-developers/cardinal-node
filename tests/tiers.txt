@@ -99,6 +99,7 @@ cardinal/shared_mount           quick   files           4
 cardinal/recovery               quick   recovery        4
 cardinal/clipboard              quick   basics          2
 cardinal/storage                quick   files           3
+cardinal/light                  quick   files           8
 cardinal/introductions          quick   contacts        4
 cardinal/group_call_attacks     quick   calls,groups    4
 cardinal/ignore                 quick   files           4

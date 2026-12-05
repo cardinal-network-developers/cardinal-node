@@ -447,9 +447,10 @@ impl Space {
         &self.dag
     }
 
-    /// An opened entry.
+    /// An opened entry held whole: not one a light holder keeps only a
+    /// [skeleton](SpaceEntry::skeleton) of, which [`dag`](Self::dag) gives.
     pub fn entry(&self, id: &EntryId) -> Option<&SpaceEntry> {
-        self.dag.get(id)
+        self.dag.get(id).filter(|e| !e.is_skeleton())
     }
 
     /// The sealed form of an entry.
@@ -687,7 +688,10 @@ impl Space {
 
     /// The state this space started from, if it is a successor.
     pub fn initial_state(&self) -> Option<&State> {
-        self.initial.as_deref()
+        match &self.light {
+            Some(l) => l.carried.as_deref(),
+            None => self.initial.as_deref(),
+        }
     }
 
     /// Starts the state from a successor's initial state, the old space's
