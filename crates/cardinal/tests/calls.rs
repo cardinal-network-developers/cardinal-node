@@ -11,7 +11,15 @@ use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 
 fn person(root: &std::path::Path, name: &'static str) -> Dev {
+    person_with(root, name, &[])
+}
+
+/// [`person`], its service started with `env` too.
+fn person_with(root: &std::path::Path, name: &'static str, env: &[(&str, &str)]) -> Dev {
     let mut d = Dev::new(root, name, free_port());
+    for (k, v) in env {
+        d.env.push(((*k).into(), (*v).into()));
+    }
     d.start();
     d.cli(&["init", "--yes", "--name", name]);
     d.wait_mounted();
@@ -33,7 +41,12 @@ fn standing(d: &Dev) -> Value {
 }
 
 fn met(root: &std::path::Path) -> (Dev, Dev, String) {
-    let (a, b) = (person(root, "ana"), person(root, "bo"));
+    met_with(root, &[])
+}
+
+/// [`met`], Bo's service started with `env` too.
+fn met_with(root: &std::path::Path, env: &[(&str, &str)]) -> (Dev, Dev, String) {
+    let (a, b) = (person(root, "ana"), person_with(root, "bo", env));
     let at = format!("127.0.0.1:{}", a.port);
     let code = a.cli(&["invite", "--address", &at, "--name", "Ana"]);
     b.cli(&["accept", code.trim(), "--name", "Ana"]);
@@ -216,6 +229,49 @@ fn a_call_taken_on_another_device_is_not_missed() {
         assert_eq!(e["id"], id, "{e}");
         assert_eq!(e["how"], "missed", "{e}");
     }
+    assert_eq!(ended(&a)["how"], "cancelled");
+}
+
+/// A rung device whose time runs out before its caller's says nothing
+/// (`calls.md`, Ending): its caller does not take that for a no, and the
+/// person's other devices are not told it was said no to. The caller's own
+/// time, or its person, ends the call, and to every device it rang it was
+/// missed. (Bo's laptop rings for three seconds here, so that it runs out
+/// first, as when the caller's ring reached it before the caller began to
+/// count.)
+#[test]
+fn a_ring_that_runs_out_is_not_a_no() {
+    if !fuse_available() {
+        eprintln!("skipping: /dev/fuse or fusermount3 is not available");
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let (a, b, bo) = met_with(root.path(), &[("CARDINAL_TEST_RINGS_SECS", "3")]);
+    let mut b2 = Dev::new(root.path(), "bo-phone", free_port());
+    b2.start();
+    pair(&b, &b2);
+    wait("bo's phone reaches ana", 60, || {
+        let c = try_ask(&b2, json!({"cmd": "contacts"}));
+        c["contacts"][0]["connected"] == true
+    });
+
+    ask(&a, json!({"cmd": "call-start", "who": bo}));
+    wait("bo's phone rings", 20, || standing(&b2) == "ringing");
+    let id = ask(&b2, json!({"cmd": "call"}))["call"]["id"].clone();
+    wait("bo's laptop runs out of time", 20, || ended(&b)["id"] == id);
+    assert_eq!(ended(&b)["how"], "missed", "{}", ended(&b));
+    assert!(standing(&b).is_null());
+
+    // Long enough for an `end` from the laptop to have come and been told.
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(standing(&a), "calling", "ana took it for a no: {}", ended(&a));
+    assert_eq!(standing(&b2), "ringing", "the phone was told: {}", ended(&b2));
+
+    ask(&a, json!({"cmd": "call-end"}));
+    wait("the phone stops ringing", 10, || standing(&b2).is_null());
+    let e = ended(&b2);
+    assert_eq!(e["id"], id, "{e}");
+    assert_eq!(e["how"], "missed", "{e}");
     assert_eq!(ended(&a)["how"], "cancelled");
 }
 

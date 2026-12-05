@@ -76,6 +76,16 @@ const ANSWER_AGAIN: Duration = Duration::from_secs(5);
 pub const MAX_SIGNAL: usize = 192;
 /// How long a call rings before it stops.
 const RINGS_FOR: Duration = Duration::from_secs(45);
+
+/// [`RINGS_FOR`], or `CARDINAL_TEST_RINGS_SECS` in tests: so a test can
+/// have a rung device run out of time before its caller does.
+fn rings_for() -> Duration {
+    std::env::var("CARDINAL_TEST_RINGS_SECS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .map_or(RINGS_FOR, Duration::from_secs)
+}
+
 /// How often a call looks at whether its session is still there.
 const SESSION_CHECK: Duration = Duration::from_secs(5);
 /// How long sessions get to answer before a call looks past them.
@@ -637,7 +647,7 @@ async fn send(s: &Session, signal: &Signal) -> anyhow::Result<()> {
 
 /// Ends a call that has run out of time, if it is still that call.
 fn ring_out(d: &Arc<Daemon>, id: [u8; 16]) {
-    ring_out_after(d, id, RINGS_FOR);
+    ring_out_after(d, id, rings_for());
 }
 
 /// [`ring_out`], after `rings_for`.
@@ -944,6 +954,12 @@ async fn end_call(d: &Arc<Daemon>, may_carry: bool, timed_out: bool) -> anyhow::
         (Standing::Live, _) => Ending::Over,
     };
     finished(d, &call, how);
+    // A ring that ran out here says nothing: the caller's own time began
+    // first, and its `end` tells every device it rang that nobody
+    // answered. An `end` from here would be read as a no.
+    if call.standing == Standing::Ringing && timed_out {
+        return Ok(());
+    }
     if call.group {
         // Saying no to a ring is this person's: what the device carries
         // goes on.
@@ -4503,6 +4519,12 @@ async fn end_call_by_name(
         (Standing::Live, _) => Ending::Over,
     };
     finished(d, &call, how);
+    // A ring that ran out here says nothing: the caller's own time began
+    // first, and its `end` tells every device it rang that nobody
+    // answered. An `end` from here would be read as a no.
+    if call.standing == Standing::Ringing && timed_out {
+        return Ok(json!({}));
+    }
     if call.group {
         // Saying no to a ring is this person's: what the device carries
         // goes on.
