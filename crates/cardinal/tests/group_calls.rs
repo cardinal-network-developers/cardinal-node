@@ -321,7 +321,9 @@ fn a_group_call_declined_on_one_device_stops_the_others() {
         carrying(&ben) == 1 && carrying(&phone) == 1
     });
     ask(&ben, json!({"cmd": "call-end"}));
-    wait("the phone stops ringing", 10, || standing(&phone).is_empty());
+    wait("the phone stops ringing", 10, || {
+        standing(&phone).is_empty()
+    });
     let e = ended(&phone);
     assert_eq!(e["id"], id, "{e}");
     assert_eq!(e["how"], "declined_elsewhere", "{e}");

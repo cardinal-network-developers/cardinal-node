@@ -1037,7 +1037,11 @@ fn declined_elsewhere(d: &Daemon, space: &SpaceId, id: &[u8; 16]) {
     remember(&d.rung_calls, *id);
     {
         let mut after = d.after_call.lock().unwrap_or_else(|e| e.into_inner());
-        if after.kept.as_ref().is_some_and(|(k, s, _)| k == id && s == space) {
+        if after
+            .kept
+            .as_ref()
+            .is_some_and(|(k, s, _)| k == id && s == space)
+        {
             after.kept = None;
         }
     }
@@ -2196,11 +2200,7 @@ async fn group_signal(
             }
             d.bump();
         }
-        DECLINED => {
-            if own_device {
-                declined_elsewhere(d, &space, &id);
-            }
-        }
+        DECLINED if own_device => declined_elsewhere(d, &space, &id),
         ONGOING => {
             // This person is calling while the group has a call with people
             // on it going on: this device links to it, and once it hears

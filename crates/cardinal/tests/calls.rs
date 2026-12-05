@@ -264,8 +264,18 @@ fn a_ring_that_runs_out_is_not_a_no() {
 
     // Long enough for an `end` from the laptop to have come and been told.
     std::thread::sleep(Duration::from_secs(3));
-    assert_eq!(standing(&a), "calling", "ana took it for a no: {}", ended(&a));
-    assert_eq!(standing(&b2), "ringing", "the phone was told: {}", ended(&b2));
+    assert_eq!(
+        standing(&a),
+        "calling",
+        "ana took it for a no: {}",
+        ended(&a)
+    );
+    assert_eq!(
+        standing(&b2),
+        "ringing",
+        "the phone was told: {}",
+        ended(&b2)
+    );
 
     ask(&a, json!({"cmd": "call-end"}));
     wait("the phone stops ringing", 10, || standing(&b2).is_null());
