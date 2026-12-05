@@ -265,6 +265,106 @@ fn a_group_call_answered_on_another_device_is_not_missed() {
     assert_eq!(e["group"], g, "{e}");
 }
 
+/// A person with two devices rung for a group call: said no to on one, the
+/// other stops ringing, as declined on another device, and the caller is
+/// told nothing. So too where both of the person's devices carry the call,
+/// linked to each other: saying no is not leaving those links.
+#[test]
+fn a_group_call_declined_on_one_device_stops_the_others() {
+    if !fuse_available() {
+        eprintln!("skipping: /dev/fuse or fusermount3 is not available");
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let ana = person(root.path(), "ana");
+    let ben = person(root.path(), "ben");
+    plugged_in(&ana, false);
+    plugged_in(&ben, false);
+    meet(&ana, &ben);
+    let g = group(&ana, &[&ben]);
+    let phone = start_paired(root.path(), &ben);
+    plugged_in(&phone, false);
+    wait("ben's phone has the group", 60, || {
+        let v = reply(&phone, &json!({"cmd": "groups"}));
+        v["groups"].as_array().is_some_and(|g| !g.is_empty())
+    });
+    wait("ben's phone reaches ana", 60, || {
+        reply(&phone, &json!({"cmd": "contacts"}))["contacts"][0]["connected"] == true
+    });
+    let both_ring = || {
+        ask(&ana, json!({"cmd": "call-start", "group": g}));
+        wait("both of ben's devices ring", 20, || {
+            standing(&ben) == "ringing" && standing(&phone) == "ringing"
+        });
+        call(&ben)["id"].clone()
+    };
+    let ended = |d: &Dev| ask(d, json!({"cmd": "call"}))["ended"].clone();
+
+    // Said no on the phone: the laptop stops ringing.
+    let id = both_ring();
+    ask(&phone, json!({"cmd": "call-end"}));
+    wait("the laptop stops ringing", 10, || standing(&ben).is_empty());
+    let e = ended(&ben);
+    assert_eq!(e["id"], id, "{e}");
+    assert_eq!(e["how"], "declined_elsewhere", "{e}");
+    assert_eq!(e["group"], g, "{e}");
+    assert_eq!(ended(&phone)["how"], "declined");
+    assert_eq!(standing(&ana), "calling", "ana is told nothing");
+    ask(&ana, json!({"cmd": "call-end"}));
+    wait("ana's call is over", 10, || standing(&ana).is_empty());
+
+    // Both plugged in, so both carry the call, linked to each other.
+    plugged_in(&ben, true);
+    plugged_in(&phone, true);
+    let id = both_ring();
+    wait("both of ben's devices carry it", 20, || {
+        carrying(&ben) == 1 && carrying(&phone) == 1
+    });
+    ask(&ben, json!({"cmd": "call-end"}));
+    wait("the phone stops ringing", 10, || {
+        standing(&phone).is_empty()
+    });
+    let e = ended(&phone);
+    assert_eq!(e["id"], id, "{e}");
+    assert_eq!(e["how"], "declined_elsewhere", "{e}");
+    assert_eq!(ended(&ben)["how"], "declined");
+    // Saying no left the call's links as they were.
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    assert_eq!(carrying(&ben), 1);
+    assert_eq!(carrying(&phone), 1);
+    assert_eq!(standing(&ana), "calling", "ana is told nothing");
+}
+
+/// Bo's device rings for a call from Ana, and Bo calls a group instead: Ana
+/// hears no at once, as when he calls one person instead, rather than
+/// ringing on until her time runs out.
+#[test]
+fn a_ring_that_gives_way_to_a_group_call_is_a_no() {
+    let root = tempfile::tempdir().unwrap();
+    let ana = person(root.path(), "ana");
+    let bo = person(root.path(), "bo");
+    let cy = person(root.path(), "cy");
+    for d in [&ana, &bo, &cy] {
+        plugged_in(d, false);
+    }
+    meet(&ana, &bo);
+    meet(&bo, &cy);
+    let g = group(&bo, &[&cy]);
+
+    ask(&ana, json!({"cmd": "call-start", "who": called(&bo)}));
+    wait("bo's device rings", 20, || standing(&bo) == "ringing");
+    let id = call(&bo)["id"].clone();
+    ask(&bo, json!({"cmd": "call-start", "group": g}));
+    wait("cy is rung", 20, || standing(&cy) == "ringing");
+    let e = ask(&bo, json!({"cmd": "call"}))["ended"].clone();
+    assert_eq!(e["id"], id, "{e}");
+    assert_eq!(e["how"], "missed", "{e}");
+    wait("ana hears no", 10, || standing(&ana).is_empty());
+    let e = ask(&ana, json!({"cmd": "call"}))["ended"].clone();
+    assert_eq!(e["id"], id, "{e}");
+    assert_eq!(e["how"], "they_declined", "{e}");
+}
+
 /// A device of `of`'s, paired to it. (Pairing waits for its files to be
 /// mounted.)
 fn start_paired(root: &std::path::Path, of: &Dev) -> Dev {
