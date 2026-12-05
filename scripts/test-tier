@@ -253,13 +253,13 @@ class Run:
         return self.line.key < other.line.key
 
 
-def run_binary(line, exe, block, args, env, logs, timeout):
+def run_binary(line, exe, block, args, env, logs, timeout, keep_slow=False):
     r = Run(line)
     log = logs / (line.key.replace("/", "__") + ".log")
     first, last = block
     env = dict(env, CARDINAL_TEST_PORTS=f"{first}-{last}")
     cmd = [exe] + args
-    if not args_strict(env):
+    if not (args_strict(env) or keep_slow):
         for t in line.slow:
             cmd += ["--skip", t]
         if line.slow:
@@ -433,7 +433,7 @@ def main():
             slot = slots.pop()
         try:
             return run_binary(line, built[line.key], blocks[slot], args, env, logs,
-                              a.timeout)
+                              a.timeout, keep_slow)
         finally:
             with lock:
                 slots.append(slot)
