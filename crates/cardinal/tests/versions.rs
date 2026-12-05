@@ -1,7 +1,8 @@
 //! A person updates one device at a time, so a release has to work beside
-//! the one before it. `CARDINAL_OLD_BIN` names that release's binary, and
+//! the one before it. `CARDINAL_OLD_BIN` names that release's binary,
 //! `CARDINAL_BIN_0_1_27` that of 0.1.27, for the one test that needs a
-//! release from before groups made for a call.
+//! release from before groups made for a call, and `CARDINAL_BIN_0_1_29`
+//! that of 0.1.29, for the two that need the release before D113.
 //!
 //! Skipped (with a message) without it, or when `/dev/fuse` or `fusermount3`
 //! is missing.
@@ -13,11 +14,12 @@
 //! `an_old_contact_that_cannot_be_read_is_named`) pass. The rest hold
 //! again against 0.1.19 and later.
 //!
-//! D113 changed reconciliation on the wire: 0.1.29 and this release
-//! reconcile nothing with each other. What a notice carries still travels
-//! (`updating_one_device_leaves_both_syncing` holds), and a store 0.1.29
-//! wrote runs here; but a device cannot join across them, nor be offered a
-//! group, so the four tests that pair or offer across them are ignored.
+//! D113 changed reconciliation on the wire in 0.1.30: no release before it
+//! reconciles anything with one after it. Against 0.1.30 and later, every
+//! test here runs but the one that needs 0.1.27, which is before D113 and
+//! is ignored. Two tests are about 0.1.29 itself, and `CARDINAL_BIN_0_1_29`
+//! names it: a store it wrote runs here, and a device on it that pairs is
+//! said to run older software.
 
 mod common;
 
@@ -33,6 +35,18 @@ fn old_bin() -> Option<PathBuf> {
     let old = std::env::var_os("CARDINAL_OLD_BIN").map(PathBuf::from);
     if old.is_none() {
         skipping("CARDINAL_OLD_BIN is not set");
+    }
+    old
+}
+
+/// 0.1.29, the last release before D113, named apart from the release
+/// before: what its store holds, and how a device on it is told apart, are
+/// its own.
+fn bin_0_1_29() -> Option<PathBuf> {
+    old_bin()?;
+    let old = std::env::var_os("CARDINAL_BIN_0_1_29").map(PathBuf::from);
+    if old.is_none() {
+        skipping("CARDINAL_BIN_0_1_29 is not set");
     }
     old
 }
@@ -161,7 +175,6 @@ fn updating_one_device_leaves_both_syncing() {
 }
 
 #[test]
-#[ignore = "D113: the release before and this one reconcile nothing (a wire change, D113's Cost), so a device cannot join, or be offered a group, across them"]
 fn pairing_works_across_versions() {
     let Some(old) = old_bin() else { return };
     let root = tempfile::tempdir().unwrap();
@@ -182,7 +195,6 @@ fn pairing_works_across_versions() {
 }
 
 #[test]
-#[ignore = "D113: the release before and this one reconcile nothing (a wire change, D113's Cost), so a device cannot join, or be offered a group, across them"]
 fn an_old_device_lives_beside_contacts() {
     let Some(old) = old_bin() else { return };
     let root = tempfile::tempdir().unwrap();
@@ -223,7 +235,6 @@ fn an_old_device_lives_beside_contacts() {
 }
 
 #[test]
-#[ignore = "D113: the release before and this one reconcile nothing (a wire change, D113's Cost), so a device cannot join, or be offered a group, across them"]
 fn a_new_device_with_an_old_host() {
     let Some(old) = old_bin() else { return };
     let root = tempfile::tempdir().unwrap();
@@ -268,7 +279,7 @@ fn says_old(d: &Dev, name: &str) -> bool {
 /// and across a restart of this one.
 #[test]
 fn an_old_device_that_pairs_is_said_to_run_older_software() {
-    let Some(old) = old_bin() else { return };
+    let Some(old) = bin_0_1_29() else { return };
     let root = tempfile::tempdir().unwrap();
     let mut new = Dev::new(root.path(), "new", free_port());
     let mut joins = old_device(root.path(), "joins-old", &old);
@@ -457,7 +468,7 @@ fn an_old_contact_that_cannot_be_read_is_named() {
 /// and shows the offer; joined, it syncs both ways, and goes on syncing
 /// after the mark is set false ("Keep this group").
 #[test]
-#[ignore = "D113: the release before and this one reconcile nothing (a wire change, D113's Cost), so a device cannot join, or be offered a group, across them"]
+#[ignore = "D113: 0.1.27, the release before call groups, reconciles nothing with this one, so it cannot be offered a group"]
 fn an_old_device_in_a_call_group_sees_an_ordinary_group() {
     let Some(old) = bin_before_call_groups() else {
         return;
@@ -560,7 +571,7 @@ fn calendar_at(d: &Dev) -> std::process::Command {
 /// panic; and Bo, updated too, reads what it wrote in the second.
 #[test]
 fn a_store_the_old_version_wrote_runs_here() {
-    let Some(old) = old_bin() else { return };
+    let Some(old) = bin_0_1_29() else { return };
     use serde_json::json;
     let root = tempfile::tempdir().unwrap();
     let mut ana = old_device(root.path(), "ana", &old);
