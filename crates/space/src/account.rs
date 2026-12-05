@@ -665,6 +665,19 @@ pub fn create_placement_keeping(
     )
 }
 
+/// [`create_placement_keeping`] under a space node made earlier in the
+/// same entry, at `index` in its op list
+/// (`state.md#a-node-made-in-the-same-entry`).
+pub fn create_placement_under(
+    index: u32,
+    device: &KeyId,
+    retention: Retention,
+    days: Option<u64>,
+    light: bool,
+) -> SpaceOp {
+    create_placement_keeping(ROOT, device, retention, days, None, light).with_parent(index)
+}
+
 /// `set` of a field of an account node.
 pub fn set_field(node: NodeId, key: u64, value: impl Into<Value>) -> SpaceOp {
     SpaceOp::set(node, key, Some(value.into()))

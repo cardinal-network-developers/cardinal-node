@@ -324,8 +324,13 @@ what it reads, and what it keeps for data written by 0.1.29 and before:
   open one), so what one exchange lists is not fetched while the other is
   pushing it. Without this a device with one peer was sent everything
   twice. Listed ids wait at most the patience below.
-- **Reading: light holders.** This node holds nothing by id only; what it
-  pushes is what it can read back, and anything else is listed.
+- **Reading: light holders.** What a push or a `want` asks for is what
+  this node can read back: a light holder's set holds the sealed ids of
+  what came before its checkpoint, which it neither pushes nor gives, and
+  which it lists ([State](#state-specstatemd-specprofilesmd), Light
+  holders). While it fetches its whole history back, those ids are out of
+  its set, so that reconciling with any holder fetches them like anything
+  it lacks.
 - **Reading: how long a side waits.** For each message, the larger of 120
   seconds and four round trips: in proportion to the round trip on a long
   link, with a floor for a busy device.
@@ -1111,9 +1116,9 @@ differs or was read:
   `move`, `delete` and `restore` the node. A name that is absent is the
   empty name, a bool that is absent is false, and a list that is absent
   is empty. Every field that is there has its table's type, or the op is
-  one nobody defined; `checkpoint` (37), which nothing here writes or
-  reads, has none it must have, and its frontier, state root and state
-  blob are typed like the rest. Where a node id belongs and something else stands,
+  one nobody defined; `checkpoint` (37) has none it must have, and its
+  frontier, state root and state blob are typed like the rest
+  ([State](#state-specstatemd-specprofilesmd), Light holders). Where a node id belongs and something else stands,
   the op is read as one nobody defined too: it is a writer's op either
   way, and its entry is not accepted for state either way.
 - **Spec ambiguity: a `leave` with fields.** `leave` has none. Chose: one
@@ -1218,7 +1223,10 @@ What is not built:
   retired (D106): not written, and read as an unknown field where
   0.1.29 wrote it. A member added to a successor later reads its initial
   state and nothing of the history before.
-- **Light holders** ask nobody for the state at a cut, and **storage
+- **Light holders** ask nobody for the state at a cut: a succession is
+  one of the things a light holder fetches its whole history for, and it
+  follows once that is here ([State](#state-specstatemd-specprofilesmd),
+  Light holders). **Storage
   labels** at hosts are not carried (the old space's chunks stay under
   its label; the successor's entries get one as any space does).
 - **Who was taken out** stays named: a group's member nodes are carried,
@@ -1392,6 +1400,59 @@ Readings:
   one may reconcile the old space and the one in its place.
 
 ## State (`spec/state.md`, `spec/profiles.md`)
+
+- **Checkpoints and light holders** (`state.md#checkpoints`,
+  `#light-holders`, `space.rs`, `light.rs`, `cardinald/src/light.rs`,
+  `tests/light.rs`). Built, with these readings where the specification is
+  silent (`../core` branch `light-holders`, `proposals/light-holders-notes.md`):
+  - **Who writes a checkpoint, and when.** The light device itself: as
+    it starts, while it holds the whole history (or the state at its last
+    checkpoint and everything since, which is the same state), and again
+    once 1024 entries have come since its checkpoint. Its frontier is its
+    valid heads, as the table says (the entry's own parents). Field 3, the
+    state blob, is left out: no device here starts from a checkpoint it
+    cannot check, so none fetches one. Full devices write none; any holder
+    checks one against what it holds (`Space::check_checkpoint`).
+  - **A reader's checkpoint.** `checkpoint` is an application op, a
+    writer's. A device whose person is a reader in a space keeps a
+    checkpoint of its own there, written nowhere: the same frontier, root
+    and state, which it trusts because it worked them out.
+  - **What a light holder keeps of what came before.** Not only sealed
+    ids. Whether a new entry is valid turns on its author's role and on
+    whether the space had ended, which are read from control entries, and
+    on witnesses and keeps, which are read from entries' keys, cited heads
+    and parents. So of each entry before the frontier this node keeps a
+    skeleton: id, parents, author, signing key, cited head, epoch, time,
+    its control ops and its own reach sets, and each other op's number
+    once (so the role its ops need is the same). Whole: the genesis, the
+    frontier, every entry that carries wraps or starts an epoch, every
+    `succeed` and `keep` (the trail, `spaces.md#following`), and every
+    entry that no entry signed by another key descends from (what only
+    this device may hold). Validity is therefore judged as a full holder
+    judges it, and a skeleton costs about 56 bytes and its sealed id 32.
+  - **The triggers.** Fetched for exactly when its state could differ
+    from a full holder's: an entry before the frontier starts or stops
+    being valid (what a `keep`, a witness citing an old head, a removal,
+    a guardian decision or a change in whether an identity is contested
+    can do; the skeletons let this node see it, so it does not fetch for
+    a `keep` or an old head that changes nothing there); a valid entry
+    that does not descend from the whole frontier, or descends from one
+    that does not; and a succession. Until the history is back such an
+    entry is held as if it had not arrived: not applied, and never a
+    parent of what the device writes.
+  - **How it fetches.** It takes what it holds by id out of its set and
+    reconciles with every holder in reach: no request for a checkpoint is
+    sent, since the device writes its own once the history is here.
+  - **Joining light.** A new device fetches every entry once, as a full
+    one does, since it must open each to learn its id, parents and control
+    ops; then it starts from a checkpoint of its own as above. (The
+    library also starts from one of its person's checkpoints, checked:
+    `Space::go_light` with the checkpoint entry.)
+  - **What it cannot show.** Old versions, deleted files and history
+    views read entries, and a skeleton has no ops: before the checkpoint a
+    light holder shows none of them. The state is the same. Content that
+    only those versions named is named by nothing here any more: the
+    hourly pass leaves it, and `free-space --unnamed --delete` frees it.
 
 - **A node made in the same entry** (`state.md#a-node-made-in-the-same-entry`,
   `entry.rs`, `tests/index.rs`, `vectors/state.json`). Field 2 of `create`

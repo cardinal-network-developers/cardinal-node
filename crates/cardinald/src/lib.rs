@@ -39,6 +39,7 @@ pub mod inspect;
 pub mod introductions;
 pub mod keys;
 pub mod known;
+pub mod light;
 pub mod lock;
 pub mod mailbox;
 pub mod mesh;

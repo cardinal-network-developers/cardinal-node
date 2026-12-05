@@ -478,9 +478,9 @@ pub mod typed {
         RecoverStopWaitingReply, RecoverUndoArgs, RecoverUndoReply, RecoveryCheckArgs,
         RecoverySheetArgs, RecoverySheetReply, RestoreFromHostArgs, RestoreFromHostReply,
     };
+    use crate::api::{LightArgs, LightReply, UndeleteArgs, UndeleteReply};
     use crate::api::{RemoveDeviceArgs, RemoveDeviceReply, SetupBeginArgs, SetupBeginReply};
     use crate::api::{SetupFinishArgs, SetupFinishReply, SpeedtestArgs, SpeedtestReply};
-    use crate::api::{UndeleteArgs, UndeleteReply};
     use crate::daemon::Daemon;
     use crate::daemon::PairState;
     use cardinal_space::account;
@@ -1112,6 +1112,13 @@ pub mod typed {
                 deleted: None,
                 unsure: None,
             })
+        }
+    }
+
+    impl Answer for LightArgs {
+        async fn answer(d: &Arc<Daemon>, a: &Self) -> anyhow::Result<LightReply> {
+            let (d2, a2) = (d.clone(), a.clone());
+            tokio::task::spawn_blocking(move || crate::light::answer(&d2, &a2)).await?
         }
     }
 
@@ -2239,7 +2246,10 @@ fn space_held(d: &Daemon, s: &str) -> anyhow::Result<cardinal_space::SpaceId> {
 /// The space held here whose id starts with `s`, a `ref` as it came. An
 /// old oddity, kept (DEVIATIONS.md): an id given as bytes is the start of
 /// one here too, as the way by name read its hex.
-fn space_held_ref(d: &Daemon, s: api::Ref<'_>) -> anyhow::Result<cardinal_space::SpaceId> {
+pub(crate) fn space_held_ref(
+    d: &Daemon,
+    s: api::Ref<'_>,
+) -> anyhow::Result<cardinal_space::SpaceId> {
     let s = match s {
         api::Ref::Typed(t) => t.trim().to_ascii_lowercase(),
         api::Ref::Id(id) => id.hex().into_owned(),

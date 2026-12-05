@@ -107,6 +107,12 @@ impl<T> Dag<T> {
         self.nodes.get(id).map(|n| &n.value)
     }
 
+    /// The value of a present entry, to change what is kept of it. Its
+    /// place in the graph is not the value's: nothing changes there.
+    pub fn get_mut(&mut self, id: &Id) -> Option<&mut T> {
+        self.nodes.get_mut(id).map(|n| &mut n.value)
+    }
+
     /// The parents of a present entry.
     pub fn parents(&self, id: &Id) -> &[Id] {
         self.nodes.get(id).map_or(&[], |n| &n.parents)

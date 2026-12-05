@@ -217,8 +217,17 @@ pub enum SpaceOpBody {
         /// The node.
         node: NodeId,
     },
-    /// 37 `checkpoint`.
-    Checkpoint,
+    /// 37 `checkpoint` (`state.md#checkpoints`): a claim about the state
+    /// of the valid entries in the causal past of `frontier`.
+    Checkpoint {
+        /// The ids of the entries whose state this describes: the entry's
+        /// own parents, when it is written as `state.md` says.
+        frontier: Vec<EntryId>,
+        /// `BLAKE3` of the canonical state at the frontier.
+        root: Option<[u8; 32]>,
+        /// A blob reference to the canonical state, as written.
+        blob: Option<Record>,
+    },
     /// An op this implementation does not know, or with malformed fields.
     /// Control ops (1-31), malformed ops and ops whose key 0 is not an
     /// integer, as an extension's 32-byte name once was (D104), make an
@@ -239,7 +248,7 @@ impl SpaceOpBody {
             | SpaceOpBody::Move { .. }
             | SpaceOpBody::Delete { .. }
             | SpaceOpBody::Restore { .. }
-            | SpaceOpBody::Checkpoint => false,
+            | SpaceOpBody::Checkpoint { .. } => false,
             _ => true,
         }
     }
@@ -395,17 +404,24 @@ impl SpaceOp {
             },
             36 => SpaceOpBody::Restore { node: id16(r, 1)? },
             37 => {
-                // Nothing here reads a checkpoint yet, but it is that op
-                // only if each field it has is as its table types it
-                // (`state.md#checkpoints`): the frontier, the state root
-                // and the blob reference to the state.
-                ids::<32>(r, 1, "frontier")?;
-                r.opt_bytes_n::<32>(2)?;
-                if let Some(blob) = r.opt_record(3)? {
-                    crate::files::BlobRef::from_record(blob)
-                        .ok_or(Error::Malformed("state blob"))?;
+                // It is that op only if each field it has is as its table
+                // types it (`state.md#checkpoints`): the frontier, the
+                // state root and the blob reference to the state.
+                let frontier = ids::<32>(r, 1, "frontier")?;
+                let root = r.opt_bytes_n::<32>(2)?;
+                let blob = match r.opt_record(3)? {
+                    Some(blob) => {
+                        crate::files::BlobRef::from_record(blob)
+                            .ok_or(Error::Malformed("state blob"))?;
+                        Some(blob.clone())
+                    }
+                    None => None,
+                };
+                SpaceOpBody::Checkpoint {
+                    frontier,
+                    root,
+                    blob,
                 }
-                SpaceOpBody::Checkpoint
             }
             n => SpaceOpBody::Unknown { number: Some(n) },
         })
@@ -616,12 +632,31 @@ impl SpaceOp {
     pub fn restore(node: NodeId) -> SpaceOp {
         SpaceOp::from_record(Record::new().with(0, 36u32).with(1, node))
     }
+
+    /// `checkpoint` (`state.md#checkpoints`) of the state at `frontier`,
+    /// whose canonical state hashes to `root`. The state blob is left out.
+    pub fn checkpoint(frontier: &[EntryId], root: [u8; 32]) -> SpaceOp {
+        SpaceOp::from_record(
+            Record::new()
+                .with(0, 37u32)
+                .with(1, id_list(frontier))
+                .with(2, root),
+        )
+    }
+
+    /// The op's number, if it has one.
+    pub fn number(&self) -> Option<u64> {
+        self.record.get(0).and_then(|v| v.as_uint())
+    }
 }
 
 /// A space entry: a signed object with exactly one signature.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SpaceEntry {
-    signed: SignedObject,
+    /// The signed object; `None` in a [skeleton](SpaceEntry::skeleton).
+    signed: Option<SignedObject>,
+    id: EntryId,
+    signer: KeyId,
     space: Option<SpaceId>,
     parents: Vec<EntryId>,
     author: IdentityId,
@@ -696,7 +731,9 @@ impl SpaceEntry {
             time: r.opt_uint(6)?,
             epoch: r.bytes_n(7)?,
             wraps_hash: r.opt_bytes_n(8)?,
-            signed,
+            id,
+            signer: signed.signatures()[0].key,
+            signed: Some(signed),
         })
     }
 
@@ -707,7 +744,7 @@ impl SpaceEntry {
 
     /// The entry id.
     pub fn id(&self) -> EntryId {
-        self.signed.id()
+        self.id
     }
 
     /// The space id: field 1, or this entry's id for genesis.
@@ -757,22 +794,117 @@ impl SpaceEntry {
 
     /// The signing key.
     pub fn signer(&self) -> KeyId {
-        self.signed.signatures()[0].key
+        self.signer
     }
 
     /// The signed object.
+    ///
+    /// # Panics
+    ///
+    /// For a [skeleton](SpaceEntry::skeleton), which has none:
+    /// [`try_signed`](Self::try_signed) is for an entry that may be one.
     pub fn signed(&self) -> &SignedObject {
-        &self.signed
+        self.signed
+            .as_ref()
+            .expect("a skeleton has no signed object")
+    }
+
+    /// The signed object; `None` in a [skeleton](SpaceEntry::skeleton).
+    pub fn try_signed(&self) -> Option<&SignedObject> {
+        self.signed.as_ref()
     }
 
     /// The inner record, with any unknown fields.
+    ///
+    /// # Panics
+    ///
+    /// For a [skeleton](SpaceEntry::skeleton).
     pub fn record(&self) -> &Record {
-        self.signed.inner()
+        self.signed().inner()
     }
 
     /// The encoding of the signed object.
+    ///
+    /// # Panics
+    ///
+    /// For a [skeleton](SpaceEntry::skeleton).
     pub fn encode(&self) -> Vec<u8> {
-        self.signed.encode()
+        self.signed().encode()
+    }
+
+    /// Whether this is a [skeleton](SpaceEntry::skeleton): what a light
+    /// holder keeps of an entry before its checkpoint.
+    pub fn is_skeleton(&self) -> bool {
+        self.signed.is_none()
+    }
+
+    /// What a light holder keeps of an entry before its checkpoint
+    /// (`state.md#light-holders`): everything that whether an entry is
+    /// valid is told from, and nothing of what it does to the state. Its
+    /// id, parents, author, signing key, cited head, epoch and time; its
+    /// control ops and its `set`s of its author's own reach node as they
+    /// are; and of every other op only its number, once for each number
+    /// (`{0: n}`), so that the role its ops need is the same. No
+    /// signature: the entry was checked when it was held whole.
+    pub fn skeleton(&self) -> SpaceEntry {
+        let own_reach = crate::state::reach_node_id(&self.author);
+        let mut ops: Vec<SpaceOp> = Vec::new();
+        let mut numbers: Vec<Option<u64>> = Vec::new();
+        for op in &self.ops {
+            let kept = op.body().is_control()
+                || matches!(op.body(), SpaceOpBody::Set { node, .. } if *node == own_reach);
+            if kept {
+                ops.push(op.clone());
+            } else if !numbers.contains(&op.number()) {
+                numbers.push(op.number());
+                let mut r = Record::new();
+                if let Some(v) = op.record.get(0) {
+                    r = r.with(0, v.clone());
+                }
+                ops.push(SpaceOp::from_record(r));
+            }
+        }
+        SpaceEntry {
+            signed: None,
+            id: self.id,
+            signer: self.signer,
+            space: self.space,
+            parents: self.parents.clone(),
+            author: self.author,
+            author_head: self.author_head,
+            ops,
+            time: self.time,
+            epoch: self.epoch,
+            wraps_hash: self.wraps_hash,
+        }
+    }
+
+    /// A skeleton read back from what [`SpaceEntry::skeleton`] kept.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_skeleton(
+        id: EntryId,
+        signer: KeyId,
+        space: SpaceId,
+        parents: Vec<EntryId>,
+        author: IdentityId,
+        author_head: EntryId,
+        ops: Vec<SpaceOp>,
+        time: Option<u64>,
+        epoch: EpochId,
+    ) -> SpaceEntry {
+        SpaceEntry {
+            signed: None,
+            id,
+            signer,
+            space: Some(space),
+            parents,
+            author,
+            author_head,
+            ops,
+            time,
+            epoch,
+            wraps_hash: None,
+        }
     }
 
     /// Whether this entry starts an epoch (genesis or `rotate`).
@@ -958,7 +1090,10 @@ impl SealedEntry {
             return Err(Error::Mismatch("wraps hash"));
         }
         let k = epoch.entry_key();
-        let plaintext = entry.encode();
+        let plaintext = entry
+            .try_signed()
+            .ok_or(Error::NotAllowed("a skeleton cannot be sealed"))?
+            .encode();
         let nonce = nonce_for(&k, &plaintext);
         let ciphertext =
             xchacha20poly1305_encrypt(&k, &nonce, &aad(&epoch.id(), &nonce), &plaintext);
@@ -1311,8 +1446,20 @@ mod tests {
             .with(4, 0u32);
         let whole = op(37).with(1, ids).with(2, [4u8; 32]).with(3, blob);
         for r in [op(37), whole] {
-            assert_eq!(*SpaceOp::from_record(r).body(), SpaceOpBody::Checkpoint);
+            assert!(matches!(
+                SpaceOp::from_record(r).body(),
+                SpaceOpBody::Checkpoint { .. }
+            ));
         }
+        let read = SpaceOp::checkpoint(&[[1u8; 32]], [4u8; 32]);
+        assert_eq!(
+            *read.body(),
+            SpaceOpBody::Checkpoint {
+                frontier: vec![[1u8; 32]],
+                root: Some([4u8; 32]),
+                blob: None,
+            }
+        );
         not_that_op(op(37).with(1, "x"), 37, "checkpoint, frontier");
         let short = Value::list([Value::from([1u8; 31])]);
         not_that_op(op(37).with(1, short), 37, "checkpoint, frontier");
