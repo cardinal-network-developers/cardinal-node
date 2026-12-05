@@ -725,12 +725,7 @@ pub async fn start(
         held.replace(call)
     };
     if let Some(old) = gave_way {
-        finished(d, &old, self::gave_way(&old));
-        // A ring in a group is said no to by nothing sent: there may be
-        // nothing the person accepted there to say it in.
-        if let Some(s) = old.session.as_ref().filter(|_| !old.group) {
-            let _ = tell(s, END, &old.space, &old.id).await;
-        }
+        give_way(d, &old).await;
     }
     d.bump();
     for s in &theirs {
@@ -996,6 +991,22 @@ async fn end_call(d: &Arc<Daemon>, may_carry: bool, timed_out: bool) -> anyhow::
         let _ = tell(&s, END, &call.space, &call.id).await;
     }
     Ok(())
+}
+
+/// A call ringing here gave way to one this person makes: it was missed
+/// here, and between two people is said no to, as saying no here would:
+/// its caller hears `end`, as for any no, and tells this person's other
+/// devices (`calls.md`, Ending), whether the new call is to one person or a
+/// group. A ring in a group is said no to by nothing sent: there may be
+/// nothing the person accepted there to say it in.
+async fn give_way(d: &Daemon, old: &Call) {
+    finished(d, old, gave_way(old));
+    if old.standing != Standing::Ringing || old.group {
+        return;
+    }
+    if let Some(s) = &old.session {
+        let _ = tokio::time::timeout(SIGNAL_WITHIN, tell(s, END, &old.space, &old.id)).await;
+    }
 }
 
 /// A caller who leaves group call `call` having heard nobody else on it
@@ -1482,7 +1493,7 @@ pub async fn start_group(
         held.replace(call)
     };
     if let Some(old) = gave {
-        finished(d, &old, gave_way(&old));
+        give_way(d, &old).await;
     }
     take_part(d, id, space, going.is_none());
     d.bump();
@@ -4221,12 +4232,7 @@ pub async fn start_by_name(
         held.replace(call)
     };
     if let Some(old) = gave_way {
-        finished(d, &old, self::gave_way(&old));
-        // A ring in a group is said no to by nothing sent: there may be
-        // nothing the person accepted there to say it in.
-        if let Some(s) = old.session.as_ref().filter(|_| !old.group) {
-            let _ = tell(s, END, &old.space, &old.id).await;
-        }
+        give_way(d, &old).await;
     }
     d.bump();
     for s in &theirs {
@@ -4320,7 +4326,7 @@ pub async fn start_group_by_name(
         held.replace(call)
     };
     if let Some(old) = gave {
-        finished(d, &old, gave_way(&old));
+        give_way(d, &old).await;
     }
     take_part(d, id, space, going.is_none());
     d.bump();

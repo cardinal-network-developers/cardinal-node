@@ -265,6 +265,36 @@ fn a_group_call_answered_on_another_device_is_not_missed() {
     assert_eq!(e["group"], g, "{e}");
 }
 
+/// Bo's device rings for a call from Ana, and Bo calls a group instead: Ana
+/// hears no at once, as when he calls one person instead, rather than
+/// ringing on until her time runs out.
+#[test]
+fn a_ring_that_gives_way_to_a_group_call_is_a_no() {
+    let root = tempfile::tempdir().unwrap();
+    let ana = person(root.path(), "ana");
+    let bo = person(root.path(), "bo");
+    let cy = person(root.path(), "cy");
+    for d in [&ana, &bo, &cy] {
+        plugged_in(d, false);
+    }
+    meet(&ana, &bo);
+    meet(&bo, &cy);
+    let g = group(&bo, &[&cy]);
+
+    ask(&ana, json!({"cmd": "call-start", "who": called(&bo)}));
+    wait("bo's device rings", 20, || standing(&bo) == "ringing");
+    let id = call(&bo)["id"].clone();
+    ask(&bo, json!({"cmd": "call-start", "group": g}));
+    wait("cy is rung", 20, || standing(&cy) == "ringing");
+    let e = ask(&bo, json!({"cmd": "call"}))["ended"].clone();
+    assert_eq!(e["id"], id, "{e}");
+    assert_eq!(e["how"], "missed", "{e}");
+    wait("ana hears no", 10, || standing(&ana).is_empty());
+    let e = ask(&ana, json!({"cmd": "call"}))["ended"].clone();
+    assert_eq!(e["id"], id, "{e}");
+    assert_eq!(e["how"], "they_declined", "{e}");
+}
+
 /// A device of `of`'s, paired to it. (Pairing waits for its files to be
 /// mounted.)
 fn start_paired(root: &std::path::Path, of: &Dev) -> Dev {
