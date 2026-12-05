@@ -1449,7 +1449,9 @@ Readings:
     `Space::go_light` with the checkpoint entry.)
   - **What it cannot show.** Old versions, deleted files and history
     views read entries, and a skeleton has no ops: before the checkpoint a
-    light holder shows none of them. The state is the same.
+    light holder shows none of them. The state is the same. Content that
+    only those versions named is named by nothing here any more: the
+    hourly pass leaves it, and `free-space --unnamed --delete` frees it.
 
 - **A node made in the same entry** (`state.md#a-node-made-in-the-same-entry`,
   `entry.rs`, `tests/index.rs`, `vectors/state.json`). Field 2 of `create`

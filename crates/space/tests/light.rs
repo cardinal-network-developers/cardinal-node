@@ -1066,3 +1066,87 @@ fn a_false_checkpoint_is_refused() {
     let none = w.write(&mut spaces[0], 0, vec![SpaceOp::from_record(bare)]);
     assert_eq!(spaces[0].check_checkpoint(&none), Checked::CannotCheck);
 }
+
+/// In a group only an admin's word on its settings counts
+/// (`profiles.md#group`): a light holder counts it as a full one does,
+/// before its checkpoint and after.
+#[test]
+fn a_groups_settings_count_on_a_light_holder_as_on_a_full_one() {
+    let ana = person(51);
+    let bo = person(52);
+    let mut ops = group::genesis_ops(ana.id(), "Family");
+    ops.push(SpaceOp::add_member(bo.id(), WRITER));
+    ops.push(group::create_member(&bo.id(), "Bo", true));
+    let (mut a, g) = Space::create_with(
+        group::GROUP,
+        &ana.log,
+        &ana.device.signing,
+        &[ana.enc.public_key(), bo.enc.public_key()],
+        ops,
+        Some(1),
+    )
+    .unwrap();
+    let logs = [ana.log.state(), bo.log.state()];
+    a.set_identities(logs.iter().cloned());
+    let open = || {
+        let mut sp = Space::open_genesis(&g, &[&bo.enc], None).unwrap();
+        sp.set_identities(logs.iter().cloned());
+        sp
+    };
+    let (mut b, mut full) = (open(), open());
+    let c = relationship::conversation(&a).unwrap();
+    let rename = |sp: &mut Space, p: &Person, name: &str| {
+        sp.write_entry(
+            &p.log,
+            &p.device.signing,
+            vec![group::rename(c, name)],
+            Some(1),
+        )
+        .unwrap()
+        .0
+    };
+    let mut rng = Rng(13);
+    rename(&mut a, &ana, "Family, by Ana");
+    deliver(&mut rng, &a, &mut b, &bo.enc);
+    rename(&mut b, &bo, "Family, by Bo");
+    for i in 0..10 {
+        bo.says(&mut b, &format!("hello {i}"));
+    }
+    deliver(&mut rng, &b, &mut a, &ana.enc);
+    ana.says(&mut a, "hello from Ana");
+    deliver(&mut rng, &a, &mut b, &bo.enc);
+    follow(&b, &mut full, &bo.enc);
+    assert_eq!(group::name(&b), "Family, by Ana");
+    let (cp, _, _) = b
+        .write_checkpoint(&bo.log, &bo.device.signing, Some(1))
+        .unwrap();
+    let (frontier, _) = b.checkpoint_in(&cp).unwrap();
+    b.go_light(&frontier, Some(cp)).unwrap();
+    follow(&b, &mut full, &bo.enc);
+    agree(&b, &full, "a group, light");
+    assert_eq!(group::name(&b), "Family, by Ana");
+    // after the checkpoint: Bo's word still does not count, Ana's does
+    rename(&mut b, &bo, "Bo's again");
+    follow(&b, &mut full, &bo.enc);
+    agree(&b, &full, "Bo renames");
+    assert_eq!(group::name(&b), "Family, by Ana");
+    deliver(&mut rng, &b, &mut a, &ana.enc);
+    rename(&mut a, &ana, "Ana's again");
+    // and once Ana makes Bo an admin, his does
+    a.write(
+        &ana.log,
+        &ana.device.signing,
+        vec![SpaceOp::add_member(bo.id(), group::ADMIN)],
+        Some(1),
+    )
+    .unwrap();
+    deliver(&mut rng, &a, &mut b, &bo.enc);
+    follow(&b, &mut full, &bo.enc);
+    agree(&b, &full, "Ana renames, and makes Bo an admin");
+    assert_eq!(group::name(&b), "Ana's again");
+    rename(&mut b, &bo, "Bo's, as an admin");
+    follow(&b, &mut full, &bo.enc);
+    agree(&b, &full, "Bo renames as an admin");
+    assert_eq!(group::name(&b), "Bo's, as an admin");
+    assert_eq!(b.light().unwrap().stale, None);
+}

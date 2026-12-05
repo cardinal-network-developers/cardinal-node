@@ -37,7 +37,7 @@ space/convergence               quick   all             1
 space/cost                      quick   all             1
 space/hosting                   quick   all,reach       1
 space/index                     quick   all,files       1
-space/light                     quick   all,groups      2
+space/light                     quick   all,groups      25
 space/messages                  quick   all,basics      1
 space/reach                     quick   all,reach       1
 space/read_markers              quick   all,basics      1
@@ -99,7 +99,7 @@ cardinal/shared_mount           quick   files           4
 cardinal/recovery               quick   recovery        4
 cardinal/clipboard              quick   basics          2
 cardinal/storage                quick   files           3
-cardinal/light                  quick   files           8
+cardinal/light                  quick   files           2
 cardinal/introductions          quick   contacts        4
 cardinal/group_call_attacks     quick   calls,groups    4
 cardinal/ignore                 quick   files           4
