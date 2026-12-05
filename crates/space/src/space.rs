@@ -938,8 +938,10 @@ impl Space {
     /// everything since. `checkpoint`, if given, is an entry of this
     /// person's whose checkpoint names that frontier and state root, and
     /// is refused otherwise. Of the entries before the frontier it keeps
-    /// whole the genesis, the frontier itself, and every one that carries
-    /// wraps or starts an epoch; of the rest a
+    /// whole the genesis, the frontier itself, every one that carries
+    /// wraps or starts an epoch, every `succeed` and `keep` (the trail),
+    /// and every one no entry signed by another key descends from; of the
+    /// rest a
     /// [skeleton](SpaceEntry::skeleton) and their sealed ids. Returns the
     /// state root.
     pub fn go_light(
@@ -966,8 +968,22 @@ impl Space {
             Some(l) => (l.carried, l.by_id),
             None => (self.initial.clone(), HashSet::new()),
         };
+        // and the trail (`spaces.md#following`): a `succeed`, and a `keep`
+        // that may list one, are given whole to whoever holds either space
+        let trail = |e: &SpaceEntry| {
+            e.ops().iter().any(|o| {
+                matches!(
+                    o.body(),
+                    SpaceOpBody::Succeed { .. } | SpaceOpBody::Keep { .. }
+                )
+            })
+        };
         let whole = |id: &EntryId, e: &SpaceEntry, frontier: &[EntryId]| {
-            e.is_genesis() || e.wraps_hash().is_some() || e.starts_epoch() || frontier.contains(id)
+            e.is_genesis()
+                || e.wraps_hash().is_some()
+                || e.starts_epoch()
+                || frontier.contains(id)
+                || trail(e)
         };
         let held_elsewhere = self.built_on_by_another_key();
         for x in &before {

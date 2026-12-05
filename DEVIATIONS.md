@@ -1425,7 +1425,8 @@ Readings:
     skeleton: id, parents, author, signing key, cited head, epoch, time,
     its control ops and its own reach sets, and each other op's number
     once (so the role its ops need is the same). Whole: the genesis, the
-    frontier, every entry that carries wraps or starts an epoch, and every
+    frontier, every entry that carries wraps or starts an epoch, every
+    `succeed` and `keep` (the trail, `spaces.md#following`), and every
     entry that no entry signed by another key descends from (what only
     this device may hold). Validity is therefore judged as a full holder
     judges it, and a skeleton costs about 56 bytes and its sealed id 32.

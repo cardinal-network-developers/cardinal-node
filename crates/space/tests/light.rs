@@ -603,7 +603,7 @@ fn a_keep_of_work_before_the_checkpoint_is_a_trigger() {
     let (mut light, mut shadow) = light_and_shadow(&w, &spaces[0]);
     // the person keeps the first of it
     let keep = SpaceOp::keep(w.devices[3].key(), &[by3[0]]);
-    spaces[0]
+    let (kept, _) = spaces[0]
         .write_keeps(&w.log, &w.devices[0].signing, vec![keep])
         .unwrap();
     deliver(&mut rng, &spaces[0], &mut light, &w.enc);
@@ -615,6 +615,15 @@ fn a_keep_of_work_before_the_checkpoint_is_a_trigger() {
     agree(&light, &shadow, "kept");
     refetch(&mut light, &[&spaces[0]], &w.enc);
     agree(&light, &shadow, "fetched back after a keep");
+    // light again, the keep is before the checkpoint, and kept whole: it is
+    // the trail, given to whoever holds the space (`spaces.md#following`)
+    w.folder(&mut spaces[0], 0, "built on the keep");
+    deliver(&mut rng, &spaces[0], &mut light, &w.enc);
+    w.go_light(&mut light, 1);
+    let l = light.light().unwrap();
+    assert!(l.skeletons > 0, "{l:?}");
+    assert!(light.dag().get(&kept).is_some_and(|e| !e.is_skeleton()));
+    assert!(light.sealed(&kept).is_some());
 }
 
 #[test]

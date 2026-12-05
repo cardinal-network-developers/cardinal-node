@@ -200,7 +200,7 @@ enum Step {
 /// `space`: its placement there, made where there is none.
 fn record(d: &Arc<Daemon>, space: &SpaceId, on: bool) -> anyhow::Result<()> {
     let me = d.keys.key();
-    let (acc, rec, name) = {
+    let (acc, rec) = {
         let core = d.core();
         let acc = core
             .account_id()
@@ -211,22 +211,26 @@ fn record(d: &Arc<Daemon>, space: &SpaceId, on: bool) -> anyhow::Result<()> {
             .ok_or_else(|| anyhow::anyhow!("the account space is not open yet"))?
             .state();
         let rec = account::spaces(st).into_iter().find(|r| r.space == *space);
-        let held = core.spaces.get(space).and_then(|h| h.space.as_ref());
-        let name = crate::inspect::label_of(&core, space, held).unwrap_or_default();
-        (acc, rec, name)
+        (acc, rec)
     };
     let retention = crate::setup::retention(&d.config(), space);
+    // history for a number of days says how many, or is no placement
+    let days = crate::setup::history_days(&d.config(), space);
     let mine = rec
         .as_ref()
         .and_then(|r| r.placements.iter().find(|p| p.device == me).cloned());
     let ops = match (rec, mine) {
         (Some(_), Some(p)) if p.light == on => Vec::new(),
         (Some(_), Some(p)) => vec![account::set_field(p.node, 4, on)],
-        (Some(r), None) => vec![account::create_placement(r.node, &me, retention, None, on)],
+        (Some(r), None) => vec![account::create_placement_keeping(
+            r.node, &me, retention, days, None, on,
+        )],
         (None, _) if !on => Vec::new(),
+        // no local name: the person gave it none, and one given here would
+        // be what an application is told the space is called
         (None, _) => vec![
-            account::create_space(space, &name),
-            account::create_placement_under(0, &me, retention, on),
+            account::create_space(space, ""),
+            account::create_placement_under(0, &me, retention, days, on),
         ],
     };
     if !ops.is_empty() {

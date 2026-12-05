@@ -132,5 +132,19 @@ fn a_space_nobody_of_the_person_holds_whole_is_warned_of() {
     wait("whole again", 20, || {
         ask(&a, &json!({"cmd": "light", "space": space}))["started"] == false
     });
+    // a space the account has no node for yet, as most have: the account
+    // space itself; the node and the placement are made
+    let st = a.status();
+    let spaces = st["spaces"].as_array().cloned().unwrap_or_default();
+    let account = spaces.iter().find(|s| s["kind"] == "account").unwrap();
+    let account = account["id"].as_str().unwrap().to_owned();
+    let on = ask(&a, &json!({"cmd": "light", "space": account, "on": true}));
+    assert_eq!(on["light"], true, "{on}");
+    assert_eq!(on["started"], true, "{on}");
+    let off = ask(&a, &json!({"cmd": "light", "space": account, "on": false}));
+    assert_eq!(off["light"], false, "{off}");
+    wait("the account whole again", 20, || {
+        ask(&a, &json!({"cmd": "light", "space": account}))["started"] == false
+    });
     a.stop();
 }
