@@ -40,6 +40,13 @@ const END: u64 = 3;
 const JOIN: u64 = 4;
 /// In a group: a call is going on in it already, this one.
 const ONGOING: u64 = 5;
+/// In a group, to this person's own other devices only: they said no to
+/// the call ringing here, so the others stop ringing. Nobody else is told:
+/// there may be nothing the person accepted in the group to say it in.
+/// A kind of its own, not an `end`: in a group an `end` on a session is
+/// that device leaving the call's link, and a device that says no may carry
+/// the call. Software that does not know it ignores it, and rings on.
+const DECLINED: u64 = 6;
 
 /// How often a group call's routing looks at its links.
 const TICK: Duration = Duration::from_millis(250);
@@ -957,8 +964,10 @@ async fn end_call(d: &Arc<Daemon>, may_carry: bool, timed_out: bool) -> anyhow::
     }
     if call.group {
         // Saying no to a ring is this person's: what the device carries
-        // goes on.
+        // goes on. Their other devices stop ringing, and nobody else is
+        // told.
         if call.standing == Standing::Ringing {
+            declined_here(d, &call).await;
             return Ok(());
         }
         gave_up(d, &call).await;
@@ -994,18 +1003,53 @@ async fn end_call(d: &Arc<Daemon>, may_carry: bool, timed_out: bool) -> anyhow::
 }
 
 /// A call ringing here gave way to one this person makes: it was missed
-/// here, and between two people is said no to, as saying no here would:
-/// its caller hears `end`, as for any no, and tells this person's other
-/// devices (`calls.md`, Ending), whether the new call is to one person or a
-/// group. A ring in a group is said no to by nothing sent: there may be
-/// nothing the person accepted there to say it in.
+/// here, and is said no to, as saying no here would. Between two people its
+/// caller hears `end`, as for any no, and tells this person's other devices
+/// (`calls.md`, Ending), whether the new call is to one person or a group.
+/// In a group the person's other devices are told ([`declined_here`]).
 async fn give_way(d: &Daemon, old: &Call) {
     finished(d, old, gave_way(old));
-    if old.standing != Standing::Ringing || old.group {
+    if old.standing != Standing::Ringing {
         return;
     }
-    if let Some(s) = &old.session {
+    if old.group {
+        declined_here(d, old).await;
+    } else if let Some(s) = &old.session {
         let _ = tokio::time::timeout(SIGNAL_WITHIN, tell(s, END, &old.space, &old.id)).await;
+    }
+}
+
+/// This person said no to group call `call`, ringing here: `declined` goes
+/// to each of their other devices, so that they stop ringing for it, and
+/// to nobody else (`calls.md`, How a person's devices stop ringing).
+async fn declined_here(d: &Daemon, call: &Call) {
+    for s in d.own_sessions() {
+        let told = tell(&s, DECLINED, &call.space, &call.id);
+        let _ = tokio::time::timeout(SIGNAL_WITHIN, told).await;
+    }
+}
+
+/// One of this person's own devices said no to group call `id` in `space`:
+/// where it rings here, it stops, as declined on another device; a ring
+/// kept for it until it can ring is dropped; and it does not ring here
+/// again for the call, unless its caller rings this person again by name.
+fn declined_elsewhere(d: &Daemon, space: &SpaceId, id: &[u8; 16]) {
+    remember(&d.rung_calls, *id);
+    {
+        let mut after = d.after_call.lock().unwrap_or_else(|e| e.into_inner());
+        if after.kept.as_ref().is_some_and(|(k, s, _)| k == id && s == space) {
+            after.kept = None;
+        }
+    }
+    d.kept_rings
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|_, k| !(k.id == *id && k.space == *space));
+    let ringing = lock(d).as_ref().is_some_and(|c| {
+        c.id == *id && c.space == *space && c.group && c.standing == Standing::Ringing
+    });
+    if ringing {
+        forget(d, id, Ending::DeclinedElsewhere);
     }
 }
 
@@ -2152,6 +2196,11 @@ async fn group_signal(
             }
             d.bump();
         }
+        DECLINED => {
+            if own_device {
+                declined_elsewhere(d, &space, &id);
+            }
+        }
         ONGOING => {
             // This person is calling while the group has a call with people
             // on it going on: this device links to it, and once it hears
@@ -3219,8 +3268,13 @@ pub async fn serve(d: &Arc<Daemon>, s: &Session, mut st: Stream, v: Value) -> an
     }
     let own = matches!(d.classify(s), PeerKind::Own(_));
     // A group only offered to this person: from their own devices, only
-    // that one of them answered (`join`), which stops the ringing here.
+    // that one of them answered (`join`) or said no (`declined`), either of
+    // which stops the ringing here.
     if own && crate::groups::only_offered(d, &space) {
+        if kind == DECLINED {
+            declined_elsewhere(d, &space, &id);
+            return Ok(());
+        }
         let answered = kind == JOIN && sig.flag != Some(1);
         if answered
             && lock(d)
@@ -4533,8 +4587,10 @@ async fn end_call_by_name(
     }
     if call.group {
         // Saying no to a ring is this person's: what the device carries
-        // goes on.
+        // goes on. Their other devices stop ringing, and nobody else is
+        // told.
         if call.standing == Standing::Ringing {
+            declined_here(d, &call).await;
             return Ok(json!({}));
         }
         gave_up(d, &call).await;
