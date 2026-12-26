@@ -1,6 +1,8 @@
-# Format, lint and test on every push and pull request. The end-to-end
-# tests mount through FUSE, so fuse3 is installed, and import a PDF, so
-# poppler-utils is; the specification is checked out beside this
+# Format, lint and test on every push and pull request. The tests run in
+# parts side by side, as one after another they take GitHub's machines
+# over 90 minutes; together the parts are `cargo test --workspace`. The
+# end-to-end tests mount through FUSE, so fuse3 is installed, and import a
+# PDF, so poppler-utils is; the specification is checked out beside this
 # repository for the tests that compare against its model (they skip
 # without it).
 name: CI
@@ -13,9 +15,34 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  test:
+  check:
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Format
+        run: cargo fmt --all --check
+      - name: Lint
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Build without a folder
+        # What a phone or another client builds: no FUSE, so `fs/none.rs`
+        # stands in for `fs/fuse.rs` and has to keep up with it.
+        run: cargo check -p cardinald --no-default-features --bin cardinald2 --locked
+
+  test:
+    name: test (${{ matrix.part }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      # One part's failure leaves the others to finish.
+      fail-fast: false
+      matrix:
+        # 1 to 4: a quarter each of crates/cardinal/tests.
+        part: ["1", "2", "3", "4", service, space, rest]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -27,32 +54,46 @@ jobs:
           ref: cardinal2
           path: core
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: node
+          key: ${{ matrix.part }}
       - name: Install FUSE and pdftoppm
         run: |
           sudo apt-get update
           sudo apt-get install -y fuse3 poppler-utils
           ls -l /dev/fuse
-      - name: Format
-        working-directory: node
-        run: cargo fmt --all --check
-      - name: Lint
-        working-directory: node
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: Build without a folder
-        # What a phone or another client builds: no FUSE, so `fs/none.rs`
-        # stands in for `fs/fuse.rs` and has to keep up with it.
-        working-directory: node
-        run: cargo check -p cardinald --no-default-features --bin cardinald2 --locked
       - name: Test
         working-directory: node
         env:
           CARDINAL2_CORE: ${{ github.workspace }}/core
-        run: cargo test --workspace --locked
+          PART: ${{ matrix.part }}
+        # A new crate falls to `rest`, and a new test file of `cardinal` to
+        # one of its quarters, with nothing to change here.
+        run: |
+          case "$PART" in
+          service)
+            cargo test --locked -p cardinald ;;
+          space)
+            cargo test --locked -p cardinal-space ;;
+          rest)
+            cargo test --locked --workspace --exclude cardinal \
+              --exclude cardinald --exclude cardinal-space ;;
+          *)
+            args=()
+            n=0
+            for f in crates/cardinal/tests/*.rs; do
+              if [ $((n % 4 + 1)) = "$PART" ]; then
+                args+=(--test "$(basename "$f" .rs)")
+              fi
+              n=$((n + 1))
+            done
+            # The command line's own unit tests go with the first.
+            if [ "$PART" = 1 ]; then args+=(--bins); fi
+            # Some tests run this other crate's program.
+            cargo build --locked -p cardinal-calendar
+            cargo test --locked -p cardinal "${args[@]}" ;;
+          esac
 
   static:
     # The static build the installer falls back to on older systems.
