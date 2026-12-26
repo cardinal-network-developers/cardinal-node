@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use cardinal_crypto::{HybridKeyPair, SigningKey};
+use cardinal_crypto::HybridKeyPair;
 use cardinal_encoding::write_varint;
 use cardinal_link::{
     Bind, CarrierKind, Endpoint, EndpointConfig, LocalIdentity, MemoryDirectory, Priority, Service,
@@ -346,13 +346,9 @@ async fn main() {
         let key = Arc::new(HybridKeyPair::from_seed(&[n; 32]));
         let id = LocalIdentity {
             identity: [0xaa; 32],
-            signing_key: Arc::new(SigningKey::from_seed(&[n; 32])),
+            signing_key: [n; 32],
         };
-        dir.add_device(
-            id.identity,
-            id.signing_key.public_key(),
-            key.public_key().clone(),
-        );
+        dir.add_device(id.identity, id.signing_key, key.public_key().clone());
         (key, id)
     };
     let mut keys = Vec::new();

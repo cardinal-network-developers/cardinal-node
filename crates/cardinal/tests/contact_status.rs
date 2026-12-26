@@ -1,7 +1,7 @@
-//! `contact-status`: how a device reaches one contact, as `cardinal contacts
+//! `contact-status`: how a device reaches one contact, as `cardinal2 contacts
 //! NAME` shows it. Two people on loopback: the session with each other's
 //! device, its opening noted, a look and its steps, and a reach node naming
-//! a host by name, which is shown as not tried.
+//! a host by name and by address.
 //!
 //! Skipped (with a message) when `/dev/fuse` or `fusermount3` is missing.
 
@@ -41,7 +41,7 @@ fn a_contact_shows_its_route_its_reach_and_how_it_was_looked_for() {
     });
 
     // Ana becomes a host, by a name and by an address: Bo's device tries
-    // only the address.
+    // the address, and the name only if no address answers (D142).
     a.cli(&[
         "host",
         "--address",
@@ -54,7 +54,7 @@ fn a_contact_shows_its_route_its_reach_and_how_it_was_looked_for() {
         v = ask(&b, json!({"cmd": "contact-status", "who": "Ana"}));
         v["their_reach"][0]["endpoints"]
             .as_array()
-            .is_some_and(|e| e.len() == 2)
+            .is_some_and(|e| e.len() >= 2)
     });
     assert_eq!(v["name"], "Ana", "{v:#}");
     assert_eq!(v["direct_sessions"], true);
@@ -76,8 +76,8 @@ fn a_contact_shows_its_route_its_reach_and_how_it_was_looked_for() {
         .iter()
         .find(|e| e["endpoint"].as_str().unwrap().starts_with("localhost"))
         .unwrap();
-    assert_eq!(named["tried"], false, "{v:#}");
-    assert!(named["why_not"].as_str().unwrap().contains("name"), "{v:#}");
+    assert_eq!(named["tried"], true, "{v:#}");
+    assert!(named["why_not"].is_null(), "{v:#}");
     let addr = eps.iter().find(|e| e["endpoint"] == at.as_str()).unwrap();
     assert_eq!(addr["tried"], true, "{v:#}");
     assert_eq!(addr["local"], true, "loopback is local: {v:#}");
@@ -145,12 +145,13 @@ fn a_contact_shows_its_route_its_reach_and_how_it_was_looked_for() {
     // The words: the view a person reads.
     let text = b.cli(&["contacts", "Ana"]);
     assert!(text.contains("Where they say to find them"), "{text}");
-    assert!(text.contains("not tried: a name"), "{text}");
+    assert!(!text.contains("not tried"), "{text}");
     assert!(text.contains("closed after"), "{text}");
 }
 
-/// Neither names a host, so after a restart neither can find the other,
-/// until one is told an address to try.
+/// Neither names a host, and both come back somewhere else, so the path each
+/// keeps to the other (D86) leads nowhere: neither can find the other, until
+/// one is told an address to try.
 #[test]
 fn at_an_address_reaches_a_contact_neither_side_could_find() {
     if !fuse_available() {
@@ -158,7 +159,7 @@ fn at_an_address_reaches_a_contact_neither_side_could_find() {
         return;
     }
     let root = tempfile::tempdir().unwrap();
-    let (mut a, b) = (person(root.path(), "ana"), person(root.path(), "bo"));
+    let (mut a, mut b) = (person(root.path(), "ana"), person(root.path(), "bo"));
     let at = format!("127.0.0.1:{}", a.port);
     let code = a.cli(&["invite", "--address", &at, "--name", "Ana"]);
     b.cli(&["accept", code.trim(), "--name", "Ana"]);
@@ -171,12 +172,19 @@ fn at_an_address_reaches_a_contact_neither_side_could_find() {
         let v = ask(&b, json!({"cmd": "contact-status", "who": "Ana"}));
         v["devices"][0]["online"] == false
     });
+    b.stop();
+    (a.port, b.port) = (free_port(), free_port());
+    b.start();
     a.start();
+    let at = format!("127.0.0.1:{}", a.port);
     let v = ask(&b, json!({"cmd": "contact-status", "who": "Ana", "at": at}));
     assert_eq!(v["devices"][0]["online"], true, "{v:#}");
     let look = v["last_look"].as_array().unwrap();
+    // Tried even when a look of Bo's own is under way.
+    let reached = format!("reached at {at}");
     assert!(
-        look[0]["text"].as_str().unwrap().contains("as you asked"),
+        look.iter()
+            .any(|s| s["ok"] == true && s["text"].as_str().unwrap().contains(&reached)),
         "{v:#}"
     );
     let bad = try_status(

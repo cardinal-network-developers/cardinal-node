@@ -56,7 +56,7 @@ fn says_which_version_it_speaks() {
     }
     let root = tempfile::tempdir().unwrap();
     let a = person(root.path(), "ana");
-    assert_eq!(ask(&a, json!({"cmd": "hello"}))["api"], 4);
+    assert_eq!(ask(&a, json!({"cmd": "hello"}))["api"], 5);
 }
 
 /// The messages themselves (`interface.md`): one record
@@ -77,7 +77,7 @@ fn the_interface_is_records_with_numbers() {
     // hello is 1: status 0, then api (2) and version (3)
     let r = answer(&Record::new().with(0, 1u64).encode());
     assert_eq!(r.uint(0).unwrap(), 0);
-    assert_eq!(r.uint(2).unwrap(), 4);
+    assert_eq!(r.uint(2).unwrap(), 5);
     assert!(r.text(3).is_ok(), "{r}");
     // not one record: malformed (2), and why in key 1
     let r = answer(&[0x1d, 0x00]);
@@ -160,6 +160,16 @@ fn news_comes_by_itself_and_read_travels_back() {
     assert_eq!(only(&a)["unread"], 0);
     wait("bo sees it was read", 30, || {
         said(&b, "Ana")[0]["state"] == "read"
+    });
+
+    // Each gives the other a presence secret (D74) in its own time, which is
+    // an entry or two that reading has nothing to do with.
+    wait("each has the other's presence secret", 60, || {
+        let gives = |d: &Dev, who: &str| {
+            ask(d, json!({"cmd": "contact-status", "who": who}))["nearby"]["they_give_secret"]
+                == true
+        };
+        gives(&a, &bo) && gives(&b, "Ana")
     });
 
     // Reading again changes nothing: there is nothing to tell anyone.
@@ -246,7 +256,7 @@ fn read_markers_turned_off_tell_nobody_what_was_read() {
     });
 }
 
-/// At the command line: `cardinal messages` alone shows what is new, and
+/// At the command line: `cardinal2 messages` alone shows what is new, and
 /// reading a conversation marks it read.
 #[test]
 fn the_command_line_shows_what_is_new_and_reading_marks_it_read() {
@@ -680,9 +690,81 @@ fn a_file_goes_with_a_message() {
         .lines()
         .find(|l| l.contains("photo.jpg"))
         .unwrap_or_default();
-    assert!(line.contains("cardinal save Ana"), "{listed}");
+    assert!(line.contains("cardinal2 save Ana"), "{listed}");
     let id = m["id"].as_str().unwrap();
     let to = root.path().join("by-hand.jpg");
     b.cli(&["save", "Ana", id, "1", to.to_str().unwrap()]);
     assert_eq!(std::fs::read(&to).unwrap(), photo);
+}
+
+/// `interface.md`, The local interface: a client sends `for_call` and
+/// `ring` only to a service that says `api` 3 or more, `meant_for` only to
+/// one that says 4 or more, and `contact`'s `public_name`, `introduce`'s
+/// `name`, `contacts`' `seen`, `names`, `locked-out` and `refresh` only to
+/// one that says 5 or more, since one older ignores them and the person's
+/// word is lost without a word. The command line, against a service that
+/// says 2, refuses each of them and sends nothing but `hello`; what that
+/// service has, it still asks for.
+#[test]
+fn the_command_line_sends_nothing_an_older_service_would_drop() {
+    use cardinal_encoding::{Record, Value as Cbor};
+    use std::sync::{Arc, Mutex};
+    let root = tempfile::tempdir().unwrap();
+    let d = Dev::new(root.path(), "old", free_port());
+    let asked: Arc<Mutex<Vec<u64>>> = Arc::default();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let mut listener = {
+        let _in = rt.enter();
+        cardinald::transport::Listener::bind(&d.socket()).unwrap()
+    };
+    let heard = asked.clone();
+    rt.spawn(async move {
+        while let Ok((mut r, mut w)) = listener.accept().await {
+            let heard = heard.clone();
+            tokio::spawn(async move {
+                while let Ok(Some(cardinald::transport::Received::Message(m))) = r.recv().await {
+                    let Ok(v) = cardinal_encoding::decode(&m) else {
+                        return;
+                    };
+                    let n = v.as_record().and_then(|r| r.get(0)?.as_uint()).unwrap_or(0);
+                    heard.lock().unwrap().push(n);
+                    let reply = match n {
+                        1 => Record::new().with(0, 0u64).with(2, 2u64).with(3, "0.1.26"),
+                        // `invite`: its code
+                        42 => Record::new().with(0, 0u64).with(2, "a code"),
+                        _ => Record::new().with(0, 0u64),
+                    };
+                    if w.send(&Cbor::Record(reply).encode()).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+
+    let refused = [
+        vec!["invite", "--for", "Bo"],
+        vec!["call", "start", "--group", "aa", "--ring", "bo"],
+        vec!["group", "create", "Walk", "--for-call"],
+        vec!["group", "keep", "aa"],
+        vec!["contact", "Bo", "public-name", "Bo Smith"],
+        vec!["introduce", "Bo", "Cy", "--name", "Bo Smith"],
+        vec!["contacts", "--seen"],
+        vec!["names", "Bo"],
+        vec!["locked-out"],
+        vec!["refresh", "aa"],
+    ];
+    for args in refused {
+        asked.lock().unwrap().clear();
+        let o = d.try_cli(&args);
+        let err = String::from_utf8_lossy(&o.stderr).into_owned();
+        assert!(!o.status.success(), "{args:?} was sent");
+        assert!(err.contains("speaks interface 2"), "{args:?}: {err}");
+        assert!(!err.to_lowercase().contains("update"), "{err}");
+        assert_eq!(*asked.lock().unwrap(), [1], "{args:?}");
+    }
+    asked.lock().unwrap().clear();
+    let made = d.cli(&["invite"]);
+    assert_eq!(made.trim(), "a code");
+    assert_eq!(*asked.lock().unwrap(), [42]);
 }

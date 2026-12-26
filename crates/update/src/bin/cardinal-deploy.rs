@@ -5,7 +5,7 @@
 use clap::Parser;
 
 #[derive(Parser)]
-#[command(name = "cardinal")]
+#[command(name = "cardinal2")]
 struct Cli {
     #[command(subcommand)]
     cmd: cardinal_update::DeployCommand,

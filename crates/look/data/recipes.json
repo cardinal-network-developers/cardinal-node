@@ -1,0 +1,19 @@
+{"name":"Family recipes","members":["Grandma","Ben","Ana"],
+ "kinds":{"recipe":{"name":"Recipe","fields":{"name":"text","photo":"file","about":"text","minutes":"integer","serves":"integer","course":"text","from":"text"}},
+  "ingredient":{"name":"Ingredient","in":"recipe","fields":{"amount":"text","what":"text"}},
+  "step":{"name":"Step","in":"recipe","fields":{"words":"text"}}},
+ "open":0,
+ "nodes":[
+ {"kind":"recipe","by":"Grandma","name":"Buttermilk pancakes","photo":"pancakes-0.jpg","about":"The Sunday ones. Let the batter rest while the coffee brews, and don't press them down.","minutes":25,"serves":4,"course":"Breakfast","from":"Grandma","in":[
+  {"kind":"ingredient","amount":"2 cups","what":"flour"},{"kind":"ingredient","amount":"2 tbsp","what":"sugar"},{"kind":"ingredient","amount":"2 tsp","what":"baking powder"},{"kind":"ingredient","amount":"½ tsp","what":"salt"},{"kind":"ingredient","amount":"2 cups","what":"buttermilk"},{"kind":"ingredient","amount":"2","what":"eggs"},{"kind":"ingredient","amount":"3 tbsp","what":"butter, melted"},{"kind":"ingredient","amount":"","what":"berries and maple syrup, to serve"},
+  {"kind":"step","words":"Stir the flour, sugar, baking powder and salt together in the big bowl."},
+  {"kind":"step","words":"Beat the eggs into the buttermilk, then pour in the butter. Tip it all into the flour and stir until it only just comes together. Lumps are good."},
+  {"kind":"step","words":"Leave it alone for ten minutes."},
+  {"kind":"step","words":"Cook on a medium pan, a ladle at a time. Turn each one when the bubbles stay open, and only once."}]},
+ {"kind":"recipe","by":"Ben","name":"Red pea soup","photo":"soup-1.jpg","about":"Thick enough to stand a spoon in.","minutes":90,"serves":6,"course":"Supper","from":"Ben","in":[]},
+ {"kind":"recipe","by":"Grandma","name":"Sunday roast","photo":"roast-0.jpg","about":"With the carrots in the same pan.","minutes":150,"serves":6,"course":"Supper","from":"Grandma","in":[]},
+ {"kind":"recipe","by":"Ana","name":"Rye bread","photo":"bread-0.jpg","about":"Start it the night before.","minutes":720,"serves":8,"course":"Baking","from":"Ana","in":[]},
+ {"kind":"recipe","by":"Grandma","name":"Aunt Ruth's bean salad","about":"She never wrote it down. This is as near as I can get.","minutes":15,"serves":8,"course":"Supper","from":"Grandma","in":[]},
+ {"kind":"recipe","by":"Ana","name":"Chocolate cake for birthdays","photo":"chocolate-0.jpg","about":"One bowl, no mixer.","minutes":60,"serves":10,"course":"Baking","from":"Ana","in":[]},
+ {"kind":"recipe","by":"Ben","name":"Lasagne","photo":"lasagne-0.jpg","about":"Make two and freeze one.","minutes":110,"serves":8,"course":"Supper","from":"Ben","in":[]},
+ {"kind":"recipe","by":"Ana","name":"Salmon noodle soup","photo":"salmon-0.jpg","about":"For colds, and for Mondays.","minutes":30,"serves":2,"course":"Supper","from":"Ana","in":[]}]}

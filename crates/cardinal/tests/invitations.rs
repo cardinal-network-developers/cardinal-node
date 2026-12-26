@@ -120,7 +120,10 @@ async fn fetch(s: &Session, label: [u8; 32]) -> Vec<Vec<u8>> {
 /// A person of her own, with a real identity log, run by a client that does
 /// what it likes.
 struct Mal {
+    /// Its space key of space suite 1, which signs its space entries.
     signing: Arc<SigningKey>,
+    /// Its device key's fingerprint, which its device claim names.
+    key: [u8; 32],
     link: Arc<HybridKeyPair>,
     log: IdentityLog,
     enc: HybridKeyPair,
@@ -129,13 +132,15 @@ struct Mal {
 impl Mal {
     fn new() -> Mal {
         let device = DeviceKeys::generate();
-        let signing = Arc::new(SigningKey::from_seed(&device.signing.seed()));
+        let signing = Arc::new(SigningKey::from_seed(&device.space.seed()));
+        let key = device.key();
         let link = Arc::new(HybridKeyPair::from_secret_bytes(
             &device.link.secret_bytes(),
         ));
         let created = IdentityLog::create(&device).unwrap();
         Mal {
             signing,
+            key,
             link,
             log: created.log,
             enc: created.encryption,
@@ -154,14 +159,14 @@ impl Mal {
     }
 
     async fn endpoint(&self, port: Option<u16>) -> Endpoint {
-        endpoint(self.link.clone(), self.id(), self.signing.clone(), port).await
+        endpoint(self.link.clone(), self.id(), self.key, port).await
     }
 }
 
 async fn endpoint(
     link: Arc<HybridKeyPair>,
     identity: [u8; 32],
-    signing: Arc<SigningKey>,
+    signing: [u8; 32],
     port: Option<u16>,
 ) -> Endpoint {
     let mut config = EndpointConfig::new(link, MemoryDirectory::new());
@@ -442,7 +447,7 @@ async fn open_claiming(
     claim: [u8; 32],
 ) -> (Endpoint, Session) {
     let link = Arc::new(HybridKeyPair::generate());
-    let signing = Arc::new(SigningKey::from_seed(&[42; 32]));
+    let signing = [42; 32];
     let endpoint = endpoint(link, claim, signing, None).await;
     let target = Target::invitation(addr, CarrierKind::Udp, code.responder_static, &code.secret);
     let session = endpoint.connect(target).await.unwrap();
@@ -462,7 +467,7 @@ fn an_old_genesis_opens_a_private_space() {
     std::fs::write(ana.p("private.txt"), "ana's\n").unwrap();
     ana.cli(&["flush"]);
     let private = spaces(&ana);
-    assert_eq!(private.len(), 2, "her account and her files");
+    assert_eq!(private.len(), 3, "her account, her files and her journal");
     let target = private[0];
     let (_, records) = cardinald::applog::AppendLog::open(
         &ana.home
@@ -653,7 +658,7 @@ fn an_invitation_holds_the_core_lock() {
     let addr = ana_addr(&ana);
     let claim = [9u8; 32];
     let label = identity_log_label(&claim);
-    let key = SigningKey::from_seed(&[43; 32]);
+    let key = cardinal_crypto::DeviceKey::from_seed(&[43; 32]);
     let batch: Vec<Vec<u8>> = (0..1400u32)
         .map(|i| {
             let mut gone = [0u8; 32];
@@ -717,7 +722,7 @@ fn a_claim_writes_into_a_contacts_log() {
     let code = a_code(&ana, &[]);
     let addr = ana_addr(&ana);
     let label = identity_log_label(&bo_id);
-    let key = SigningKey::from_seed(&[44; 32]);
+    let key = cardinal_crypto::DeviceKey::from_seed(&[44; 32]);
     let junk: Vec<Vec<u8>> = (0..200u32)
         .map(|i| {
             let mut gone = [0u8; 32];
@@ -803,6 +808,9 @@ fn a_suggested_name_takes_the_real_contacts_place() {
         let mut space = Space::open_genesis(&sealed, &[&mal.enc], None).unwrap();
         let id = space.id();
         send_contact(&mut st, &ContactMessage::Done).await;
+        // and hers, once she has recorded them (contact.md#accepting, 6)
+        let hers = recv_contact(&mut st).await;
+        assert!(matches!(hers, Some(ContactMessage::Done)), "{hers:?}");
         tokio::time::sleep(Duration::from_secs(2)).await;
         eprintln!("CONTACTS:\n{}", ana.cli(&["contacts"]));
         let out = ana.try_cli(&["say", "bo", "for bo alone"]);

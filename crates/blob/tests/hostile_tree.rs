@@ -5,8 +5,8 @@ use std::collections::HashSet;
 use std::time::Instant;
 
 use cardinal_blob::{
-    encrypt, BlobReader, BlobRef, ConvergenceSecret, Encrypted, Index, IndexEntry, MemStore,
-    NoFetch, ObjectStore,
+    encrypt, BlobError, BlobReader, BlobRef, ConvergenceSecret, Encrypted, Index, IndexEntry,
+    MemStore, NoFetch, ObjectStore,
 };
 
 fn entry(e: &Encrypted, len: u64) -> IndexEntry {
@@ -106,4 +106,106 @@ fn a_small_blob_reads_with_small_work() {
         took.as_millis() < 50,
         "20 bytes took {took:?}: the frontier grew a thousandfold per level"
     );
+}
+
+/// `blobs.md#index`: a reader rejects a tree whose levels do not fall by
+/// one from an index to the indexes it names, whatever its lengths. The
+/// same chunks under levels that do fall are read.
+#[test]
+fn a_tree_whose_levels_do_not_fall_by_one_is_refused() {
+    let secret = ConvergenceSecret::from_bytes([7; 32]);
+    let store = MemStore::new();
+    let c = encrypt(&secret, b"0123456789");
+    store.put(&c.id, &c.ciphertext).unwrap();
+    let read = |top: &Encrypted, levels: u64| {
+        let blob = BlobRef {
+            id: top.id,
+            key: top.key,
+            size: 10,
+            levels,
+        };
+        BlobReader::new(&store, &NoFetch, blob).read_range(0, 100)
+    };
+    let level = |r: Result<Vec<u8>, BlobError>| {
+        matches!(
+            r,
+            Err(BlobError::Corrupt(
+                "index level does not match its position"
+            ))
+        )
+    };
+    // as written: level 2 names level 1 names level 0 names the chunk
+    let l0 = index(&store, &secret, 0, vec![entry(&c, 10)]);
+    let l1 = index(&store, &secret, 1, vec![entry(&l0, 10)]);
+    let l2 = index(&store, &secret, 2, vec![entry(&l1, 10)]);
+    assert_eq!(read(&l2, 3).unwrap(), b"0123456789");
+    assert_eq!(read(&l1, 2).unwrap(), b"0123456789");
+    // a level skipped: 2 names 0
+    let skip = index(&store, &secret, 2, vec![entry(&l0, 10)]);
+    assert!(level(read(&skip, 3)), "a level skipped");
+    // a level that does not fall: 1 names 1
+    let flat = index(&store, &secret, 1, vec![entry(&l1, 10)]);
+    assert!(level(read(&flat, 2)), "a level that does not fall");
+    // a level that rises: 0 names 1
+    let rise = index(&store, &secret, 0, vec![entry(&l1, 10)]);
+    assert!(read(&rise, 1).is_err(), "a level that rises");
+    // the top is not the level the reference says
+    assert!(level(read(&l1, 3)), "a top below the reference's levels");
+    assert!(level(read(&l2, 2)), "a top above the reference's levels");
+}
+
+/// `blobs.md#references` and `#index`: a reference with more than 8
+/// levels is malformed, and an index holds 1 to 3,000 entries, read on its
+/// own or reached through a reference.
+#[test]
+fn the_bounds_of_a_reference_and_an_index() {
+    use cardinal_encoding::{Record, Value};
+    let reference = |levels: u64| {
+        Record::new()
+            .with(1, [1u8; 32])
+            .with(2, [2u8; 32])
+            .with(3, 5u64)
+            .with(4, levels)
+            .encode()
+    };
+    for levels in 0..=8 {
+        assert_eq!(BlobRef::decode(&reference(levels)).unwrap().levels, levels);
+    }
+    for levels in [9, 10, 1 << 40] {
+        assert!(BlobRef::decode(&reference(levels)).is_err(), "{levels}");
+    }
+
+    let secret = ConvergenceSecret::from_bytes([7; 32]);
+    let store = MemStore::new();
+    let c = encrypt(&secret, b"x");
+    store.put(&c.id, &c.ciphertext).unwrap();
+    // decoded on its own
+    let raw = |n: usize| {
+        let e = Record::new().with(1, c.id).with(2, c.key).with(3, 1u64);
+        Record::new()
+            .with(0, 5u32)
+            .with(1, 0u64)
+            .with(2, Value::list(vec![Value::from(e); n]))
+            .encode()
+    };
+    for n in [1, 2, 3000] {
+        assert_eq!(Index::decode(&raw(n)).unwrap().entries.len(), n);
+    }
+    for n in [0, 3001] {
+        assert!(Index::decode(&raw(n)).is_err(), "{n} entries");
+    }
+    // reached through a reference
+    let read = |n: usize| {
+        let top = encrypt(&secret, &raw(n));
+        store.put(&top.id, &top.ciphertext).unwrap();
+        let blob = BlobRef {
+            id: top.id,
+            key: top.key,
+            size: n as u64,
+            levels: 1,
+        };
+        BlobReader::new(&store, &NoFetch, blob).read_range(0, 4000)
+    };
+    assert_eq!(read(3000).unwrap(), vec![b'x'; 3000]);
+    assert!(read(3001).is_err());
 }

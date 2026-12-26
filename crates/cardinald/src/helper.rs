@@ -83,6 +83,8 @@ pub fn paths(main: &Paths) -> Paths {
         socket: home.join("control.sock"),
         config_dir: home.clone(),
         home,
+        // kept under the same key as the device's own
+        secrets: main.secrets.clone(),
     }
 }
 
@@ -162,11 +164,13 @@ pub const GUARDIAN_NAME: &str = "Guardian";
 
 /// The paths of the service of `main`'s persona `id`.
 pub fn persona_paths(main: &Paths, id: &[u8; 32]) -> Paths {
-    let home = main.home.join("personas").join(hex::encode(id));
+    let home = main.personas().join(hex::encode(id));
     Paths {
         socket: home.join("control.sock"),
         config_dir: home.clone(),
         home,
+        // kept under the same key as the device's own
+        secrets: main.secrets.clone(),
     }
 }
 
@@ -180,7 +184,7 @@ pub type MadePersona = ([u8; 32], [u8; 32], Vec<Vec<u8>>);
 pub fn make_persona(main: &Daemon) -> anyhow::Result<MadePersona> {
     let entropy: [u8; 32] = cardinal_crypto::random_bytes();
     let phrase = cardinal_crypto::RecoveryPhrase::from_entropy(&entropy);
-    let making = main.paths.home.join("personas").join(format!(
+    let making = main.paths.personas().join(format!(
         "making-{}",
         hex::encode(cardinal_crypto::random_bytes::<8>())
     ));
@@ -188,9 +192,10 @@ pub fn make_persona(main: &Daemon) -> anyhow::Result<MadePersona> {
         socket: making.join("control.sock"),
         config_dir: making.clone(),
         home: making.clone(),
+        secrets: main.paths.secrets.clone(),
     };
     std::fs::create_dir_all(&tmp.home)?;
-    let keys = crate::keys::Keys::load_or_create(&tmp.device_key())?;
+    let keys = crate::keys::Keys::open(&tmp)?;
     let created = cardinal_identity::IdentityLog::create_with(
         phrase,
         &keys.device,
@@ -204,6 +209,71 @@ pub fn make_persona(main: &Daemon) -> anyhow::Result<MadePersona> {
     let paths = persona_paths(&main.paths, &id);
     std::fs::rename(&making, &paths.home)?;
     Ok((entropy, id, entries))
+}
+
+/// Makes this device one of those that act as a persona made on another of
+/// the person's devices (`identity.md#personas`, D265, D266): a device key
+/// of this device's service for it, added to the persona's log at admin
+/// power by the root its entropy makes, with a wrap of its encryption key,
+/// on the log `entries` as this device holds it. No spaces are made: the
+/// persona's account comes from its other devices, as a paired device's
+/// does. Returns the entry that adds this device.
+pub fn join_persona(
+    main: &Daemon,
+    entropy: &[u8; 32],
+    id: &[u8; 32],
+    entries: &[Vec<u8>],
+) -> anyhow::Result<Vec<u8>> {
+    let paths = persona_paths(&main.paths, id);
+    anyhow::ensure!(
+        !crate::core::has_identity(&paths),
+        "this device acts as that persona already"
+    );
+    let mut log = crate::guardians::log_from(entries, id)
+        .ok_or_else(|| anyhow::anyhow!("this device does not hold the persona's log"))?;
+    let phrase = cardinal_crypto::RecoveryPhrase::from_entropy(entropy);
+    let root = phrase.root_signing_key();
+    anyhow::ensure!(
+        log.state().power(&root.fingerprint()) == Some(cardinal_identity::Power::Root),
+        "the persona's entropy does not make its root"
+    );
+    let enc = log.open_with_phrase(&phrase)?;
+    let making = main.paths.personas().join(format!(
+        "making-{}",
+        hex::encode(cardinal_crypto::random_bytes::<8>())
+    ));
+    let tmp = Paths {
+        socket: making.join("control.sock"),
+        config_dir: making.clone(),
+        home: making.clone(),
+        secrets: main.paths.secrets.clone(),
+    };
+    std::fs::create_dir_all(&tmp.home)?;
+    let made = (|| {
+        let keys = std::sync::Arc::new(crate::keys::Keys::open(&tmp)?);
+        let request = keys.device.request(id, cardinal_identity::Power::Admin)?;
+        let added = log.add_key(&root, &request, Some(&enc))?;
+        let all = crate::core::log_bytes(&log);
+        let config = service_config(main, GUARDIAN_NAME);
+        config.save(&tmp.config())?;
+        crate::format::check(&tmp)?;
+        let mut core = crate::core::Core::load(&tmp, keys)?;
+        core.install_identity(&all)?;
+        anyhow::Ok(added.encode())
+    })();
+    let added = match made {
+        Ok(a) => a,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&making);
+            return Err(e);
+        }
+    };
+    // what a stop left half made, with no identity in it
+    if paths.home.exists() {
+        std::fs::remove_dir_all(&paths.home)?;
+    }
+    std::fs::rename(&making, &paths.home)?;
+    Ok(added)
 }
 
 /// Starts the service of `main`'s persona `id`, if this device has one.

@@ -3,7 +3,7 @@
 //! a router and has no host of her own. Ben, another contact of hers and
 //! nobody to Daniel, leaves her messages there while her phone is off, finds
 //! her phone through it, and is relayed through it where no direct way
-//! opens. The NATs here are simulated, as in `nat.rs`: a device behind one
+//! opens. The NATs here are simulated, `common/nat.rs`: a device behind one
 //! sends all its UDP through it and takes nothing else in.
 //!
 //! Skipped (with a message) when `/dev/fuse` or `fusermount3` is missing.
@@ -12,144 +12,9 @@ mod common;
 
 use common::*;
 use serde_json::{json, Value};
-use std::collections::hash_map::Entry;
-use std::collections::{HashMap, HashSet};
-use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tokio::net::UdpSocket;
-
-const HEADER: usize = 6;
-
-#[derive(Clone, Copy, PartialEq)]
-enum Kind {
-    /// One public port for the device, open to whoever it has sent to. Most
-    /// home routers do this, and two of them can be punched through.
-    PortRestricted,
-    /// A new public port for each address it sends to, as many carrier NATs
-    /// do. What a host sees says nothing about what a peer would.
-    Symmetric,
-    /// One public port, known ahead and open to anyone: a forwarded port.
-    Forwarded,
-    /// As PortRestricted, with 80 ms on the way out.
-    Slow,
-}
-
-#[allow(dead_code)]
-struct Nat {
-    gateway: SocketAddr,
-    /// The public address, for a forwarded port.
-    public: Option<SocketAddr>,
-    _runtime: tokio::runtime::Runtime,
-}
-
-struct Mapping {
-    public: Arc<UdpSocket>,
-    opened: Arc<Mutex<HashSet<SocketAddr>>>,
-}
-
-impl Nat {
-    fn new(kind: Kind) -> Nat {
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        let inner = runtime.block_on(UdpSocket::bind("127.0.0.1:0")).unwrap();
-        let gateway = inner.local_addr().unwrap();
-        let open = runtime
-            .block_on(UdpSocket::bind("127.0.0.1:0"))
-            .ok()
-            .filter(|_| kind == Kind::Forwarded)
-            .map(Arc::new);
-        let public = open.as_ref().map(|s| s.local_addr().unwrap());
-        runtime.spawn(run(Arc::new(inner), kind, open));
-        Nat {
-            gateway,
-            public,
-            _runtime: runtime,
-        }
-    }
-}
-
-async fn run(inner: Arc<UdpSocket>, kind: Kind, forwarded: Option<Arc<UdpSocket>>) {
-    let mut maps: HashMap<Option<SocketAddr>, Mapping> = HashMap::new();
-    let device: Arc<Mutex<Option<SocketAddr>>> = Default::default();
-    if let Some(public) = forwarded {
-        let opened: Arc<Mutex<HashSet<SocketAddr>>> = Default::default();
-        tokio::spawn(back(public.clone(), None, inner.clone(), device.clone()));
-        maps.insert(None, Mapping { public, opened });
-    }
-    let mut buf = vec![0u8; 4096];
-    loop {
-        let (n, from) = inner.recv_from(&mut buf).await.unwrap();
-        if n < HEADER {
-            continue;
-        }
-        *device.lock().unwrap() = Some(from);
-        let ip = Ipv4Addr::new(buf[0], buf[1], buf[2], buf[3]);
-        let to = SocketAddr::from((ip, u16::from_le_bytes([buf[4], buf[5]])));
-        let key = (kind == Kind::Symmetric).then_some(to);
-        let m = match maps.entry(key) {
-            Entry::Occupied(m) => m.into_mut(),
-            Entry::Vacant(v) => {
-                let public = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
-                let opened: Arc<Mutex<HashSet<SocketAddr>>> = Default::default();
-                tokio::spawn(back(
-                    public.clone(),
-                    Some(opened.clone()),
-                    inner.clone(),
-                    device.clone(),
-                ));
-                v.insert(Mapping { public, opened })
-            }
-        };
-        m.opened.lock().unwrap().insert(to);
-        if kind == Kind::Slow {
-            let public = m.public.clone();
-            let data = buf[HEADER..n].to_vec();
-            tokio::spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_millis(80)).await;
-                let _ = public.send_to(&data, to).await;
-            });
-        } else {
-            let _ = m.public.send_to(&buf[HEADER..n], to).await;
-        }
-    }
-}
-
-/// What comes in on a public port goes to the device, if it sent there first.
-async fn back(
-    public: Arc<UdpSocket>,
-    opened: Option<Arc<Mutex<HashSet<SocketAddr>>>>,
-    inner: Arc<UdpSocket>,
-    device: Arc<Mutex<Option<SocketAddr>>>,
-) {
-    let mut buf = vec![0u8; 4096];
-    loop {
-        let (n, from) = public.recv_from(&mut buf[HEADER..]).await.unwrap();
-        if opened
-            .as_ref()
-            .is_some_and(|o| !o.lock().unwrap().contains(&from))
-        {
-            continue;
-        }
-        if let SocketAddr::V4(a) = from {
-            buf[..4].copy_from_slice(&a.ip().octets());
-            buf[4..6].copy_from_slice(&a.port().to_le_bytes());
-        }
-        let to = *device.lock().unwrap();
-        if let Some(to) = to {
-            let _ = inner.send_to(&buf[..HEADER + n], to).await;
-        }
-    }
-}
-
-fn behind(d: &mut Dev, nat: &Nat) {
-    d.stop();
-    d.env.retain(|(k, _)| k != "CARDINAL_TEST_UDP_GATEWAY");
-    d.env
-        .push(("CARDINAL_TEST_UDP_GATEWAY".into(), nat.gateway.to_string()));
-    d.start();
-    d.wait_mounted();
-}
+use common::nat::{behind, Kind, Nat};
 
 fn ask(d: &Dev, req: Value) -> Value {
     let reply = common::reply(d, &req);
@@ -265,7 +130,7 @@ fn a_contacts_anchor_hosts_grandma() {
     // Nobody is turned to for long, so only the anchor keeps it in touch.
     grandma
         .env
-        .push(("CARDINAL_TEST_IN_USE_SECS".into(), "4".into()));
+        .push(("CARDINAL2_TEST_IN_USE_SECS".into(), "4".into()));
     behind(&mut grandma, &ng);
     ask(
         &grandma,
@@ -340,7 +205,7 @@ fn a_hosted_phone_is_told_and_otherwise_quiet() {
     let ng = Nat::new(Kind::PortRestricted);
     grandma
         .env
-        .push(("CARDINAL_TEST_IN_USE_SECS".into(), "4".into()));
+        .push(("CARDINAL2_TEST_IN_USE_SECS".into(), "4".into()));
     behind(&mut grandma, &ng);
     ask(
         &grandma,
@@ -554,7 +419,7 @@ fn a_household_behind_a_router_hosts_grandma() {
     let ng = Nat::new(Kind::PortRestricted);
     grandma
         .env
-        .push(("CARDINAL_TEST_IN_USE_SECS".into(), "4".into()));
+        .push(("CARDINAL2_TEST_IN_USE_SECS".into(), "4".into()));
     behind(&mut grandma, &ng);
     ask(
         &grandma,
@@ -735,4 +600,75 @@ fn every_device_of_a_person_says_the_same_of_each_hosting() {
     assert_eq!(hers[0], first);
     let shown = grandma.cli(&["hosting"]);
     assert!(shown.contains("You declined Daniel's offer"), "{shown}");
+}
+
+/// The texts of the conversation with `who`, as `messages` gives them,
+/// oldest first.
+fn said(d: &Dev, who: &str) -> Vec<String> {
+    let v = ask(d, json!({"cmd": "messages", "who": who}));
+    v["messages"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|m| m["text"].as_str().map(str::to_owned))
+        .collect()
+}
+
+/// `contact.md#moving-a-relationship`: Daniel hosts Grandma, and moves
+/// their relationship to space suite 2. Nothing is carried, so each writes
+/// again what it keeps standing there: Daniel his offer with its grants,
+/// Grandma her yes to it. The hosting goes on in the new space, and each
+/// is shown the old conversation before the new one.
+#[test]
+fn a_hosting_stands_after_the_relationship_moves() {
+    if !fuse_available() {
+        eprintln!("skipping: /dev/fuse or fusermount3 is not available");
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let (daniel, grandma, _ben) = three(root.path());
+    host_grandma(&daniel, &grandma);
+    daniel.cli(&["say", "grandma", "before the move"]);
+    wait("grandma has it", 30, || {
+        said(&grandma, "Daniel").contains(&"before the move".to_owned())
+    });
+    let moved = ask(
+        &daniel,
+        json!({"cmd": "contact-move", "who": "grandma", "suite": 2}),
+    );
+    assert_eq!(moved["sent"], true, "{moved}");
+    wait("both name the new space", 60, || {
+        contact(&daniel, "grandma")["suite"] == 2 && contact(&grandma, "Daniel")["suite"] == 2
+    });
+    assert!(daniel.cli(&["contacts"]).contains("  suite 2"));
+    wait(
+        "the hosting stands in the new space on both sides",
+        60,
+        || {
+            let d = hosting(&daniel);
+            let g = hosting(&grandma);
+            d.iter().any(|h| h["accepted"] == true && h["mine"] == true)
+                && g.iter()
+                    .any(|h| h["accepted"] == true && h["mine"] == false)
+        },
+    );
+    grandma.cli(&["say", "Daniel", "after the move"]);
+    wait("daniel has it after the old conversation", 30, || {
+        let all = said(&daniel, "grandma");
+        let before = all.iter().position(|t| t == "before the move");
+        let after = all.iter().position(|t| t == "after the move");
+        matches!((before, after), (Some(b), Some(a)) if b < a)
+    });
+    let all = said(&grandma, "Daniel");
+    assert_eq!(
+        all.first().map(String::as_str),
+        Some("before the move"),
+        "{all:?}"
+    );
+    assert_eq!(
+        all.last().map(String::as_str),
+        Some("after the move"),
+        "{all:?}"
+    );
 }

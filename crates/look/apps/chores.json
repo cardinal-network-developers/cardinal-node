@@ -1,0 +1,15 @@
+{
+  "name": "Chores",
+  "sentence": "Who does what, and what is done.",
+  "words": "A chore is one thing to do. What: its name. Who: the member who does it. Day: when, in the person's own words. Done: it is done. Note: anything more.\nOrder: where it stands among the others, as text of the digits 0 to 9 and a to f, compared letter by letter. Without one, it stands where it was made, by its time in milliseconds as twelve such digits.\nLook: how the chores are shown, as LOOK.md says. The newest one counts.\n",
+  "kinds": [
+    {"kind": 1, "name": "chore", "within": [0], "fields": [
+      {"key": 1, "name": "what", "type": "text"},
+      {"key": 2, "name": "who", "type": "member"},
+      {"key": 3, "name": "day", "type": "text"},
+      {"key": 4, "name": "done", "type": "boolean"},
+      {"key": 5, "name": "note", "type": "text"},
+      {"key": 6, "name": "order", "type": "text"}]},
+    {"kind": 2, "name": "look", "within": [0], "fields": [{"key": 1, "name": "look", "type": "text"}]}
+  ]
+}

@@ -118,6 +118,19 @@ mod tests {
         }
         assert!(v("0.1.0-dev.20261027120000") < v("0.1.0-dev.20261027120001"));
         assert!(v("0.1.0-dev.20261027120000") < v("0.1.0"));
+        // a trial before the next trial, and all of them before the release
+        let trials = [
+            "0.2.4",
+            "0.2.5-trial.4",
+            "0.2.5-trial.5",
+            "0.2.5-trial.6",
+            "0.2.5-trial.7",
+            "0.2.5-trial.10",
+        ];
+        for w in trials.windows(2) {
+            assert!(v(w[0]) < v(w[1]), "{} < {}", w[0], w[1]);
+        }
+        assert!(v("0.2.5-trial.10") < v("0.2.5"));
         assert_eq!(v("1.0.0+abc").cmp(&v("1.0.0+def")), Ordering::Equal);
     }
 

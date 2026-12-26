@@ -6,7 +6,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use cardinal_crypto::{HybridKeyPair, SigningKey};
+use cardinal_crypto::HybridKeyPair;
 use cardinal_link::{
     Bind, CarrierKind, Endpoint, EndpointConfig, LocalIdentity, MemoryDirectory, Target,
 };
@@ -31,7 +31,7 @@ fn device(n: u8) -> Device {
         key: Arc::new(HybridKeyPair::from_seed(&[n; 32])),
         id: LocalIdentity {
             identity: [0xaa; 32],
-            signing_key: Arc::new(SigningKey::from_seed(&[n; 32])),
+            signing_key: [n; 32],
         },
     }
 }
@@ -57,11 +57,7 @@ async fn connections_close_when_they_are_done_with() {
     let (a, b) = (device(1), device(2));
     let dir = MemoryDirectory::new();
     for d in [&a, &b] {
-        dir.add_device(
-            d.id.identity,
-            d.id.signing_key.public_key(),
-            d.key.public_key().clone(),
-        );
+        dir.add_device(d.id.identity, d.id.signing_key, d.key.public_key().clone());
     }
     let (ea, eb) = (endpoint(&a, dir.clone()).await, endpoint(&b, dir).await);
     let at = eb.tcp_addr().unwrap();

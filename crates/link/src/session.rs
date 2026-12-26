@@ -135,8 +135,10 @@ pub(crate) async fn drive(inner: Arc<SessionInner>) {
             None => notified.await,
         }
     }
-    let path = inner.lock().path.clone();
-    path.close();
+    let paths = inner.lock().all_paths();
+    for path in paths {
+        path.close();
+    }
     if let Some(ep) = inner.endpoint.upgrade() {
         ep.remove_session(inner.local_index);
     }
@@ -159,6 +161,12 @@ impl std::fmt::Debug for Session {
 }
 
 impl Session {
+    /// Whether `other` is this very session, not another with the same
+    /// peer: two devices may hold a second while the first closes.
+    pub fn is(&self, other: &Session) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
     /// The peer's X25519 static key.
     pub fn peer_static(&self) -> [u8; 32] {
         self.inner.peer_static
@@ -176,9 +184,21 @@ impl Session {
         self.inner.lock().peer_identity
     }
 
-    /// The handshake hash `h` (signed in device proofs and `prove`).
+    /// Whether the peer's claim names a key its identity's log removed
+    /// (D287): the session is for sending it the removal, then closing.
+    pub fn peer_removed(&self) -> bool {
+        self.inner.lock().peer_removed
+    }
+
+    /// The handshake hash `h`, which names the session on both sides.
     pub fn handshake_hash(&self) -> [u8; 32] {
         self.inner.lock().handshake_hash
+    }
+
+    /// What a restore `prove` signs in this session (`hosts.md#restore`,
+    /// D350): made by the mandatory post-quantum rekey, and none before it.
+    pub fn restore_binding(&self) -> Option<[u8; 32]> {
+        self.inner.lock().restore_binding()
     }
 
     /// Whether this device initiated the session.
@@ -204,6 +224,17 @@ impl Session {
     /// The current path.
     pub(crate) fn path(&self) -> Path {
         self.inner.lock().path.clone()
+    }
+
+    /// Validates `path` and keeps it beside the session's others.
+    pub(crate) fn probe_path(&self, path: Path) -> bool {
+        self.inner.lock().probe_path(path, Instant::now())
+    }
+
+    /// How many validated paths the session has to its peer, the current
+    /// one included (`link.md#paths-and-roaming`).
+    pub fn validated_paths(&self) -> usize {
+        self.inner.lock().validated_paths()
     }
 
     /// Whether the session runs through a host.
@@ -239,9 +270,7 @@ impl Session {
         if let Some(r) = &c.close {
             return Err(LinkError::Closed(r.clone()));
         }
-        let id = c
-            .open_stream(service, priority)
-            .ok_or(LinkError::NotEstablished)?;
+        let id = c.open_stream(service, priority)?;
         Ok(Stream {
             inner: self.inner.clone(),
             id,
@@ -446,9 +475,10 @@ impl Stream {
         self.inner.lock().stream_reset(self.id, reason);
     }
 
-    /// The reason the peer gave for resetting the stream, if it did: 0
-    /// from a peer's software that gave up on it, 1 from a link refusing a
-    /// stream beyond its limit.
+    /// The reason the peer gave for resetting the stream, if it did
+    /// (`link.md#streams`, [`crate::reset`]): 0 no reason given (refused,
+    /// a stream beyond the link's limit included, or given up), 1 service
+    /// not known, 2 message not known, 3 malformed. One above 3 reads 0.
     pub fn reset_by_peer(&self) -> Option<u64> {
         self.inner.lock().stream_reset_by_peer(self.id)
     }

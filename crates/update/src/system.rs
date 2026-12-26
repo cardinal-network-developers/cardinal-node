@@ -112,18 +112,24 @@ pub struct Ctx<'a> {
     pub prompt: &'a dyn Prompt,
     /// The key release manifests must be signed with.
     pub release_key: Option<[u8; 32]>,
+    /// The second release public key, where this build carries one: then a
+    /// release needs both signatures.
+    pub release_key_2: Option<crate::manifest::PublicKey2>,
     /// This binary's target triple.
     pub target: String,
-    /// How long to wait for the service to come up after an update.
+    /// How long to wait for the service to answer after an update.
     pub health_timeout: Duration,
-    /// How often to poll it, and how long it must stay up.
+    /// How often to poll it.
     pub health_poll: Duration,
-    /// Whether downgrades are allowed (`CARDINAL_ALLOW_DOWNGRADE=1`).
+    /// Whether downgrades are allowed (`CARDINAL2_ALLOW_DOWNGRADE=1`).
     pub allow_downgrade: bool,
 }
 
 /// Command timeout for systemctl and friends.
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How long one question to the service may take before it is asked again.
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(10);
 
 impl Ctx<'_> {
     /// Runs `systemctl --user <args>`.
@@ -189,34 +195,60 @@ impl Ctx<'_> {
         o.stdout
             .lines()
             .next()
-            .and_then(|l| l.strip_prefix("cardinal "))
+            .and_then(|l| l.strip_prefix(&format!("{} ", crate::LINE)))
             .map(|v| v.trim().to_string())
             .ok_or_else(|| {
                 anyhow::anyhow!("{} version printed something unexpected", binary.display())
             })
     }
 
-    /// Waits until the service is active and stays active for one more
-    /// poll, or `health_timeout` passes.
-    pub fn wait_service_healthy(&self) -> Result<(), String> {
+    /// Waits until the service answers. The system calls it active as soon
+    /// as its process exists, before it has read any of this person's data,
+    /// so that alone says nothing: a service that stops before it answers,
+    /// however late, does not run. `Err` carries the state it was found in.
+    ///
+    /// One still running when `health_timeout` passes may be waiting for
+    /// the person, to unlock their keyring, so that is no failure.
+    pub fn wait_service_up(&self) -> Result<Up, String> {
         let deadline = Instant::now() + self.health_timeout;
         let mut was_active = false;
         loop {
             let state = self.service_state();
             if state == "active" {
-                if was_active {
-                    return Ok(());
-                }
                 was_active = true;
-            } else {
-                was_active = false;
+                if self.service_answers() {
+                    return Ok(Up::Answers);
+                }
+            } else if was_active || state == "failed" {
+                return Err(state);
             }
             if Instant::now() >= deadline {
-                return Err(state);
+                return match was_active {
+                    true => Ok(Up::NoAnswerYet),
+                    false => Err(state),
+                };
             }
             std::thread::sleep(self.health_poll);
         }
     }
+
+    /// Whether the service answers on its socket: the installed binary asks
+    /// it for its status.
+    fn service_answers(&self) -> bool {
+        let bin = self.paths.bin();
+        self.runner
+            .run(bin.as_os_str(), &[OsStr::new("status")], ANSWER_TIMEOUT)
+            .is_ok_and(|o| o.success)
+    }
+}
+
+/// How a service that runs was found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Up {
+    /// It has read this person's data and answers.
+    Answers,
+    /// It runs, and had not answered when the time was up.
+    NoAnswerYet,
 }
 
 /// Whether `name` is an executable somewhere on `PATH`.

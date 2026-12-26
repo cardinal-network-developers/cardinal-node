@@ -1,0 +1,20 @@
+[package]
+name = "cardinal-import"
+description = "Things for an application's space, from pages and with the help of any language model: the text to copy, and the answer checked. Asks nobody anything itself."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lib]
+name = "import"
+
+[dependencies]
+look = { package = "cardinal-look", path = "../look" }
+# what a zip is packed with; it has no dependency but a checksum
+miniz_oxide = "0.8"
+
+[dev-dependencies]
+proptest = "1"
+serde_json.workspace = true

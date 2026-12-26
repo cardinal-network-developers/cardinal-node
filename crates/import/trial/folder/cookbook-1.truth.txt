@@ -1,0 +1,35 @@
+[cardinal: Recipes]
+[page: 1]
+[recipe]
+name: Leek and Potato Bake
+minutes: 60
+serves: 4
+[ingredient]
+what: large leeks
+amount: 3
+[ingredient]
+what: floury potatoes
+amount: 750 g
+[ingredient]
+what: butter
+amount: 40 g
+[ingredient]
+what: cream
+amount: 3 dl
+[ingredient]
+what: salt
+amount: 1½ tsp
+[ingredient]
+what: strong cheese, grated
+amount: 120 g
+[step]
+words: Heat the oven to 200 °C. Butter a dish that holds 2 litres.
+[step]
+words: Slice the leeks and wash them well. Soften them in the rest of the butter for 8 minutes, without colour.
+[step]
+words: Slice the potatoes 3 mm thin. Layer them with the leeks, salting as you go.
+[step]
+words: Pour the cream over, and strew the cheese on top.
+[step]
+words: Bake for 45 minutes, until a knife goes in easily. Let it stand for 10 minutes before you serve it.
+[end]

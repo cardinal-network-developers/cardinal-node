@@ -133,7 +133,7 @@ pub enum Message {
         /// Each object's bytes, as stored.
         objects: Vec<Vec<u8>>,
     },
-    /// 4: `{0: 4, 1: label, 2: ids}`.
+    /// 4: `{0: 4, 1: label, 2: ids}`; at most 256 ids.
     Heads {
         /// The set.
         label: Label,
@@ -161,6 +161,16 @@ fn read_ids(r: &Record, key: u64) -> Result<Vec<Id>, SyncError> {
                 )))
         })
         .collect()
+}
+
+/// The ids of a `want` or `heads`: at most [`MAX_WANT`](crate::MAX_WANT),
+/// more being malformed, not cut short (D168).
+fn read_most(r: &Record, key: u64) -> Result<Vec<Id>, SyncError> {
+    let ids = read_ids(r, key)?;
+    if ids.len() > crate::MAX_WANT {
+        return Err(SyncError::Malformed("more than 256 ids"));
+    }
+    Ok(ids)
 }
 
 /// Ids of an exchange: 32 bytes and strictly ascending.
@@ -250,7 +260,7 @@ impl Message {
         Ok(match op {
             2 => Message::Want {
                 label,
-                ids: read_ids(r, 2)?,
+                ids: read_most(r, 2)?,
             },
             3 => Message::Objects {
                 label,
@@ -266,7 +276,7 @@ impl Message {
             },
             4 => Message::Heads {
                 label,
-                ids: read_ids(r, 2)?,
+                ids: read_most(r, 2)?,
             },
             _ => return Err(SyncError::UnknownOp(op)),
         })
@@ -417,6 +427,36 @@ mod tests {
 
     fn sym(m: &Message) -> Result<Message, SyncError> {
         Message::decode(&m.encode())
+    }
+
+    /// D168 #2 (`sync.md#fetching-objects`, `#notices`): a `want` or
+    /// `heads` naming more than 256 ids is malformed, not cut short.
+    #[test]
+    fn a_want_or_heads_of_more_than_256_ids_is_malformed() {
+        let label = [7; 32];
+        for n in [256usize, 257] {
+            let ids: Vec<Id> = (0..n).map(|i| [(i % 251) as u8; 32]).collect();
+            for m in [
+                Message::Want {
+                    label,
+                    ids: ids.clone(),
+                },
+                Message::Heads {
+                    label,
+                    ids: ids.clone(),
+                },
+            ] {
+                let read = Message::decode(&m.encode());
+                if n <= 256 {
+                    assert_eq!(read.unwrap(), m);
+                } else {
+                    assert!(
+                        matches!(read, Err(SyncError::Malformed(_))),
+                        "{n}: {read:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

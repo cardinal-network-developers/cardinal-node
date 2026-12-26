@@ -3,9 +3,9 @@
 //! implements the calendar application (`basics/calendar.md`, draft 1),
 //! whose document it carries and gives the service in `hello`.
 //!
-//! It finds the service's application socket at `$CARDINAL_APP_SOCKET`,
+//! It finds the service's application socket at `$CARDINAL2_APP_SOCKET`,
 //! else `$XDG_RUNTIME_DIR/cardinal-apps.sock`. On Windows it is a named
-//! pipe, which `$CARDINAL_APP_SOCKET` must name.
+//! pipe, which `$CARDINAL2_APP_SOCKET` must name.
 
 use anyhow::{bail, Context};
 use cardinal_encoding::{Record, Value};
@@ -24,8 +24,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Ask to see one of your calendars, which you pick in Cardinal, and
-    /// with --change to change it too.
+    /// Ask to see your calendars, all of them or those you choose in
+    /// Cardinal, and with --change to change them too.
     Approve {
         #[arg(long)]
         change: bool,
@@ -173,12 +173,23 @@ mod client {
     pub struct Client(Socket);
 
     fn path() -> PathBuf {
-        if let Some(p) = std::env::var_os("CARDINAL_APP_SOCKET") {
+        if let Some(p) = std::env::var_os("CARDINAL2_APP_SOCKET") {
             return PathBuf::from(p);
         }
-        let run = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
-        run.unwrap_or_else(|| PathBuf::from("/tmp"))
-            .join("cardinal-apps.sock")
+        let dir = |name| std::env::var_os(name).map(PathBuf::from);
+        default_path(dir("XDG_RUNTIME_DIR"), dir("HOME").unwrap_or_default())
+    }
+
+    /// The 2 line's service's application socket (`cardinal2-apps.sock`),
+    /// not 0.1.x's (`cardinal-apps.sock`) beside it; without a runtime
+    /// directory, the one the service then keeps with its data. Never a
+    /// place such as `/tmp`, where someone else with a login here could
+    /// put a socket of theirs and be given what is meant for Cardinal.
+    pub(super) fn default_path(run: Option<PathBuf>, home: PathBuf) -> PathBuf {
+        match run {
+            Some(run) => run.join("cardinal2-apps.sock"),
+            None => home.join(".local/share/cardinal2/control-apps.sock"),
+        }
     }
 
     impl Client {
@@ -223,8 +234,8 @@ mod client {
 
     impl Client {
         pub fn connect() -> anyhow::Result<Client> {
-            let Some(p) = std::env::var_os("CARDINAL_APP_SOCKET") else {
-                anyhow::bail!("CARDINAL_APP_SOCKET names the service's application pipe");
+            let Some(p) = std::env::var_os("CARDINAL2_APP_SOCKET") else {
+                anyhow::bail!("CARDINAL2_APP_SOCKET names the service's application pipe");
             };
             let f = std::fs::OpenOptions::new()
                 .read(true)
@@ -395,20 +406,19 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             println!("{}  ({isolated})", app.program);
         }
         Cmd::Approve { change } => {
-            eprintln!("Waiting for you to say yes in Cardinal (`cardinal approve`)...");
-            // one calendar, the one the person picks (D105)
+            eprintln!("Where you have not said yet, say so in Cardinal (`cardinal2 approve`)...");
+            // asked once, for every calendar or those the person chooses
+            // (D366)
             let r = app.ask(
                 Record::new()
                     .with(0, 3u64)
                     .with(2, change)
                     .with(3, app.root),
             )?;
-            match r.opt_record(2)? {
-                Some(a) if a.opt_bool(2)? == Some(true) => {
-                    println!("Approved to see and change a calendar.")
-                }
-                Some(_) => println!("Approved to see a calendar."),
-                None => bail!("you said no, or there is no calendar to approve"),
+            match (r.opt_bool(3)? == Some(true), change) {
+                (true, true) => println!("Your calendars can be seen and changed here."),
+                (true, false) => println!("Your calendars can be seen here."),
+                (false, _) => bail!("you said no"),
             }
         }
         Cmd::New { name } => {
@@ -517,7 +527,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
         }
         Cmd::Share { calendar } => {
             let (h, name, _) = app.find(&calendar)?;
-            eprintln!("Choose whom to share {name} with in Cardinal (`cardinal approve`)...");
+            eprintln!("Choose whom to share {name} with in Cardinal (`cardinal2 approve`)...");
             let r = app.ask(Record::new().with(0, 11u64).with(1, h))?;
             for m in r.opt_list(2)?.unwrap_or(&[]) {
                 let Some(m) = m.as_record() else { continue };
@@ -545,5 +555,30 @@ fn main() {
     if let Err(e) = run(cli.cmd) {
         eprintln!("cardinal-calendar: {e:#}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::path::PathBuf;
+
+    /// The calendar finds the 2 line's service, not 0.1.x's beside it.
+    #[test]
+    fn it_finds_the_2_lines_service() {
+        assert_eq!(
+            super::client::default_path(Some("/run/user/1000".into()), "/home/ana".into()),
+            PathBuf::from("/run/user/1000/cardinal2-apps.sock")
+        );
+    }
+
+    /// With no runtime directory it looks where the service then listens,
+    /// in the person's own data, and never where another login could be
+    /// listening in Cardinal's place.
+    #[test]
+    fn without_a_runtime_directory_it_looks_in_the_persons_own_data() {
+        assert_eq!(
+            super::client::default_path(None, "/home/ana".into()),
+            PathBuf::from("/home/ana/.local/share/cardinal2/control-apps.sock")
+        );
     }
 }

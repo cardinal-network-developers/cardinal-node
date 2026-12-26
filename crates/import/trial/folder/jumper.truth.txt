@@ -1,0 +1,237 @@
+[cardinal: Patterns]
+[page: 1]
+[pattern]
+name: Small Harbour Jumper
+[part: Back]
+[row]
+words: With 3 mm needles cast on 82 sts.
+[repeat 6 times]
+[row]
+words: *K2, p2; rep from * to last 2 sts, k2.
+name: Row 1
+[row]
+words: *P2, k2; rep from * to last 2 sts, p2.
+name: Row 2
+[end repeat]
+[row]
+words: Change to 3.5 mm needles.
+[repeat until the piece measures 23 cm from the cast-on edge, ending with a WS row]
+[row]
+words: Work in stocking stitch
+[end repeat]
+[row]
+words: Cast off 4 sts, k to end.
+name: Next row
+count: 78 sts
+[row]
+words: Cast off 4 sts, p to end.
+name: Next row
+count: 74 sts
+[row]
+words: K2, k2tog, k to last 4 sts, ssk, k2.
+name: Yoke row 1
+count: 72 sts
+[row]
+words: Knit.
+name: Yoke row 2
+[row]
+words: K2, k2tog, k to last 4 sts, ssk, k2.
+name: Yoke row 1
+count: 70 sts
+[row]
+words: Knit.
+name: Yoke row 2
+[row]
+words: K2, k2tog, k to last 4 sts, ssk, k2.
+name: Yoke row 1
+count: 68 sts
+[row]
+words: Knit.
+name: Yoke row 2
+[row]
+words: K2, k2tog, k to last 4 sts, ssk, k2.
+name: Yoke row 1
+count: 66 sts
+[row]
+words: Knit.
+name: Yoke row 2
+[repeat 32 times]
+[row]
+words: Work in garter stitch.
+[end repeat]
+[row]
+words: K19, cast off the middle 28 sts, k to end.
+name: Next row
+[row]
+words: Put the 19 sts of each shoulder on a holder.
+[part: Front]
+[row]
+words: With 3 mm needles cast on 82 sts.
+[repeat 6 times]
+[row]
+words: *K2, p2; rep from * to last 2 sts, k2.
+name: Row 1
+[row]
+words: *P2, k2; rep from * to last 2 sts, p2.
+name: Row 2
+[end repeat]
+[row]
+words: Change to 3.5 mm needles.
+[repeat until the piece measures 23 cm from the cast-on edge, ending with a WS row]
+[row]
+words: Work in stocking stitch
+[end repeat]
+[row]
+words: Cast off 4 sts, k to end.
+name: Next row
+count: 78 sts
+[row]
+words: Cast off 4 sts, p to end.
+name: Next row
+count: 74 sts
+[row]
+words: K2, k2tog, k to last 4 sts, ssk, k2.
+name: Yoke row 1
+count: 72 sts
+[row]
+words: Knit.
+name: Yoke row 2
+[row]
+words: K2, k2tog, k to last 4 sts, ssk, k2.
+name: Yoke row 1
+count: 70 sts
+[row]
+words: Knit.
+name: Yoke row 2
+[row]
+words: K2, k2tog, k to last 4 sts, ssk, k2.
+name: Yoke row 1
+count: 68 sts
+[row]
+words: Knit.
+name: Yoke row 2
+[row]
+words: K2, k2tog, k to last 4 sts, ssk, k2.
+name: Yoke row 1
+count: 66 sts
+[row]
+words: Knit.
+name: Yoke row 2
+[repeat 16 times]
+[row]
+words: Work in garter stitch.
+[end repeat]
+[row]
+words: K25, turn. Work on these sts alone.
+name: Next row
+[repeat until 19 sts remain]
+[row]
+words: K2tog, k to end.
+name: Neck row 1
+[row]
+words: K to end.
+name: Neck row 2
+[end repeat]
+[repeat 3 times]
+[row]
+words: Work 1 row
+[end repeat]
+[row]
+words: Put the sts on a holder.
+[row]
+words: Join the yarn to the remaining sts. Cast off the middle 16 sts, k to end.
+[row]
+words: Work the second side as the first, with the shapings at the other end.
+[part: Sleeves, 1 of 2]
+[row]
+words: With 3 mm needles cast on 42 sts.
+[repeat 6 times]
+[row]
+words: *K2, p2; rep from * to last 2 sts, k2.
+name: Row 1
+[row]
+words: *P2, k2; rep from * to last 2 sts, p2.
+name: Row 2
+[end repeat]
+[row]
+words: Change to 3.5 mm needles.
+[repeat until there are 62 sts]
+[row]
+words: Knit.
+name: Row 1
+[row]
+words: Purl.
+name: Row 2
+[row]
+words: K2, m1, k to last 2 sts, m1, k2.
+name: Row 3
+[row]
+words: Purl.
+name: Row 4
+[row]
+words: Knit.
+name: Row 5
+[row]
+words: Purl.
+name: Row 6
+[end repeat]
+[row]
+words: Work straight until the sleeve measures 26 cm.
+[row]
+words: Cast off.
+[part: Sleeves, 2 of 2]
+[row]
+words: With 3 mm needles cast on 42 sts.
+[repeat 6 times]
+[row]
+words: *K2, p2; rep from * to last 2 sts, k2.
+name: Row 1
+[row]
+words: *P2, k2; rep from * to last 2 sts, p2.
+name: Row 2
+[end repeat]
+[row]
+words: Change to 3.5 mm needles.
+[repeat until there are 62 sts]
+[row]
+words: Knit.
+name: Row 1
+[row]
+words: Purl.
+name: Row 2
+[row]
+words: K2, m1, k to last 2 sts, m1, k2.
+name: Row 3
+[row]
+words: Purl.
+name: Row 4
+[row]
+words: Knit.
+name: Row 5
+[row]
+words: Purl.
+name: Row 6
+[end repeat]
+[row]
+words: Work straight until the sleeve measures 26 cm.
+[row]
+words: Cast off.
+[part: Finishing]
+[row]
+words: Join the shoulders with a three-needle cast-off.
+[row]
+words: Sew in the sleeves.
+[row]
+words: Sew the side and sleeve seams.
+[row]
+words: with 3 mm needles and RS facing, pick up and k 80 sts around the neck.
+name: Neckband
+[repeat 6 times]
+[row]
+words: Work in rib.
+[end repeat]
+[row]
+words: Cast off in rib.
+[row]
+words: Weave in the ends, and block to the measurements.
+[end]

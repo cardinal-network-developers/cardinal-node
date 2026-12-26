@@ -25,6 +25,23 @@ struct Node<T> {
     value: T,
 }
 
+/// Some entries and everything before them ([`Dag::past`]), told by one walk
+/// of the graph however many entries are then asked about.
+pub struct Past<'a, T> {
+    dag: &'a Dag<T>,
+    /// This many entries from the start of the log order are all in it.
+    upto: usize,
+    /// What is in it from there on.
+    rest: HashSet<Id>,
+}
+
+impl<T> Past<'_, T> {
+    /// Whether `x` is one of the entries, or an ancestor of one.
+    pub fn contains(&self, x: &Id) -> bool {
+        self.rest.contains(x) || self.dag.position(x).is_some_and(|at| at < self.upto)
+    }
+}
+
 /// The outcome of [`Dag::insert`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Inserted {
@@ -141,8 +158,27 @@ impl<T> Dag<T> {
 
     /// Inserts an entry, or holds it until its parents arrive.
     pub fn insert(&mut self, id: Id, parents: Vec<Id>, value: T) -> Inserted {
+        self.insert_checked(id, parents, value, |_, _, _| true)
+            .expect("admits everything")
+    }
+
+    /// [`insert`](Self::insert), placing an entry only if `admit` takes it
+    /// once its parents are all present, as it is about to be placed
+    /// (`admit` is given the graph as it stands, the entry's parents and
+    /// the entry):
+    /// first the entry itself, then each held entry it releases, in the
+    /// order they are placed. What `admit` refuses is dropped, with every
+    /// held entry that waits on it, since none of them can ever be placed.
+    /// `None` if the entry itself was refused.
+    pub fn insert_checked(
+        &mut self,
+        id: Id,
+        parents: Vec<Id>,
+        value: T,
+        mut admit: impl FnMut(&Self, &[Id], &T) -> bool,
+    ) -> Option<Inserted> {
         if self.nodes.contains_key(&id) || self.held.contains_key(&id) {
-            return Inserted::Duplicate;
+            return Some(Inserted::Duplicate);
         }
         let missing: Vec<Id> = parents
             .iter()
@@ -154,7 +190,11 @@ impl<T> Dag<T> {
                 self.waiting.entry(*m).or_default().push(id);
             }
             self.held.insert(id, (parents, value));
-            return Inserted::Held(missing);
+            return Some(Inserted::Held(missing));
+        }
+        if !admit(self, &parents, &value) {
+            self.refuse(id);
+            return None;
         }
         let mut added = Vec::new();
         self.place(id, parents, value);
@@ -170,12 +210,35 @@ impl<T> Dag<T> {
                     .is_some_and(|(ps, _)| ps.iter().all(|p| self.nodes.contains_key(p)));
                 if ready {
                     let (ps, v) = self.held.remove(&w).expect("held");
-                    self.place(w, ps, v);
-                    added.push(w);
+                    if admit(self, &ps, &v) {
+                        self.place(w, ps, v);
+                        added.push(w);
+                    } else {
+                        self.refuse(w);
+                    }
                 }
             }
         }
-        Inserted::Added(added)
+        Some(Inserted::Added(added))
+    }
+
+    /// Lets go of a held entry, as if it had never come. What waits on it
+    /// stays held. Returns whether it was held.
+    pub fn drop_held(&mut self, id: &Id) -> bool {
+        self.held.remove(id).is_some()
+    }
+
+    /// Drops the held entries that wait, directly or not, on `id`, which
+    /// will never be placed.
+    fn refuse(&mut self, id: Id) {
+        let mut gone = vec![id];
+        while let Some(x) = gone.pop() {
+            for w in self.waiting.remove(&x).unwrap_or_default() {
+                if self.held.remove(&w).is_some() {
+                    gone.push(w);
+                }
+            }
+        }
     }
 
     fn place(&mut self, id: Id, mut parents: Vec<Id>, value: T) {
@@ -202,14 +265,10 @@ impl<T> Dag<T> {
             .map(|p| self.prefix[self.position[p]])
             .max()
             .unwrap_or(0);
-        if parents.len() > 1 {
+        if parents.len() > 1 && n < at {
             // one parent: what stopped its prefix stops this one too
-            let behind = |x: &Id| {
-                parents
-                    .iter()
-                    .any(|p| p == x || self.reaches(x, p, &self.prefix))
-            };
-            while n < at && behind(&self.order[n]) {
+            let behind = self.past_from(&parents, n);
+            while n < at && behind.contains(&self.order[n]) {
                 n += 1;
             }
         }
@@ -389,6 +448,42 @@ impl<T> Dag<T> {
         out
     }
 
+    /// `ids` and everything before them, to ask of many entries whether
+    /// they are in it: each [`is_ancestor`](Self::is_ancestor) of an entry
+    /// beside others walks back through all of those.
+    pub fn past(&self, ids: &[Id]) -> Past<'_, T> {
+        let here = ids.iter().filter_map(|x| self.position(x));
+        let upto = here.map(|at| self.prefix[at]).max().unwrap_or(0);
+        Past {
+            dag: self,
+            upto,
+            rest: self.past_from(ids, upto),
+        }
+    }
+
+    /// Those of `ids` and their ancestors that come at `from` or later in
+    /// log order.
+    fn past_from(&self, ids: &[Id], from: usize) -> HashSet<Id> {
+        let mut out = HashSet::new();
+        let mut todo = ids.to_vec();
+        while let Some(x) = todo.pop() {
+            // whatever is before `x` comes before it in log order too
+            if self.position(&x).is_some_and(|at| at >= from) && out.insert(x) {
+                todo.extend_from_slice(self.parents(&x));
+            }
+        }
+        out
+    }
+
+    /// Those of `ids` that no other of them descends from, in the order
+    /// given.
+    pub fn latest_of(&self, ids: &[Id]) -> Vec<Id> {
+        let parents = ids.iter().flat_map(|x| self.parents(x));
+        let before = self.past(&parents.copied().collect::<Vec<Id>>());
+        let latest = ids.iter().filter(|x| !before.contains(x));
+        latest.copied().collect()
+    }
+
     /// The strict descendants of `x`.
     pub fn descendants(&self, x: &Id) -> HashSet<Id> {
         let mut out = HashSet::new();
@@ -527,6 +622,96 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// Long chains written apart, now and then merged, by several writers:
+    /// what one walk says of the past of some entries, from any place in
+    /// log order on, is what [`Dag::is_ancestor`] says of each, and so is
+    /// which of them are the latest; and what is kept as entries arrive in
+    /// any order is what is worked out from nothing, by that same check.
+    #[test]
+    fn one_walk_says_of_a_past_what_each_check_does() {
+        for seed in 1..=150u64 {
+            let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            let mut below = move |n: usize| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x % n as u64) as usize
+            };
+            let writers = 2 + below(5);
+            let size = 20 + below(100);
+            // how often a writer sees what another has written: seldom, so
+            // that the chains are long, to nearly each time
+            let apart = [2, 8, 40, 1000][below(4)];
+            let mut heads: Vec<Vec<Id>> = vec![vec![[0; 32]]; writers];
+            let mut all: Vec<(Id, Vec<Id>)> = vec![([0; 32], vec![])];
+            for i in 1..size {
+                let w = below(writers);
+                if below(apart) == 0 {
+                    let other = heads[below(writers)].clone();
+                    heads[w].extend(other);
+                }
+                let mut id = [below(256) as u8; 32];
+                id[1..3].copy_from_slice(&(i as u16).to_be_bytes());
+                // now and then beside what the writer wrote last, and
+                // built on by nothing: an entry held to be invalid
+                if below(12) == 0 {
+                    let (_, parents) = &all[below(all.len())];
+                    all.push((id, parents.clone()));
+                    continue;
+                }
+                all.push((id, std::mem::replace(&mut heads[w], vec![id])));
+            }
+            all.retain(|(id, parents)| *id == [0; 32] || !parents.is_empty());
+            match below(4) {
+                0 => {}
+                // one writer after another, or the last first
+                1 => all.sort_by_key(|(id, _)| id[0]),
+                2 => all.reverse(),
+                _ => {
+                    for i in (1..all.len()).rev() {
+                        all.swap(i, below(i + 1));
+                    }
+                }
+            }
+            let mut d: Dag<()> = Dag::new();
+            for (n, (id, parents)) in all.iter().enumerate() {
+                d.insert(*id, parents.clone(), ());
+                assert_eq!(d.prefix, d.compute_prefix(), "seed {seed}, entry {n}");
+                if d.is_empty() || (n % 8 != 0 && n + 1 != all.len()) {
+                    continue;
+                }
+                let mut some: Vec<Id> =
+                    (0..1 + below(5)).map(|_| d.order[below(d.len())]).collect();
+                let one = |a: &Id, some: &[Id]| some.iter().any(|b| d.is_ancestor_or_self(a, b));
+                // one that is not here has no past, and is in none
+                let away = [255; 32];
+                let past = d.past(&[&some[..], &[away]].concat());
+                assert!(!past.contains(&away));
+                for a in &d.order {
+                    assert_eq!(past.contains(a), one(a, &some), "seed {seed}, entry {n}");
+                }
+                // from the start, from where not all is in it any more and
+                // to both sides of that, and past the end
+                let upto = past.upto;
+                for from in [0, upto.max(1) - 1, upto, upto + 1, d.len() - 1, d.len()] {
+                    let found = d.past_from(&some, from);
+                    for (at, a) in d.order.iter().enumerate() {
+                        let expected = at >= from && one(a, &some);
+                        assert_eq!(found.contains(a), expected, "seed {seed}, from {from}");
+                    }
+                }
+                some.extend(d.heads());
+                let latest: Vec<Id> = some
+                    .iter()
+                    .filter(|a| !some.iter().any(|b| d.is_ancestor(a, b)))
+                    .copied()
+                    .collect();
+                assert_eq!(d.latest_of(&some), latest, "seed {seed}, entry {n}");
+            }
+            assert_eq!(d.len(), all.len(), "seed {seed}: all have their parents");
         }
     }
 }

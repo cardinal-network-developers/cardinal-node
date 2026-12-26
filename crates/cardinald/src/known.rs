@@ -86,7 +86,7 @@ fn unix_ms() -> u64 {
 
 /// The usual wait between checks, which tests shorten.
 fn check_every() -> Duration {
-    std::env::var("CARDINAL_TEST_PATH_CHECK_SECS")
+    std::env::var("CARDINAL2_TEST_PATH_CHECK_SECS")
         .ok()
         .and_then(|s| s.parse().ok())
         .map_or(CHECK_EVERY, Duration::from_secs)
@@ -898,7 +898,7 @@ pub async fn sweep(d: &Arc<Daemon>, who: [u8; 32]) -> usize {
     }
     // A device behind the tests' simulated NAT has no network of its own:
     // everything it sends goes through the one gateway.
-    if to.is_empty() || std::env::var_os("CARDINAL_TEST_UDP_GATEWAY").is_some() {
+    if to.is_empty() || std::env::var_os("CARDINAL2_TEST_UDP_GATEWAY").is_some() {
         return 0;
     }
     lock(&d.known.sent).push_back(Sent {

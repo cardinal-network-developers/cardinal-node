@@ -1,0 +1,43 @@
+```
+[cardinal: Recipes]
+[page: 1]
+[recipe]
+name: GREEN BEAN SOUP WITH DILL
+minutes: 70
+[unsure: Serves: the card says 4-6, a range, and serves must be one whole number, so it is left out]
+from: Rosa M.
+[ingredient]
+what: green beans, cut 1" long
+amount: 1 lb
+[ingredient]
+what: potatoes, diced
+amount: 3
+[ingredient]
+what: onion
+amount: 1
+[ingredient]
+what: water
+amount: 6 cups
+[ingredient]
+what: salt
+amount: 2 tsp
+[ingredient]
+what: sour cream
+amount: 1 cup
+[ingredient]
+what: flour
+amount: 2 tbsp
+[ingredient]
+what: fresh dill
+amount: handful
+[ingredient]
+what: vinegar
+amount: 1 tbsp
+[step]
+words: Simmer beans, potatoes, whole onion in the salted water 40 min. Take the onion out.
+[step]
+words: Whisk flour into sour cream, thin with a ladle of hot soup, stir back in. Do NOT boil again.
+[step]
+words: Dill and vinegar at the end. Better the next day.
+[end]
+```

@@ -94,3 +94,30 @@ fn a_phone_on_battery_spares_its_radio_and_dials_when_it_wakes() {
     wait("beta reaches alpha", 30, || beta(&a)["online"] == true);
     assert_eq!(a.status()["redial"]["alone"], false);
 }
+
+/// D291: a window may say `metered` alone, power kept as the service reads
+/// it, and what it said lapses as its connection closes.
+#[test]
+fn conditions_said_alone_lapse_with_the_window() {
+    let root = tempfile::tempdir().unwrap();
+    let mut a = Dev::new(root.path(), "alpha", free_port());
+    start(&mut a);
+    let own = ask(&a, &json!({"cmd": "conditions"}));
+    assert_eq!(own["metered"], false, "{own}");
+    let mut window = a.connect();
+    let r = window
+        .ask(&json!({"cmd": "conditions", "metered": true}))
+        .unwrap();
+    assert_eq!(r["metered"], true, "{r}");
+    assert_eq!(
+        r["plugged_in"], own["plugged_in"],
+        "power as the service reads it"
+    );
+    assert_eq!(r["helps"], false, "{r}");
+    // another connection sees it while the window's is open
+    assert_eq!(ask(&a, &json!({"cmd": "conditions"}))["metered"], true);
+    drop(window);
+    wait("what the window said lapses", 10, || {
+        ask(&a, &json!({"cmd": "conditions"})) == own
+    });
+}

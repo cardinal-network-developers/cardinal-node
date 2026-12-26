@@ -123,16 +123,17 @@ fn world(seed: u8, n: usize) -> (World, Vec<Space>) {
         let d = DeviceKeys::generate();
         log.add_key(
             &devices[0].signing,
-            &d.request(&log.id(), Power::Device),
+            &d.request(&log.id(), Power::Device).unwrap(),
             Some(&encryption),
         )
         .unwrap();
+        log.list_space_key(&d).unwrap();
         devices.push(d);
     }
     let (first, genesis) = Space::create(
         Profile::FILES,
         &log,
-        &devices[0].signing,
+        &devices[0].space,
         &[encryption.public_key()],
         None,
     )
@@ -156,7 +157,7 @@ impl World {
     }
 
     fn write(&self, sp: &mut Space, d: usize, ops: Vec<SpaceOp>) -> EntryId {
-        sp.write_entry(&self.log, &self.devices[d].signing, ops, Some(1))
+        sp.write_entry(&self.log, &self.devices[d].space, ops, Some(1))
             .unwrap()
             .0
     }
@@ -168,7 +169,7 @@ impl World {
     /// The device writes a checkpoint and goes light at it.
     fn go_light(&self, sp: &mut Space, d: usize) -> EntryId {
         let (cp, _, _) = sp
-            .write_checkpoint(&self.log, &self.devices[d].signing, Some(1))
+            .write_checkpoint(&self.log, &self.devices[d].space, Some(1))
             .unwrap();
         let (frontier, _) = sp.checkpoint_in(&cp).unwrap();
         sp.go_light(&frontier, Some(cp)).unwrap();
@@ -249,6 +250,11 @@ fn agree(light: &Space, full: &Space, what: &str) {
         full.validity().valid,
         "validity differs: {what}"
     );
+    assert_eq!(
+        light.current_epoch(),
+        full.current_epoch(),
+        "epoch differs: {what}"
+    );
     let stale = light.light().and_then(|l| l.stale);
     if stale.is_none() {
         assert_eq!(
@@ -269,8 +275,10 @@ fn restart(w: &World, sp: &Space) -> Space {
     let mut again = Space::open_genesis(&w.genesis, &[&w.enc], None).unwrap();
     let mut whole: Vec<SealedEntry> = sp.sealed_entries().map(|(_, s)| s.clone()).collect();
     whole.reverse();
+    // checked against the log held, then judged all at once (D207)
+    let logs = [w.log.state()];
     for s in whole {
-        again.receive(s, &[&w.enc]).unwrap();
+        again.receive_against(s, &[&w.enc], &logs).unwrap();
     }
     again.restore_light(back).unwrap();
     again.set_identities([w.log.state()]);
@@ -309,7 +317,7 @@ fn run(seed: u64, steps: usize) -> Seen {
     let (first, genesis) = Space::create_with(
         Profile::FILES,
         &ana,
-        &ana_devices[0].signing,
+        &ana_devices[0].space,
         &[ana_enc.public_key(), bo_enc.public_key()],
         ops,
         None,
@@ -340,7 +348,7 @@ fn run(seed: u64, steps: usize) -> Seen {
                 if spaces[r].heads().is_empty() {
                     continue;
                 }
-                let _ = spaces[r].write(log, &devices[r].signing, ops, Some(1));
+                let _ = spaces[r].write(log, &devices[r].space, ops, Some(1));
             }
             // some of what one holds reaches another
             9..=13 => {
@@ -357,7 +365,7 @@ fn run(seed: u64, steps: usize) -> Seen {
                 let stale = spaces[L].light().and_then(|l| l.stale);
                 if stale.is_none() && !spaces[L].heads().is_empty() {
                     let (cp, _, _) = spaces[L]
-                        .write_checkpoint(&ana, &devices[L].signing, Some(1))
+                        .write_checkpoint(&ana, &devices[L].space, Some(1))
                         .unwrap();
                     let (frontier, _) = spaces[L].checkpoint_in(&cp).unwrap();
                     spaces[L].go_light(&frontier, Some(cp)).unwrap();
@@ -376,7 +384,7 @@ fn run(seed: u64, steps: usize) -> Seen {
             }
             // Bo keeps some of device 3's work
             17 if removed => {
-                let key = devices[3].key();
+                let key = devices[3].space_key();
                 let by: Vec<EntryId> = spaces[2]
                     .dag()
                     .iter()
@@ -385,7 +393,7 @@ fn run(seed: u64, steps: usize) -> Seen {
                     .collect();
                 if let Some(x) = by.get(rng.below(by.len().max(1))) {
                     let keep = SpaceOp::keep(key, &[*x]);
-                    let _ = spaces[2].write_keeps(&bo, &devices[2].signing, vec![keep]);
+                    let _ = spaces[2].write_keeps(&bo, &devices[2].space, vec![keep], None);
                     seen.keeps += 1;
                 }
             }
@@ -398,8 +406,9 @@ fn run(seed: u64, steps: usize) -> Seen {
                 let mut whole: Vec<SealedEntry> =
                     spaces[L].sealed_entries().map(|(_, s)| s.clone()).collect();
                 rng.shuffle(&mut whole);
+                let logs = [ana.state(), bo.state()];
                 for s in whole {
-                    again.receive(s, &[&ana_enc]).unwrap();
+                    again.receive_against(s, &[&ana_enc], &logs).unwrap();
                 }
                 again.restore_light(back).unwrap();
                 again.set_identities([ana.state(), bo.state()]);
@@ -481,10 +490,11 @@ fn identity(seed: u8, n: usize) -> (IdentityLog, HybridKeyPair, Vec<DeviceKeys>)
         let d = DeviceKeys::generate();
         log.add_key(
             &devices[0].signing,
-            &d.request(&log.id(), Power::Device),
+            &d.request(&log.id(), Power::Device).unwrap(),
             Some(&encryption),
         )
         .unwrap();
+        log.list_space_key(&d).unwrap();
         devices.push(d);
     }
     (log, encryption, devices)
@@ -533,6 +543,81 @@ fn light_and_shadow(w: &World, of: &Space) -> (Space, Space) {
     follow(&light, &mut shadow, &w.enc);
     agree(&light, &shadow, "just gone light");
     (light, shadow)
+}
+
+/// An epoch begun beside the checkpoint is the one to write in, though the
+/// entry that began it is held back: as after a restart.
+#[test]
+fn an_epoch_begun_beside_the_frontier_is_the_current_one() {
+    let (w, mut spaces) = world(12, 4);
+    let mut rng = Rng(5);
+    w.folder(&mut spaces[0], 0, "first");
+    let first = std::mem::replace(&mut spaces[0], w.open());
+    deliver(&mut rng, &first, &mut spaces[2], &w.enc);
+    spaces[0] = first;
+    w.folder(&mut spaces[0], 0, "second");
+    let (mut light, mut shadow) = light_and_shadow(&w, &spaces[0]);
+    let was = light.current_epoch();
+    let (begun, _) = spaces[2]
+        .rotate(
+            &w.log,
+            &w.devices[2].space,
+            &[w.enc.public_key()],
+            vec![],
+            Some(1),
+        )
+        .unwrap();
+    light.receive(begun.clone(), &[&w.enc]).unwrap();
+    shadow.receive(begun, &[&w.enc]).unwrap();
+    assert!(matches!(
+        light.light().unwrap().stale,
+        Some(Stale::NotAfter(_))
+    ));
+    assert_ne!(light.current_epoch(), was);
+    agree(&light, &shadow, "an epoch begun beside");
+    agree(&restart(&w, &light), &shadow, "and after a restart");
+}
+
+/// An epoch of a light holder's own, begun beside one it holds back, is the
+/// current one only where every other holder says so too: which of the two
+/// it is goes by the log's order, which is chance here and uneven: rounds are
+/// tried until both have come, and some more in any case.
+#[test]
+fn an_epoch_of_ones_own_beside_one_held_back_is_settled_as_by_all() {
+    let (w, mut spaces) = world(14, 4);
+    let mut rng = Rng(7);
+    w.folder(&mut spaces[0], 0, "first");
+    let first = std::mem::replace(&mut spaces[0], w.open());
+    deliver(&mut rng, &first, &mut spaces[2], &w.enc);
+    spaces[0] = first;
+    w.folder(&mut spaces[0], 0, "second");
+    let to = [w.enc.public_key()];
+    let (mut theirs, mut own) = (0, 0);
+    for round in 0..300 {
+        if round >= 12 && theirs > 0 && own > 0 {
+            break;
+        }
+        let (mut light, mut shadow) = light_and_shadow(&w, &spaces[0]);
+        let mut beside = w.open();
+        deliver(&mut rng, &spaces[2], &mut beside, &w.enc);
+        let by = &w.devices[2].space;
+        let (begun, _) = beside.rotate(&w.log, by, &to, vec![], Some(1)).unwrap();
+        light.receive(begun.clone(), &[&w.enc]).unwrap();
+        shadow.receive(begun, &[&w.enc]).unwrap();
+        let held_back = light.current_epoch();
+        let by = &w.devices[0].space;
+        let (mine, _) = light.rotate(&w.log, by, &to, vec![], Some(2)).unwrap();
+        shadow.receive(mine, &[&w.enc]).unwrap();
+        match light.current_epoch() == held_back {
+            true => theirs += 1,
+            false => own += 1,
+        }
+        agree(&light, &shadow, &format!("round {round}"));
+    }
+    assert!(
+        theirs > 0 && own > 0,
+        "{theirs} of theirs, {own} of its own"
+    );
 }
 
 #[test]
@@ -602,9 +687,9 @@ fn a_keep_of_work_before_the_checkpoint_is_a_trigger() {
     w.folder(&mut spaces[0], 0, "after");
     let (mut light, mut shadow) = light_and_shadow(&w, &spaces[0]);
     // the person keeps the first of it
-    let keep = SpaceOp::keep(w.devices[3].key(), &[by3[0]]);
+    let keep = SpaceOp::keep(w.devices[3].space_key(), &[by3[0]]);
     let (kept, _) = spaces[0]
-        .write_keeps(&w.log, &w.devices[0].signing, vec![keep])
+        .write_keeps(&w.log, &w.devices[0].space, vec![keep], None)
         .unwrap();
     deliver(&mut rng, &spaces[0], &mut light, &w.enc);
     follow(&light, &mut shadow, &w.enc);
@@ -652,7 +737,7 @@ fn a_witness_that_cites_an_old_head_is_a_trigger() {
     let (late, _) = spaces[2]
         .write_entry(
             &lagging,
-            &w.devices[2].signing,
+            &w.devices[2].space,
             vec![files::create_folder(ROOT, "on 3's work")],
             Some(1),
         )
@@ -754,7 +839,7 @@ fn a_succession_is_a_trigger() {
     let (mut a, g) = Space::create_with(
         group::GROUP,
         &ana.log,
-        &ana.device.signing,
+        &ana.device.space,
         &[ana.enc.public_key(), bo.enc.public_key()],
         ops,
         Some(1),
@@ -774,7 +859,7 @@ fn a_succession_is_a_trigger() {
     deliver(&mut rng, &a, &mut b_full, &bo.enc);
     // Bo's device goes light at a checkpoint of Bo's own
     let (cp, _, _) = b
-        .write_checkpoint(&bo.log, &bo.device.signing, Some(1))
+        .write_checkpoint(&bo.log, &bo.device.space, Some(1))
         .unwrap();
     let (frontier, _) = b.checkpoint_in(&cp).unwrap();
     b.go_light(&frontier, Some(cp)).unwrap();
@@ -802,7 +887,7 @@ fn a_succession_is_a_trigger() {
         EpochKey::generate(),
         State::from_canonical(group::GROUP, &at_cut.canonical()).unwrap(),
         &ana.log,
-        &ana.device.signing,
+        &ana.device.space,
         &[ana.enc.public_key(), bo.enc.public_key()],
         vec![
             SpaceOp::add_member(ana.id(), group::OWNER),
@@ -813,8 +898,8 @@ fn a_succession_is_a_trigger() {
     .unwrap();
     a.write(
         &ana.log,
-        &ana.device.signing,
-        vec![SpaceOp::succeed(s.id())],
+        &ana.device.space,
+        vec![SpaceOp::succeed_naming(s.id(), &[], [0; 32])],
         Some(3),
     )
     .unwrap();
@@ -869,7 +954,7 @@ impl Person {
     fn says(&self, sp: &mut Space, text: &str) -> EntryId {
         let c = relationship::conversation(sp).unwrap();
         let op = relationship::create_message(c, text);
-        sp.write_entry(&self.log, &self.device.signing, vec![op], Some(1))
+        sp.write_entry(&self.log, &self.device.space, vec![op], Some(1))
             .unwrap()
             .0
     }
@@ -1019,7 +1104,7 @@ fn a_new_device_joins_light_from_its_own_checkpoint() {
         let (w, mut spaces) = long_history(1000, 200, edits);
         // device 0, a full holder, writes a checkpoint as history grows
         let (cp, _, _) = spaces[0]
-            .write_checkpoint(&w.log, &w.devices[0].signing, Some(1))
+            .write_checkpoint(&w.log, &w.devices[0].space, Some(1))
             .unwrap();
         for i in 0..50 {
             w.folder(&mut spaces[0], 0, &format!("after {i}"));
@@ -1067,13 +1152,15 @@ fn a_false_checkpoint_is_refused() {
     assert!(spaces[0].light().is_none());
     let folder = w.folder(&mut spaces[0], 0, "b");
     assert_eq!(spaces[0].check_checkpoint(&folder), Checked::NotACheckpoint);
-    // one that gives no root cannot be checked
+    // one that gives no root and no state blob is no checkpoint at all:
+    // fields 2 and 3 are always there (D203 #2)
+    let heads = spaces[0].heads();
     let bare = cardinal_encoding::Record::new().with(0, 37u32).with(
         1,
         Value::list(heads.iter().map(|h| Value::from(h.to_vec()))),
     );
     let none = w.write(&mut spaces[0], 0, vec![SpaceOp::from_record(bare)]);
-    assert_eq!(spaces[0].check_checkpoint(&none), Checked::CannotCheck);
+    assert_eq!(spaces[0].check_checkpoint(&none), Checked::NotACheckpoint);
 }
 
 /// In a group only an admin's word on its settings counts
@@ -1089,7 +1176,7 @@ fn a_groups_settings_count_on_a_light_holder_as_on_a_full_one() {
     let (mut a, g) = Space::create_with(
         group::GROUP,
         &ana.log,
-        &ana.device.signing,
+        &ana.device.space,
         &[ana.enc.public_key(), bo.enc.public_key()],
         ops,
         Some(1),
@@ -1107,7 +1194,7 @@ fn a_groups_settings_count_on_a_light_holder_as_on_a_full_one() {
     let rename = |sp: &mut Space, p: &Person, name: &str| {
         sp.write_entry(
             &p.log,
-            &p.device.signing,
+            &p.device.space,
             vec![group::rename(c, name)],
             Some(1),
         )
@@ -1123,11 +1210,27 @@ fn a_groups_settings_count_on_a_light_holder_as_on_a_full_one() {
     }
     deliver(&mut rng, &b, &mut a, &ana.enc);
     ana.says(&mut a, "hello from Ana");
+    // Ana takes one of Bo's messages down, before the checkpoint
+    let said: Vec<NodeId> = {
+        let all = relationship::messages(&a).into_iter();
+        let his = all.filter(|m| m.author == bo.id());
+        his.map(|m| m.id).collect()
+    };
+    let ops = |sp: &mut Space, op: SpaceOp| {
+        sp.write(&ana.log, &ana.device.space, vec![op], Some(1))
+            .unwrap();
+    };
+    ops(&mut a, SpaceOp::delete(said[0]));
     deliver(&mut rng, &a, &mut b, &bo.enc);
     follow(&b, &mut full, &bo.enc);
+    let down = |sp: &Space| -> Vec<NodeId> {
+        let all = relationship::messages(sp).into_iter();
+        all.filter(|m| m.taken_down).map(|m| m.id).collect()
+    };
+    assert_eq!(down(&b), said[..1]);
     assert_eq!(group::name(&b), "Family, by Ana");
     let (cp, _, _) = b
-        .write_checkpoint(&bo.log, &bo.device.signing, Some(1))
+        .write_checkpoint(&bo.log, &bo.device.space, Some(1))
         .unwrap();
     let (frontier, _) = b.checkpoint_in(&cp).unwrap();
     b.go_light(&frontier, Some(cp)).unwrap();
@@ -1144,7 +1247,7 @@ fn a_groups_settings_count_on_a_light_holder_as_on_a_full_one() {
     // and once Ana makes Bo an admin, his does
     a.write(
         &ana.log,
-        &ana.device.signing,
+        &ana.device.space,
         vec![SpaceOp::add_member(bo.id(), group::ADMIN)],
         Some(1),
     )
@@ -1157,5 +1260,14 @@ fn a_groups_settings_count_on_a_light_holder_as_on_a_full_one() {
     follow(&b, &mut full, &bo.enc);
     agree(&b, &full, "Bo renames as an admin");
     assert_eq!(group::name(&b), "Bo's, as an admin");
+    // what the owner takes down and puts back after the checkpoint counts
+    // alike (D335)
+    assert_eq!(down(&b), said[..1]);
+    ops(&mut a, SpaceOp::restore(said[0]));
+    ops(&mut a, SpaceOp::delete(said[1]));
+    deliver(&mut rng, &a, &mut b, &bo.enc);
+    follow(&b, &mut full, &bo.enc);
+    agree(&b, &full, "Ana puts one back and takes one down");
+    assert_eq!(down(&b), said[1..2]);
     assert_eq!(b.light().unwrap().stale, None);
 }

@@ -2,11 +2,11 @@
 //! (`identity.md#how-guardians-act`, `hosts.md#restore`, D77), for a person
 //! who lost every admin device and the recovery words. No sheet is needed.
 //!
-//! 1. `cardinal recover start [CODE]`: the device makes new words, and so a
+//! 1. `cardinal2 recover start [CODE]`: the device makes new words, and so a
 //!    new root and recovery key, and a recovery helper (`helper.rs`). With
 //!    CODE, a guardian's recovery invitation, the helper meets that
 //!    guardian in a relationship of its own; the person brings each
-//!    guardian's the same way. `cardinal recover invite` makes one for a
+//!    guardian's the same way. `cardinal2 recover invite` makes one for a
 //!    guardian to take up instead, where the two are together. Through each
 //!    relationship the guardian's device proposes parents and the policy,
 //!    and carries the person's log. On the first proposal whose parents the
@@ -17,7 +17,7 @@
 //!    acts to the others, for as long as the recovery is under way.
 //! 2. The person reads the fingerprint to each guardian, who endorse, wait,
 //!    and confirm (`guardians.rs`).
-//! 3. `cardinal recover finish`: once the recovery is in effect, from the
+//! 3. `cardinal2 recover finish`: once the recovery is in effect, from the
 //!    log the guardians carried, this device adds itself with the root,
 //!    rebuilds the guardian key from the shares sealed to it and opens the
 //!    encryption key, sets a fresh one, and makes new account and files
@@ -26,7 +26,7 @@
 //!    holds this device's first entries, by which they know it: until
 //!    then it is kept, holding nothing of the person's and meeting nobody
 //!    new, and hands them over as each guardian comes into reach, across
-//!    restarts. `cardinal recover` names the guardians who have not heard
+//!    restarts. `cardinal2 recover` names the guardians who have not heard
 //!    of this device yet.
 //!
 //! What it holds meanwhile, the new words above all, is kept in
@@ -76,26 +76,137 @@ struct Under {
     /// parents (hex), all of which it removes: the devices to pair again.
     #[serde(default)]
     forgotten: Vec<String>,
-    /// `cardinal recover finish` began making this device the person's:
+    /// `cardinal2 recover finish` began making this device the person's:
     /// once it is, the words are shown once more and this goes.
     #[serde(default)]
     finishing: bool,
+    /// The person said they wrote the new words down
+    /// (`recover-words-written`, D199): once the recovery is in effect
+    /// here, they are forgotten.
+    #[serde(default)]
+    words_written: bool,
+    /// When this device first saw enough guardians endorse the `recover`,
+    /// by its clock (ms): the guardians' delay runs from about then, and
+    /// `recover` says when it ends (clients.md, step 3).
+    #[serde(default)]
+    enough_since: Option<u64>,
+}
+
+/// The new words after a finished recovery, kept as a secret until the
+/// person says they wrote them down (D199): `recover-finish` gives them
+/// back meanwhile.
+#[derive(Serialize, Deserialize)]
+struct KeptWords {
+    words: String,
+    /// Whether the account came back from the guardians.
+    account: bool,
+}
+
+/// Whether the account came back, as far as a finish got.
+fn account_came_back(d: &Daemon) -> bool {
+    load_recovered(d)
+        .and_then(|r| r.account_back)
+        .unwrap_or(false)
+}
+
+/// The new words kept here, none where there are none. Words that are
+/// there and cannot be read are an error, in words for the person: no
+/// other device has them.
+fn load_words(paths: &crate::paths::Paths) -> anyhow::Result<Option<KeptWords>> {
+    let read = match paths.read_secret(&paths.recovery_words()) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        r => r.map_err(anyhow::Error::from),
+    };
+    match read.and_then(|b| Ok(serde_json::from_slice(&b)?)) {
+        Ok(k) => Ok(Some(k)),
+        Err(e) => {
+            tracing::warn!("the new recovery words kept here cannot be read: {e:#}");
+            anyhow::bail!(WORDS_UNREADABLE)
+        }
+    }
+}
+
+/// What the person is told of new recovery words this device kept and
+/// cannot read.
+const WORDS_UNREADABLE: &str = "your new recovery words are kept on this device, but it can no \
+     longer read them, and nothing else has them. If you wrote them down, say so and this goes \
+     away. If you did not, no recovery words open your account now: keep a second device and \
+     your guardians, since only they can bring you back";
+
+/// Keeps the words of a recovery now in effect here, unless the person
+/// said already that they wrote them down.
+fn keep_words(d: &Daemon, u: &Under, account: bool) {
+    if u.words_written {
+        return;
+    }
+    let kept = KeptWords {
+        words: u.words.clone(),
+        account,
+    };
+    let bytes = cardinal_crypto::Zeroizing::new(serde_json::to_vec(&kept).unwrap_or_default());
+    if let Err(e) = d.paths.write_secret(&d.paths.recovery_words(), &bytes) {
+        tracing::warn!("cannot keep the new recovery words until they are written down: {e}");
+    }
+}
+
+/// `recover-words-written` (D199): the person wrote the new words down.
+/// Once the recovery is in effect here they are forgotten; before, they
+/// are when it is.
+pub fn words_written(d: &Daemon) -> anyhow::Result<()> {
+    if let Some(mut u) = load(d) {
+        u.words_written = true;
+        save(d, &u)?;
+        if d.core().identity.is_none() {
+            return Ok(());
+        }
+    }
+    match std::fs::remove_file(d.paths.recovery_words()) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// What `recover-finish` gives back after the recovery finished here,
+/// while the words are kept.
+fn finished_again(d: &Daemon) -> anyhow::Result<Option<(KeptWords, Recovered)>> {
+    if d.core().identity.is_none() || load(d).is_some() {
+        return Ok(None);
+    }
+    let kept = load_words(&d.paths)?;
+    Ok(kept.map(|k| (k, load_recovered(d).unwrap_or_default())))
+}
+
+/// The new words of a recovery finished here, until the person says they
+/// wrote them down (D199); or that they are here and cannot be read.
+fn words_kept(d: &Daemon) -> (Option<String>, Option<String>) {
+    if d.core().identity.is_none() {
+        return (None, None);
+    }
+    match load_words(&d.paths) {
+        Ok(k) => (k.map(|k| k.words), None),
+        Err(e) => (None, Some(e.to_string())),
+    }
 }
 
 /// After a recovery: the devices to pair again.
 #[derive(Default, Serialize, Deserialize)]
 struct Recovered {
     pair_again: Vec<String>,
+    /// Whether the account came back from the guardians, once known.
+    #[serde(default)]
+    account_back: Option<bool>,
     /// The device and admin keys the recovery removed (hex): what they
     /// wrote is looked at as each space arrives, after the finish too.
     #[serde(default)]
     forgotten: Vec<String>,
-    /// When the person said they lost them, by those devices' clocks.
+    /// The devices this one removed as lost (hex), a recovery or none: the
+    /// group changes they made that stand are listed to undo (D334).
     #[serde(default)]
-    lost_at: Option<u64>,
-    /// When the recovery finished, by this device's clock (ms): a lost
-    /// device's work is kept as it arrives for [`AFTER_FINISH`] from then.
-    /// None in a file from before.
+    lost: Vec<String>,
+    /// When the recovery finished, by this device's clock (ms): contacts
+    /// are asked for what they hold of the person's for [`ASKING_FOR`] from
+    /// then. None in a file from before.
     #[serde(default)]
     finished_ms: Option<u64>,
     /// The contacts (hex) who answered what this device asked them for
@@ -106,10 +217,15 @@ struct Recovered {
     /// the person lets go of since stays gone.
     #[serde(default)]
     got: Vec<String>,
-    /// The kept group changes (D84) the person dismissed, each by the
+    /// The kept group changes (D84, D334) the person dismissed, each by the
     /// group it moved to (hex): no longer listed.
     #[serde(default)]
     kept_seen: Vec<String>,
+    /// The members lost devices added who stay (D338) whom the person
+    /// dismissed, each as `space:who` (hex), the space they were added to:
+    /// no longer listed.
+    #[serde(default)]
+    members_seen: Vec<String>,
     /// The kept group changes the person undid, each by the group it moved
     /// to (hex), with the group the undo made.
     #[serde(default)]
@@ -125,6 +241,24 @@ struct Recovered {
     /// entries yet: the helper is kept for them while there is one.
     #[serde(default)]
     handing: Option<Handing>,
+    /// The journals the account named before the recovery (hex): a new one
+    /// was started in their place, and each is taken into it if a host
+    /// gives it back (D246), then left off this list.
+    #[serde(default)]
+    old_journals: Vec<String>,
+    /// The contacts (hex) a session with one of whose devices opened here
+    /// since the recovery: reached again (D242).
+    #[serde(default)]
+    reached: Vec<String>,
+    /// This device came back by the recovery sheet (`restore-from-host`),
+    /// when, by its clock (ms), until the account's `recovery steps`
+    /// setting says so ([`write_steps`]).
+    #[serde(default)]
+    restored_ms: Option<u64>,
+    /// The account's `recovery steps` setting was written for this
+    /// recovery ([`write_steps`]).
+    #[serde(default)]
+    steps_written: bool,
 }
 
 /// What the helper, kept after the finish, hands over: the new root's
@@ -176,26 +310,25 @@ pub fn kept(d: &Daemon) -> bool {
         .is_some_and(|h| !h.guardians.is_empty())
 }
 
-/// How long after a recovery finished what a lost device wrote is kept as
-/// each space arrives. After that, only the person's own `keep-work` keeps
-/// more.
-pub const AFTER_FINISH: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 3600);
-
 /// How long after a recovery finished the device asks its contacts for
 /// what it does not hold of theirs and the person's ([`asks_of`]): each
 /// contact until they answer, and nobody after this.
-pub const ASKING_FOR: std::time::Duration = AFTER_FINISH;
+pub const ASKING_FOR: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 3600);
 
 impl Recovered {
-    fn fresh(&self) -> bool {
-        self.within(AFTER_FINISH)
-    }
-
     /// Whether the recovery finished less than `long` ago. Never, in a
     /// file from before the time was kept.
     fn within(&self, long: std::time::Duration) -> bool {
         self.finished_ms
             .is_some_and(|f| crate::core::now_ms() < f.saturating_add(long.as_millis() as u64))
+    }
+
+    /// The journals named before the recovery, not taken in yet (D246).
+    fn old_journals(&self) -> Vec<SpaceId> {
+        self.old_journals
+            .iter()
+            .filter_map(|k| hex::decode(k).ok()?.try_into().ok())
+            .collect()
     }
 
     /// The keys the recovery removed.
@@ -205,6 +338,96 @@ impl Recovered {
             .filter_map(|k| hex::decode(k).ok()?.try_into().ok())
             .collect()
     }
+}
+
+/// The keys whose group changes that stand are listed to undo: those the
+/// recovery removed, and those this device removed as lost (D334).
+fn lost_keys(r: &Recovered) -> Vec<KeyId> {
+    let mut keys = r.keys();
+    let lost = r.lost.iter();
+    keys.extend(lost.filter_map(|k| hex::decode(k).ok()?.try_into().ok() as Option<KeyId>));
+    keys
+}
+
+/// That the person removed the device `key` as lost, on this device: what
+/// it did to their groups that stands is listed for them to undo, until
+/// they dismiss it (`spaces.md#a-succession-by-a-device-that-is-later-removed`,
+/// D334).
+pub fn note_lost(d: &Daemon, key: &KeyId) {
+    let _one = RECOVERED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut r = load_recovered(d).unwrap_or_default();
+    let k = hex::encode(key);
+    if !r.lost.contains(&k) {
+        r.lost.push(k);
+        save_recovered(d, &r);
+    }
+}
+
+/// Whether a recovery by guardians removed the person's other devices here,
+/// and finished less than [`ASKING_FOR`] ago: the spaces the account lists
+/// that are not here yet are listed for review (`review::list`).
+pub fn recovered_by_guardians(d: &Daemon) -> bool {
+    load_recovered(d).is_some_and(|r| !r.forgotten.is_empty() && r.within(ASKING_FOR))
+}
+
+/// The journals the account named before a recovery by guardians here, a
+/// new one started in their place, that a host has not given back yet
+/// (D246): each is taken in as it comes ([`crate::journal::tend`]), and
+/// is never asked of a contact nor listed for review as a group.
+pub fn old_journals(d: &Daemon) -> Vec<SpaceId> {
+    load_recovered(d)
+        .map(|r| r.old_journals())
+        .unwrap_or_default()
+}
+
+/// That the old journal `old` was taken in (D246): it leaves the list.
+pub fn old_journal_taken(d: &Daemon, old: &SpaceId) {
+    update_recovered(d, |r| r.old_journals.retain(|o| *o != hex::encode(old)));
+}
+
+/// Whether `who` is a contact still to reach after a recovery by guardians
+/// here (`hosts.md#restore`, D242): every contact of the returned account
+/// is, until a session with one of their devices opens on this device
+/// ([`reached`]) or the person refuses them. No time limits it.
+pub fn unreached(d: &Daemon, c: &account::ContactRecord) -> bool {
+    !c.refused
+        && load_recovered(d).is_some_and(|r| {
+            !r.forgotten.is_empty() && !r.reached.contains(&hex::encode(c.identity))
+        })
+}
+
+/// Whether `who` is still to reach after a recovery by guardians here, as
+/// [`unreached`] says, refused or not.
+pub fn unreached_identity(d: &Daemon, who: &[u8; 32]) -> bool {
+    load_recovered(d)
+        .is_some_and(|r| !r.forgotten.is_empty() && !r.reached.contains(&hex::encode(who)))
+}
+
+/// A session with a device of `who`, a contact, opened here: after a
+/// recovery by guardians, they are reached (D242), and leave the list of
+/// those to reach again for good.
+pub fn reached(d: &Daemon, who: &[u8; 32]) {
+    let _one = RECOVERED.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(mut r) = load_recovered(d) else {
+        return;
+    };
+    let w = hex::encode(who);
+    if r.forgotten.is_empty() || r.reached.contains(&w) {
+        return;
+    }
+    r.reached.push(w);
+    save_recovered(d, &r);
+    tracing::info!(
+        "reached {} again since the recovery",
+        crate::core::short(who)
+    );
+}
+
+/// After the person's review kept work in a space (D212): what it kept may
+/// name spaces not asked for yet, such as a group they offered a contact
+/// in their relationship, so every contact is asked again ([`asks_of`]).
+pub fn reviewed(d: &Daemon) {
+    update_recovered(d, |r| r.answered.clear());
 }
 
 /// What this device asks `who` for after the person's recovery, not open
@@ -221,13 +444,44 @@ pub fn asks_of(d: &Daemon, who: &[u8; 32]) -> Option<Vec<SpaceId>> {
     Some(unheld(d, &r, who))
 }
 
-/// What there is to ask `who` for, answered or not.
+/// What there is to ask `who` for, answered or not: and every space the
+/// returned account lists that is not here, but other contacts'
+/// relationships (D232) and the journal. The offers the person made in a relationship were
+/// written by the removed devices, and count only once the person has
+/// reviewed it (D212); the account, kept whole, lists the groups, whose
+/// geneses are kept as they come
+/// (`spaces.md#after-a-loss-the-person-reviews-each-space`). A contact
+/// not in one gives nothing of it.
 fn unheld(d: &Daemon, r: &Recovered, who: &[u8; 32]) -> Vec<SpaceId> {
     let core = d.core();
     let declined = core.declined();
     let mut asks = core.own_unheld_with(who);
+    let theirs: Vec<SpaceId> = core
+        .contacts()
+        .iter()
+        .filter(|c| c.identity != *who)
+        .map(|c| c.space)
+        .collect();
+    // nor the journal, which no contact holds (`hosts.md#restore`): it
+    // comes from the person's hosts once paired again, or not at all
+    let mut journals = core.journals_named();
+    journals.extend(r.old_journals());
+    for s in core.listed_in_account() {
+        let open = core.spaces.get(&s).is_some_and(|h| h.space.is_some());
+        let skip = theirs.contains(&s) || journals.contains(&s);
+        if !open && !skip && !asks.contains(&s) {
+            asks.push(s);
+        }
+    }
     asks.retain(|s| !declined.contains(s) && !r.got.contains(&hex::encode(s)));
     asks
+}
+
+/// The same for a device that came back by the words from a device of
+/// `who`'s that stores (`returning.rs`): what they share is no set stored
+/// for the person, since `who` holds it as a member.
+pub(crate) fn shared_with_unheld(d: &Daemon, who: &[u8; 32]) -> Vec<SpaceId> {
+    unheld(d, &Recovered::default(), who)
 }
 
 /// After asking `who` for `asked`: what came is never asked for again, and
@@ -272,12 +526,21 @@ fn update_recovered(d: &Daemon, change: impl FnOnce(&mut Recovered)) -> Option<(
 }
 
 fn load(d: &Daemon) -> Option<Under> {
-    let b = std::fs::read(d.paths.recovering()).ok()?;
+    // the new recovery words: a secret file (D147)
+    let b = match d.paths.read_secret(&d.paths.recovering()) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => {
+            tracing::warn!("the recovery under way: {e}");
+            return None;
+        }
+    };
     serde_json::from_slice(&b).ok()
 }
 
 fn save(d: &Daemon, u: &Under) -> anyhow::Result<()> {
-    crate::paths::write_private(&d.paths.recovering(), &serde_json::to_vec(u)?, 0o600)?;
+    let bytes = cardinal_crypto::Zeroizing::new(serde_json::to_vec(u)?);
+    d.paths.write_secret(&d.paths.recovering(), &bytes)?;
     Ok(())
 }
 
@@ -307,7 +570,7 @@ fn entry_of(u: &Under) -> Option<IdentityEntry> {
 
 fn the_fingerprint(d: &Daemon, phrase: &RecoveryPhrase) -> String {
     fingerprint(
-        &phrase.root_signing_key().public_key(),
+        phrase.root_signing_key().public_key(),
         Some(d.keys.link.public_key()),
     )
 }
@@ -473,15 +736,52 @@ fn usable(log: &IdentityLog, p: &Proposal) -> bool {
             .any(|x| *x == p.policy || log.dag().is_ancestor(&p.policy, x))
 }
 
-/// The proposal to sign, and the device and admin keys the person had as of
-/// its parents, which the `recover` removes: the first usable one, in the
-/// order the helper met the guardians. One not usable yet (its parents
-/// still arriving) or ever (another policy) is passed over.
-fn choose<'a>(log: &IdentityLog, proposals: &'a [Proposal]) -> Option<(&'a Proposal, Vec<KeyId>)> {
-    let p = proposals.iter().find(|p| usable(log, p))?;
-    let at = log_at(log, &p.parents)?;
-    let had = at.state().keys.keys().copied().collect();
-    Some((p, had))
+/// The proposal to sign, the device and admin keys the person had as of
+/// its parents, which the `recover` removes, and the parents the `recover`
+/// names: the first usable one, in the order the helper met the guardians.
+/// One not usable yet (its parents still arriving) or ever (another
+/// policy) is passed over.
+fn choose<'a>(
+    log: &IdentityLog,
+    proposals: &'a [Proposal],
+) -> Option<(&'a Proposal, Vec<KeyId>, Vec<EntryId>)> {
+    proposals.iter().find_map(|p| {
+        if !usable(log, p) {
+            return None;
+        }
+        let at = log_at(log, &p.parents)?;
+        let parents = at.parents_to_write();
+        let from_policy = parents
+            .iter()
+            .any(|x| *x == p.policy || log.dag().is_ancestor(&p.policy, x));
+        if !from_policy {
+            return None;
+        }
+        let had = at.state().keys.keys().copied().collect();
+        Some((p, had, parents))
+    })
+}
+
+/// D263 (`profiles.md#account`, contact field 13): the helper's contact
+/// with a guardian met through an invitation for whomever they named
+/// (32 zero bytes) records the identity recovered once that guardian's
+/// proposal names it, as the guardian's persona recorded it from the
+/// start, so that both sides agree.
+fn name_whom_recovered(h: &Helper, who: &EntryId) {
+    let ops = h.d.core().recovery_named(who, &ANYONE);
+    if ops.is_empty() {
+        return;
+    }
+    let Some(acc) = h.d.core().account_id() else {
+        return;
+    };
+    match h.d.write_and_push(&acc, ops) {
+        Ok(_) => tracing::info!(
+            "the helper's guardians' contacts name whom this recovers: {}",
+            crate::core::short(who)
+        ),
+        Err(e) => tracing::debug!("naming whom this recovers in the helper's contacts: {e:#}"),
+    }
 }
 
 /// Signs the `recover`, on the first proposal that can be signed, and
@@ -520,6 +820,7 @@ async fn carry_round(d: &Arc<Daemon>, h: &Arc<Helper>) -> anyhow::Result<()> {
     let Some(who) = identity_of(&u) else {
         return Ok(());
     };
+    name_whom_recovered(h, &who);
     // Nothing changed at the helper since the last round: nothing to do.
     let seq = *h.d.changed.borrow();
     if u.entry.is_some() && h.seen.swap(seq, std::sync::atomic::Ordering::SeqCst) == seq {
@@ -528,12 +829,15 @@ async fn carry_round(d: &Arc<Daemon>, h: &Arc<Helper>) -> anyhow::Result<()> {
     let (entries, proposals) = gathered(&h.d, &who);
     if u.entry.is_none() {
         let log = working_log(&entries, &who, None);
-        if let Some((p, had)) = log.as_ref().and_then(|l| choose(l, &proposals)) {
+        if let Some((p, had, parents)) = log.as_ref().and_then(|l| choose(l, &proposals)) {
             let phrase = phrase_of(&u)?;
             let root = phrase.root_signing_key();
+            // never an entry whose signature this device cannot check, nor
+            // one descending from it (D211): those of the proposal's past
+            // it can check, at their heads
             let e = recover_entry(
                 &who,
-                &p.parents,
+                &parents,
                 &root,
                 &[],
                 d.keys.link.public_key(),
@@ -607,7 +911,7 @@ async fn carry_round(d: &Arc<Daemon>, h: &Arc<Helper>) -> anyhow::Result<()> {
 pub(crate) fn recover_entry(
     identity: &EntryId,
     parents: &[EntryId],
-    root: &cardinal_crypto::SigningKey,
+    root: &cardinal_crypto::RootKey,
     keep: &[KeyId],
     link: &HybridPublicKey,
     policy: EntryId,
@@ -634,6 +938,9 @@ struct Standing {
     confirmed: usize,
     threshold: u64,
     in_effect: bool,
+    /// The policy's delay, in seconds, doubled after an objection
+    /// (`identity.md#how-guardians-act`).
+    delay: u64,
 }
 
 fn standing(h: Option<&Arc<Helper>>, u: &Under) -> Option<(Standing, Option<IdentityLog>)> {
@@ -649,6 +956,7 @@ fn standing(h: Option<&Arc<Helper>>, u: &Under) -> Option<(Standing, Option<Iden
         confirmed: 0,
         threshold: 0,
         in_effect: false,
+        delay: 0,
     };
     if let (Some(log), Some(e)) = (log.as_ref(), mine.as_ref()) {
         if let Some(r) = log.recovery(&e.id()) {
@@ -656,6 +964,8 @@ fn standing(h: Option<&Arc<Helper>>, u: &Under) -> Option<(Standing, Option<Iden
                 s.endorsed = log.endorsed_by(&r.entry, &p, &[]).len();
                 s.confirmed = log.confirmed_by(&r.entry, &p, &[]).len();
                 s.threshold = p.threshold;
+                let objected = crate::guardians::objected(log, &r.entry);
+                s.delay = p.delay.saturating_mul(if objected { 2 } else { 1 });
             }
             s.in_effect = log.state().in_effect.contains(&r.entry);
         }
@@ -664,18 +974,59 @@ fn standing(h: Option<&Arc<Helper>>, u: &Under) -> Option<(Standing, Option<Iden
 }
 
 /// The devices to pair again, by the name the account gives each, if it
-/// remembers one.
+/// remembers one. One paired again already (D270) has its node carried to
+/// its new key, and the old one deleted: it is listed `back`, by the name
+/// the deleted node had, which it has again.
 fn pair_again_of(d: &Daemon, keys: &[String]) -> Vec<crate::api::PairAgain> {
-    let names = d.core().device_names();
+    let (names, carried) = device_names_back(d);
     keys.iter()
         .filter_map(|k| {
             let key: Option<KeyId> = hex::decode(k).ok().and_then(|b| b.try_into().ok());
+            let back = key.and_then(|key| carried.get(&key).cloned());
             Some(crate::api::PairAgain {
                 key: short_key(k)?,
-                name: key.and_then(|key| names.get(&key).cloned()),
+                name: key
+                    .and_then(|key| names.get(&key).cloned())
+                    .or_else(|| back.clone()),
+                back: back.map(|_| true),
             })
         })
         .collect()
+}
+
+/// The names the account gives the person's devices, by key: of the device
+/// nodes in place, and of those deleted with no node of the key in place,
+/// which a device paired again carried to its new key (D270).
+fn device_names_back(d: &Daemon) -> (BTreeMap<KeyId, String>, BTreeMap<KeyId, String>) {
+    let core = d.core();
+    let mut live = BTreeMap::new();
+    let mut gone = BTreeMap::new();
+    if let Some(acc) = core.account().and_then(|h| h.space.as_ref()) {
+        let st = acc.state();
+        for n in st.children(&cardinal_space::ROOT) {
+            if n.kind != cardinal_space::entry::NodeKind::Uint(account::DEVICE) {
+                continue;
+            }
+            let key: Option<KeyId> = n
+                .field(1)
+                .and_then(|v| v.as_bytes())
+                .and_then(|b| b.try_into().ok());
+            let name = n
+                .field(2)
+                .and_then(|v| v.as_text())
+                .unwrap_or("")
+                .to_owned();
+            if let Some(key) = key {
+                if n.deleted {
+                    gone.insert(key, name);
+                } else {
+                    live.insert(key, name);
+                }
+            }
+        }
+    }
+    gone.retain(|k, _| !live.contains_key(k));
+    (live, gone)
 }
 
 /// The start of a key kept in hex, as a reply gives it: its first eight
@@ -692,7 +1043,281 @@ fn short_key(k: &str) -> Option<[u8; 8]> {
     }
 }
 
-/// `cardinal recover`: what is under way on this device, or the devices
+/// The setting in the person's journal that holds where their last
+/// recovery has got to (clients.md, "The service holds where the recovery
+/// has got to"; `profiles.md#journal-settings`, D301): journal kind 5,
+/// its value a record `{1: begun, ms by the writer's clock, 2: by the
+/// sheet, 3: the device that came back, 4: steps set aside [uint], 5:
+/// devices no longer had [key], 6: devices still had [key]}`. One per
+/// recovery: a device that recovers deletes any before it writes its own;
+/// where there are more, the latest `begun` counts.
+pub const STEPS: &str = cardinal_space::journal::RECOVERY_STEPS;
+
+/// What [`STEPS`] holds.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Steps {
+    /// 1: when the recovery began, ms by the writer's clock.
+    pub begun: u64,
+    /// 2: whether it was by the sheet.
+    pub sheet: bool,
+    /// 3: the device that came back.
+    pub device: Option<[u8; 32]>,
+    /// 4: the steps set aside, of 5 to 7.
+    pub set_aside: Vec<u64>,
+    /// 5: the devices the person no longer has.
+    pub no_longer_had: Vec<[u8; 32]>,
+    /// 6: the devices the person still has after the sheet.
+    pub still_had: Vec<[u8; 32]>,
+}
+
+impl Steps {
+    /// The setting's value, as [`STEPS`] holds it.
+    pub fn to_value(&self) -> cardinal_encoding::Value {
+        let keys = |v: &[[u8; 32]]| cardinal_encoding::Value::list(v.iter().map(|k| k.to_vec()));
+        cardinal_encoding::Value::Record(
+            cardinal_encoding::Record::new()
+                .with(1, self.begun)
+                .with(2, self.sheet)
+                .with_opt(3, self.device.map(|k| k.to_vec()))
+                .with(
+                    4,
+                    cardinal_encoding::Value::list(self.set_aside.iter().copied()),
+                )
+                .with(5, keys(&self.no_longer_had))
+                .with(6, keys(&self.still_had)),
+        )
+    }
+
+    /// Read as written; anything else, such as no `begun` or a step set
+    /// aside outside 5 to 7, is malformed, and no steps at all: the
+    /// setting counts as not written (D311).
+    pub fn read(v: &cardinal_encoding::Value) -> Option<Steps> {
+        let r = v.as_record()?;
+        let keys = |n: u64| -> Option<Vec<[u8; 32]>> {
+            r.opt_list(n)
+                .ok()?
+                .unwrap_or_default()
+                .iter()
+                .map(|k| k.as_bytes()?.try_into().ok())
+                .collect()
+        };
+        Some(Steps {
+            begun: r.uint(1).ok()?,
+            sheet: r.opt_bool(2).ok()?.unwrap_or(false),
+            device: r.opt_bytes_n::<32>(3).ok()?,
+            set_aside: r
+                .opt_list(4)
+                .ok()?
+                .unwrap_or_default()
+                .iter()
+                .map(|s| s.as_uint().filter(|s| (5..=7).contains(s)))
+                .collect::<Option<_>>()?,
+            no_longer_had: keys(5)?,
+            still_had: keys(6)?,
+        })
+    }
+}
+
+/// The [`STEPS`] settings of a journal's state: each node, with what it
+/// holds, the latest begun first.
+fn steps_in(st: &cardinal_space::State) -> Vec<(cardinal_space::NodeId, Steps)> {
+    let mut v: Vec<_> = cardinal_space::journal::settings_starting(st, STEPS)
+        .into_iter()
+        .filter(|(_, name, _)| name == STEPS)
+        .filter_map(|(n, _, v)| Some((n, Steps::read(&v)?)))
+        .collect();
+    v.sort_by_key(|x| std::cmp::Reverse(x.1.begun));
+    v
+}
+
+/// Where the person's last recovery has got to, as the journal holds it:
+/// of every journal read, the latest begun.
+fn steps(d: &Daemon) -> Option<Steps> {
+    let core = d.core();
+    core.journal_states()
+        .into_iter()
+        .flat_map(steps_in)
+        .map(|(_, s)| s)
+        .max_by_key(|s| s.begun)
+}
+
+/// After a recovery here, by guardians or by the sheet: writes the
+/// journal's [`STEPS`] for it, once the journal is here, in place of any
+/// before (D301). After a recovery by guardians that is the new journal,
+/// started at once; after `restore-from-host`, the journal once it
+/// arrives. Each device of the person's then reads where the recovery has
+/// got to there.
+fn write_steps(d: &Arc<Daemon>) {
+    let Some(r) = load_recovered(d) else {
+        return;
+    };
+    let begun = match (r.restored_ms, r.forgotten.is_empty()) {
+        (Some(t), true) => t,
+        (_, false) => r.finished_ms.unwrap_or_else(crate::core::now_ms),
+        _ => return,
+    };
+    if r.steps_written || d.core().identity.is_none() || d.core().journal_id().is_none() {
+        return;
+    }
+    let s = Steps {
+        begun,
+        sheet: r.forgotten.is_empty(),
+        device: Some(d.keys.key()),
+        ..Steps::default()
+    };
+    let written = crate::journal::write(d, |st| {
+        let mut ops: Vec<_> = steps_in(st)
+            .into_iter()
+            .map(|(n, _)| cardinal_space::SpaceOp::delete(n))
+            .collect();
+        ops.push(cardinal_space::journal::create_setting(STEPS, s.to_value()));
+        ops
+    });
+    match written {
+        Ok(_) => {
+            update_recovered(d, |r| r.steps_written = true);
+        }
+        Err(e) => tracing::debug!("keeping where the recovery has got to: {e:#}"),
+    }
+}
+
+/// After `restore-from-host` (`hosts.md#restore`): this device came back by
+/// the recovery sheet. The journal's [`STEPS`] says so once it arrives.
+pub fn restored(d: &Arc<Daemon>) {
+    save_recovered(
+        d,
+        &Recovered {
+            restored_ms: Some(crate::core::now_ms()),
+            ..Recovered::default()
+        },
+    );
+    write_steps(d);
+}
+
+/// Whether [`restored`] was noted here.
+pub fn is_restored(d: &Daemon) -> bool {
+    load_recovered(d).is_some_and(|r| r.restored_ms.is_some())
+}
+
+/// The start of each key, as replies give a device's.
+fn starts(keys: &[[u8; 32]]) -> Vec<[u8; 8]> {
+    keys.iter()
+        .map(|k| k[..8].try_into().expect("8 of 32"))
+        .collect()
+}
+
+/// `recover-steps`: the person sets a step of 5 to 7 aside or takes it up
+/// again, or says of a device that they no longer have it or still have
+/// it; held in the journal's [`STEPS`], for every device of theirs. Where
+/// a recovery here has not written them yet, this writes them first, so
+/// that the person's word is not refused for a slow journal (D300).
+pub fn set_steps(
+    d: &Arc<Daemon>,
+    step: Option<u64>,
+    set_aside: bool,
+    device: Option<&[u8]>,
+    had: bool,
+) -> anyhow::Result<crate::api::RecoverStepsReply> {
+    if steps(d).is_none() {
+        write_steps(d);
+    }
+    let mut s = steps(d)
+        .ok_or_else(|| anyhow::anyhow!("there is no recovery to carry on; nothing was changed"))?;
+    anyhow::ensure!(
+        step.is_some() || device.is_some(),
+        "say which step or which device"
+    );
+    if let Some(n) = step {
+        anyhow::ensure!(
+            (5..=7).contains(&n),
+            "only steps 5 to 7 can be set aside; nothing was changed"
+        );
+        s.set_aside.retain(|x| *x != n);
+        if set_aside {
+            s.set_aside.push(n);
+            s.set_aside.sort_unstable();
+        }
+    }
+    if let Some(given) = device {
+        anyhow::ensure!(
+            (8..=32).contains(&given.len()),
+            "give a device by its key, or the first 8 bytes of it or more"
+        );
+        // any key the person's log ever named for a device or admin device
+        let keys: Vec<KeyId> = {
+            let core = d.core();
+            let ident = core
+                .identity
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("this device has no identity yet"))?;
+            let mut v: Vec<KeyId> = ident
+                .log
+                .entries()
+                .flat_map(|e| e.ops().to_vec())
+                .filter_map(|o| match o.body() {
+                    cardinal_identity::OpBody::AddKey { key, power, .. } if *power < 3 => {
+                        Some(*key)
+                    }
+                    _ => None,
+                })
+                .collect();
+            v.sort_unstable();
+            v.dedup();
+            v
+        };
+        let found: Vec<KeyId> = keys.into_iter().filter(|k| k.starts_with(given)).collect();
+        let key = match found.as_slice() {
+            [k] => *k,
+            [] => anyhow::bail!("that is none of your devices; nothing was changed"),
+            _ => anyhow::bail!("that names more than one of your devices; give more of its key"),
+        };
+        s.no_longer_had.retain(|k| *k != key);
+        s.still_had.retain(|k| *k != key);
+        if had {
+            s.still_had.push(key);
+        } else {
+            s.no_longer_had.push(key);
+        }
+    }
+    // on the node of the latest begun in the journal written to, which
+    // holds it once two named at once are one
+    crate::journal::write(d, |st| {
+        let value = s.to_value();
+        match steps_in(st).into_iter().find(|(_, x)| x.begun == s.begun) {
+            Some((node, _)) => vec![cardinal_space::SpaceOp::set(node, 2, Some(value))],
+            None => vec![cardinal_space::journal::create_setting(STEPS, value)],
+        }
+    })?;
+    Ok(crate::api::RecoverStepsReply {
+        set_aside: s.set_aside.clone(),
+        no_longer_had: starts(&s.no_longer_had),
+        still_had: starts(&s.still_had),
+    })
+}
+
+/// When the guardians may confirm, by this device's clock (ms), once
+/// enough endorsed: the delay after this device first saw that, noted in
+/// `u` now if it was not yet (clients.md, step 3).
+fn confirm_from(d: &Daemon, u: &mut Under, s: Option<&Standing>) -> Option<u64> {
+    let s = s?;
+    if s.threshold == 0 || (s.endorsed as u64) < s.threshold {
+        return None;
+    }
+    let since = match u.enough_since {
+        Some(t) => t,
+        None => {
+            let t = crate::core::now_ms();
+            u.enough_since = Some(t);
+            if let Err(e) = save(d, u) {
+                tracing::debug!("noting when enough endorsed: {e:#}");
+            }
+            t
+        }
+    };
+    Some(since.saturating_add(s.delay.saturating_mul(1000)))
+}
+
+/// `cardinal2 recover`: what is under way on this device, or the devices
 /// the last recovery left to pair again.
 pub fn status(d: &Arc<Daemon>) -> anyhow::Result<crate::api::RecoverReply> {
     let Some(u) = load(d) else {
@@ -701,13 +1326,24 @@ pub fn status(d: &Arc<Daemon>) -> anyhow::Result<crate::api::RecoverReply> {
             d.bump();
         }
         let r = load_recovered(d).unwrap_or_default();
+        write_steps(d);
+        let steps = steps(d);
+        // the new words, after a recovery here, until they are written
+        // down (D199)
+        let (words, words_unreadable) = words_kept(d);
         return Ok(crate::api::RecoverReply {
             pair_again: Some(pair_again_of(d, &r.pair_again)),
             // as the spaces arrive, after the finish
             lost_devices: Some(lost_of(d)),
-            lost_at: r.lost_at,
             kept_changes: Some(kept_of(d, &r)),
+            kept_members: kept_members_of(d, &r, &lost_keys(&r)),
             not_heard: Some(not_heard_of(d, &r)),
+            words,
+            words_unreadable,
+            set_aside: steps.as_ref().map(|s| s.set_aside.clone()),
+            no_longer_had: steps.as_ref().map(|s| starts(&s.no_longer_had)),
+            still_had: steps.as_ref().map(|s| starts(&s.still_had)),
+            restored: steps.as_ref().and_then(|s| s.sheet.then_some(true)),
             ..cardinal_interface::new!(crate::api::RecoverReply { under_way: false })
         });
     };
@@ -733,6 +1369,7 @@ pub fn status(d: &Arc<Daemon>) -> anyhow::Result<crate::api::RecoverReply> {
                 crate::helper::remove_left(&d2);
             });
         }
+        keep_words(d, &u, account_came_back(d));
         let r = load_recovered(d).unwrap_or_default();
         return Ok(crate::api::RecoverReply {
             finished: Some(true),
@@ -749,7 +1386,11 @@ pub fn status(d: &Arc<Daemon>) -> anyhow::Result<crate::api::RecoverReply> {
         (Some(h), Some(who)) => usize::from(account_back(&h.d.core(), &who)),
         _ => 0,
     };
+    let mut u = u;
+    let confirm_from_ms = confirm_from(d, &mut u, s.as_ref());
     Ok(crate::api::RecoverReply {
+        confirm_from_ms,
+        now_ms: confirm_from_ms.map(|_| crate::core::now_ms()),
         identity: u.identity.as_deref().and_then(identity_bytes),
         fingerprint: Some(the_fingerprint(d, &phrase)),
         helper: Some(h.is_some()),
@@ -790,7 +1431,7 @@ fn identity_bytes(h: &str) -> Option<[u8; 32]> {
     id
 }
 
-/// `cardinal recover start [CODE] [--identity ID]`: starts a recovery if
+/// `cardinal2 recover start [CODE] [--identity ID]`: starts a recovery if
 /// none is under way, and with CODE, a guardian's recovery invitation,
 /// meets that guardian through the helper. `identity` is whom to recover,
 /// where no code says.
@@ -842,6 +1483,8 @@ pub async fn start(
         entry: None,
         forgotten: Vec::new(),
         finishing: false,
+        words_written: false,
+        enough_since: None,
     });
     let who = invitation.as_ref().and_then(|i| i.recovery_of).or(named);
     if let Some(who) = who {
@@ -877,7 +1520,7 @@ pub async fn start(
     })
 }
 
-/// `cardinal recover invite [--address ADDR]`: an invitation for a
+/// `cardinal2 recover invite [--address ADDR]`: an invitation for a
 /// guardian to take up on their device, where the two are together. It
 /// names whom this device recovers, so only a guardian of theirs answers
 /// it.
@@ -905,7 +1548,7 @@ pub async fn invite(
     })
 }
 
-/// `cardinal recover cancel`: gives up the recovery under way on this
+/// `cardinal2 recover cancel`: gives up the recovery under way on this
 /// device: the words, the `recover`, and the helper with everything it
 /// had go. The person tells each guardian not to confirm it.
 pub async fn cancel(d: &Arc<Daemon>) -> anyhow::Result<crate::api::RecoverCancelReply> {
@@ -924,15 +1567,25 @@ pub async fn cancel(d: &Arc<Daemon>) -> anyhow::Result<crate::api::RecoverCancel
     Ok(crate::api::RecoverCancelReply { fingerprint: fp })
 }
 
-/// `cardinal recover finish`: becomes the person's device once the
+/// `cardinal2 recover finish`: becomes the person's device once the
 /// recovery is in effect, from the log the guardians carried, with new
 /// account and files spaces. The recovery kept none of the old devices:
 /// they are listed, to pair again.
 pub async fn finish(
     d: &Arc<Daemon>,
     without_account: bool,
-    lost_at: Option<u64>,
 ) -> anyhow::Result<crate::api::RecoverFinishReply> {
+    // finished here already: the words again, until they are written down
+    // (D199)
+    if let Some((k, r)) = finished_again(d)? {
+        return Ok(crate::api::RecoverFinishReply {
+            words: k.words,
+            account: k.account,
+            pair_again: pair_again_of(d, &r.pair_again),
+            lost_devices: lost_of(d),
+            not_heard: Some(not_heard_of(d, &r)),
+        });
+    }
     not_set_up(d)?;
     let mut u = load(d).ok_or_else(|| {
         anyhow::anyhow!("no recovery is under way here; start one with a guardian's invitation")
@@ -983,7 +1636,7 @@ pub async fn finish(
          go on without it, and start with an empty account."
     );
     // From here this device may become the person's at any moment: if it
-    // stops before the end, `cardinal recover` shows the words.
+    // stops before the end, `cardinal2 recover` shows the words.
     u.finishing = true;
     save(d, &u)?;
     save_recovered(
@@ -991,7 +1644,6 @@ pub async fn finish(
         &Recovered {
             pair_again: u.forgotten.clone(),
             forgotten: u.forgotten.clone(),
-            lost_at,
             finished_ms: Some(crate::core::now_ms()),
             ..Recovered::default()
         },
@@ -1022,6 +1674,7 @@ pub async fn finish(
     );
     update_recovered(d, |r| r.handing = Some(handing));
     let back = from_guardians(d, log, &u.words, given, logs).await?;
+    update_recovered(d, |r| r.account_back = Some(back));
     // What the account remembers, if it came back; else the keys removed.
     let pair_again = match back {
         true => remembered(d),
@@ -1035,12 +1688,14 @@ pub async fn finish(
     // secrets they held are made anew (`hosts.md#local-discovery`).
     after_removal(d, &forgotten_links(&log_links, &u.forgotten));
     // What the removed devices wrote is set aside, as after any recovery
-    // that kept none of them: kept up to when they were lost, if the
-    // person says, as each space arrives ([`tend_recovered`]).
+    // that kept none of them, for the person to review, space by space
+    // (D212); the genesis of each space the account lists is kept at once,
+    // as each space arrives ([`tend_recovered`]).
     tend_recovered(d);
     let set_aside = lost_of(d);
     // The guardians see each other's confirmations before the helper goes.
     last_carry(d).await;
+    keep_words(d, &u, back);
     let _ = std::fs::remove_file(d.paths.recovering());
     // and each who confirmed holds this device's first entries, or the
     // helper is kept until they do
@@ -1076,13 +1731,12 @@ fn complete_install(d: &Arc<Daemon>, u: &Under) -> anyhow::Result<()> {
             if !crate::core::has_identity(&hp) {
                 return Ok(());
             }
-            let keys = Arc::new(crate::keys::Keys::load_or_create(&hp.device_key())?);
+            let keys = Arc::new(crate::keys::Keys::open(&hp)?);
             let mut hc = crate::core::Core::load(&hp, keys)?;
             hc.takes_recovery_copies = true;
             copies_in(&hc, &who)
         }
     };
-    let labels: Vec<[u8; 32]> = given.iter().map(|(l, _)| *l).collect();
     {
         let mut core = d.core();
         for (label, sealed) in &given {
@@ -1090,7 +1744,8 @@ fn complete_install(d: &Arc<Daemon>, u: &Under) -> anyhow::Result<()> {
                 tracing::warn!("a set a guardian gave back: {e:#}");
             }
         }
-        core.keep_given_back(&labels)?;
+        // the account whole; the rest waits for the person's review
+        core.keep_account_back()?;
         if core.account_id().is_none() {
             let config = crate::config::Config::load(&d.paths.config())?;
             let keys = d.keys.clone();
@@ -1135,12 +1790,14 @@ fn forgotten_links(links: &[(KeyId, [u8; 32])], forgotten: &[String]) -> Vec<[u8
         .collect()
 }
 
-/// After a recovery removed every old device: each that was a host leaves
-/// the reach lists that name it, with its tokens, as when the person
-/// removes one; and the discovery and presence secrets, which those
+/// After devices were removed, one by the person or every old one by a
+/// recovery: each that was a host leaves the reach lists that name it,
+/// with its tokens; and the discovery and presence secrets, which those
 /// devices held, are made anew, the presence secret given again to each
 /// trusted contact, and the advertisements follow (`hosts.md#local-discovery`).
-fn after_removal(d: &Arc<Daemon>, links: &[[u8; 32]]) {
+/// Kept, they would let whoever holds a removed device recognize the
+/// person's other devices nearby for as long as the secrets stood.
+pub(crate) fn after_removal(d: &Arc<Daemon>, links: &[[u8; 32]]) {
     for l in links {
         crate::mailbox::take_out_removed(d, l);
     }
@@ -1172,32 +1829,109 @@ fn after_removal(d: &Arc<Daemon>, links: &[[u8; 32]]) {
         &fresh,
     ));
     if let Err(e) = d.write_and_push(&acc, ops) {
-        tracing::warn!("cannot renew the discovery secrets after the recovery: {e:#}");
+        tracing::warn!("cannot renew the discovery secrets after the removal: {e:#}");
         return;
     }
     // a new presence secret, given where it is due
     crate::presence::keep(d);
-    tracing::info!("new discovery and presence secrets, after the recovery");
+    tracing::info!("new discovery and presence secrets, after the removal");
 }
 
-/// What the recovery's removed devices wrote, as spaces arrive after the
-/// finish: kept up to when the person said they were lost, but for their
-/// successions that nothing kept before the loss, which so fall: the old
-/// space stands again, and whoever followed returns to it
-/// (`spaces.md#a-succession-by-a-device-that-is-later-removed`). A keep
-/// written before the loss, by another of their devices, is kept whenever
-/// written, and what it kept stands. The
-/// person's `leave`s are kept whenever they were written, and however long
-/// after the finish a space comes: unkept, the person would be in every
-/// group they left again, and served it.
+/// What a recovery by guardians keeps at once of what the removed devices
+/// wrote, as spaces arrive after the finish, however late: the genesis of
+/// each space the returned account lists (`spaces.md#after-a-loss-the-person-reviews-each-space`,
+/// "The genesis first", D212), so a relationship or a group the person
+/// started carries on in the same space; and each `keep` another of their
+/// devices wrote before the loss, written again: a succession kept so
+/// stands (`spaces.md#a-succession-by-a-device-that-is-later-removed`).
+/// Everything else waits for the person's review; a succession nothing
+/// kept falls, the old space stands again, and whoever followed returns.
 pub fn tend_recovered(d: &Arc<Daemon>) {
+    // where the recovery has got to, in the account once it is here
+    write_steps(d);
     // A keep written here can make a succession count that did not when
     // its space arrived, and the space was judged then, before the keep
     // (`Daemon::ingest` follows first): it is judged again now, or the
     // device would wait for something else to arrive to move
-    // (`spaces.md#a-succession-by-a-device-that-is-later-removed`).
-    if keep_recovered(d) {
+    // (`spaces.md#a-succession-by-a-device-that-is-later-removed`). The
+    // geneses first: a keep written again may rest on one.
+    let kept = keep_what_others_need(d);
+    if keep_recovered(d) || kept {
         crate::following::follow(d);
+    }
+}
+
+/// One pass of [`keep_for_others`] at a time: each reads what was gone
+/// through, and writes it.
+static GOING_THROUGH: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Keeps at once, unasked, what others rest on of what this person's
+/// removed devices wrote, in the spaces held here
+/// (`spaces.md#after-a-loss-the-person-reviews-each-space`, "The genesis and
+/// the members first", D338; `core/for_others.rs`): with a removal this
+/// device writes, when it learns of one, as spaces first held since arrive,
+/// and on a start.
+pub fn keep_for_others(d: &Arc<Daemon>) {
+    if keep_what_others_need(d) {
+        // a group whose genesis counts again may have moved on
+        crate::following::follow(d);
+    }
+}
+
+/// [`keep_for_others`], but for judging the spaces again; whether anything
+/// was written.
+fn keep_what_others_need(d: &Arc<Daemon>) -> bool {
+    let removed = {
+        let core = d.core();
+        let st = core.identity.as_ref().map(|i| i.state());
+        st.is_some_and(|s| s.removed().next().is_some())
+    };
+    if !removed {
+        return false;
+    }
+    let written = {
+        let _one = GOING_THROUGH.lock().unwrap_or_else(|e| e.into_inner());
+        let mut gone = load_gone(d);
+        let before = gone.clone();
+        let written = d.core().keep_for_others(&mut gone);
+        if gone != before {
+            save_gone(d, &gone);
+        }
+        written
+    };
+    let any = !written.is_empty();
+    for (space, bytes) in written {
+        d.push(&space, vec![bytes]);
+    }
+    any
+}
+
+/// The removed keys gone through here, by space (`kept-for-others.json`:
+/// key to spaces, in hex).
+fn load_gone(d: &Daemon) -> crate::core::Gone {
+    let read = std::fs::read(d.paths.kept_for_others()).ok();
+    let by_hex: BTreeMap<String, Vec<String>> = read
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    let id = |h: &String| -> Option<[u8; 32]> { hex::decode(h).ok()?.try_into().ok() };
+    let spaces = |v: &Vec<String>| v.iter().filter_map(id).collect();
+    let pairs = by_hex.iter();
+    crate::core::Gone(
+        pairs
+            .filter_map(|(k, v)| Some((id(k)?, spaces(v))))
+            .collect(),
+    )
+}
+
+fn save_gone(d: &Daemon, gone: &crate::core::Gone) {
+    let by_hex: BTreeMap<String, Vec<String>> = gone
+        .0
+        .iter()
+        .map(|(k, v)| (hex::encode(k), v.iter().map(hex::encode).collect()))
+        .collect();
+    let bytes = serde_json::to_vec(&by_hex).unwrap_or_default();
+    if let Err(e) = crate::paths::write_private(&d.paths.kept_for_others(), &bytes, 0o600) {
+        tracing::warn!("cannot keep which removed devices were gone through: {e}");
     }
 }
 
@@ -1216,60 +1950,31 @@ fn keep_recovered(d: &Arc<Daemon>) -> bool {
             d.push(&space, vec![bytes]);
         }
     };
-    let keys = r.keys();
-    let left = d.core().keep_leaves(&keys);
-    match left {
-        Ok(written) => push(written),
-        Err(e) => tracing::debug!("keeping what the person left: {e:#}"),
-    }
     // What the person kept before the loss stands, successions among it:
-    // kept whenever written, and before the rest, so that work in a
-    // successor kept so is kept as ordinary work then
-    let kept = d.core().keep_earlier_keeps(&keys);
+    // kept whenever written
+    let kept = d.core().keep_earlier_keeps(&r.keys());
     match kept {
         Ok(written) => push(written),
         Err(e) => tracing::debug!("keeping what the person kept before: {e:#}"),
     }
-    // the rest as spaces arrive only for a while after the finish: then by
-    // the person's own `keep-work` (a thief sets the clock those entries
-    // give)
-    if let Some(up_to) = r.lost_at.filter(|_| r.fresh()) {
-        for k in keys {
-            // the core is let go before what was written is pushed
-            let kept = d.core().keep_work(&k, Some(up_to));
-            match kept {
-                Ok((written, _)) => push(written),
-                Err(e) => tracing::debug!("keeping what a lost device wrote: {e:#}"),
-            }
-        }
-    }
     any
 }
 
-/// `recover-lost-at` (`lost_at`): when the person lost the devices the
-/// recovery removed, said after the finish: what they wrote up to then is
-/// kept, as each space arrives.
-pub fn set_lost_at(
-    d: &Arc<Daemon>,
-    lost_at: Option<u64>,
-) -> anyhow::Result<crate::api::LostDevicesReply> {
-    update_recovered(d, |r| r.lost_at = lost_at)
-        .ok_or_else(|| anyhow::anyhow!("no recovery took place here"))?;
-    tend_recovered(d);
-    Ok(crate::api::LostDevicesReply {
-        lost_devices: lost_of(d),
-    })
+/// The group changes that stand though the device that made them was lost
+/// (D84, D334), that the person has not dismissed, latest first: "Your lost
+/// phone removed Cy from Garden club. Undo, if this wasn't you."
+fn kept_of(d: &Daemon, r: &Recovered) -> Vec<crate::api::KeptChange> {
+    kept_by_keys(d, r, &lost_keys(r))
 }
 
-/// The group changes kept after the recovery (D84) that the person has not
-/// dismissed: "These changes were confirmed by your old devices before you
-/// lost them. Undo any you don't recognise."
-fn kept_of(d: &Daemon, r: &Recovered) -> Vec<crate::api::KeptChange> {
-    if r.forgotten.is_empty() {
-        return Vec::new();
-    }
+/// Those of the devices `keys` alone, as a removal of one gives them.
+pub fn kept_changes_of(d: &Daemon, keys: &[KeyId]) -> Vec<crate::api::KeptChange> {
+    kept_by_keys(d, &load_recovered(d).unwrap_or_default(), keys)
+}
+
+fn kept_by_keys(d: &Daemon, r: &Recovered, keys: &[KeyId]) -> Vec<crate::api::KeptChange> {
     let core = d.core();
-    core.kept_after_recovery(&r.keys())
+    core.standing_changes_of(keys)
         .into_iter()
         .filter(|(_, new)| !r.kept_seen.contains(&hex::encode(new)))
         .filter_map(|(old, new)| {
@@ -1279,22 +1984,83 @@ fn kept_of(d: &Daemon, r: &Recovered) -> Vec<crate::api::KeptChange> {
         .collect()
 }
 
-/// The group change kept after the recovery that moved a group to `to`
-/// (hex), as [`kept_json`] lists it, whether dismissed or not.
+/// The members the lost devices `keys` added who stay though nothing but
+/// this person's `keep` of it vouches for that (D338), not dismissed: "Your
+/// lost phone added Mal to Garden club, as an admin. Take them out, if this
+/// wasn't you." None where there are none.
+fn kept_members_of(
+    d: &Daemon,
+    r: &Recovered,
+    keys: &[KeyId],
+) -> Option<Vec<crate::api::KeptMember>> {
+    if keys.is_empty() {
+        return None;
+    }
+    let core = d.core();
+    let me = core.me()?;
+    let mut out: Vec<crate::api::KeptMember> = core
+        .kept_members(keys)
+        .into_iter()
+        .filter(|m| !r.members_seen.contains(&seen_member(m)))
+        .map(|m| {
+            let sp = core.spaces.get(&m.space).and_then(|h| h.space.as_ref());
+            let owner = sp.and_then(|sp| sp.owner());
+            crate::api::KeptMember {
+                space: m.space,
+                name: core.space_called(&m.space),
+                who: m.who,
+                member: core.member_called(&m.space, &m.who),
+                role: crate::groups::role_name(m.role).into(),
+                mine: owner == Some(me),
+                owner: owner
+                    .filter(|o| *o != me)
+                    .map(|o| core.member_called(&m.space, &o)),
+                device: crate::groups::device_called(&core, &m.device).filter(|n| !n.is_empty()),
+            }
+        })
+        .collect();
+    out.sort_by(|a, b| (&a.name, a.space, &a.member).cmp(&(&b.name, b.space, &b.member)));
+    // the same person, added before the space moved on and again after
+    out.dedup_by(|a, b| a.space == b.space && a.who == b.who);
+    (!out.is_empty()).then_some(out)
+}
+
+/// Those of the device `key` alone, as a removal of it gives them.
+pub fn kept_members_by(d: &Daemon, key: &KeyId) -> Option<Vec<crate::api::KeptMember>> {
+    kept_members_of(d, &load_recovered(d).unwrap_or_default(), &[*key])
+}
+
+/// A kept member as `Recovered::members_seen` holds one.
+fn seen_member(m: &crate::core::KeptMember) -> String {
+    format!("{}:{}", hex::encode(m.from), hex::encode(m.who))
+}
+
+/// What this device keeps of a loss, for a request about the changes that
+/// stand after one: refused where there was none.
+fn after_a_loss(d: &Daemon) -> anyhow::Result<Recovered> {
+    load_recovered(d)
+        .filter(|r| !lost_keys(r).is_empty())
+        .ok_or_else(|| {
+            anyhow::anyhow!("no recovery took place here, and no lost device was removed here")
+        })
+}
+
+/// The group change that moved a group to `to` (hex), as [`kept_of`] lists
+/// it, whether dismissed or not.
 fn kept_change(d: &Daemon, r: &Recovered, to: &[u8]) -> anyhow::Result<SpaceId> {
     let to: SpaceId = to.try_into().ok().ok_or_else(|| {
         anyhow::anyhow!("a kept change is named by the group it moved to, in hex")
     })?;
-    let kept = d.core().kept_after_recovery(&r.keys());
+    let kept = d.core().standing_changes_of(&lost_keys(r));
     anyhow::ensure!(
         kept.iter().any(|(_, new)| *new == to),
-        "that is not a change your old devices confirmed before the recovery"
+        "that is not a change a lost device of yours made that stands"
     );
     Ok(to)
 }
 
-/// `recover-undo`: the person undoes a group change kept after the
-/// recovery (D84), as its owner: a removal by moving the group on again
+/// `recover-undo`: the person undoes a group change that stands after a
+/// loss (D84, D334), as its owner: a removal by moving the group on again
 /// with whoever it dropped added back, a role change by giving the role
 /// before back. A group handed on cannot be taken back: its new owner holds
 /// it. Nothing is asked of anyone, and the change stays listed, undone,
@@ -1307,7 +2073,7 @@ fn kept_change(d: &Daemon, r: &Recovered, to: &[u8]) -> anyhow::Result<SpaceId> 
 /// the offer, which is written once the relationship is here
 /// ([`offer_owed`]).
 pub async fn undo_kept(d: &Arc<Daemon>, to: &[u8]) -> anyhow::Result<crate::api::RecoverUndoReply> {
-    let r = load_recovered(d).ok_or_else(|| anyhow::anyhow!("no recovery took place here"))?;
+    let r = after_a_loss(d)?;
     let to = kept_change(d, &r, to)?;
     if let Some(made) = r.undone.get(&hex::encode(to)) {
         // undone already: the group it made, as the undo answered
@@ -1405,15 +2171,36 @@ pub fn offer_owed(d: &Arc<Daemon>, who: &[u8; 32]) {
 }
 
 /// `recover-kept-seen`: the person dismissed the kept group changes `to`
-/// names (each by the group it moved to): they are no longer listed. One
-/// they were not shown, which came after, stays.
-pub fn kept_seen(d: &Daemon, to: &[bytes::Bytes]) -> anyhow::Result<crate::api::KeptChangesReply> {
-    let r = load_recovered(d).ok_or_else(|| anyhow::anyhow!("no recovery took place here"))?;
+/// names (each by the group it moved to), and the kept members `members`
+/// does (D338): they are no longer listed. One they were not shown, which
+/// came after, stays.
+pub fn kept_seen(
+    d: &Daemon,
+    to: &[bytes::Bytes],
+    members: &[crate::api::KeptMemberSeen],
+) -> anyhow::Result<crate::api::KeptChangesReply> {
+    let r = after_a_loss(d)?;
     let mut seen = Vec::new();
     for t in to {
         seen.push(hex::encode(kept_change(d, &r, t)?));
     }
+    let kept = d.core().kept_members(&lost_keys(&r));
+    let mut members_seen = Vec::new();
+    for m in members {
+        let these = kept.iter().filter(|k| k.space == m.space && k.who == m.who);
+        let before = members_seen.len();
+        members_seen.extend(these.map(seen_member));
+        anyhow::ensure!(
+            members_seen.len() > before,
+            "that is not someone a lost device of yours added who stays"
+        );
+    }
     update_recovered(d, |r| {
+        for s in members_seen {
+            if !r.members_seen.contains(&s) {
+                r.members_seen.push(s);
+            }
+        }
         for s in seen {
             if !r.kept_seen.contains(&s) {
                 r.kept_seen.push(s);
@@ -1424,7 +2211,34 @@ pub fn kept_seen(d: &Daemon, to: &[bytes::Bytes]) -> anyhow::Result<crate::api::
     let r = load_recovered(d).unwrap_or_default();
     Ok(crate::api::KeptChangesReply {
         kept_changes: kept_of(d, &r),
+        kept_members: kept_members_of(d, &r, &lost_keys(&r)),
     })
+}
+
+/// The person has just said that these hand-ons were theirs
+/// (`group-confirm-move`): where a lost device made one, it is not listed
+/// to them as something to look at, and it could not be undone anyway.
+/// `moves` are the groups left, and `to`, where given, those moved to.
+pub(crate) fn said_theirs(d: &Daemon, moves: &[bytes::Bytes], to: &[bytes::Bytes]) {
+    let Some(r) = load_recovered(d) else {
+        return;
+    };
+    let theirs: Vec<String> = d
+        .core()
+        .standing_changes_of(&lost_keys(&r))
+        .into_iter()
+        .filter(|(old, new)| {
+            moves
+                .iter()
+                .enumerate()
+                .any(|(i, m)| m[..] == old[..] && to.get(i).is_none_or(|t| t[..] == new[..]))
+        })
+        .map(|(_, new)| hex::encode(new))
+        .filter(|new| !r.kept_seen.contains(new))
+        .collect();
+    if !theirs.is_empty() {
+        update_recovered(d, |r| r.kept_seen.extend(theirs));
+    }
 }
 
 /// The devices the recovery removed, with how much of what each wrote is
@@ -1709,7 +2523,7 @@ fn let_go_removed(d: &Daemon) -> bool {
     true
 }
 
-/// `cardinal recover stop-waiting NAME|--all`: on the person's word, the
+/// `cardinal2 recover stop-waiting NAME|--all`: on the person's word, the
 /// helper kept after the finish stops waiting for one guardian who has not
 /// heard of this device, or for all of them. Their devices then do not
 /// answer this one until they learn of it some other way; nothing else is
@@ -1977,7 +2791,7 @@ async fn hand_round(
 
 /// The sets the guardians' personas gave the helper to hold (D80): the
 /// sealed account and each one's relationship space with the person, by
-/// label, with every sealed entry of each.
+/// label, with every sealed entry of each; the account first.
 fn copies(h: &Helper, who: &EntryId) -> Vec<([u8; 32], Vec<Vec<u8>>)> {
     copies_in(&h.d.core(), who)
 }
@@ -2043,6 +2857,10 @@ fn copies_in(core: &crate::core::Core, who: &EntryId) -> Vec<([u8; 32], Vec<Vec<
             }
         }
     }
+    // the account first: it names the contacts whose logs come before the
+    // other sets (`setup::install_recovered`, D207)
+    let account = account_labels(core, who);
+    labels.sort_by_key(|l| !account.contains(l));
     labels
         .into_iter()
         .map(|l| {
@@ -2076,10 +2894,18 @@ async fn from_guardians(
     let config = crate::config::Config::load(&d.paths.config())?;
     let person = crate::config::default_person();
     let paths = d.paths.clone();
-    let back = tokio::task::spawn_blocking(move || {
+    let (back, old_journals) = tokio::task::spawn_blocking(move || {
         crate::setup::install_recovered(&paths, &all, &copies, &logs, &config, &person)
     })
     .await??;
+    // the journals named before the new one, taken in if a host gives one
+    // back (D246)
+    update_recovered(d, |r| {
+        r.old_journals = old_journals.iter().map(hex::encode).collect();
+    });
+    // the lost devices held the person's guardian keys: they are told whom
+    // for (D247)
+    crate::guardians::note_loss(d);
     crate::control::reload(d)?;
     d.identity_changed();
     // this device in the account, and its placement, as for any device
@@ -2102,80 +2928,64 @@ fn remembered(d: &Daemon) -> Vec<String> {
         .collect()
 }
 
-/// `cardinal keep-work DEVICE [--up-to all|TIME]`: what a removed device
-/// of this person's wrote that nothing witnessed, with when it says it
-/// wrote each; with `up_to`, keeps it up to that point (milliseconds since
-/// the epoch, or "all"), as after a recovery that kept none of the old
-/// keys. Only what the person recognizes should be kept: a thief's writes
-/// with a stolen device are among them (`spaces.md#authors`).
-pub fn keep_work(
-    d: &Arc<Daemon>,
-    name: &str,
-    up_to: Option<&str>,
-) -> anyhow::Result<crate::api::KeepWorkReply> {
-    let w = name.trim().to_lowercase();
-    let keys: Vec<KeyId> = d
-        .core()
-        .device_names()
-        .into_iter()
-        .filter(|(k, v)| v.to_lowercase() == w || (!w.is_empty() && hex::encode(k).starts_with(&w)))
-        .map(|(k, _)| k)
-        .collect();
-    let key = match keys.as_slice() {
-        [] => anyhow::bail!("no device was called {name:?}"),
-        [k] => *k,
-        _ => anyhow::bail!("more than one device was called {name:?}; give the start of its key"),
-    };
-    let work = d.core().unwitnessed_work(&key)?;
-    let listed: Vec<crate::api::SetAside> = work
-        .iter()
-        .map(|(s, x, t)| crate::api::SetAside {
-            space: crate::api::short_id(s),
-            entry: crate::api::short_id(x),
-            time_ms: *t,
-        })
-        .collect();
-    let Some(up_to) = up_to else {
-        return Ok(crate::api::KeepWorkReply {
-            kept: 0,
-            set_aside: listed,
-        });
-    };
-    let up_to = match up_to.trim() {
-        "all" => None,
-        t => Some(t.parse::<u64>().map_err(|_| {
-            anyhow::anyhow!("give the point as \"all\" or as a time in milliseconds, as listed")
-        })?),
-    };
-    let (written, kept) = d.core().keep_work(&key, up_to)?;
-    for (space, bytes) in written {
-        d.push(&space, vec![bytes]);
-    }
-    d.bump();
-    Ok(crate::api::KeepWorkReply {
-        kept: kept as u64,
-        set_aside: listed,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use cardinal_crypto::HybridKeyPair;
     use cardinal_identity::{Created, DeviceKeys, Power};
 
+    /// The new recovery words kept here and unreadable are said to be, in
+    /// words for the person, and never taken for words there are none of.
     #[test]
-    fn after_the_window_nothing_more_is_kept() {
-        let now = crate::core::now_ms();
-        let at = |f: Option<u64>| Recovered {
-            finished_ms: f,
-            ..Recovered::default()
+    fn unreadable_recovery_words_are_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = crate::paths::Paths::at(dir.path());
+        assert!(load_words(&paths).unwrap().is_none());
+        let kept = KeptWords {
+            words: "one two three".into(),
+            account: true,
         };
-        assert!(at(Some(now)).fresh());
-        let past = AFTER_FINISH.as_millis() as u64 + 1000;
-        assert!(!at(Some(now - past)).fresh());
-        // a file from before the window was kept keeps nothing
-        assert!(!at(None).fresh());
+        let bytes = serde_json::to_vec(&kept).unwrap();
+        paths.write_secret(&paths.recovery_words(), &bytes).unwrap();
+        assert_eq!(load_words(&paths).unwrap().unwrap().words, kept.words);
+        let under_a_key = [&crate::secrets::MAGIC[..], &[7; 80]].concat();
+        for bad in [&under_a_key[..], b"{", b""] {
+            std::fs::write(paths.recovery_words(), bad).unwrap();
+            let said = load_words(&paths).err().expect("reported").to_string();
+            assert!(said.contains("recovery words are kept on this device"));
+        }
+    }
+
+    /// D311 (`profiles.md#journal-settings`): `recovery steps` not of its
+    /// shape, with no `begun` or a step set aside outside 5 to 7, is
+    /// malformed, and counts as not written.
+    #[test]
+    fn recovery_steps_not_of_their_shape_are_none() {
+        use cardinal_encoding::{Record, Value};
+        let good = Steps {
+            begun: 7,
+            set_aside: vec![5, 7],
+            ..Steps::default()
+        };
+        assert_eq!(Steps::read(&good.to_value()), Some(good.clone()));
+        for set_aside in [vec![4], vec![8], vec![6, 0]] {
+            let bad = Steps {
+                set_aside,
+                ..good.clone()
+            };
+            assert_eq!(Steps::read(&bad.to_value()), None, "{bad:?}");
+        }
+        let Value::Record(r) = good.to_value() else {
+            unreachable!()
+        };
+        let mut no_begun = Record::new();
+        for (k, v) in r.iter() {
+            if *k != 1 {
+                no_begun.insert(*k, v.clone());
+            }
+        }
+        assert_eq!(Steps::read(&Value::Record(no_begun)), None);
+        assert_eq!(Steps::read(&Value::from(true)), None);
     }
 
     /// Someone an undo added back, and who was taken out again before their
@@ -2227,6 +3037,346 @@ mod tests {
         assert!(load_recovered(&d).unwrap().owed.is_empty());
     }
 
+    /// D232 and `hosts.md#restore`: after a recovery by guardians, a
+    /// contact is asked for their own relationship and the groups the
+    /// account lists that are not here; never for the person's
+    /// relationship with another contact, of which they are no member, nor
+    /// for the journal, which no contact holds.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_contact_is_asked_for_neither_anothers_relationship_nor_the_journal() {
+        use cardinal_space::account::{self, Regard};
+        let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+        let (paths, config) = crate::testing::set_up(dirs[0].path());
+        let d = Daemon::start(paths, config).await.unwrap();
+        let other = |dir: &std::path::Path| {
+            let (paths, _) = crate::testing::set_up(dir);
+            let keys = crate::keys::Keys::load_or_create(&paths.device_key()).unwrap();
+            let them = crate::core::Core::load(&paths, Arc::new(keys)).unwrap();
+            (
+                them.me().unwrap(),
+                them.identity.as_ref().unwrap().all_entries(),
+            )
+        };
+        let (bo, bo_log) = other(dirs[1].path());
+        let (cy, cy_log) = other(dirs[2].path());
+        let account = d.core().account_id().unwrap();
+        let journal = d.core().journal_id().expect("a journal with the account");
+        let mut rels = Vec::new();
+        for (who, log, name) in [(bo, &bo_log, "Bo"), (cy, &cy_log, "Cy")] {
+            d.core().ingest_other(who, log).unwrap();
+            let (rel, _) = d.core().create_relationship(&who).unwrap();
+            let contact = account::create_contact(&who, name, &rel, Regard::default());
+            d.write_and_push(&account, vec![contact]).unwrap();
+            rels.push(rel);
+        }
+        let group = [0x6a; 32];
+        d.write_and_push(&account, vec![account::create_space(&group, "Choir")])
+            .unwrap();
+        // as after the recovery: none of them here yet
+        for s in rels.iter().chain([&journal]) {
+            d.core().forget_space(s);
+        }
+        let r = Recovered {
+            forgotten: vec![hex::encode([1u8; 32])],
+            finished_ms: Some(crate::core::now_ms()),
+            ..Recovered::default()
+        };
+        save_recovered(&d, &r);
+        let mut asked = asks_of(&d, &bo).unwrap();
+        asked.sort();
+        let mut want = vec![rels[0], group];
+        want.sort();
+        assert_eq!(asked, want, "his own relationship and the group alone");
+        assert!(!asked.contains(&rels[1]), "never Cy's relationship");
+        assert!(!asked.contains(&journal), "never the journal");
+        let _ = d.stopping.send(true);
+    }
+
+    /// Someone else, on their own device: their identity and its log.
+    fn someone(dir: &std::path::Path) -> ([u8; 32], Vec<Vec<u8>>) {
+        let (paths, _) = crate::testing::set_up(dir);
+        let keys = crate::keys::Keys::load_or_create(&paths.device_key()).unwrap();
+        let them = crate::core::Core::load(&paths, Arc::new(keys)).unwrap();
+        (
+            them.me().unwrap(),
+            them.identity.as_ref().unwrap().all_entries(),
+        )
+    }
+
+    /// `d`'s contact `who`, called `name`, with a relationship.
+    fn a_contact(d: &Arc<Daemon>, who: [u8; 32], log: &[Vec<u8>], name: &str) {
+        use cardinal_space::account::{self, Regard};
+        d.core().ingest_other(who, log).unwrap();
+        let (rel, _) = d.core().create_relationship(&who).unwrap();
+        let account = d.core().account_id().unwrap();
+        let contact = account::create_contact(&who, name, &rel, Regard::default());
+        d.write_and_push(&account, vec![contact]).unwrap();
+    }
+
+    /// D242 (`hosts.md#restore`): after a recovery by guardians every
+    /// contact is `unreached`, with the device that recorded them, until a
+    /// session with one of their devices opens here; refusing one takes
+    /// them off the list too. With no recovery here, nobody is.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn after_a_recovery_every_contact_is_to_reach_again() {
+        let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+        let (paths, config) = crate::testing::set_up(dirs[0].path());
+        let d = Daemon::start(paths, config).await.unwrap();
+        let (bo, bo_log) = someone(dirs[1].path());
+        let (cy, cy_log) = someone(dirs[2].path());
+        a_contact(&d, bo, &bo_log, "Bo");
+        a_contact(&d, cy, &cy_log, "Cy");
+        let shown = |d: &Arc<Daemon>| -> Vec<(String, Option<bool>, Option<String>)> {
+            let mut v: Vec<_> = crate::contacts::list(d, true, false)
+                .contacts
+                .into_iter()
+                .map(|c| (c.name, c.unreached, c.added_by))
+                .collect();
+            v.sort();
+            v
+        };
+        assert_eq!(
+            shown(&d),
+            [("Bo".into(), None, None), ("Cy".into(), None, None)],
+            "no recovery here"
+        );
+        let device = d.config().name.clone();
+        save_recovered(
+            &d,
+            &Recovered {
+                forgotten: vec![hex::encode([1u8; 32])],
+                finished_ms: Some(crate::core::now_ms()),
+                ..Recovered::default()
+            },
+        );
+        assert_eq!(
+            shown(&d),
+            [
+                ("Bo".into(), Some(true), Some(device.clone())),
+                ("Cy".into(), Some(true), Some(device.clone()))
+            ]
+        );
+        // a session with one of Bo's devices opens here
+        reached(&d, &bo);
+        // and the person refuses Cy
+        crate::contacts::set(&d, crate::api::Ref::Typed("Cy"), "refuse").unwrap();
+        assert_eq!(
+            shown(&d),
+            [("Bo".into(), None, None), ("Cy".into(), None, None)]
+        );
+        let _ = d.stopping.send(true);
+    }
+
+    /// D301 (`profiles.md#journal-settings`): after `restore-from-host`,
+    /// where the recovery has got to, `recovery steps`, is written in the
+    /// journal once it is here, by the sheet and naming this device, and
+    /// `recover-steps` changes it there; the account holds none of it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_recovery_steps_are_kept_in_the_journal_not_the_account() {
+        use cardinal_encoding::Value;
+        let dir = tempfile::tempdir().unwrap();
+        let (paths, config) = crate::testing::set_up(dir.path());
+        let d = Daemon::start(paths, config).await.unwrap();
+        restored(&d);
+        let held = |d: &Daemon| {
+            let all = crate::testing::journal_settings(d, "recovery steps");
+            assert!(all.iter().all(|(n, _)| n == "recovery steps"), "{all:?}");
+            all.into_iter().map(|(_, v)| v).collect::<Vec<_>>()
+        };
+        let steps = held(&d);
+        assert_eq!(steps.len(), 1, "{steps:?}");
+        let r = steps[0].as_record().unwrap();
+        assert_eq!(r.get(2), Some(&Value::from(true)), "by the sheet");
+        assert_eq!(r.get(3), Some(&Value::from(d.keys.key().to_vec())));
+        assert!(crate::testing::account_settings(&d, "recovery steps").is_empty());
+        let reply = set_steps(&d, Some(6), true, None, false).unwrap();
+        assert_eq!(reply.set_aside, [6]);
+        let steps = held(&d);
+        assert_eq!(steps.len(), 1, "{steps:?}");
+        assert_eq!(
+            steps[0].as_record().unwrap().get(4),
+            Some(&Value::list([6u64]))
+        );
+        assert!(crate::testing::account_settings(&d, "recovery steps").is_empty());
+        assert_eq!(status(&d).unwrap().set_aside, Some(vec![6]));
+        let _ = d.stopping.send(true);
+    }
+
+    /// D246 (`profiles.md#journal`, "Who holds it"): after a recovery by
+    /// guardians a new journal is started at once and named in place of
+    /// the old, whose space node stays; when a host gives the old one back,
+    /// what the new one lacks of it is copied in, its space node deleted,
+    /// and it is dropped. Before it comes, `review` names it, unheld, as
+    /// the journal, and no contact is asked for it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn after_a_recovery_a_new_journal_takes_in_the_old_one_when_it_comes() {
+        use cardinal_space::{account, journal};
+        let dirs: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
+        let (paths, config) = crate::testing::set_up(dirs[0].path());
+        let d = Daemon::start(paths, config).await.unwrap();
+        let (bo, bo_log) = someone(dirs[1].path());
+        a_contact(&d, bo, &bo_log, "Bo");
+        let old = d.core().journal_id().unwrap();
+        let (dee, group) = ([0xdd; 32], [0x6a; 32]);
+        d.core()
+            .saw_self_name(&dee, "Dee", crate::core::Heard::Hello);
+        d.core()
+            .write_journal(|st| journal::position_ops(st, &group, Some([7; 16])))
+            .unwrap();
+        // and settings (D301): a request dismissed, an earlier recovery's
+        // steps
+        let setting = |name: &str, value: cardinal_encoding::Value| {
+            cardinal_space::SpaceOp::create(
+                cardinal_space::NodeKind::Uint(5),
+                cardinal_space::ROOT,
+                "",
+                cardinal_encoding::Record::new()
+                    .with(1, name)
+                    .with(2, value),
+            )
+        };
+        let dismissed = format!("introductions: dismissed {}", hex::encode([3u8; 16]));
+        let earlier = cardinal_encoding::Value::Record(
+            cardinal_encoding::Record::new().with(1, 1u64).with(2, true),
+        );
+        d.core()
+            .write_journal(|_| {
+                vec![
+                    setting(&dismissed, true.into()),
+                    setting("recovery steps", earlier),
+                ]
+            })
+            .unwrap();
+        // what a host holds of it
+        let held: Vec<Vec<u8>> = {
+            let core = d.core();
+            let sp = core.spaces[&old].space.as_ref().unwrap();
+            sp.sealed_entries().map(|(_, s)| s.encode()).collect()
+        };
+        // the recovery: the old journal is not here, and a new one starts
+        d.core().forget_space(&old);
+        let (named_before, _) = d.core().journal_after_recovery().unwrap();
+        assert_eq!(named_before, [old]);
+        let new = d.core().journal_id().expect("a new journal at once");
+        assert_ne!(new, old);
+        {
+            let core = d.core();
+            assert_eq!(core.journals_named(), [new]);
+            let st = core.account().unwrap().space.as_ref().unwrap().state();
+            assert_eq!(account::space_nodes(st, &old).len(), 1, "still listed");
+            assert!(core.read_positions(&group).is_empty());
+            assert!(core.past_names(&dee).is_empty());
+        }
+        save_recovered(
+            &d,
+            &Recovered {
+                forgotten: vec![hex::encode([1u8; 32])],
+                finished_ms: Some(crate::core::now_ms()),
+                old_journals: vec![hex::encode(old)],
+                ..Recovered::default()
+            },
+        );
+        // where this recovery has got to: in the new journal at once
+        write_steps(&d);
+        let steps = |d: &Daemon| -> Vec<Option<bool>> {
+            crate::testing::journal_settings(d, "recovery steps")
+                .into_iter()
+                .map(|(_, v)| v.as_record().and_then(|r| r.get(2)?.as_bool()))
+                .collect()
+        };
+        assert_eq!(steps(&d), [Some(false)], "by guardians");
+        assert!(crate::testing::account_settings(&d, "recovery steps").is_empty());
+        assert!(
+            !asks_of(&d, &bo).unwrap().contains(&old),
+            "never asked of a contact"
+        );
+        let r = crate::review::list(&d).unwrap();
+        let listed = r.spaces.iter().find(|s| s.space == old).expect("listed");
+        assert_eq!(
+            (listed.name.as_str(), listed.group, listed.held),
+            ("Your journal", false, false)
+        );
+        assert_eq!(listed.who, None, "no contact's");
+        // nothing to take in while it is not here
+        crate::journal::tend(&d);
+        assert_eq!(old_journals(&d), [old]);
+        // a host gives it back
+        d.core().ingest_space(old, &held).unwrap();
+        crate::journal::tend(&d);
+        let core = d.core();
+        assert_eq!(core.journal_id(), Some(new));
+        assert_eq!(core.read_positions(&group), [Some([7; 16])], "copied");
+        assert_eq!(core.past_names(&dee).len(), 1, "Dee copied");
+        assert!(!core.spaces.contains_key(&old), "dropped");
+        let st = core.account().unwrap().space.as_ref().unwrap().state();
+        assert!(account::space_nodes(st, &old).is_empty());
+        drop(core);
+        // the request still dismissed; this recovery's steps, not the
+        // earlier one's
+        assert_eq!(
+            crate::testing::journal_settings(&d, "introductions: "),
+            [(dismissed, cardinal_encoding::Value::from(true))]
+        );
+        assert_eq!(steps(&d), [Some(false)], "this recovery's");
+        assert!(old_journals(&d).is_empty());
+        let _ = d.stopping.send(true);
+    }
+
+    /// D247 (`identity.md#what-recovery-cannot-do`): after a loss the
+    /// person is told whom they guard, from their guardian personas not
+    /// burned, until each persona is burned; nothing is sent.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn after_a_loss_the_person_is_told_whom_they_guard() {
+        use cardinal_space::account;
+        let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+        let (paths, config) = crate::testing::set_up(dirs[0].path());
+        let d = Daemon::start(paths, config).await.unwrap();
+        let (ana, ana_log) = someone(dirs[1].path());
+        let (ben, ben_log) = someone(dirs[2].path());
+        a_contact(&d, ana, &ana_log, "Ana");
+        a_contact(&d, ben, &ben_log, "Ben");
+        let acc = d.core().account_id().unwrap();
+        let personas = [([0xa1; 32], ana), ([0xb1; 32], ben)];
+        let ops = personas
+            .iter()
+            .map(|(p, who)| {
+                account::create_persona(account::GUARDIAN_PURPOSE, &[9; 32], p, Some(who))
+            })
+            .collect();
+        d.write_and_push(&acc, ops).unwrap();
+        let told = |d: &Arc<Daemon>| {
+            let r = crate::guardians::list(d);
+            (r.lost_held, r.lost_held_words)
+        };
+        assert_eq!(told(&d), (None, None), "nothing was lost");
+        crate::guardians::note_loss(&d);
+        let (names, words) = told(&d);
+        assert_eq!(names, Some(vec!["Ana".to_owned(), "Ben".to_owned()]));
+        assert_eq!(
+            words.as_deref(),
+            Some(
+                "Your lost device held what you need to guard Ana and Ben. Tell them, so \
+                 they can make you their guardian again."
+            )
+        );
+        // Ana renews them: a change of guardians burns her persona
+        let node = {
+            let core = d.core();
+            let st = core.spaces[&acc].space.as_ref().unwrap().state();
+            let all = account::personas(st);
+            all.into_iter()
+                .find(|p| p.identity == [0xa1; 32])
+                .unwrap()
+                .node
+        };
+        d.write_and_push(&acc, vec![account::set_field(node, account::BURNED, true)])
+            .unwrap();
+        let (names, words) = told(&d);
+        assert_eq!(names, Some(vec!["Ben".to_owned()]));
+        assert!(words.unwrap().contains("guard Ben. Tell them"));
+        let _ = d.stopping.send(true);
+    }
+
     /// A person with a host, another device, and an admin.
     fn person() -> (IdentityLog, Vec<KeyId>) {
         let first = DeviceKeys::generate();
@@ -2243,7 +3393,7 @@ mod tests {
         let mut keys = vec![first.key()];
         for power in [Power::Device, Power::Device, Power::Admin] {
             let k = DeviceKeys::generate();
-            let req = k.request(&log.id(), power);
+            let req = k.request(&log.id(), power).unwrap();
             log.add_key(&root, &req, Some(&enc)).unwrap();
             keys.push(k.key());
         }
@@ -2279,12 +3429,77 @@ mod tests {
         let mut shuffled = all.clone();
         shuffled.reverse();
         let whole = working_log(&shuffled, &log.id(), None).unwrap();
-        let (chosen, mut had) = choose(&whole, &proposals).unwrap();
+        let (chosen, mut had, parents) = choose(&whole, &proposals).unwrap();
         assert_eq!(chosen.author, [1; 32]);
+        assert_eq!(parents, chosen.parents);
         had.sort();
         let mut keys = keys;
         keys.sort();
         assert_eq!(had, keys);
+    }
+
+    /// D211: the `recover` names no parent whose signature this device
+    /// cannot check, nor one descending from one, even where a guardian's
+    /// proposal does (as one whose software lacks D211 might): it names
+    /// the heads of what it can check in the proposal's past.
+    #[test]
+    fn a_recover_names_no_parent_this_device_cannot_check() {
+        use cardinal_encoding::Record;
+        use cardinal_identity::{EntryBuilder, IdentityOp, OpBody};
+        let first = DeviceKeys::generate();
+        let Created {
+            mut log, phrase, ..
+        } = IdentityLog::create_with(
+            RecoveryPhrase::from_entropy(&[4; 32]),
+            &first,
+            HybridKeyPair::generate(),
+        )
+        .unwrap();
+        let root = phrase.root_signing_key();
+        let enc = log.open_with_phrase(&phrase).unwrap();
+        let phone = DeviceKeys::generate();
+        let req = phone.request(&log.id(), Power::Device).unwrap();
+        log.add_key(&root, &req, Some(&enc)).unwrap();
+        // the phone names a key of an algorithm nobody has (too little
+        // power to add one: it holds nothing), and that key "signs"
+        let link = HybridKeyPair::generate();
+        let made_up = IdentityOp::from_record(
+            Record::new()
+                .with(0, 1u32)
+                .with(1, vec![7u8; 900])
+                .with(2, 1u32)
+                .with(3, link.public_key().to_record())
+                .with(5, vec![1u8; 700])
+                .with(7, [9u8; 32]),
+        );
+        let named = log.append(&phone.signing, vec![made_up]).unwrap();
+        let k9 = named
+            .ops()
+            .iter()
+            .find_map(|o| match o.body() {
+                OpBody::AddKey { key, .. } => Some(*key),
+                _ => None,
+            })
+            .unwrap();
+        let template = EntryBuilder::new(log.id(), &[named.id()])
+            .op(first.space_key_op())
+            .sign(&first.signing)
+            .unwrap();
+        let mut obj = template.signed().clone();
+        obj.sign_with(&[k9], |_, _| vec![3u8; 2420]);
+        let by_k9 = IdentityEntry::from_signed(obj).unwrap();
+        log.insert(by_k9.clone()).unwrap();
+        let after = EntryBuilder::new(log.id(), &[by_k9.id()])
+            .op(first.space_key_op())
+            .sign(&first.signing)
+            .unwrap();
+        log.insert(after.clone()).unwrap();
+        let mut p = proposal(&log, 1);
+        p.parents = vec![after.id()];
+        let all: Vec<Vec<u8>> = log.entries().map(IdentityEntry::encode).collect();
+        let whole = working_log(&all, &log.id(), None).unwrap();
+        let (_, _, parents) = choose(&whole, std::slice::from_ref(&p)).unwrap();
+        assert_eq!(parents, vec![named.id()]);
     }
 
     /// After a recovery each contact is asked until they answer, and only
@@ -2330,8 +3545,9 @@ mod tests {
     }
 
     /// `finish` made the device the person's and stopped before the end:
-    /// `cardinal recover` shows the words once, and then nothing is under
-    /// way.
+    /// `cardinal2 recover` shows the words, and then nothing is under way;
+    /// it goes on giving them, as after any finish here, until the person
+    /// says they wrote them down (D199, node round 1217e).
     #[tokio::test]
     async fn words_left_by_a_finish_cut_short_are_shown_once() {
         let dir = tempfile::tempdir().unwrap();
@@ -2344,6 +3560,8 @@ mod tests {
             entry: None,
             forgotten: vec![hex::encode([5u8; 32])],
             finishing: true,
+            words_written: false,
+            enough_since: None,
         };
         save(&d, &u).unwrap();
         std::fs::create_dir_all(d.paths.recovery_helper()).unwrap();
@@ -2352,9 +3570,12 @@ mod tests {
         assert_eq!(v.words.as_deref(), Some(words.as_str()));
         assert_eq!(v.pair_again.as_ref().map(Vec::len), Some(1));
         let v = status(&d).unwrap();
-        assert!(v.words.is_none(), "{v:?}");
+        assert_eq!(v.words.as_deref(), Some(words.as_str()), "{v:?}");
         assert!(!v.under_way);
         assert!(!d.paths.recovering().exists());
+        words_written(&d).unwrap();
+        let v = status(&d).unwrap();
+        assert!(v.words.is_none(), "{v:?}");
         for _ in 0..50 {
             if !d.paths.recovery_helper().exists() {
                 break;
@@ -2365,6 +3586,72 @@ mod tests {
         // and nothing more is started on top of it
         let e = start(&d, None, None).await.unwrap_err();
         assert!(e.to_string().contains("already belongs"), "{e}");
+    }
+    /// `recover-steps` before the journal's steps were written, as after
+    /// `restore-from-host` with the journal not here yet: the first call
+    /// writes them, and the person's word is kept (gtk2-9, node 4).
+    #[tokio::test]
+    async fn the_first_word_on_the_steps_writes_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let (paths, config) = crate::testing::set_up(dir.path());
+        let d = Daemon::start(paths, config).await.unwrap();
+        let e = set_steps(&d, Some(6), true, None, false).unwrap_err();
+        assert!(
+            e.to_string().contains("no recovery"),
+            "no recovery here: {e}"
+        );
+        // restored by the sheet, the steps not yet written
+        save_recovered(
+            &d,
+            &Recovered {
+                restored_ms: Some(crate::core::now_ms()),
+                ..Recovered::default()
+            },
+        );
+        assert!(steps(&d).is_none());
+        let r = set_steps(&d, Some(6), true, None, false).unwrap();
+        assert_eq!(r.set_aside, vec![6]);
+        let s = steps(&d).unwrap();
+        assert!(s.sheet);
+        assert_eq!(s.set_aside, vec![6]);
+        let held = d
+            .core()
+            .journal_states()
+            .into_iter()
+            .map(steps_in)
+            .map(|v| v.len())
+            .sum::<usize>();
+        assert_eq!(held, 1);
+    }
+
+    /// D199 #2: after a recovery the new words are given back by
+    /// `recover-finish` until the person says they wrote them down
+    /// (`recover-words-written`); then this device forgets them.
+    #[tokio::test]
+    async fn the_new_words_are_kept_until_written_down() {
+        let dir = tempfile::tempdir().unwrap();
+        let (paths, config) = crate::testing::set_up(dir.path());
+        let d = Daemon::start(paths, config).await.unwrap();
+        let words = RecoveryPhrase::generate().to_words().to_string();
+        let u = Under {
+            words: words.clone(),
+            identity: d.core().me().map(hex::encode),
+            entry: None,
+            forgotten: vec![],
+            finishing: true,
+            words_written: false,
+            enough_since: None,
+        };
+        save(&d, &u).unwrap();
+        let v = status(&d).unwrap();
+        assert_eq!(v.words.as_deref(), Some(words.as_str()));
+        for _ in 0..2 {
+            let v = finish(&d, false).await.unwrap();
+            assert_eq!(v.words, words);
+        }
+        words_written(&d).unwrap();
+        assert!(!d.paths.recovery_words().exists());
+        assert!(finish(&d, false).await.is_err());
     }
 }
 
@@ -2378,16 +3665,34 @@ mod tests {
 #[cfg(any(test, debug_assertions, feature = "by-name"))]
 #[allow(dead_code, clippy::all)]
 fn pair_again_json_by_name(d: &Daemon, keys: &[String]) -> Vec<Json> {
-    let names = d.core().device_names();
+    let (names, carried) = device_names_back(d);
     keys.iter()
         .map(|k| {
             let key: Option<KeyId> = hex::decode(k).ok().and_then(|b| b.try_into().ok());
+            let back = key.and_then(|key| carried.get(&key).cloned());
             json!({
                 "key": k.get(..16).unwrap_or(k),
-                "name": key.and_then(|key| names.get(&key).cloned()),
+                "name": key.and_then(|key| names.get(&key).cloned()).or_else(|| back.clone()),
+                "back": back.map(|_| true),
             })
         })
         .collect()
+}
+
+/// [`Steps`] by name, as `recover` and `recover-steps` give them.
+#[cfg(any(test, debug_assertions, feature = "by-name"))]
+fn steps_json_by_name(s: &Steps) -> (Json, Json, Json) {
+    let hexes = |v: &[[u8; 32]]| -> Json {
+        v.iter()
+            .map(|k| Json::from(hex::encode(&k[..8])))
+            .collect::<Vec<_>>()
+            .into()
+    };
+    (
+        json!(s.set_aside),
+        hexes(&s.no_longer_had),
+        hexes(&s.still_had),
+    )
 }
 
 /// `status` as main had it, by name.
@@ -2400,14 +3705,25 @@ pub fn status_by_name(d: &Arc<Daemon>) -> anyhow::Result<Json> {
             d.bump();
         }
         let r = load_recovered(d).unwrap_or_default();
+        write_steps(d);
+        let steps = steps(d);
+        let (set_aside, no_longer_had, still_had) = match &steps {
+            Some(s) => steps_json_by_name(s),
+            None => (Json::Null, Json::Null, Json::Null),
+        };
         return Ok(json!({
             "under_way": false,
             "pair_again": pair_again_json_by_name(d, &r.pair_again),
             // as the spaces arrive, after the finish
             "lost_devices": lost_json_by_name(d),
-            "lost_at": r.lost_at,
             "kept_changes": kept_json_by_name(d, &r),
             "not_heard": not_heard_json_by_name(d, &r),
+            "words": words_kept(d).0,
+            "words_unreadable": words_kept(d).1,
+            "set_aside": set_aside,
+            "no_longer_had": no_longer_had,
+            "still_had": still_had,
+            "restored": steps.as_ref().and_then(|s| s.sheet.then_some(true)),
         }));
     };
     // `finish` made this device the person's but did not get to the end, as
@@ -2432,6 +3748,7 @@ pub fn status_by_name(d: &Arc<Daemon>) -> anyhow::Result<Json> {
                 crate::helper::remove_left(&d2);
             });
         }
+        keep_words(d, &u, account_came_back(d));
         let r = load_recovered(d).unwrap_or_default();
         return Ok(json!({
             "under_way": false,
@@ -2448,8 +3765,12 @@ pub fn status_by_name(d: &Arc<Daemon>) -> anyhow::Result<Json> {
         (Some(h), Some(who)) => usize::from(account_back(&h.d.core(), &who)),
         _ => 0,
     };
+    let mut u = u;
+    let confirm_from_ms = confirm_from(d, &mut u, s.as_ref());
     Ok(json!({
         "under_way": true,
+        "confirm_from_ms": confirm_from_ms,
+        "now_ms": confirm_from_ms.map(|_| crate::core::now_ms()),
         "identity": u.identity,
         "fingerprint": the_fingerprint(d, &phrase),
         "helper": h.is_some(),
@@ -2507,6 +3828,8 @@ pub async fn start_by_name(
         entry: None,
         forgotten: Vec::new(),
         finishing: false,
+        words_written: false,
+        enough_since: None,
     });
     let who = invitation.as_ref().and_then(|i| i.recovery_of).or(named);
     if let Some(who) = who {
@@ -2585,11 +3908,16 @@ pub async fn cancel_by_name(d: &Arc<Daemon>) -> anyhow::Result<Json> {
 /// `finish` as main had it, by name.
 #[cfg(any(test, debug_assertions, feature = "by-name"))]
 #[allow(dead_code, clippy::all)]
-pub async fn finish_by_name(
-    d: &Arc<Daemon>,
-    without_account: bool,
-    lost_at: Option<u64>,
-) -> anyhow::Result<Json> {
+pub async fn finish_by_name(d: &Arc<Daemon>, without_account: bool) -> anyhow::Result<Json> {
+    if let Some((k, r)) = finished_again(d)? {
+        return Ok(json!({
+            "words": k.words,
+            "account": k.account,
+            "pair_again": pair_again_json_by_name(d, &r.pair_again),
+            "lost_devices": lost_json_by_name(d),
+            "not_heard": not_heard_json_by_name(d, &r),
+        }));
+    }
     not_set_up(d)?;
     let mut u = load(d).ok_or_else(|| {
         anyhow::anyhow!("no recovery is under way here; start one with a guardian's invitation")
@@ -2640,7 +3968,7 @@ pub async fn finish_by_name(
          go on without it, and start with an empty account."
     );
     // From here this device may become the person's at any moment: if it
-    // stops before the end, `cardinal recover` shows the words.
+    // stops before the end, `cardinal2 recover` shows the words.
     u.finishing = true;
     save(d, &u)?;
     save_recovered(
@@ -2648,7 +3976,6 @@ pub async fn finish_by_name(
         &Recovered {
             pair_again: u.forgotten.clone(),
             forgotten: u.forgotten.clone(),
-            lost_at,
             finished_ms: Some(crate::core::now_ms()),
             ..Recovered::default()
         },
@@ -2679,6 +4006,7 @@ pub async fn finish_by_name(
     );
     update_recovered(d, |r| r.handing = Some(handing));
     let back = from_guardians(d, log, &u.words, given, logs).await?;
+    update_recovered(d, |r| r.account_back = Some(back));
     // What the account remembers, if it came back; else the keys removed.
     let pair_again = match back {
         true => remembered(d),
@@ -2692,12 +4020,14 @@ pub async fn finish_by_name(
     // secrets they held are made anew (`hosts.md#local-discovery`).
     after_removal(d, &forgotten_links(&log_links, &u.forgotten));
     // What the removed devices wrote is set aside, as after any recovery
-    // that kept none of them: kept up to when they were lost, if the
-    // person says, as each space arrives ([`tend_recovered`]).
+    // that kept none of them, for the person to review, space by space
+    // (D212); the genesis of each space the account lists is kept at once,
+    // as each space arrives ([`tend_recovered`]).
     tend_recovered(d);
     let set_aside = lost_json_by_name(d);
     // The guardians see each other's confirmations before the helper goes.
     last_carry(d).await;
+    keep_words(d, &u, back);
     let _ = std::fs::remove_file(d.paths.recovering());
     // and each who confirmed holds this device's first entries, or the
     // helper is kept until they do
@@ -2718,25 +4048,12 @@ pub async fn finish_by_name(
     }))
 }
 
-/// `set_lost_at` as main had it, by name.
-#[cfg(any(test, debug_assertions, feature = "by-name"))]
-#[allow(dead_code, clippy::all)]
-pub fn set_lost_at_by_name(d: &Arc<Daemon>, lost_at: Option<u64>) -> anyhow::Result<Json> {
-    update_recovered(d, |r| r.lost_at = lost_at)
-        .ok_or_else(|| anyhow::anyhow!("no recovery took place here"))?;
-    tend_recovered(d);
-    Ok(json!({"lost_devices": lost_json_by_name(d)}))
-}
-
 /// `kept_json` as main had it, by name.
 #[cfg(any(test, debug_assertions, feature = "by-name"))]
 #[allow(dead_code, clippy::all)]
 fn kept_json_by_name(d: &Daemon, r: &Recovered) -> Vec<Json> {
-    if r.forgotten.is_empty() {
-        return Vec::new();
-    }
     let core = d.core();
-    core.kept_after_recovery(&r.keys())
+    core.standing_changes_of(&lost_keys(r))
         .into_iter()
         .filter(|(_, new)| !r.kept_seen.contains(&hex::encode(new)))
         .filter_map(|(old, new)| {
@@ -2756,10 +4073,10 @@ fn kept_change_by_name(d: &Daemon, r: &Recovered, to: &str) -> anyhow::Result<Sp
         .ok_or_else(|| {
             anyhow::anyhow!("a kept change is named by the group it moved to, in hex")
         })?;
-    let kept = d.core().kept_after_recovery(&r.keys());
+    let kept = d.core().standing_changes_of(&lost_keys(r));
     anyhow::ensure!(
         kept.iter().any(|(_, new)| *new == to),
-        "that is not a change your old devices confirmed before the recovery"
+        "that is not a change a lost device of yours made that stands"
     );
     Ok(to)
 }
@@ -2768,7 +4085,7 @@ fn kept_change_by_name(d: &Daemon, r: &Recovered, to: &str) -> anyhow::Result<Sp
 #[cfg(any(test, debug_assertions, feature = "by-name"))]
 #[allow(dead_code, clippy::all)]
 pub async fn undo_kept_by_name(d: &Arc<Daemon>, to: &str) -> anyhow::Result<Json> {
-    let r = load_recovered(d).ok_or_else(|| anyhow::anyhow!("no recovery took place here"))?;
+    let r = after_a_loss(d)?;
     let to = kept_change_by_name(d, &r, to)?;
     let undo = d.core().undo_of(&to)?;
     let done = crate::following::succeed(d, &to, |sp| crate::core::undo_named(sp, &undo)).await?;
@@ -2788,7 +4105,7 @@ pub async fn undo_kept_by_name(d: &Arc<Daemon>, to: &str) -> anyhow::Result<Json
 #[cfg(any(test, debug_assertions, feature = "by-name"))]
 #[allow(dead_code, clippy::all)]
 pub fn kept_seen_by_name(d: &Daemon, to: &[String]) -> anyhow::Result<Json> {
-    let r = load_recovered(d).ok_or_else(|| anyhow::anyhow!("no recovery took place here"))?;
+    let r = after_a_loss(d)?;
     let mut seen = Vec::new();
     for t in to {
         seen.push(hex::encode(kept_change_by_name(d, &r, t)?));
@@ -2899,43 +4216,27 @@ pub async fn stop_waiting_by_name(
     Ok(json!({"not_heard": not_heard_json_by_name(d, &r), "stopped": names}))
 }
 
-/// `keep_work` as main had it, by name.
+/// `set_steps` by name.
 #[cfg(any(test, debug_assertions, feature = "by-name"))]
-#[allow(dead_code, clippy::all)]
-pub fn keep_work_by_name(d: &Arc<Daemon>, name: &str, up_to: Option<&str>) -> anyhow::Result<Json> {
-    let w = name.trim().to_lowercase();
-    let keys: Vec<KeyId> = d
-        .core()
-        .device_names()
-        .into_iter()
-        .filter(|(k, v)| v.to_lowercase() == w || (!w.is_empty() && hex::encode(k).starts_with(&w)))
-        .map(|(k, _)| k)
-        .collect();
-    let key = match keys.as_slice() {
-        [] => anyhow::bail!("no device was called {name:?}"),
-        [k] => *k,
-        _ => anyhow::bail!("more than one device was called {name:?}; give the start of its key"),
-    };
-    let work = d.core().unwitnessed_work(&key)?;
-    let listed: Vec<Json> = work
-        .iter()
-        .map(|(s, x, t)| {
-            json!({"space": hex::encode(&s[..8]), "entry": hex::encode(&x[..8]), "time_ms": t})
-        })
-        .collect();
-    let Some(up_to) = up_to else {
-        return Ok(json!({"kept": 0, "set_aside": listed}));
-    };
-    let up_to = match up_to.trim() {
-        "all" => None,
-        t => Some(t.parse::<u64>().map_err(|_| {
-            anyhow::anyhow!("give the point as \"all\" or as a time in milliseconds, as listed")
+pub fn set_steps_by_name(
+    d: &Arc<Daemon>,
+    step: Option<u64>,
+    set_aside: bool,
+    device: Option<&str>,
+    had: bool,
+) -> anyhow::Result<Json> {
+    let bytes = match device {
+        Some(h) => Some(hex::decode(h.trim()).map_err(|_| {
+            anyhow::anyhow!("give a device by its key, or the first 8 bytes of it or more")
         })?),
+        None => None,
     };
-    let (written, kept) = d.core().keep_work(&key, up_to)?;
-    for (space, bytes) in written {
-        d.push(&space, vec![bytes]);
-    }
-    d.bump();
-    Ok(json!({"kept": kept, "set_aside": listed}))
+    set_steps(d, step, set_aside, bytes.as_deref(), had)?;
+    let s = steps(d).unwrap_or_default();
+    let (set_aside, no_longer_had, still_had) = steps_json_by_name(&s);
+    Ok(json!({
+        "set_aside": set_aside,
+        "no_longer_had": no_longer_had,
+        "still_had": still_had,
+    }))
 }

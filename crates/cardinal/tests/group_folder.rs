@@ -402,3 +402,118 @@ fn files_are_shared_with_a_group() {
     let out = ana.cli(&["share", "Trip", "list.txt"]);
     assert!(out.contains("Groups/Trip"), "{out}");
 }
+
+/// A file the person sent reaches their other devices as anybody's does
+/// (`blobs.md#retention`), in a group as in a conversation: one that keeps
+/// everything has it, and one on demand has the pictures. Also where they
+/// know nobody else in the group, so that only their own devices can have
+/// it. The device it was sent from has nothing to fetch.
+#[test]
+fn what_the_person_sends_reaches_their_other_devices() {
+    if !fuse_available() {
+        eprintln!("skipping: /dev/fuse or fusermount3 is not available");
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let device = |name, config: &str| {
+        let mut d = Dev::new(root.path(), name, free_port());
+        std::fs::write(d.home.join("config.toml"), config).unwrap();
+        // on its battery, so that it takes up no copies for the person
+        let power = root.path().join(format!("{name}-power"));
+        std::fs::create_dir_all(power.join("BAT0")).unwrap();
+        std::fs::write(power.join("BAT0/type"), "Battery\n").unwrap();
+        std::fs::write(power.join("BAT0/status"), "Discharging\n").unwrap();
+        let power = power.to_string_lossy().into_owned();
+        d.env.push(("CARDINAL2_TEST_POWER_SUPPLIES".into(), power));
+        d.start();
+        d
+    };
+    let ana = device("ana", "");
+    ana.cli(&["init", "--yes", "--name", "Ana"]);
+    ana.wait_mounted();
+    let bo = person(root.path(), "bo");
+    meet(&ana, &bo, "Bo");
+    let laptop = device("laptop", "");
+    pair(&ana, &laptop);
+    let phone = device("phone", "[daemon]\nretention = \"on-demand\"\n");
+    pair(&ana, &phone);
+
+    let made = ask(
+        &ana,
+        json!({"cmd": "group-create", "name": "Family", "people": ["Bo"]}),
+    );
+    let g = made["group"].as_str().unwrap().to_owned();
+    wait("bo is offered it", 30, || offered(&bo, "Family"));
+    ask(&bo, json!({"cmd": "group-join", "group": g}));
+
+    let mut x = 88_172_645_463_325_252u64;
+    let mut file = |name: &str, len: usize| {
+        let more = std::iter::repeat_with(|| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x.to_le_bytes()
+        });
+        let bytes: Vec<u8> = more.flatten().take(len).collect();
+        let at = root.path().join(name);
+        std::fs::write(&at, bytes).unwrap();
+        at
+    };
+    let blobs = |d: &Dev| dir_size(&d.home.join("blobs"));
+    let sent = |to: Value, picture: std::path::PathBuf, other: std::path::PathBuf, what: &str| {
+        let (on_laptop, on_phone) = (blobs(&laptop), blobs(&phone));
+        let mut say = json!({"cmd": "say", "text": "look", "attach": [picture, other]});
+        say.as_object_mut()
+            .unwrap()
+            .extend(to.as_object().unwrap().clone());
+        ask(&ana, say);
+        wait(&format!("the laptop has both, {what}"), 40, || {
+            blobs(&laptop) >= on_laptop + 700_000
+        });
+        wait(&format!("the phone has the picture, {what}"), 40, || {
+            blobs(&phone) >= on_phone + 300_000
+        });
+        assert!(blobs(&phone) < on_phone + 400_000, "{what}");
+    };
+    sent(
+        json!({"who": "Bo"}),
+        file("one.jpg", 300_000),
+        file("one.bin", 400_000),
+        "in a conversation",
+    );
+    sent(
+        json!({"group": g}),
+        file("two.jpg", 300_000),
+        file("two.bin", 400_000),
+        "in a group",
+    );
+    // with Bo refused, nobody else in the group is known
+    ask(
+        &ana,
+        json!({"cmd": "contact", "who": "Bo", "setting": "refuse"}),
+    );
+    sent(
+        json!({"group": g}),
+        file("three.jpg", 300_000),
+        file("three.bin", 400_000),
+        "in a group of nobody known",
+    );
+
+    // Nothing is fetched where it is, nor twice, and nothing went wrong
+    let progress = |d: &Dev| d.status()["progress"].clone();
+    for d in [&ana, &laptop, &phone] {
+        wait("nothing is missing", 20, || {
+            progress(d)["files_pending"] == 0
+        });
+    }
+    let fetched = |d: &Dev| progress(d)["bytes_fetched"].as_u64().unwrap();
+    let before = [&ana, &laptop, &phone].map(fetched);
+    assert_eq!(before[0], 0, "{}", progress(&ana));
+    ask(&ana, json!({"cmd": "say", "group": g, "text": "well?"}));
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    for (d, was) in [&ana, &laptop, &phone].into_iter().zip(before) {
+        let p = progress(d);
+        assert_eq!(fetched(d), was, "{}: {p}", d.name);
+        assert_eq!(p["last_error"], Value::Null, "{}: {p}", d.name);
+    }
+}

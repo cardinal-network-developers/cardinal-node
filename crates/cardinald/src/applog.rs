@@ -3,6 +3,8 @@
 //! immutable objects. A torn record at the end (a crash mid-append) is cut
 //! off when the file is opened. An append that fails part way is cut off
 //! again at once, and nothing is appended behind what could not be cut.
+//! Where a length in the middle is damaged, the records after it are looked
+//! for and kept, and the file as it was is set aside.
 
 use crate::fsat::FileExt;
 use std::fs::{File, OpenOptions};
@@ -45,23 +47,24 @@ impl AppendLog {
         let mut all = Vec::new();
         file.seek(SeekFrom::Start(0))?;
         file.read_to_end(&mut all)?;
-        let mut out = Vec::new();
+        let mut out: Records = Vec::new();
         let mut pos = 0usize;
-        while pos + 4 <= all.len() {
-            let len = u32::from_le_bytes(all[pos..pos + 4].try_into().expect("4")) as usize;
-            if pos + 4 + len > all.len() {
-                break;
-            }
+        while let Some(bytes) = record_at(&all, pos) {
             out.push((
                 Loc {
                     offset: (pos + 4) as u64,
-                    len: len as u32,
+                    len: bytes.len() as u32,
                 },
-                all[pos + 4..pos + 4 + len].to_vec(),
+                bytes.to_vec(),
             ));
-            pos += 4 + len;
+            pos += 4 + bytes.len();
         }
         if pos != all.len() {
+            let sound = out.iter().filter(|(_, b)| is_entry(b)).count();
+            let found = entries_in(&all);
+            if found.len() > sound {
+                return Self::mend(path, &found);
+            }
             tracing::warn!(
                 path = %path.display(),
                 "cutting a torn record at the end of the log"
@@ -82,6 +85,40 @@ impl AppendLog {
             },
             out,
         ))
+    }
+
+    /// Sets aside a file that is damaged in the middle, as
+    /// `<name>.damaged`, and goes on with one of the entries found in it.
+    /// What is lost of it other devices may have.
+    fn mend(path: &Path, found: &[&[u8]]) -> std::io::Result<(AppendLog, Records)> {
+        let aside = (1..)
+            .map(|n| match n {
+                1 => "damaged".to_owned(),
+                n => format!("damaged-{n}"),
+            })
+            .map(|end| {
+                let mut name = path.as_os_str().to_owned();
+                name.push(format!(".{end}"));
+                PathBuf::from(name)
+            })
+            .find(|p| !p.exists())
+            .expect("a free name");
+        std::fs::copy(path, &aside)?;
+        OpenOptions::new().write(true).open(&aside)?.sync_all()?;
+        tracing::error!(
+            "{} is damaged: {} entries in it can be read and are kept, and the file as it was \
+             is {}. This disk may be failing.",
+            path.display(),
+            found.len(),
+            aside.display()
+        );
+        let mut buf = Vec::new();
+        for r in found {
+            buf.extend_from_slice(&(r.len() as u32).to_le_bytes());
+            buf.extend_from_slice(r);
+        }
+        crate::paths::write_private(path, &buf, 0o600)?;
+        Self::open(path)
     }
 
     /// Appends a record and makes it durable.
@@ -167,9 +204,88 @@ impl AppendLog {
     }
 }
 
+/// The record that begins at `pos`, if its length is one that `all` holds.
+fn record_at(all: &[u8], pos: usize) -> Option<&[u8]> {
+    let head = all.get(pos..pos + 4)?;
+    let len = u32::from_le_bytes(head.try_into().expect("4")) as usize;
+    all.get(pos + 4..(pos + 4).checked_add(len)?)
+}
+
+/// Whether these bytes are an entry of an identity's or a space's log: one
+/// record, whole, and long enough for a signature or a seal.
+fn is_entry(bytes: &[u8]) -> bool {
+    bytes.len() >= 32 && cardinal_encoding::Record::decode(bytes).is_ok()
+}
+
+/// Every entry in a file whose lengths cannot be followed, wherever the
+/// next one begins.
+fn entries_in(all: &[u8]) -> Vec<&[u8]> {
+    let mut out = Vec::new();
+    let mut pos = 0;
+    while pos < all.len() {
+        match record_at(all, pos).filter(|b| is_entry(b)) {
+            Some(b) => {
+                out.push(b);
+                pos += 4 + b.len();
+            }
+            None => pos += 1,
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Review of 2026-12-21, finding 18: one wrong length in the middle cut
+    /// off everything after it, which no other device may have.
+    #[test]
+    fn a_wrong_length_in_the_middle_costs_that_record_only() {
+        let entry = |n: u8| {
+            let r = cardinal_encoding::Record::new();
+            r.with(1, vec![n; 100 + n as usize]).encode()
+        };
+        let all: Vec<Vec<u8>> = (0..5).map(entry).collect();
+        // past the end, within the next record, and none
+        for wrong in [u32::MAX, 150, 0] {
+            let d = tempfile::tempdir().unwrap();
+            let p = d.path().join("x.log");
+            let (mut l, _) = AppendLog::open(&p).unwrap();
+            let refs: Vec<&[u8]> = all.iter().map(|b| b.as_slice()).collect();
+            let locs = l.append_many(&refs).unwrap();
+            drop(l);
+            let mut bytes = std::fs::read(&p).unwrap();
+            let at = locs[2].offset as usize - 4;
+            bytes[at..at + 4].copy_from_slice(&wrong.to_le_bytes());
+            std::fs::write(&p, &bytes).unwrap();
+
+            let (mut l, recs) = AppendLog::open(&p).unwrap();
+            let got: Vec<&[u8]> = recs.iter().map(|(_, r)| r.as_slice()).collect();
+            assert_eq!(got, [refs[0], refs[1], refs[3], refs[4]], "{wrong}");
+            assert_eq!(l.read(recs[3].0).unwrap(), all[4]);
+            let aside = d.path().join("x.log.damaged");
+            assert_eq!(std::fs::read(&aside).unwrap(), bytes, "as it was");
+            l.append(&all[2]).unwrap();
+            let (_, recs) = AppendLog::open(&p).unwrap();
+            assert_eq!(recs.len(), 5);
+            assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 2);
+        }
+        // a torn end is cut, as ever, though it ends in zeros
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("x.log");
+        let (mut l, _) = AppendLog::open(&p).unwrap();
+        l.append(&all[0]).unwrap();
+        drop(l);
+        let mut bytes = std::fs::read(&p).unwrap();
+        bytes.extend((all[4].len() as u32).to_le_bytes());
+        bytes.extend(&all[4][..50]);
+        bytes.extend([0; 30]);
+        std::fs::write(&p, &bytes).unwrap();
+        let (_, recs) = AppendLog::open(&p).unwrap();
+        assert_eq!(recs.len(), 1);
+        assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 1);
+    }
 
     #[test]
     fn round_trip_and_torn_tail() {

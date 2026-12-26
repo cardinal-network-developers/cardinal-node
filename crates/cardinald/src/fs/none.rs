@@ -24,6 +24,11 @@ impl Mounted {
         Ok(0)
     }
 
+    /// Commits what is pending now, with what is still being written.
+    pub fn flush_now(&self) -> anyhow::Result<usize> {
+        Ok(0)
+    }
+
     /// Commits pending changes and unmounts.
     pub fn unmount(self) {}
 
@@ -40,6 +45,11 @@ impl Mounted {
 
     /// How many of those were undone: none.
     pub fn undone_count(&self) -> usize {
+        0
+    }
+
+    /// How many files that a crash left were set aside: none.
+    pub fn recovered_count(&self) -> usize {
         0
     }
 

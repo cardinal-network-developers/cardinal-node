@@ -4,7 +4,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use cardinal_crypto::{HybridKeyPair, SigningKey};
+use cardinal_crypto::HybridKeyPair;
 use cardinal_link::{
     Admission, Bind, CarrierKind, CloseReason, Endpoint, EndpointConfig, ExpectedPeer,
     LocalIdentity, MemoryDirectory, Priority, SecretEntry, Service, SessionConfig, Target,
@@ -22,17 +22,13 @@ fn device(n: u8, identity: u8) -> Device {
         key: Arc::new(HybridKeyPair::from_seed(&[n; 32])),
         id: LocalIdentity {
             identity: [identity; 32],
-            signing_key: Arc::new(SigningKey::from_seed(&[n; 32])),
+            signing_key: [n; 32],
         },
     }
 }
 
 fn register(dir: &MemoryDirectory, d: &Device) {
-    dir.add_device(
-        d.id.identity,
-        d.id.signing_key.public_key(),
-        d.key.public_key().clone(),
-    );
+    dir.add_device(d.id.identity, d.id.signing_key, d.key.public_key().clone());
 }
 
 fn loopback() -> SocketAddr {
@@ -119,10 +115,7 @@ async fn tcp_session_streams_and_datagrams() {
     assert_eq!(sa.peer_static(), *b.key.public_key().x25519());
     assert_eq!(sa.peer_identity().unwrap().identity, [0xaa; 32]);
     assert!(sa.peer_identity().unwrap().verified_by_log);
-    assert_eq!(
-        sb.peer_identity().unwrap().signing_key,
-        _a.id.signing_key.public_key()
-    );
+    assert_eq!(sb.peer_identity().unwrap().signing_key, _a.id.signing_key);
     assert_eq!(sa.handshake_hash(), sb.handshake_hash());
     assert!(sa.stats().rekeys >= 1, "mandatory rekey done");
     assert!(sb.stats().rekeys >= 1);
@@ -206,11 +199,11 @@ async fn udp_session() {
 
 /// Transfers 1 GiB through one stream over loopback TCP and prints the
 /// rate: `cargo test --release -p cardinal-link --test endpoint
-/// tcp_throughput -- --nocapture`. Set CARDINAL_THROUGHPUT_MIB to change
+/// tcp_throughput -- --nocapture`. Set CARDINAL2_THROUGHPUT_MIB to change
 /// the size.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn tcp_throughput() {
-    let mib: usize = std::env::var("CARDINAL_THROUGHPUT_MIB")
+    let mib: usize = std::env::var("CARDINAL2_THROUGHPUT_MIB")
         .ok()
         .and_then(|v| v.parse().ok())
         // 1 GiB in release builds; a smaller amount in debug builds, where
@@ -366,48 +359,73 @@ async fn invitation_without_kem_uses_secret() {
     assert!(ee.connect(t).await.is_err());
 }
 
-/// D103 (`link.md#silence`): mac2 is 16 zero bytes, and an initiation
-/// with anything else there is dropped, from a peer the device knows as
-/// from any other; and a cookie reply (type 3) is answered by nothing.
+/// `link.md#silence`: an initiation that names a device this one knows, made
+/// by someone who does not hold that device's key, gets no answer and
+/// changes nothing: the device itself is answered after it, whatever counter
+/// the forgery carried. A cookie reply (type 3, retired) gets none either.
 #[tokio::test]
-async fn a_handshake_with_a_mac2_is_dropped() {
+async fn a_name_without_its_private_key_is_met_with_silence() {
+    use cardinal_link::handshake::{forge, initiate, InitiationParams};
     let (_ea, eb, a, b) = two(|_| {}).await;
-    let init = |counter: u64| {
-        let p = cardinal_link::handshake::InitiationParams {
-            local: &a.key,
-            remote_x25519: *b.key.public_key().x25519(),
-            remote_kem: Some(b.key.public_key().kem()),
-            secret: None,
-            counter,
-            sender_index: 7,
-        };
-        cardinal_link::handshake::initiate(&p, &[1; 32], [0; 3], |k| k.encapsulate())
-            .unwrap()
-            .packet()
-            .to_vec()
+    let from = |local, counter| InitiationParams {
+        local,
+        remote_x25519: *b.key.public_key().x25519(),
+        remote_kem: Some(b.key.public_key().kem()),
+        secret: None,
+        counter,
+        sender_index: 7,
     };
-    let udp = UdpSocket::bind(loopback()).await.unwrap();
-    let mut buf = [0u8; 2048];
-    let mut with_mac2 = init(u64::MAX >> 5);
-    assert_eq!(&with_mac2[cardinal_link::packet::init::MAC2..], &[0u8; 16]);
-    with_mac2[cardinal_link::packet::init::MAC2] = 1;
+    let apub = *a.key.public_key().x25519();
+    let stranger = device(9, 0x99);
+    let forged = forge(&from(&stranger.key, u64::MAX >> 4), &apub).to_vec();
     let mut cookie_reply = vec![0u8; 64];
     cookie_reply[0] = 3;
-    for pkt in [&with_mac2, &cookie_reply] {
+    let udp = UdpSocket::bind(loopback()).await.unwrap();
+    let mut buf = [0u8; 2048];
+    for pkt in [&forged, &cookie_reply] {
         udp.send_to(pkt, eb.udp_addr().unwrap()).await.unwrap();
         let r = tokio::time::timeout(Duration::from_millis(500), udp.recv_from(&mut buf)).await;
         assert!(r.is_err(), "no reply");
     }
-    // the same initiation with mac2 zero is answered
-    udp.send_to(&init(u64::MAX >> 4), eb.udp_addr().unwrap())
-        .await
-        .unwrap();
+    assert_eq!(eb.taken_counter(&apub), None, "no counter taken from it");
+    // the device itself, with a smaller counter, is answered, and only once:
+    // its counter is taken at once, with no session finished
+    let own = |counter| {
+        initiate(&from(&a.key, counter), &[1; 32], [0; 3], |k| {
+            k.encapsulate()
+        })
+        .unwrap()
+        .packet()
+        .to_vec()
+    };
+    let own = [own(u64::MAX >> 5), own(u64::MAX >> 6)];
+    udp.send_to(&own[0], eb.udp_addr().unwrap()).await.unwrap();
     let (n, _) = tokio::time::timeout(Duration::from_secs(2), udp.recv_from(&mut buf))
         .await
         .expect("a response")
         .unwrap();
     assert_eq!(n, cardinal_link::packet::RESPONSE_LEN);
-    assert_eq!(&buf[cardinal_link::packet::resp::MAC2..n], &[0u8; 16]);
+    assert_eq!(eb.taken_counter(&apub), Some(u64::MAX >> 5));
+    assert_eq!(eb.taken_counters(), vec![(apub, u64::MAX >> 5)]);
+    // the same again, and one with a smaller counter
+    for pkt in &own {
+        udp.send_to(pkt, eb.udp_addr().unwrap()).await.unwrap();
+        // what still comes is of the session it opened, not a response
+        let until = Instant::now() + Duration::from_millis(500);
+        while let Ok(r) = tokio::time::timeout(
+            until.saturating_duration_since(Instant::now()),
+            udp.recv_from(&mut buf),
+        )
+        .await
+        {
+            r.unwrap();
+            assert_ne!(
+                buf[0],
+                cardinal_link::packet::TYPE_RESPONSE,
+                "answered twice"
+            );
+        }
+    }
 }
 
 #[tokio::test]
@@ -547,7 +565,7 @@ async fn udp_roaming_keeps_the_session() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 
-    // Replaying the first initiation (counter now confirmed) gets nothing.
+    // Replaying the first initiation (its counter was taken) gets nothing.
     let init = n.first_initiation.lock().unwrap().clone().unwrap();
     let probe = UdpSocket::bind(loopback()).await.unwrap();
     probe.send_to(&init, eb.udp_addr().unwrap()).await.unwrap();
@@ -555,7 +573,7 @@ async fn udp_roaming_keeps_the_session() {
     let r = tokio::time::timeout(Duration::from_millis(400), probe.recv_from(&mut rb)).await;
     assert!(r.is_err(), "replayed initiation answered");
     assert!(eb
-        .confirmed_counter(&_a.key.public_key().x25519().clone())
+        .taken_counter(&_a.key.public_key().x25519().clone())
         .is_some());
 }
 
@@ -574,6 +592,39 @@ async fn reconnect_replaces_and_simultaneous_resolves() {
     assert_eq!(loser.close_reason(), Some(CloseReason::Replaced));
     assert_eq!(ea.sessions().iter().filter(|s| !s.is_closed()).count(), 1);
     assert_eq!(eb.sessions().iter().filter(|s| !s.is_closed()).count(), 1);
+}
+
+/// A device that connects to another by several paths at once leaves both
+/// with one session, and the same one. Which is established last can differ
+/// between the two ends, so neither may go by that: each would close the one
+/// the other keeps, and they would be left with none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn sessions_opened_side_by_side_leave_one_and_the_same() {
+    for round in 0..60 {
+        let (ea, eb, _a, b) = two(|_| {}).await;
+        let to = |tcp: bool| match tcp {
+            true => Target::new(eb.tcp_addr().unwrap(), CarrierKind::Tcp, b.key.public_key()),
+            false => Target::new(eb.udp_addr().unwrap(), CarrierKind::Udp, b.key.public_key()),
+        };
+        let tries: Vec<_> = (0..6)
+            .map(|n| {
+                let (ea, t) = (ea.clone(), to(n % 2 == 0));
+                tokio::spawn(async move { ea.connect(t).await })
+            })
+            .collect();
+        for t in tries {
+            // one replaced before it could be used is an error, and fine
+            let _ = t.await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let open = |e: &Endpoint| {
+            let all = e.sessions().into_iter().filter(|s| !s.is_closed());
+            all.map(|s| s.handshake_hash()).collect::<Vec<_>>()
+        };
+        let (at_a, at_b) = (open(&ea), open(&eb));
+        assert_eq!(at_a.len(), 1, "round {round}: {} at a", at_a.len());
+        assert_eq!(at_a, at_b, "round {round}");
+    }
 }
 
 /// D109: two devices with a session between them take up an invitation,
@@ -726,4 +777,142 @@ async fn many_request_streams() {
         done += 1;
     }
     server.abort();
+}
+
+/// `evolution.md#changing-the-wire`: a packet of a type a device does not
+/// know is met with silence, over UDP and over TCP, from a device it knows
+/// and whatever its size; and the device still answers a handshake after.
+#[tokio::test]
+async fn a_packet_of_an_unknown_type_is_met_with_silence() {
+    let (_ea, eb, a, b) = two(|_| {}).await;
+    let udp = UdpSocket::bind(loopback()).await.unwrap();
+    let mut buf = [0u8; 2048];
+    let mut packets = Vec::new();
+    for t in [0u8, 8, 9, 64, 255] {
+        for len in [1usize, 32, 148, 1216, 1232] {
+            let mut p = vec![0x5a; len];
+            p[0] = t;
+            packets.push(p);
+        }
+    }
+    for pkt in &packets {
+        udp.send_to(pkt, eb.udp_addr().unwrap()).await.unwrap();
+    }
+    let r = tokio::time::timeout(Duration::from_millis(500), udp.recv_from(&mut buf)).await;
+    assert!(r.is_err(), "no reply over UDP");
+    let mut tcp = TcpStream::connect(eb.tcp_addr().unwrap()).await.unwrap();
+    for pkt in &packets {
+        tcp.write_all(&(pkt.len() as u16).to_le_bytes())
+            .await
+            .unwrap();
+        tcp.write_all(pkt).await.unwrap();
+    }
+    let mut b1 = [0u8; 1];
+    let r = tokio::time::timeout(Duration::from_millis(500), tcp.read(&mut b1)).await;
+    assert!(r.is_err(), "no reply over TCP: {r:?}");
+    // still there: an initiation from a device it knows is answered
+    let p = cardinal_link::handshake::InitiationParams {
+        local: &a.key,
+        remote_x25519: *b.key.public_key().x25519(),
+        remote_kem: Some(b.key.public_key().kem()),
+        secret: None,
+        counter: u64::MAX >> 4,
+        sender_index: 7,
+    };
+    let init = cardinal_link::handshake::initiate(&p, &[1; 32], [0; 3], |k| k.encapsulate())
+        .unwrap()
+        .packet()
+        .to_vec();
+    udp.send_to(&init, eb.udp_addr().unwrap()).await.unwrap();
+    let (n, _) = tokio::time::timeout(Duration::from_secs(2), udp.recv_from(&mut buf))
+        .await
+        .expect("a response")
+        .unwrap();
+    assert_eq!(n, cardinal_link::packet::RESPONSE_LEN);
+}
+
+/// `link.md#identity-binding`: both sides re-check the peer's log when it
+/// changes, and close the session if the peer's key is no longer
+/// effective. A re-check that finds the key still effective closes
+/// nothing; one after the peer's removal closes the session, which the
+/// peer then sees closed too.
+#[tokio::test]
+async fn a_session_closes_when_its_peers_key_stops_being_effective() {
+    let (a, b, c) = (device(1, 0xaa), device(2, 0xbb), device(3, 0xcc));
+    let (da, db) = (MemoryDirectory::new(), MemoryDirectory::new());
+    for d in [&b, &c] {
+        register(&da, d);
+    }
+    register(&db, &a);
+    register(&db, &c);
+    let ea = endpoint_with(&a, da.clone(), |_| {}).await;
+    let eb = endpoint_with(&b, db.clone(), |_| {}).await;
+    let dc = MemoryDirectory::new();
+    register(&dc, &a);
+    let ec = endpoint_with(&c, dc, |_| {}).await;
+    let to = |e: &Endpoint, d: &Device| {
+        Target::new(e.udp_addr().unwrap(), CarrierKind::Udp, d.key.public_key())
+    };
+    let (sb, sab) = tokio::join!(ea.connect(to(&eb, &b)), eb.accept());
+    let (sb, sab) = (sb.unwrap(), sab.unwrap());
+    let (sc, _sac) = tokio::join!(ea.connect(to(&ec, &c)), ec.accept());
+    let sc = sc.unwrap();
+    assert!(sb.peer_identity().unwrap().verified_by_log);
+    // nothing changed: nothing closes
+    ea.recheck_peers();
+    assert!(!sb.is_closed() && !sc.is_closed());
+    // b's key leaves its log, as a's directory reads it
+    da.remove_device(&[0xbb; 32], &b.id.signing_key, b.key.public_key().x25519());
+    ea.recheck_peers();
+    assert_eq!(sb.close_reason(), Some(CloseReason::Identity));
+    assert!(!sc.is_closed(), "the session with c stays");
+    let seen = tokio::time::timeout(Duration::from_secs(5), sab.closed()).await;
+    assert!(seen.is_ok(), "b sees the session closed");
+}
+
+/// `link.md#handshake`: an initiator's counter is `max(last counter + 1,
+/// milliseconds since 1970)`: the clock where it is ahead, the last
+/// counter and one where that is ahead (a clock set back, or a counter
+/// carried from before); and the responder takes the counter it used.
+#[tokio::test]
+async fn an_initiation_counter_is_the_later_of_the_clock_and_the_last_plus_one() {
+    let ms = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+    };
+    let (ea, eb, a, b) = two(|_| {}).await;
+    let to = Target::new(eb.udp_addr().unwrap(), CarrierKind::Udp, b.key.public_key());
+    // the clock ahead of the last counter
+    let before = ms();
+    let (sa, _sb) = tokio::join!(ea.connect(to.clone()), eb.accept());
+    let first = ea.last_counter();
+    assert!(before <= first && first <= ms(), "{before} {first}");
+    let taken = || eb.taken_counter(a.key.public_key().x25519());
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while taken() != Some(first) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the responder takes the counter used");
+    sa.unwrap().close("again");
+    // the last counter ahead of the clock: one more than it
+    let ahead = ms() + 1_000_000_000;
+    ea.set_last_counter(ahead);
+    let (sa, _sb) = tokio::join!(ea.connect(to), eb.accept());
+    sa.unwrap();
+    let used = ea.last_counter();
+    assert!(
+        (ahead + 1..=ahead + 3).contains(&used),
+        "{ahead} then {used}"
+    );
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while taken() != Some(used) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the responder takes the counter used");
 }

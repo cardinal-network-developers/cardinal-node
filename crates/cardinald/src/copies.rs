@@ -37,6 +37,10 @@
 //! check (a sample drawn the same way, read from its store) found pieces
 //! missing.
 //!
+//! Devices that keep some of the files, not all, are checked in `spread.rs`,
+//! on what they said they keep, and counted there file by file. Their
+//! results are kept here too.
+//!
 //! The rules are pure functions of time ([`Holder`]); [`start`] runs the
 //! checks. Results are kept in `copies.json`, so a restart does not forget
 //! a device that passed checks and is offline now.
@@ -90,8 +94,8 @@ impl Default for Rules {
 }
 
 impl Rules {
-    /// The defaults, with `CARDINAL_TEST_CHECK_INTERVAL_MS` and
-    /// `CARDINAL_TEST_CHECK_MIN_AGE_MS` for tests.
+    /// The defaults, with `CARDINAL2_TEST_CHECK_INTERVAL_MS` and
+    /// `CARDINAL2_TEST_CHECK_MIN_AGE_MS` for tests.
     pub fn from_env() -> Rules {
         let ms = |v: &str| {
             std::env::var(v)
@@ -100,10 +104,10 @@ impl Rules {
                 .filter(|n| *n > 0)
         };
         let mut r = Rules::default();
-        if let Some(n) = ms("CARDINAL_TEST_CHECK_INTERVAL_MS") {
+        if let Some(n) = ms("CARDINAL2_TEST_CHECK_INTERVAL_MS") {
             r.interval_ms = n;
         }
-        if let Some(n) = ms("CARDINAL_TEST_CHECK_MIN_AGE_MS") {
+        if let Some(n) = ms("CARDINAL2_TEST_CHECK_MIN_AGE_MS") {
             r.min_age_ms = n;
         }
         r
@@ -408,6 +412,14 @@ impl Rng {
         }
     }
 
+    /// Puts a list in random order.
+    pub fn shuffle<T>(&mut self, list: &mut [T]) {
+        for i in (1..list.len()).rev() {
+            let j = self.below(i as u64 + 1) as usize;
+            list.swap(i, j);
+        }
+    }
+
     /// A number in [0, 1).
     pub fn unit(&mut self) -> f64 {
         (self.next() >> 11) as f64 / (1u64 << 53) as f64
@@ -524,7 +536,11 @@ impl Pool {
 /// One object of a blob at random: descends through the indexes held,
 /// choosing children in proportion to the bytes beneath them, and stops
 /// at an index now and then so indexes are checked too.
-fn pick(r: &BlobRef, rng: &mut Rng, get: &impl Fn(&[u8; 32]) -> Option<Vec<u8>>) -> [u8; 32] {
+pub(crate) fn pick(
+    r: &BlobRef,
+    rng: &mut Rng,
+    get: &impl Fn(&[u8; 32]) -> Option<Vec<u8>>,
+) -> [u8; 32] {
     let (mut id, mut key, mut levels) = (r.id, r.key, r.levels);
     while levels > 0 {
         let Some(ct) = get(&id) else { break };
@@ -646,6 +662,17 @@ impl Tracker {
             .map_or(0, |h| h.next_check(&self.rules, jitter))
     }
 
+    /// What was seen of one device.
+    fn holder(&self, key: &KeyId) -> Holder {
+        self.lock().holders.get(key).cloned().unwrap_or_default()
+    }
+
+    /// Whether a device that keeps some of the files is due a check
+    /// (`spread.rs` runs those).
+    pub(crate) fn due(&self, key: &KeyId, now: u64) -> bool {
+        now >= self.next_check(key, 1.0)
+    }
+
     fn name(&self, key: &KeyId) -> String {
         self.lock()
             .view
@@ -664,7 +691,7 @@ impl Tracker {
 
     /// Records a finished check (`None`: inconclusive, the session
     /// closed). Logs when a device stops or starts counting.
-    fn finish(&self, key: KeyId, started: u64, outcome: Option<Outcome>) {
+    pub(crate) fn finish(&self, key: KeyId, started: u64, outcome: Option<Outcome>) {
         let name = self.name(&key);
         let (rules, now) = (self.rules, now_ms());
         let mut inner = self.lock();
@@ -764,6 +791,27 @@ pub(crate) fn full_holder_sessions(d: &Daemon) -> Vec<cardinal_link::Session> {
         .collect()
 }
 
+/// Whether the account says that this device of theirs keeps everything.
+pub(crate) fn meant_to_keep_all(d: &Daemon, key: &KeyId) -> bool {
+    plan(d).is_some_and(|p| p.view.remote.iter().any(|(k, _)| k == key))
+}
+
+/// The devices the account says keep everything, and that count as copies
+/// now: what is gone by for one that cannot say what it holds.
+pub(crate) fn full_and_counted(d: &Daemon) -> Vec<KeyId> {
+    let Some(p) = plan(d) else {
+        return Vec::new();
+    };
+    let now = now_ms();
+    let inner = d.copies.lock();
+    let counts = |k: &KeyId| {
+        let h = inner.holders.get(k);
+        h.is_some_and(|h| h.verdict(&d.copies.rules, now).counted())
+    };
+    let all = p.view.remote.iter().map(|(k, _)| *k);
+    all.filter(counts).collect()
+}
+
 /// What one round of the check loop decided, from the blocking part.
 struct Round {
     pool: Pool,
@@ -798,6 +846,10 @@ pub fn start(d: Arc<Daemon>) {
                         }
                         if let Some(o) = &outcome {
                             tracing::debug!("copy check of {}: {o:?}", short(&key));
+                        }
+                        if let Some(Outcome::Failed(_)) = &outcome {
+                            // what it said it keeps is asked again
+                            d.elsewhere.doubt(&key, None);
                         }
                         d.copies.finish(key, started, outcome);
                         d.copies.save();
@@ -940,7 +992,7 @@ pub fn start(d: Arc<Daemon>) {
     });
 }
 
-/// The copy count for `cardinal status`: per device meant to keep
+/// The copy count for `cardinal2 status`: per device meant to keep
 /// everything, whether it counts and why. None before the files space is
 /// known.
 pub fn shown(d: &Daemon) -> Option<crate::api::Copies> {
@@ -998,6 +1050,19 @@ pub fn shown(d: &Daemon) -> Option<crate::api::Copies> {
     }
     drop(inner);
     let count = holders.iter().filter(|e| e.counted).count() as u64;
+    let asked = crate::keeping::asked(&d.core());
+    let tally = d.elsewhere.tally().map(|t| crate::api::Tally {
+        files: t.files,
+        bytes: t.bytes,
+        fewer: t.fewer,
+        missing_bytes: t.missing,
+        one: t.one,
+        one_bytes: t.one_bytes,
+        none: t.none,
+        fewer_away: t.fewer_away,
+        room: t.room,
+        young: (t.young > 0).then_some(t.young),
+    });
     Some(crate::api::Copies {
         now,
         count,
@@ -1006,7 +1071,60 @@ pub fn shown(d: &Daemon) -> Option<crate::api::Copies> {
         blobs: view.blobs as u64,
         eligible: view.eligible as u64,
         holders,
+        wanted: Some(asked.copies.unwrap_or(crate::keeping::COPIES)),
+        wanted_away: Some(asked.away.unwrap_or(crate::keeping::COPIES_AWAY)),
+        tally,
+        partly: Some(partly(d, &view)),
     })
+}
+
+/// The devices that keep some of the person's files, as they said, and how
+/// their spot checks went.
+fn partly(d: &Daemon, view: &View) -> Vec<crate::api::Keeper> {
+    let full = |k: &KeyId| match *k == view.me {
+        true => view.self_full,
+        false => view.remote.iter().any(|(r, _)| r == k),
+    };
+    let (names, links): (_, HashMap<KeyId, [u8; 32]>) = {
+        let core = d.core();
+        let keys = core.identity.as_ref().map(|i| i.state().keys.clone());
+        let link = |(k, c): (KeyId, cardinal_identity::log::KeyInfo)| {
+            Some((k, *c.link_key.as_ref()?.x25519()))
+        };
+        let links = keys.into_iter().flatten().filter_map(link).collect();
+        (core.device_names(), links)
+    };
+    let mut out = Vec::new();
+    for k in d.elsewhere.keepers() {
+        if full(&k.key) {
+            continue;
+        }
+        let this = k.key == view.me;
+        let link = links.get(&k.key).unwrap_or(&k.key);
+        let name = match k.whose {
+            None => names.get(&k.key).filter(|n| !n.is_empty()).cloned(),
+            Some(who) => {
+                let core = d.core();
+                let name = crate::groups::name_of(&[0; 32], &core.contacts(), &[], &who);
+                Some(name)
+            }
+        };
+        let h = d.copies.holder(&k.key);
+        out.push(crate::api::Keeper {
+            key: crate::api::short_id(&k.key),
+            name: name.unwrap_or_else(|| account::short_key(&k.key)),
+            this,
+            online: this || d.is_online(link),
+            files: k.files,
+            last_heard: (!this).then_some(k.heard),
+            last_pass: h.last_pass,
+            last_fail: h.failed_at(),
+            reason: h.fail_reason.clone(),
+            contact: k.whose,
+        });
+    }
+    out.sort_by(|a, b| (!a.this, &a.name).cmp(&(!b.this, &b.name)));
+    out
 }
 
 /// [`shown`] as main had it, by name.
@@ -1068,7 +1186,43 @@ pub fn status(d: &Daemon) -> Value {
     }
     drop(inner);
     let count = list.iter().filter(|e| e["counted"] == true).count();
+    let more = shown(d);
+    let tally = more.as_ref().and_then(|c| c.tally.as_ref()).map(|t| {
+        json!({
+            "files": t.files,
+            "bytes": t.bytes,
+            "fewer": t.fewer,
+            "missing_bytes": t.missing_bytes,
+            "one": t.one,
+            "one_bytes": t.one_bytes,
+            "none": t.none,
+            "fewer_away": t.fewer_away,
+            "room": t.room,
+            "young": t.young,
+        })
+    });
+    let partly = more.as_ref().and_then(|c| c.partly.as_ref()).map(|list| {
+        let one = |k: &crate::api::Keeper| {
+            json!({
+                "key": hex::encode(k.key),
+                "name": k.name,
+                "this": k.this,
+                "online": k.online,
+                "files": k.files,
+                "last_heard": k.last_heard,
+                "last_pass": k.last_pass,
+                "last_fail": k.last_fail,
+                "reason": k.reason,
+                "contact": k.contact.map(hex::encode),
+            })
+        };
+        list.iter().map(one).collect::<Vec<Value>>()
+    });
     json!({
+        "wanted": more.as_ref().and_then(|c| c.wanted),
+        "wanted_away": more.as_ref().and_then(|c| c.wanted_away),
+        "tally": tally,
+        "partly": partly,
         "now": now,
         "count": count,
         "older_than_ms": rules.min_age_ms,

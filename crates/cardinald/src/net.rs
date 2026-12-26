@@ -19,11 +19,13 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use cardinal_blob::ObjectStore as _;
 use cardinal_encoding::Value;
 use cardinal_link::{Priority, Service, Session, Stream};
 use cardinal_space::SpaceId;
 use cardinal_sync::{
-    identity_log_label, want_messages, BlobReply, BlobRequest, Label, MemSet, Message,
+    identity_log_label, proof, want_messages, BlobAsk, BlobReply, BlobRequest, HeldReply, Label,
+    MemSet, Message, ProofItem, ProveReply, Standing,
 };
 use tokio::io::AsyncWriteExt;
 
@@ -70,9 +72,9 @@ pub enum Access {
     Join([u8; 32]),
     /// A contact's identity log: to be kept, not joined.
     Other([u8; 32]),
-    /// What a delivery token is for, the one space and its owner's identity
-    /// log: to fetch, and nothing more, since only the owner's devices may
-    /// send a host objects.
+    /// What a delivery token is for, its owner's identity log, and for a
+    /// current member the one space (D150): to fetch, and nothing more,
+    /// since only the owner's devices may send a host objects.
     Read,
     /// A space a contact offered this person, not open here yet: what they
     /// send is taken, and nothing is given (`spaces.md#holding-a-space`).
@@ -94,9 +96,10 @@ impl Access {
 }
 
 /// What a token holder may do with `label`, if the token was given out in
-/// `space`: fetch that space, and the log of the identity it belongs to,
-/// without which what is written there cannot be judged, and which is no
-/// secret. Nothing else.
+/// `space` and the session's device proof names a current member there
+/// (D150; otherwise `space` is `None`): fetch that space, and the log of
+/// the identity it belongs to, without which what is written there cannot
+/// be judged, and which is no secret. Nothing else.
 fn token_access(space: Option<SpaceId>, owner_log: Option<Label>, label: &Label) -> Access {
     if space == Some(*label) || owner_log == Some(*label) {
         Access::Read
@@ -108,6 +111,10 @@ fn token_access(space: Option<SpaceId>, owner_log: Option<Label>, label: &Label)
 impl Daemon {
     /// What `kind` may do with `label`.
     pub fn access(&self, kind: PeerKind, label: &Label) -> Access {
+        // whoever has it still, a deleted space is not taken again (D369)
+        if self.core().refuses(label) {
+            return Access::None;
+        }
         match kind {
             PeerKind::Own(_) => {
                 if self.core().identity.is_some() {
@@ -130,6 +137,11 @@ impl Daemon {
                     Access::None
                 }
             }
+            // their log alone, until the new device is in it
+            PeerKind::Returning(who) if *label == identity_log_label(&who) => Access::Other(who),
+            // the same, only to read: what it adds comes once it is that
+            // person's, by the invitation (D341)
+            PeerKind::Helped(who) if *label == identity_log_label(&who) => Access::Read,
             PeerKind::Contact(identity, device) => {
                 let core = self.core();
                 if *label == identity_log_label(&identity) {
@@ -183,18 +195,52 @@ impl Daemon {
                 }
             }
             // a contact's token, at a device that hosts them: their
-            // mailbox, rendezvous and relay, and nothing to sync (D87)
-            PeerKind::Token(token) if crate::hosting::is_hosted_token(self, &token) => Access::None,
-            PeerKind::Token(token) => {
+            // mailbox, rendezvous and relay (D87), and their log, without
+            // which what they write cannot be judged (`hosts.md#storage`);
+            // what is stored for them besides is `stored.rs`'s to say
+            PeerKind::Token(token, _) if crate::hosting::is_hosted_token(self, &token) => {
+                let owner = crate::hosting::token_owner(self, &token);
+                match owner.is_some_and(|o| *label == identity_log_label(&o.who)) {
+                    true => Access::Read,
+                    false => Access::None,
+                }
+            }
+            // Two members' devices, one reached through the other's
+            // token, with the person here joined (round 1220d,
+            // `crate::members`): the space both ways, and the asker's log
+            // to judge what they write; this person's log they may read.
+            // A session reached with more than one token carries each
+            // one's space (round 1220f).
+            PeerKind::Token(token, Some(asker))
+                if !self.member_spaces(&token, &asker).is_empty() =>
+            {
+                let spaces = self.member_spaces(&token, &asker);
+                let core = self.core();
+                if spaces.contains(&core.current(label)) {
+                    Access::Full
+                } else if *label == identity_log_label(&asker.identity) {
+                    Access::Other(asker.identity)
+                } else if Some(*label) == core.identity_label() {
+                    Access::Read
+                } else {
+                    Access::None
+                }
+            }
+            PeerKind::Token(token, asker) => {
                 let core = self.core();
                 // a token serves what stands in place of its space, and
-                // the space it was given in
+                // the space it was given in, to a current member alone,
+                // judged on each request (D150)
                 let space = core.space_of_token(&token);
+                let space = space.filter(|s| core.token_member(s, asker.as_ref()));
                 let serves = space.is_some_and(|s| core.current(label) == s);
                 let space = if serves { Some(*label) } else { space };
                 token_access(space, core.identity_label(), label)
             }
-            PeerKind::Restoring | PeerKind::Stranger => Access::None,
+            PeerKind::Restoring
+            | PeerKind::Returning(_)
+            | PeerKind::Helped(_)
+            | PeerKind::Stranger => Access::None,
         }
     }
 }
@@ -239,7 +285,7 @@ pub async fn serve(d: Arc<Daemon>, s: Session, gen: u64) {
             _ = periodic.tick() => {
                 let d2 = d.clone();
                 let s2 = s.clone();
-                tokio::spawn(async move { sync_all(&d2, &s2).await });
+                tokio::spawn(async move { sync_again(&d2, &s2).await });
             }
         }
     }
@@ -248,7 +294,18 @@ pub async fn serve(d: Arc<Daemon>, s: Session, gen: u64) {
 
 /// Reconciles every set with a peer: identity log first, then spaces.
 pub async fn sync_all(d: &Arc<Daemon>, s: &Session) {
-    let (labels, member) = match d.classify(s) {
+    sync(d, s, false).await
+}
+
+/// [`sync_all`], again in the same session: but for deleted spaces, which
+/// a device that erased them says it has nothing of, and would be sent
+/// whole each time (D369).
+async fn sync_again(d: &Arc<Daemon>, s: &Session) {
+    sync(d, s, true).await
+}
+
+async fn sync(d: &Arc<Daemon>, s: &Session, again: bool) {
+    let (mut labels, member) = match d.classify(s) {
         PeerKind::Contact(identity, device) => {
             let core = d.core();
             let mut labels = core.labels_with(&identity);
@@ -262,17 +319,65 @@ pub async fn sync_all(d: &Arc<Daemon>, s: &Session) {
             labels.extend(theirs);
             (labels, Some(identity))
         }
-        PeerKind::Token(_) | PeerKind::Stranger => return,
+        // Two members' devices linked for a space through a token: that
+        // space, and the other's log (round 1220d, `crate::members`).
+        // Every space it was reached for, where it was reached with more
+        // than one token (round 1220f).
+        PeerKind::Token(token, Some(asker)) => {
+            let spaces = d.member_spaces(&token, &asker);
+            if spaces.is_empty() {
+                return;
+            }
+            let mut labels = vec![identity_log_label(&asker.identity)];
+            labels.extend(spaces);
+            (labels, None)
+        }
+        PeerKind::Token(..) | PeerKind::Stranger | PeerKind::Returning(_) | PeerKind::Helped(_) => {
+            return
+        }
+        PeerKind::Own(_) => {
+            // and the logs of this person's personas, which their own
+            // devices carry between them (`personas.rs`)
+            let core = d.core();
+            let mut labels = core.labels();
+            for p in core.own_personas() {
+                let l = identity_log_label(&p);
+                if !labels.contains(&l) {
+                    labels.push(l);
+                }
+            }
+            (labels, None)
+        }
         _ => (d.core().labels(), None),
     };
     let device = match d.classify(s) {
         PeerKind::Own(k) | PeerKind::Contact(_, k) => Some(k),
         _ => None,
     };
+    if again {
+        let core = d.core();
+        labels.retain(|l| !core.is_deleted(l));
+    }
     let mut read = false;
+    let account = d.core().account_id();
+    // whose device it is, and so who has what this one wrote afterwards
+    let whose = match d.classify(s) {
+        PeerKind::Own(_) => d.core().me(),
+        PeerKind::Token(_, Some(asker)) => Some(asker.identity),
+        _ => member,
+    };
+    let relationship = member.and_then(|m| {
+        let contacts = d.core().contacts();
+        contacts.iter().find(|c| c.identity == m).map(|c| c.space)
+    });
     for label in labels {
         let mine = crate::mailbox::written_here(d, &label);
         let done = reconcile(d, s, label).await;
+        if let Some(pause) = crate::core::account_first_pause() {
+            if member.is_none() && Some(label) == account {
+                tokio::time::sleep(pause).await;
+            }
+        }
         // One set reconciled with no protocol error: whatever could not be
         // read before can be now (`unreadable.rs`). Another set failing
         // for its own reasons, such as access, says nothing of that.
@@ -286,8 +391,16 @@ pub async fn sync_all(d: &Arc<Daemon>, s: &Session) {
         }
         match done {
             Ok(()) => {
-                if let Some(member) = member {
-                    d.mailbox.mark_sent(&label, &member, &mine);
+                if relationship == Some(label) {
+                    // what it stores counts from here on (`filling.rs`)
+                    d.storing.caught_up(s);
+                }
+                // Of this person's own devices only what their windows ask.
+                let noted = member.is_some() || crate::apps::is_seen(d, &label);
+                if let Some(whose) = whose.filter(|_| noted) {
+                    if d.mailbox.mark_sent(&label, &whose, &mine) {
+                        d.bump();
+                    }
                 }
             }
             Err(e) => tracing::debug!(
@@ -324,6 +437,19 @@ pub async fn sync_all(d: &Arc<Daemon>, s: &Session) {
     crate::recovering::offer_owed(d, &member);
 }
 
+/// A stream's first message, of at most `max` bytes. One longer, or that
+/// is no record, is malformed, and the stream is reset saying so
+/// (`link.md#streams`, D158).
+async fn first_message(st: &mut Stream, max: usize) -> anyhow::Result<Option<Value>> {
+    match st.recv_message_max(max).await {
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+            st.reset(cardinal_link::reset::MALFORMED);
+            Err(e.into())
+        }
+        r => Ok(r?),
+    }
+}
+
 async fn handle_stream(d: &Arc<Daemon>, s: &Session, mut st: Stream) -> anyhow::Result<()> {
     if st.service() == Service::STORAGE {
         return crate::host::serve(d, s, st).await;
@@ -339,23 +465,44 @@ async fn handle_stream(d: &Arc<Daemon>, s: &Session, mut st: Stream) -> anyhow::
         return crate::contacts::serve(d, s, st).await;
     }
     if st.service() == Service::EPHEMERAL {
-        // One message: a clipboard's, named by its first field, or a call's.
+        // One message: a clipboard's or a program's, named by its first
+        // field, or a call's.
         // Who sends it decides how much is read, before any of it is: only
         // this person's own devices may send a copy, and to anyone else a
         // call's signal is all there is. A stranger's is not read at all.
-        let most = match d.classify(s) {
-            PeerKind::Own(_) => crate::clipboard::MAX_TEXT + 256,
-            PeerKind::Contact(..) | PeerKind::Inviting(_, Some(_)) => crate::calls::MAX_SIGNAL,
+        let kind = d.classify(s);
+        let most = match kind {
+            PeerKind::Own(_) => crate::calls::most_ephemeral(true),
+            PeerKind::Contact(..) | PeerKind::Inviting(_, Some(_)) => {
+                crate::calls::MOST_READ_FROM_A_CONTACT
+            }
+            // another member's device linked for a space through a token:
+            // a program's live message for that space, and nothing else
+            // (round 1220d, `crate::members`)
+            PeerKind::Token(token, Some(asker)) if !d.member_spaces(&token, &asker).is_empty() => {
+                crate::calls::MOST_READ_FROM_A_CONTACT
+            }
             _ => {
                 st.reset(0);
                 return Ok(());
             }
         };
-        let Some(v) = st.recv_message_max(most).await? else {
+        let Some(v) = first_message(&mut st, most).await? else {
             return Ok(());
         };
+        if matches!(kind, PeerKind::Token(..)) && !crate::apps::is_live(&v) {
+            st.reset(0);
+            return Ok(());
+        }
         if crate::clipboard::is_clip(&v) {
             crate::clipboard::take(d, s, &v);
+            return Ok(());
+        }
+        // a program's live message, named by its application (D322)
+        if crate::apps::is_live(&v) {
+            if !crate::apps::live_came(d, s, &v) {
+                st.reset(cardinal_link::reset::MALFORMED);
+            }
             return Ok(());
         }
         return crate::calls::serve(d, s, st, v).await;
@@ -370,24 +517,30 @@ async fn handle_stream(d: &Arc<Daemon>, s: &Session, mut st: Stream) -> anyhow::
             k if may_fetch_blobs(k) => k,
             _ => Some(d.classify(s)),
         };
-        if !may_fetch_blobs(kind) {
+        let stored = |k| crate::stored::gives_pieces(d, k);
+        if !may_fetch_blobs(kind) && !kind.is_some_and(stored) {
             tracing::debug!("no blobs for {} ({kind:?})", short(&s.peer_static()));
             st.reset(0);
             return Ok(());
         }
         tracing::trace!("blob stream {} accepted", st.id());
-        return serve_blob(d, st).await;
+        let kind = kind.unwrap_or(PeerKind::Stranger);
+        return serve_blob(d, kind, st).await;
     }
     if st.service() == crate::speedtest::service() && crate::speedtest::offered() {
         return crate::speedtest::serve(d, s, st).await;
     }
     let kind = d.classify(s);
     if st.service() != Service::SYNC {
-        st.reset(0);
+        // W2: said, not guessed (`link.md#streams`, D158)
+        st.reset(cardinal_link::reset::SERVICE_NOT_KNOWN);
         return Ok(());
     }
-    let longest = longest_from(kind);
-    let Some(v) = st.recv_message_max(longest).await? else {
+    let longest = match crate::stored::takes_from(d, kind) {
+        true => MAX_STORED_MESSAGE,
+        false => longest_from(kind),
+    };
+    let Some(v) = first_message(&mut st, longest).await? else {
         return Ok(());
     };
     let m = match from_value(v) {
@@ -399,10 +552,16 @@ async fn handle_stream(d: &Arc<Daemon>, s: &Session, mut st: Stream) -> anyhow::
                 crate::exchange::ignore(d, s, st, *op).await;
                 return Ok(());
             }
-            st.reset(0);
+            st.reset(cardinal_link::reset::MALFORMED);
             return Err(e);
         }
     };
+    // a set this device stores for whoever asks, and holds as no member
+    // (`stored.rs`, D331)
+    let access = d.access(kind, m.label());
+    if let Some(right) = crate::stored::right(d, kind, access, m.label()) {
+        return crate::stored::serve(d, s, st, right, m).await;
+    }
     match m {
         m @ Message::Symbols(_) => {
             // it speaks D113
@@ -410,11 +569,12 @@ async fn handle_stream(d: &Arc<Daemon>, s: &Session, mut st: Stream) -> anyhow::
             crate::exchange::answer(d, s, st, kind, m).await?
         }
         Message::Answer(_) => {
-            // An answer opens nothing.
-            st.reset(0);
+            // An answer opens nothing: a message out of its place is
+            // malformed (`sync.md#malformed-exchanges`, D170).
+            st.reset(cardinal_link::reset::MALFORMED);
         }
         Message::Want { label, ids } => {
-            if d.access(kind, &label).may_fetch() {
+            if access.may_fetch() || crate::filling::may_want(d, kind, s, &label) {
                 let msgs = {
                     let core = d.core();
                     cardinal_sync::answer_want(label, &ids, |id| core.get(&label, id))
@@ -436,7 +596,10 @@ async fn handle_stream(d: &Arc<Daemon>, s: &Session, mut st: Stream) -> anyhow::
             if matches!(access, Access::Full | Access::Other(_) | Access::Offered) {
                 let (missing, waiting): (Vec<[u8; 32]>, bool) = {
                     let core = d.core();
-                    let missing = ids.into_iter().filter(|i| !core.has(&label, i)).collect();
+                    let missing = ids
+                        .into_iter()
+                        .filter(|i| !core.has_or_refused(&label, i))
+                        .collect();
                     (missing, core.is_waiting(&label))
                 };
                 if !missing.is_empty() {
@@ -456,7 +619,7 @@ async fn handle_stream(d: &Arc<Daemon>, s: &Session, mut st: Stream) -> anyhow::
 pub(crate) fn is_someone_else(kind: PeerKind) -> bool {
     matches!(
         kind,
-        PeerKind::Token(_) | PeerKind::Contact(..) | PeerKind::Inviting(..) | PeerKind::Stranger
+        PeerKind::Token(..) | PeerKind::Contact(..) | PeerKind::Inviting(..) | PeerKind::Stranger
     )
 }
 
@@ -468,6 +631,59 @@ fn longest_from(kind: PeerKind) -> usize {
     } else {
         MAX_MESSAGE
     }
+}
+
+/// The longest message a device takes from one it stores for: an object may
+/// be a whole piece, in a message with nothing else in it.
+const MAX_STORED_MESSAGE: usize = cardinal_sync::MAX_CIPHERTEXT + 1024;
+
+/// How often a device looks for the identity logs a new epoch waits for.
+const LOGS_WANTED_EVERY: Duration = Duration::from_secs(2);
+/// How long before one peer is asked again for one log.
+const LOG_ASKED_AGAIN: Duration = Duration::from_secs(20);
+
+/// Fetches the identity logs of members a new epoch waits for
+/// ([`crate::core::WaitsForLogs`]) from the devices this one is in touch
+/// with that hold the space: its own, and the members' that are its
+/// contacts, of whom one gave it the space, and who hold the logs of
+/// everyone in it (`spaces.md#holding-a-space`). Each peer is asked for
+/// each log now and then, not at every look.
+pub fn fetch_logs_wanted(d: Arc<Daemon>) {
+    tokio::spawn(async move {
+        let mut asked: HashMap<([u8; 32], Label), Instant> = HashMap::new();
+        let mut stopping = d.stopping.subscribe();
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep(LOGS_WANTED_EVERY) => {}
+                _ = stopping.changed() => return,
+            }
+            asked.retain(|_, t| t.elapsed() < LOG_ASKED_AGAIN);
+            let wanted = d.core().logs_wanted();
+            for (space, members) in wanted {
+                let mut sessions = d.own_sessions();
+                sessions.extend(d.contact_sessions(&space));
+                for s in sessions {
+                    for m in &members {
+                        let label = cardinal_sync::identity_log_label(m);
+                        let key = (s.peer_static(), label);
+                        if asked.contains_key(&key) {
+                            continue;
+                        }
+                        asked.insert(key, Instant::now());
+                        let (d2, s2) = (d.clone(), s.clone());
+                        tokio::spawn(async move {
+                            if let Err(e) = reconcile(&d2, &s2, label).await {
+                                tracing::debug!(
+                                    "asking {} for a log an epoch waits for: {e:#}",
+                                    short(&s2.peer_static())
+                                );
+                            }
+                        });
+                    }
+                }
+            }
+        }
+    });
 }
 
 /// Runs a reconciliation of `label` with a peer and fetches what this
@@ -504,7 +720,11 @@ async fn reconcile_inner(
     if !access.takes_objects() {
         return Ok(());
     }
-    Box::pin(crate::exchange::open(d, s, label, access, kind)).await
+    Box::pin(crate::exchange::open(d, s, label, access, kind)).await?;
+    // What a peer holds of a space is here now: whether this device is
+    // locked out of an epoch of it (`spaces.md#a-member-who-cannot-open-an-epoch`).
+    crate::locked_out::settled(d, s, &label);
+    Ok(())
 }
 
 /// How long to wait for a peer's next message: [`REQUEST_TIMEOUT`], or
@@ -514,8 +734,8 @@ pub(crate) fn patience(s: &Session) -> Duration {
     REQUEST_TIMEOUT.max(rtt * 4)
 }
 
-/// How many bytes of objects that came together are taken in at once:
-/// taking in rebuilds what is held, so not one message at a time.
+/// How many bytes of objects that came together are taken in at once: what
+/// each lot calls for is done once for it, so not one message at a time.
 pub(crate) const INGEST_BATCH: usize = 16 << 20;
 
 /// Fetches what one reconciliation learns this side lacks, as it learns it
@@ -574,7 +794,7 @@ impl Fetcher {
         let ids: Vec<[u8; 32]> = {
             let core = self.d.core();
             ids.into_iter()
-                .filter(|id| !core.has(&self.label, id))
+                .filter(|id| !core.has_or_refused(&self.label, id))
                 .collect()
         };
         self.learned += ids.len();
@@ -655,8 +875,9 @@ type Fetched = (Vec<[u8; 32]>, usize, anyhow::Result<Vec<Vec<u8>>>);
 /// Takes batches of what `s`'s peer holds and this side lacks, asks for
 /// them, several at a time, and takes the objects in, until the
 /// reconciliation has ended and nothing it learned is left: nothing for
-/// this peer, and nothing another peer is being asked for that this one
-/// could give if that one does not.
+/// this peer, and nothing it holds that is being fetched already, from
+/// another peer or by another reconciliation with this one. Whoever waits
+/// for the reconciliation has what the peer held then, or an error.
 async fn fetch_worker(
     d: &Arc<Daemon>,
     s: &Session,
@@ -673,6 +894,14 @@ async fn fetch_worker(
     let mut inflight: tokio::task::JoinSet<Fetched> = tokio::task::JoinSet::new();
     let mut expected = 0usize;
     let (mut seen, mut seen_bytes) = (0usize, 0usize);
+    // What was asked for and not settled: given back if this ends early.
+    let mut out: HashSet<[u8; 32]> = HashSet::new();
+    let done = |ids: &[[u8; 32]], out: &mut HashSet<[u8; 32]>| {
+        settle(d, &label, peer, ids);
+        ids.iter().for_each(|id| {
+            out.remove(id);
+        });
+    };
     let r: anyhow::Result<()> = async {
         loop {
             let over = ended.load(std::sync::atomic::Ordering::Acquire);
@@ -695,7 +924,9 @@ async fn fetch_worker(
                 // What came meanwhile from someone else is not asked for.
                 let (held, batch): (Vec<[u8; 32]>, Vec<[u8; 32]>) = {
                     let core = d.core();
-                    batch.into_iter().partition(|id| core.has(&label, id))
+                    batch
+                        .into_iter()
+                        .partition(|id| core.has_or_refused(&label, id))
                 };
                 if !held.is_empty() {
                     settle(d, &label, peer, &held);
@@ -705,12 +936,19 @@ async fn fetch_worker(
                 }
                 let guess = each * batch.len();
                 expected += guess;
+                out.extend(&batch);
                 let (d2, s2) = (d.clone(), s.clone());
                 inflight.spawn(async move {
                     if let Some(t) = crate::news::late() {
                         tokio::time::sleep(t).await;
                     }
                     let start = Instant::now();
+                    #[cfg(test)]
+                    let r = match d2.fetch_trouble.meet(&label).await {
+                        true => Err(anyhow::anyhow!("a fetch that fails")),
+                        false => fetch_raw(&d2, &s2, label, &batch, access).await,
+                    };
+                    #[cfg(not(test))]
                     let r = fetch_raw(&d2, &s2, label, &batch, access).await;
                     let rtt = s2.stats().srtt.unwrap_or_default();
                     let n = r.as_ref().ok().map(|o| o.iter().map(Vec::len).sum());
@@ -726,19 +964,22 @@ async fn fetch_worker(
                     let objects = std::mem::take(&mut got);
                     let ids = std::mem::take(&mut asked);
                     let r = ingest_from(d, s, label, objects, access, over).await;
-                    settle(d, &label, peer, &ids);
+                    done(&ids, &mut out);
                     r?;
                     continue;
                 }
                 if !over {
                     wake.notified().await;
-                } else if d.spread.lock().unwrap().waits_on_others(&label, peer) {
-                    // Another peer is asked for something this one holds:
-                    // if it does not give it, this one is asked next.
-                    let _ = tokio::time::timeout(Duration::from_millis(200), wake.notified()).await;
-                } else {
+                    continue;
+                }
+                // Something this peer holds is on its way already: it is
+                // not here yet, and if it does not come, this one is asked
+                // next.
+                let moved = d.spread_moved.notified();
+                if !d.spread.lock().unwrap().being_fetched(&label, peer) {
                     return Ok(());
                 }
+                let _ = tokio::time::timeout(Duration::from_millis(200), moved).await;
                 continue;
             }
             // An answer, or news of more to ask for while there is room.
@@ -750,9 +991,9 @@ async fn fetch_worker(
             let Some(joined) = joined else { continue };
             let (batch, guess, r) = joined?;
             expected -= guess;
-            asked.extend_from_slice(&batch);
             match r {
                 Ok(objects) => {
+                    asked.extend_from_slice(&batch);
                     let n = objects.iter().map(Vec::len).sum::<usize>();
                     seen += objects.len();
                     seen_bytes += n;
@@ -760,12 +1001,13 @@ async fn fetch_worker(
                     got.extend(objects);
                 }
                 Err(e) => {
-                    // What the others were asked for goes back to other
-                    // holders when this peer leaves.
+                    // What this one and the others were asked for goes back
+                    // to other holders, and to this peer where another
+                    // reconciliation with it is under way.
                     inflight.abort_all();
                     let objects = std::mem::take(&mut got);
                     let _ = ingest_from(d, s, label, objects, access, true).await;
-                    settle(d, &label, peer, &std::mem::take(&mut asked));
+                    done(&std::mem::take(&mut asked), &mut out);
                     return Err(e);
                 }
             }
@@ -774,14 +1016,20 @@ async fn fetch_worker(
                 let objects = std::mem::take(&mut got);
                 let ids = std::mem::take(&mut asked);
                 let r = ingest_from(d, s, label, objects, access, false).await;
-                settle(d, &label, peer, &ids);
+                done(&ids, &mut out);
                 r?;
             }
         }
     }
     .await;
     inflight.abort_all();
-    d.spread.lock().unwrap().leave(&label, peer);
+    {
+        let mut spread = d.spread.lock().unwrap();
+        let out: Vec<[u8; 32]> = out.into_iter().collect();
+        spread.give_back(&label, peer, &out);
+        spread.leave(&label, peer);
+    }
+    d.spread_moved.notify_waiters();
     if r.is_ok() && d.spread.lock().unwrap().len(&label) == 0 {
         tracing::trace!("reconcile {}: all fetched", short(&label));
     }
@@ -795,7 +1043,33 @@ fn settle(d: &Daemon, label: &Label, peer: [u8; 32], ids: &[[u8; 32]]) {
     d.spread
         .lock()
         .unwrap()
-        .settle(label, peer, ids, |id| core.has(label, id));
+        .settle(label, peer, ids, |id| core.has_or_refused(label, id));
+    drop(core);
+    d.spread_moved.notify_waiters();
+}
+
+/// Tests: what befalls the next `want`s of a set.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct FetchTrouble {
+    /// How long each waits before it goes.
+    pub late: std::sync::Mutex<Option<(Label, Duration)>>,
+    /// How many of them fail, after that wait.
+    pub fail: std::sync::atomic::AtomicUsize,
+}
+
+#[cfg(test)]
+impl FetchTrouble {
+    /// Waits as told; whether the fetch is to fail.
+    async fn meet(&self, label: &Label) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
+        let Some((_, late)) = self.late.lock().unwrap().filter(|(l, _)| l == label) else {
+            return false;
+        };
+        tokio::time::sleep(late).await;
+        let less = |n: usize| n.checked_sub(1);
+        self.fail.fetch_update(SeqCst, SeqCst, less).is_ok()
+    }
 }
 
 /// Fetches objects of a set by id with `want`, and ingests them.
@@ -859,23 +1133,68 @@ async fn fetch_raw(
     Ok(got)
 }
 
+/// The identity whose log `label` is, of someone other than this person,
+/// as objects of it that came from a peer with `access` are taken: the one
+/// the access names, one this device keeps or knows of, or, from one of
+/// this person's own devices, a log under its own label that this device
+/// does not know of yet. A device just paired gets its contacts' logs, and
+/// its personas', from the device it paired with, and they can come before
+/// the account space that names them (`sync.md#sets`,
+/// `identity.md#distribution`, `personas.rs`). Never a space held here.
+pub(crate) fn log_owner(
+    core: &crate::core::Core,
+    label: &Label,
+    access: Access,
+    objects: &[Vec<u8>],
+) -> Option<[u8; 32]> {
+    let known = match access {
+        Access::Other(identity) => Some(identity),
+        _ => core.other_of_label(label),
+    };
+    known.or_else(|| {
+        (access == Access::Full
+            && Some(*label) != core.identity_label()
+            && !core.spaces.contains_key(label))
+        .then(|| crate::personas::log_of_label(objects, label))
+        .flatten()
+    })
+}
+
 /// The id of each object of a set, as the layer that owns the set makes
 /// it: an identity entry's, or the BLAKE3 of the bytes. `None` for one
-/// that is not even an entry.
+/// that is not even an entry. Which a set is, is read as
+/// [`Daemon::ingest`] reads it, so that what is checked against the ids
+/// an exchange named is what is then taken in.
 pub(crate) fn object_ids(
     d: &Daemon,
     label: Label,
     access: Access,
     objects: &[Vec<u8>],
 ) -> Vec<Option<[u8; 32]>> {
-    let is_identity = matches!(access, Access::Join(_) | Access::Other(_)) || {
-        let core = d.core();
-        Some(label) == core.identity_label() || core.other_of_label(&label).is_some()
-    };
+    let log = is_log(&d.core(), label, access, objects);
+    ids_as(log, objects)
+}
+
+/// Whether objects of `label` from a peer with `access` are identity
+/// entries: of this person's log, or of another's as [`log_owner`] reads it.
+pub(crate) fn is_log(
+    core: &crate::core::Core,
+    label: Label,
+    access: Access,
+    objects: &[Vec<u8>],
+) -> bool {
+    matches!(access, Access::Join(_) | Access::Other(_))
+        || Some(label) == core.identity_label()
+        || log_owner(core, &label, access, objects).is_some()
+}
+
+/// The ids of `objects`: identity entries' ids where they are entries of a
+/// `log`, else the BLAKE3 of the bytes.
+pub(crate) fn ids_as(log: bool, objects: &[Vec<u8>]) -> Vec<Option<[u8; 32]>> {
     objects
         .iter()
         .map(|b| {
-            if is_identity {
+            if log {
                 cardinal_identity::IdentityEntry::decode(b)
                     .ok()
                     .map(|e| e.id())
@@ -907,7 +1226,7 @@ pub(crate) async fn ingest_from(
     access: Access,
     follow: bool,
 ) -> anyhow::Result<()> {
-    if objects.is_empty() {
+    if objects.is_empty() || crate::locked_out::test_keeps_back(d, &label) {
         return Ok(());
     }
     let d2 = d.clone();
@@ -921,6 +1240,29 @@ pub(crate) async fn ingest_from(
         tokio::spawn(async move {
             if let Err(e) = reconcile(&d2, &s2, label).await {
                 tracing::debug!("reconcile {}: {e:#}", short(&label));
+            }
+        });
+    }
+    // Entries not stored because their authors' logs as held here do not
+    // list their keys (D207): those logs are fetched, and where one has
+    // more than it had, the space is reconciled again, which brings the
+    // entries again. Where none has more, nothing is asked again, so a
+    // peer offering entries no log will list cannot keep this going.
+    if !outcome.unlisted.is_empty() {
+        let (d2, s2) = (d.clone(), s.clone());
+        let unlisted = outcome.unlisted;
+        tokio::spawn(async move {
+            let mut more = false;
+            for (log, before) in unlisted {
+                if let Err(e) = reconcile(&d2, &s2, log).await {
+                    tracing::debug!("reconcile {}: {e:#}", short(&log));
+                }
+                more |= d2.core().heads(&log) != before;
+            }
+            if more {
+                if let Err(e) = reconcile(&d2, &s2, label).await {
+                    tracing::debug!("reconcile {} again: {e:#}", short(&label));
+                }
             }
         });
     }
@@ -999,6 +1341,61 @@ pub async fn held_by(
     Ok(held)
 }
 
+/// How long a removed device gets to take its removal (D287).
+const TELL_REMOVED_WITHIN: Duration = Duration::from_secs(10);
+
+/// A device whose claim names a key its identity's log, as this device
+/// holds it, removed (`link.md#identity-binding`, D287): sent that log as
+/// far as its removal, with what the removal rests on, a recovery's
+/// guardians' confirmations too (D296), before the session closes. Never
+/// what was written after it, and no secret. Nothing else is done with the
+/// session: no stream it opens is served.
+pub async fn tell_removed(d: Arc<Daemon>, s: Session) {
+    let Some(pi) = s.peer_identity() else {
+        s.close("removed");
+        return;
+    };
+    let label = identity_log_label(&pi.identity);
+    let (objects, removals) = d.core().removal_objects(&pi.identity, &pi.signing_key);
+    tracing::info!(
+        "telling a removed device, {}, of its removal: {} entries",
+        short(&s.peer_static()),
+        objects.len()
+    );
+    let tell = async {
+        let mut st = s.open_stream(Service::SYNC, Priority::Interactive)?;
+        st.send_message(&to_value(&Message::Objects { label, objects }))
+            .await?;
+        st.shutdown().await?;
+        // until it holds its removal: a peer serves only what it stored
+        let Some(head) = removals.first().copied() else {
+            return anyhow::Ok(());
+        };
+        loop {
+            let mut st = s.open_stream(Service::SYNC, Priority::Interactive)?;
+            let want = Message::Want {
+                label,
+                ids: vec![head],
+            };
+            st.send_message(&to_value(&want)).await?;
+            let _ = st.shutdown().await;
+            while let Some(v) = st.recv_message_max(MAX_MESSAGE).await? {
+                if matches!(from_value(v)?, Message::Objects { objects, .. } if !objects.is_empty())
+                {
+                    return Ok(());
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    match tokio::time::timeout(TELL_REMOVED_WITHIN, tell).await {
+        Ok(Ok(())) => tracing::info!("the removed device took its removal"),
+        Ok(Err(e)) => tracing::debug!("telling a removed device of its removal: {e:#}"),
+        Err(_) => tracing::debug!("telling a removed device of its removal took too long"),
+    }
+    s.close("removed");
+}
+
 /// Sends one object to a peer and waits until it holds it: a peer serves
 /// only what it has stored.
 pub async fn deliver(
@@ -1032,14 +1429,14 @@ pub async fn deliver(
     anyhow::bail!("that device did not take the entry")
 }
 
-/// For tests: `CARDINAL_TEST_BLOB_DELAY_MS` delays every blob reply this
+/// For tests: `CARDINAL2_TEST_BLOB_DELAY_MS` delays every blob reply this
 /// daemon sends, one reply at a time and in proportion to its size, to
 /// stand in for a slow link (the delay is per MiB; a reply is typically
 /// about 1 MiB, an index or a "not held" much less).
 fn test_blob_delay() -> Option<u64> {
     static DELAY: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     *DELAY.get_or_init(|| {
-        std::env::var("CARDINAL_TEST_BLOB_DELAY_MS")
+        std::env::var("CARDINAL2_TEST_BLOB_DELAY_MS")
             .ok()
             .and_then(|v| v.parse().ok())
             .filter(|ms| *ms > 0)
@@ -1061,46 +1458,150 @@ fn may_fetch_blobs(kind: Option<PeerKind>) -> bool {
     )
 }
 
+/// What this device answers to `req`: each object it holds, flushed
+/// first, since an answer may be counted as a copy, and none of those
+/// `leaving` names, which it is dropping (`blobs.md#dropping-a-chunk`).
+/// Each is checked against its id as it is read (`blobs.md#storing`): one
+/// damaged on disk is not given but deleted, so that nothing counts it as
+/// held and the fetching that keeps what this device holds gets it again.
+fn answer_blobs<S: cardinal_blob::ObjectStore + ?Sized>(
+    store: &S,
+    leaving: &std::sync::Mutex<HashSet<[u8; 32]>>,
+    damaged: &dyn Fn(),
+    req: &BlobRequest,
+) -> BlobReply {
+    if !flushed(store, &req.ids) {
+        return cardinal_sync::BlobRequest { ids: Vec::new() }.serve(|_| None);
+    }
+    req.serve(|id| whole(store, leaving, damaged, id))
+}
+
+/// Whether what is held of `ids` is on the disk, flushing it if not. An
+/// answer may be counted as a copy (`blobs.md#dropping-a-chunk`): only what
+/// is flushed is given.
+fn flushed<S: cardinal_blob::ObjectStore + ?Sized>(store: &S, ids: &[[u8; 32]]) -> bool {
+    if !ids.iter().any(|id| store.pending(id)) {
+        return true;
+    }
+    let done = store.sync();
+    if let Err(e) = &done {
+        tracing::warn!("cannot flush stored objects: {e}");
+    }
+    done.is_ok()
+}
+
+/// A piece this device holds, whole, and is not dropping. One that is not
+/// whole is deleted, and `damaged` told.
+fn whole<S: cardinal_blob::ObjectStore + ?Sized>(
+    store: &S,
+    leaving: &std::sync::Mutex<HashSet<[u8; 32]>>,
+    damaged: &dyn Fn(),
+    id: &[u8; 32],
+) -> Option<Vec<u8>> {
+    // being dropped: not counted as a copy by whoever asks
+    if leaving
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(id)
+    {
+        return None;
+    }
+    let bytes = store.get(id).ok().flatten()?;
+    if cardinal_blob::object_id(&bytes) == *id {
+        return Some(bytes);
+    }
+    tracing::warn!("a stored object is damaged: {}", hex::encode(id));
+    if let Err(e) = store.delete(id) {
+        tracing::warn!("cannot delete a damaged object: {e}");
+    }
+    damaged();
+    None
+}
+
+/// Answers a request on the `blob` service from what this device holds:
+/// its person's, and what it stores for whoever asks (`stored.rs`).
+pub(crate) fn answer_ask(d: &Daemon, kind: PeerKind, ask: &BlobAsk) -> Vec<u8> {
+    // a token holder gets what its owner stores here, and nothing else
+    let mine = may_fetch_blobs(Some(kind));
+    let stored = |id: &[u8; 32]| crate::stored::piece(d, kind, id);
+    let (store, leaving) = (&*d.store, &*d.leaving);
+    let damaged = &|| d.keeping.lost_some();
+    match ask {
+        BlobAsk::Fetch(req) => {
+            let mut reply = match mine {
+                true => answer_blobs(store, leaving, damaged, req),
+                false => req.serve(|_| None),
+            };
+            for i in &mut reply.items {
+                if let cardinal_sync::BlobItem::NotHeld(id) = *i {
+                    if let Some(ciphertext) = stored(&id) {
+                        *i = cardinal_sync::BlobItem::Held { id, ciphertext };
+                    }
+                }
+            }
+            reply.encode()
+        }
+        BlobAsk::Held(ids) => {
+            let mine = mine && flushed(store, ids);
+            let mut left = crate::keeping::looked_at();
+            let of = |id: &[u8; 32]| {
+                let dropping = leaving
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains(id);
+                let own = match mine && !dropping && store.has(id).unwrap_or(false) {
+                    true => crate::keeping::told_within(d, kind, id, &mut left),
+                    false => Standing::NotHeld,
+                };
+                (*id, own.max(crate::stored::told(d, kind, id)))
+            };
+            HeldReply(ids.iter().map(of).collect()).encode()
+        }
+        BlobAsk::Prove { nonce, ids } => {
+            let mine = mine && flushed(store, ids);
+            let of = |id: &[u8; 32]| {
+                let own = mine.then(|| whole(store, leaving, damaged, id)).flatten();
+                let own = own
+                    .map(|bytes| (crate::keeping::proving(d, kind, id), bytes))
+                    .filter(|(s, _)| *s != Standing::NotHeld);
+                let best = match own {
+                    Some((s, bytes)) if s.keeps() => Some((s, bytes)),
+                    // a keeper's word over a viewer's
+                    own => crate::stored::counted(d, kind, id)
+                        .map(|b| (Standing::Keeper, b))
+                        .or(own),
+                };
+                match best {
+                    Some((s, bytes)) => ProofItem::Proved {
+                        id: *id,
+                        proof: proof(nonce, &bytes),
+                        viewer: !s.keeps(),
+                    },
+                    None => ProofItem::NotHeld(*id),
+                }
+            };
+            ProveReply(ids.iter().map(of).collect()).encode()
+        }
+    }
+}
+
 /// Serves blob objects: whatever this device holds of those asked for.
-async fn serve_blob(d: &Arc<Daemon>, mut st: Stream) -> anyhow::Result<()> {
+async fn serve_blob(d: &Arc<Daemon>, kind: PeerKind, mut st: Stream) -> anyhow::Result<()> {
     let Some(v) = st.recv_message_max(1 << 20).await? else {
         return Ok(());
     };
-    let req = BlobRequest::decode(&v.encode())?;
-    tracing::trace!("serving {} blob objects", req.ids.len());
-    let store = d.store.clone();
-    let leaving = d.leaving.clone();
-    let reply = tokio::task::spawn_blocking(move || {
-        use cardinal_blob::ObjectStore;
-        // An answer may be counted as a copy (`blobs.md#dropping-a-chunk`):
-        // only what is flushed is given.
-        if req.ids.iter().any(|id| store.pending(id)) {
-            if let Err(e) = store.sync() {
-                tracing::warn!("cannot flush stored objects: {e}");
-                return cardinal_sync::BlobRequest { ids: Vec::new() }.serve(|_| None);
+    // more than 64 ids, or not a request, is malformed, and said so (D168)
+    let ask = match BlobAsk::from_value(&v) {
+        Ok(ask) => ask,
+        Err(e) => {
+            if !matches!(e, cardinal_sync::SyncError::UnknownOp(_)) {
+                st.reset(cardinal_link::reset::MALFORMED);
             }
+            return Err(e.into());
         }
-        req.serve(|id| {
-            use cardinal_blob::ObjectStore;
-            // being dropped: not counted as a copy by whoever asks
-            if leaving
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .contains(id)
-            {
-                return None;
-            }
-            store.get(id).ok().flatten()
-        })
-    })
-    .await?;
-    let held = reply
-        .items
-        .iter()
-        .filter(|i| matches!(i, cardinal_sync::BlobItem::Held { .. }))
-        .count();
-    tracing::debug!("serving {held} of {} objects asked for", reply.items.len());
-    let bytes = tokio::task::spawn_blocking(move || reply.encode()).await?;
+    };
+    let answering = d.clone();
+    let bytes = tokio::task::spawn_blocking(move || answer_ask(&answering, kind, &ask)).await?;
     if let Some(ms) = test_blob_delay() {
         static SLOW_LINK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
         let _one_at_a_time = SLOW_LINK.lock().await;
@@ -1123,17 +1624,43 @@ pub(crate) async fn blob_request(
     ids: Vec<[u8; 32]>,
     priority: Priority,
 ) -> anyhow::Result<BlobReply> {
-    let req = BlobRequest { ids };
+    let ask = BlobAsk::Fetch(BlobRequest { ids });
+    Ok(BlobReply::decode(&ask_blob(s, &ask, priority).await?)?)
+}
+
+/// One request and its reply on the `blob` service.
+async fn ask_blob(s: &Session, ask: &BlobAsk, priority: Priority) -> anyhow::Result<Vec<u8>> {
     let mut st = s.open_stream(Service::BLOB, priority)?;
-    st.send_message(&cardinal_encoding::decode(&req.encode())?)
-        .await?;
+    st.send_message(&ask.to_record().into()).await?;
     st.shutdown().await?;
     tracing::trace!("blob request on stream {}", st.id());
-    let body = st
-        .recv_message_bytes_max(MAX_MESSAGE)
+    st.recv_message_bytes_max(MAX_MESSAGE)
         .await?
-        .ok_or_else(|| anyhow::anyhow!("no reply"))?;
-    Ok(BlobReply::decode(&body)?)
+        .ok_or_else(|| anyhow::anyhow!("no reply"))
+}
+
+/// Asks a device which of these pieces it holds, moving none: at most 64
+/// (`sync.md#asking-without-moving`). A claim, never enough to drop on. A
+/// device from before this fails it, and has then said nothing.
+pub(crate) async fn held_request(s: &Session, ids: Vec<[u8; 32]>) -> anyhow::Result<HeldReply> {
+    let ask = BlobAsk::Held(ids);
+    Ok(HeldReply::decode(
+        &ask_blob(s, &ask, Priority::Background).await?,
+    )?)
+}
+
+/// Has a device prove it holds these pieces, at most 64, over a new nonce,
+/// which is returned with the reply: check each against this device's own
+/// copy with [`ProveReply::checked`].
+#[allow(dead_code)] // used by dropping (D330)
+pub(crate) async fn prove_request(
+    s: &Session,
+    ids: Vec<[u8; 32]>,
+) -> anyhow::Result<([u8; 32], ProveReply)> {
+    let nonce = cardinal_crypto::random_bytes();
+    let ask = BlobAsk::Prove { nonce, ids };
+    let reply = ask_blob(s, &ask, Priority::Background).await?;
+    Ok((nonce, ProveReply::decode(&reply)?))
 }
 
 /// Fetches chunks and indexes from this person's online devices. Returns
@@ -1153,23 +1680,32 @@ pub async fn fetch_blobs_from(
     priority: Priority,
     contact: Option<[u8; 32]>,
 ) -> Vec<([u8; 32], Vec<u8>)> {
-    let mut f = BlobFetch::new(d.clone(), priority);
-    if let Some(who) = contact {
-        f = f.from_contact(who);
-    }
-    let mut seen = HashSet::new();
-    for id in ids {
-        if seen.insert(*id) {
-            f.push(*id);
-        }
-    }
     let mut out = Vec::new();
-    while let Some(ev) = f.next().await {
-        if let BlobEvent::Got(items) = ev {
-            out.extend(items);
+    let mut left: HashSet<[u8; 32]> = ids.iter().copied().collect();
+    loop {
+        let mut f = BlobFetch::new(d.clone(), priority);
+        if let Some(who) = contact {
+            f = f.from_contact(who);
+        }
+        let mut seen = HashSet::new();
+        for id in ids.iter().filter(|id| left.contains(*id)) {
+            if seen.insert(*id) {
+                f.push(*id);
+            }
+        }
+        while let Some(ev) = f.next().await {
+            if let BlobEvent::Got(items) = ev {
+                for (id, _) in &items {
+                    left.remove(id);
+                }
+                out.extend(items);
+            }
+        }
+        // nobody in session holds the rest: a member's host may
+        if left.is_empty() || !crate::through::look_for(d).await {
+            return out;
         }
     }
-    out
 }
 
 /// What [`BlobFetch::next`] reports.
@@ -1186,6 +1722,8 @@ pub enum BlobEvent {
 struct BlobDone {
     request: u64,
     peer: [u8; 32],
+    /// Whether a newer session has replaced the one it was asked over.
+    replaced: bool,
     result: anyhow::Result<BlobReply>,
 }
 
@@ -1275,6 +1813,13 @@ impl BlobFetch {
             );
             sessions.extend(theirs);
         }
+        // the contacts' devices that store for this person, which hold
+        // what no device of theirs may have now (`filling.rs`)
+        let have: HashSet<[u8; 32]> = sessions.iter().map(Session::peer_static).collect();
+        let storing = crate::filling::sessions(&self.d).into_iter();
+        // and hosts that members of this person's spaces name (`through.rs`)
+        let storing = storing.chain(crate::through::sessions(&self.d));
+        sessions.extend(storing.filter(|s| !have.contains(&s.peer_static())));
         let stats = self.d.blob_stats.lock().unwrap_or_else(|e| e.into_inner());
         let peers: Vec<([u8; 32], PeerStats)> = sessions
             .iter()
@@ -1308,6 +1853,7 @@ impl BlobFetch {
                 BlobDone {
                     request: r.id,
                     peer: r.peer,
+                    replaced: s.close_reason().is_some_and(|r| r.is_replaced()),
                     result,
                 }
             });
@@ -1323,6 +1869,7 @@ impl BlobFetch {
         }
         let gone = self.sched.take_unavailable();
         if !gone.is_empty() {
+            crate::through::wanted(&self.d);
             self.ready.push_back(BlobEvent::Unavailable(gone));
         }
     }
@@ -1346,7 +1893,14 @@ impl BlobFetch {
             }
             Err(e) => {
                 tracing::debug!("blob request to {}: {e:#}", short(&r.peer));
-                self.sched.failed(r.request, now);
+                match r.replaced {
+                    true => {
+                        // it is here over the newer one: looked for now
+                        self.sched.replaced(r.request, now);
+                        self.peers_checked = None;
+                    }
+                    false => self.sched.failed(r.request, now),
+                }
             }
         }
         if let Some(mut st) = self.sched.stats(&r.peer) {
@@ -1404,6 +1958,88 @@ pub fn holds_all(set: &MemSet, ids: &[[u8; 32]]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `blobs.md#dropping-a-chunk`, step 1, Lock: while a device is
+    /// dropping a chunk it stops answering for it, replying that it is not
+    /// held, so that no one checking for copies counts this one; once it
+    /// unlocks, it answers again. And `blobs.md#storing`: it answers for a
+    /// chunk only once the chunk is flushed.
+    #[test]
+    fn a_chunk_being_dropped_or_not_yet_flushed_is_not_answered_for_so() {
+        use cardinal_blob::{FsStore, Fsync, ObjectStore};
+        use cardinal_sync::BlobItem;
+        let dir = tempfile::tempdir().unwrap();
+        let store = FsStore::open(dir.path(), Fsync::Deferred).unwrap();
+        let (a, b) = (b"a chunk".to_vec(), b"another".to_vec());
+        let (ia, ib) = (cardinal_blob::object_id(&a), cardinal_blob::object_id(&b));
+        store.put(&ia, &a).unwrap();
+        store.put(&ib, &b).unwrap();
+        let leaving = std::sync::Mutex::new(HashSet::new());
+        let ask = || BlobRequest { ids: vec![ia, ib] };
+        // written, not yet flushed: flushed before the answer
+        assert!(store.pending(&ia) && store.pending(&ib));
+        let reply = answer_blobs(&store, &leaving, &|| {}, &ask());
+        assert!(!store.pending(&ia) && !store.pending(&ib), "flushed first");
+        assert_eq!(
+            reply.items,
+            vec![
+                BlobItem::Held {
+                    id: ia,
+                    ciphertext: a.clone()
+                },
+                BlobItem::Held {
+                    id: ib,
+                    ciphertext: b.clone()
+                },
+            ]
+        );
+        // locked: not held, though it is
+        leaving.lock().unwrap().insert(ia);
+        let reply = answer_blobs(&store, &leaving, &|| {}, &ask());
+        assert_eq!(reply.items[0], BlobItem::NotHeld(ia));
+        assert!(matches!(&reply.items[1], BlobItem::Held { id, .. } if *id == ib));
+        assert_eq!(store.get(&ia).unwrap(), Some(a.clone()), "still held");
+        // unlocked: answered again
+        leaving.lock().unwrap().remove(&ia);
+        let reply = answer_blobs(&store, &leaving, &|| {}, &ask());
+        assert!(matches!(&reply.items[0], BlobItem::Held { id, .. } if *id == ia));
+    }
+
+    /// `blobs.md#storing`: whenever a device reads a chunk it holds, it
+    /// checks it against its id, and fetches again one that fails. Read
+    /// to answer a peer, one damaged on disk is not sent: it is answered
+    /// not held, and deleted, so it is no longer held, to be fetched again.
+    #[test]
+    fn a_chunk_damaged_on_disk_is_not_served() {
+        use cardinal_blob::{FsStore, Fsync, ObjectStore};
+        use cardinal_sync::BlobItem;
+        let dir = tempfile::tempdir().unwrap();
+        let store = FsStore::open(dir.path(), Fsync::Always).unwrap();
+        let (a, b) = (b"a chunk".to_vec(), b"another".to_vec());
+        let (ia, ib) = (cardinal_blob::object_id(&a), cardinal_blob::object_id(&b));
+        store.put(&ia, &a).unwrap();
+        store.put(&ib, &b).unwrap();
+        // damage of the same length
+        let path = store.path_of(&ia);
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[0] ^= 1;
+        std::fs::write(&path, &bytes).unwrap();
+        let leaving = std::sync::Mutex::new(HashSet::new());
+        let reply = answer_blobs(&store, &leaving, &|| {}, &BlobRequest { ids: vec![ia, ib] });
+        assert_eq!(
+            reply.items,
+            vec![
+                BlobItem::NotHeld(ia),
+                BlobItem::Held {
+                    id: ib,
+                    ciphertext: b.clone()
+                },
+            ]
+        );
+        assert!(!store.has(&ia).unwrap(), "no longer held");
+        assert_eq!(store.usage().objects, 1);
+        assert!(store.has(&ib).unwrap());
+    }
 
     #[test]
     fn wants_in_flight_follow_who_serves_them() {
@@ -1466,7 +2102,7 @@ mod tests {
         assert!(may_fetch_blobs(Some(PeerKind::Proven)));
         assert!(may_fetch_blobs(Some(PeerKind::Contact(someone, someone))));
         assert!(!may_fetch_blobs(Some(PeerKind::Inviting(someone, None))));
-        assert!(!may_fetch_blobs(Some(PeerKind::Token([1; 16]))));
+        assert!(!may_fetch_blobs(Some(PeerKind::Token([1; 16], None))));
         assert!(!may_fetch_blobs(Some(PeerKind::Restoring)));
         assert!(!may_fetch_blobs(Some(PeerKind::Stranger)));
         assert!(!may_fetch_blobs(None));

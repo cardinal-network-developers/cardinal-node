@@ -1,12 +1,17 @@
-//! Removing what the node wrote in a data directory (`cardinal clear`), so
+//! Removing what the node wrote in a data directory (`cardinal2 clear`), so
 //! that a device can start again in the same place.
 //!
 //! It works on a store of any format, because it parses none of it: it
-//! counts files and removes them by name. It removes this device's keys,
+//! counts files and removes them by name. The names are those of
+//! [`IN_HOME`], with what happens to each, and the node makes no path in
+//! the directory that is not on it. It removes this device's keys,
 //! the identity log, the spaces, the objects, files being written, other
 //! people's logs, the mailbox, contacts' pictures, the state files and the
-//! format marker. It
-//! leaves `config.toml`, and anything in the directory that the node did
+//! format marker. It removes what this device stores for contacts, sealed:
+//! that is theirs, and may be the only copy away from their own devices, so
+//! the person is told of it first ([`Found::stored`]). It
+//! leaves `config.toml`, the note of which folder is read-only while no
+//! files are shown in it (`fs/bare.rs`), and anything in the directory that the node did
 //! not write. It leaves the files kept on this device only (`local/`,
 //! `local-shared/`), which are the person's own and exist nowhere else,
 //! unless it is told to remove them too.
@@ -14,42 +19,15 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
-use crate::paths::Paths;
+use crate::fs::staging::PLACE;
+use crate::paths::{Clears, Paths, IN_HOME};
 
-/// The directories the node writes in a data directory, the two kept on
-/// this device only aside.
-const DIRS: [&str; 8] = [
-    "spaces",
-    "blobs",
-    "staging",
-    "others",
-    "mailbox",
-    "recovery-helper",
-    "personas",
-    "pictures",
-];
-
-/// What `.cardinalignore` keeps on this device only: the person's own
-/// files, which exist nowhere else.
-const LOCAL: [&str; 2] = ["local", "local-shared"];
-
-/// The files the node writes there. Each may have a `.tmp` beside it, left
-/// by a write that was interrupted.
-const STATE: [&str; 13] = [
-    "link.json",
-    "guarding.json",
-    "recovering.json",
-    "recovered.json",
-    "seen-policies.json",
-    "in-use.json",
-    "peers.json",
-    "copies.json",
-    "old-versions.json",
-    "outside.json",
-    "old-software",
-    "control.sock",
-    "bluetooth.sock",
-];
+/// What `clear` does with something in the data directory: what
+/// [`IN_HOME`] says of each.
+fn all(what: Clears) -> impl Iterator<Item = &'static str> {
+    let of = move |(n, c): &'static (&'static str, Clears)| (*c == what).then_some(*n);
+    IN_HOME.iter().filter_map(of)
+}
 
 /// What is in a data directory, counted without reading any of it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -64,6 +42,9 @@ pub struct Found {
     pub staged: (u64, u64),
     /// How many files kept on this device only, and their bytes.
     pub local: (u64, u64),
+    /// How many people this device keeps sealed pieces for, and their
+    /// bytes.
+    pub stored: (u64, u64),
     /// Whether anything else the node wrote is there.
     pub other: bool,
 }
@@ -75,6 +56,7 @@ impl Found {
             || self.spaces > 0
             || self.objects.0 > 0
             || self.staged.0 > 0
+            || self.stored.0 > 0
             || self.other
             || (including_local && self.local.0 > 0)
     }
@@ -94,6 +76,8 @@ fn count(dir: &Path) -> (u64, u64) {
                 files += f;
                 bytes += b;
             }
+            // (says where the staging file beside it belongs)
+            Ok(_) if e.file_name().to_string_lossy().ends_with(PLACE) => {}
             Ok(_) => {
                 files += 1;
                 bytes += e.metadata().map(|m| m.len()).unwrap_or(0);
@@ -104,27 +88,42 @@ fn count(dir: &Path) -> (u64, u64) {
     (files, bytes)
 }
 
+/// The folders in `dir`.
+fn subdirs(dir: &Path) -> Vec<PathBuf> {
+    let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
+    let dirs = entries.filter(|e| e.file_type().is_ok_and(|t| t.is_dir()));
+    dirs.map(|e| e.path()).collect()
+}
+
 fn exists(p: &Path) -> bool {
     p.symlink_metadata().is_ok()
 }
 
-/// What `cardinal clear` would find in a data directory.
+/// What `cardinal2 clear` would find in a data directory.
 pub fn found(paths: &Paths) -> Found {
     let home = &paths.home;
-    let spaces = std::fs::read_dir(paths.spaces())
-        .map(|rd| rd.flatten().count() as u64)
-        .unwrap_or(0);
-    let local = LOCAL.iter().map(|d| count(&home.join(d)));
+    let entries = |dir: PathBuf| {
+        std::fs::read_dir(dir)
+            .map(|rd| rd.flatten().count() as u64)
+            .unwrap_or(0)
+    };
+    let local = all(Clears::Asked).map(|d| count(&home.join(d)));
     let local = local.fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
-    let state = STATE.iter().map(|f| home.join(f));
-    let dirs = DIRS.iter().map(|d| home.join(d));
+    // `stored/<person>/<set>/objects` (`stored.rs`)
+    let stored = subdirs(&paths.stored()).iter().fold((0, 0), |sum, who| {
+        let sets = subdirs(who);
+        let bytes: u64 = sets.iter().map(|s| count(&s.join("objects")).1).sum();
+        (sum.0 + u64::from(bytes > 0), sum.1 + bytes)
+    });
+    let mut any = all(Clears::Folder).chain(all(Clears::File));
     Found {
         identity: exists(&paths.device_key()) || exists(&paths.identity_log()),
-        spaces,
+        spaces: entries(paths.spaces()),
         objects: count(&paths.blobs().join("objects")),
         staged: count(&paths.staging()),
         local,
-        other: exists(&crate::format::marker(paths)) || state.chain(dirs).any(|p| exists(&p)),
+        stored,
+        other: any.any(|n| !["device.key", "identity.log"].contains(&n) && exists(&home.join(n))),
     }
 }
 
@@ -161,18 +160,23 @@ pub fn clear(paths: &Paths, including_local: bool) -> io::Result<()> {
     let marker = crate::format::marker(paths);
     remove(&marker)?;
     remove(&tmp(&marker))?;
-    let mut dirs: Vec<PathBuf> = DIRS.iter().map(|d| home.join(d)).collect();
+    for d in all(Clears::Folder) {
+        remove(&home.join(d))?;
+    }
     if including_local {
-        dirs.extend(LOCAL.iter().map(|d| home.join(d)));
+        for d in all(Clears::Asked) {
+            remove(&home.join(d))?;
+        }
     }
-    for d in dirs {
-        remove(&d)?;
+    for name in std::fs::read_dir(home)?.flatten().map(|e| e.file_name()) {
+        let numbered = |n: &str| n.starts_with("identity.log.damaged-");
+        if name.to_str().is_some_and(numbered) {
+            remove(&home.join(name))?;
+        }
     }
-    for f in STATE.iter().map(|f| home.join(f)) {
-        remove(&f)?;
-        remove(&tmp(&f))?;
-    }
-    for f in [paths.device_key(), paths.identity_log()] {
+    let last = [paths.device_key(), paths.identity_log()];
+    let files = all(Clears::File).map(|f| home.join(f));
+    for f in files.filter(|f| !last.contains(f)).chain(last.clone()) {
         remove(&tmp(&f))?;
         remove(&f)?;
     }
@@ -202,7 +206,7 @@ mod tests {
         };
         put("device.key", b"key");
         put("identity.log", b"log");
-        put("format", b"2\n");
+        put("format", b"3\n");
         put("spaces/aa/entries.log", b"entries");
         put("spaces/aa/epochs.json", b"{}");
         put("spaces/bb/entries.log", b"entries");
@@ -213,18 +217,20 @@ mod tests {
         put("others/cc", b"log");
         put("mailbox/state.json", b"{}");
         put("mailbox/1", b"envelope");
-        for f in ["link.json", "in-use.json", "peers.json", "copies.json"] {
-            put(f, b"{}");
-        }
-        put("old-versions.json", b"{}");
-        put("outside.json", b"{}");
-        put("old-software", b"");
-        put("pictures/ab.png", b"a face");
-        put("bluetooth.sock", b"");
-        put("peers.tmp", b"{");
-        put("control.sock", b"");
+        put("stored/aa/state", &[0; 3]);
+        put("stored/aa/cc/objects/ab/cd/abcd", &[0; 9]);
         put("local/notes/draft.txt", &[0; 5]);
         put("local-shared/Bo/todo.txt", &[0; 6]);
+        // and of everything else on the list something
+        for (name, clears) in IN_HOME {
+            if !home.join(name).exists() && *name != "lock" {
+                match clears {
+                    Clears::Folder => put(&format!("{name}/x"), b"x"),
+                    _ => put(name, b"{}"),
+                }
+            }
+        }
+        put("peers.tmp", b"{");
         put("config.toml", b"[daemon]\nname = \"here\"\n");
         put("mine.txt", b"not the node's");
         (dir, paths)
@@ -250,12 +256,13 @@ mod tests {
             objects: (2, 30),
             staged: (1, 7),
             local: (2, 11),
+            stored: (1, 9),
             other: true,
         };
         assert_eq!(f, all);
         assert!(f.anything(false));
-        // nothing was touched
-        assert_eq!(names(&paths.home).len(), 23);
+        // nothing was touched: all but `lock`, `peers.tmp` and `mine.txt`
+        assert_eq!(names(&paths.home).len(), IN_HOME.len() + 1);
         let empty = tempfile::tempdir().unwrap();
         let none = found(&Paths::at(empty.path()));
         assert_eq!(none, Found::default());
@@ -273,7 +280,13 @@ mod tests {
         clear(&paths, false).unwrap();
         assert_eq!(
             names(&paths.home),
-            ["config.toml", "local", "local-shared", "mine.txt"]
+            [
+                "closed-folder",
+                "config.toml",
+                "local",
+                "local-shared",
+                "mine.txt"
+            ]
         );
         assert!(paths.home.join("local/notes/draft.txt").exists());
         assert!(paths.home.join("local-shared/Bo/todo.txt").exists());
@@ -284,7 +297,47 @@ mod tests {
         assert!(!found(&paths).anything(false));
         // again changes nothing
         clear(&paths, false).unwrap();
-        assert_eq!(names(&paths.home).len(), 4);
+        assert_eq!(names(&paths.home).len(), 5);
+    }
+
+    /// Q9 of the D148 round: the names others gave themselves that this
+    /// device saw say whom its person has seen, and go with the rest, a
+    /// write cut short with them.
+    #[test]
+    fn who_this_device_has_seen_goes_too() {
+        let (_dir, paths) = full();
+        std::fs::write(paths.home.join("names-seen.tmp"), b"half").unwrap();
+        assert!(paths.names_seen().exists());
+        clear(&paths, false).unwrap();
+        assert!(!paths.names_seen().exists(), "names-seen survived a clear");
+        assert!(!paths.home.join("names-seen.tmp").exists());
+    }
+
+    /// What the host names this device dialled resolved to says whom it
+    /// reached and where, and goes with the rest, a write cut short with
+    /// it.
+    #[test]
+    fn where_names_resolved_goes_too() {
+        let (_dir, paths) = full();
+        std::fs::write(paths.resolved(), b"{}").unwrap();
+        std::fs::write(paths.home.join("resolved.tmp"), b"{").unwrap();
+        clear(&paths, false).unwrap();
+        assert!(!paths.resolved().exists(), "resolved.json survived a clear");
+        assert!(!paths.home.join("resolved.tmp").exists());
+    }
+
+    /// A damaged identity log is set aside beside it, with a number from the
+    /// second on, and says who this person is as the log does.
+    #[test]
+    fn a_damaged_identity_log_goes_too() {
+        let (_dir, paths) = full();
+        std::fs::write(paths.home.join("identity.log.damaged-2"), b"log").unwrap();
+        clear(&paths, false).unwrap();
+        let left = names(&paths.home);
+        assert!(
+            !left.iter().any(|n| n.starts_with("identity.log")),
+            "{left:?}"
+        );
     }
 
     /// S8. On Unix the directory itself is held and no `lock` file is ever
@@ -298,7 +351,10 @@ mod tests {
         std::fs::write(&kept, b"mine").unwrap();
         clear(&paths, true).unwrap();
         assert!(kept.exists(), "a folder called lock was removed");
-        assert_eq!(names(&paths.home), ["config.toml", "lock", "mine.txt"]);
+        assert_eq!(
+            names(&paths.home),
+            ["closed-folder", "config.toml", "lock", "mine.txt"]
+        );
         let (_dir, paths) = full();
         std::fs::write(paths.home.join("lock"), b"mine").unwrap();
         clear(&paths, true).unwrap();
@@ -312,12 +368,15 @@ mod tests {
     fn the_persons_own_files_go_only_when_asked() {
         let (_dir, paths) = full();
         clear(&paths, true).unwrap();
-        assert_eq!(names(&paths.home), ["config.toml", "mine.txt"]);
+        assert_eq!(
+            names(&paths.home),
+            ["closed-folder", "config.toml", "mine.txt"]
+        );
     }
 
     #[test]
     fn a_store_of_any_format_is_cleared() {
-        // What 0.1.13 left: no marker, and nothing this version can parse.
+        // What 0.1.12 left: no marker, and nothing this version can parse.
         let (_dir, paths) = full();
         std::fs::remove_file(format::marker(&paths)).unwrap();
         std::fs::write(paths.identity_log(), [0xff; 64]).unwrap();

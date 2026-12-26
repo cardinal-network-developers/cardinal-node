@@ -20,8 +20,10 @@ use tokio::io::AsyncWriteExt;
 
 use crate::daemon::{Daemon, PeerKind};
 
-/// The most text a copy carries: what goes on a clipboard by hand, not files.
-pub const MAX_TEXT: usize = 64 * 1024;
+/// The most text a copy carries: what goes on a clipboard by hand, not
+/// files. The whole message, text and all, is at most 64 KiB, the most an
+/// ephemeral message from one's own device holds (D180).
+pub const MAX_TEXT: usize = crate::calls::MAX_OWN_EPHEMERAL - 128;
 
 /// How long a copy can be pasted elsewhere.
 pub const KEEP: Duration = Duration::from_secs(10 * 60);
@@ -134,11 +136,17 @@ pub fn paste(d: &Daemon) -> crate::api::ClipReply {
 }
 
 /// A copy from another of this person's devices. Anyone else's is not
-/// taken, nor one for another space, nor one too large.
+/// taken, nor one for another space, nor one too large, nor any while this
+/// person's identity is contested or frozen, since a thief's devices are
+/// theirs too (D173, `identity.md#contested-identities`).
 pub fn take(d: &Daemon, s: &Session, v: &Value) {
     let PeerKind::Own(key) = d.classify(s) else {
         return;
     };
+    if d.core().writes_wait().is_some() {
+        tracing::debug!("a copy from another device while this identity is contested: dropped");
+        return;
+    }
     let from = device_named(d, &key);
     let Some(r) = v.as_record() else { return };
     let space = r.get(1).and_then(|x| x.as_bytes());

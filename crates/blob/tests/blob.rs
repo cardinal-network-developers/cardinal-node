@@ -224,6 +224,37 @@ fn reuse_after_rotation() {
     assert!(back == data);
 }
 
+/// `blobs.md#encryption`: reuse known from an earlier version's indexes
+/// alone, by each chunk's key under the secrets it may have been made
+/// under. A second edit in the new epoch still finds the chunks the first
+/// one carried over from the old.
+#[test]
+fn reuse_by_key_after_rotation() {
+    let mut data = pseudo(3_000_000, 32);
+    let store = MemStore::new();
+    let old_secret = ConvergenceSecret::from_epoch_key(&[1; 32]);
+    let new_secret = ConvergenceSecret::from_epoch_key(&[2; 32]);
+    let (mut was, _) = encode_reader(&data[..], &old_secret, &store).unwrap();
+    for at in [1_500_000, 2_500_000] {
+        data[at] ^= 0xff;
+        let mut reuse = ReuseMap::new();
+        reuse.add_keys_of(&store, &NoFetch, was).unwrap();
+        reuse.add_secret(new_secret.clone());
+        reuse.add_secret(old_secret.clone());
+        let mut w = BlobWriter::new(&new_secret, &store).with_reuse(&reuse);
+        w.write_all(&data).unwrap();
+        let (new, stats) = w.finish().unwrap();
+        assert_eq!(stats.reused, stats.chunks - 1, "{stats:?}");
+        // One new chunk, one new index.
+        assert_eq!(stats.new_objects, 2, "{stats:?}");
+        let back = BlobReader::new(&store, &NoFetch, new)
+            .read_range(0, data.len())
+            .unwrap();
+        assert!(back == data);
+        was = new;
+    }
+}
+
 #[test]
 fn fs_store_end_to_end() {
     let r: [u8; 8] = cardinal_crypto::random_bytes();

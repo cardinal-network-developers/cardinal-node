@@ -188,8 +188,15 @@ fn a_device_added_under_a_name_another_has_takes_the_next_number() {
     a.cli(&["init", "--yes", "--name", "Ana"]);
     a.wait_mounted();
     pair_with(&a, &b, false, None, &["--device-name", "Alpha"], &[]);
-    wait("both listed", 60, || {
-        names(&a).len() == 2 && names(&b).len() == 2
+    // The new device knows the two by their keys before the account, which
+    // names them, has come.
+    let named = |d: &Dev| {
+        names(d)
+            .iter()
+            .all(|n| n.to_lowercase().starts_with("alpha"))
+    };
+    wait("both listed by name", 60, || {
+        names(&a).len() == 2 && names(&b).len() == 2 && named(&a) && named(&b)
     });
     assert_eq!(names(&a), ["alpha", "Alpha 2"]);
     assert_eq!(names(&b), ["Alpha 2", "alpha"]);

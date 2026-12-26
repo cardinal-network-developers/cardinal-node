@@ -60,6 +60,22 @@ fn people_through_hosts_only_can_talk() {
     let (a, b) = (ana.cli(&["messages", "bo"]), bo.cli(&["messages", "Ana"]));
     assert_eq!(a.lines().count(), 2, "{a}");
     assert_eq!(b.lines().count(), 2, "{b}");
+
+    // A depositor says nothing of who it is: a host learns how many
+    // envelopes come under each token, not who left them (D156).
+    for host in [&ana, &bo] {
+        let log = host.log();
+        assert!(
+            log.contains("an envelope from a depositor that said nothing of who it is"),
+            "{} took no envelope from someone unnamed",
+            host.name
+        );
+        assert!(
+            !log.contains("an envelope from a depositor that said who it is"),
+            "{} learned who left an envelope",
+            host.name
+        );
+    }
 }
 
 /// A message waits for the host it is going to, and survives a restart.
@@ -222,7 +238,7 @@ fn someone_with_no_host_fetches_from_a_contacts() {
     let root = tempfile::tempdir().unwrap();
     let ana = hosted(root.path(), "ana");
     let mut bo = Dev::new(root.path(), "bo", free_port());
-    bo.env.push(("CARDINAL_TEST_PULL_SECS".into(), "1".into()));
+    bo.env.push(("CARDINAL2_TEST_PULL_SECS".into(), "1".into()));
     bo.start();
     bo.cli(&["init", "--yes", "--name", "bo"]);
     bo.wait_mounted();
@@ -248,7 +264,7 @@ fn fetching_from_a_host_brings_only_what_is_shared() {
     let root = tempfile::tempdir().unwrap();
     let ana = hosted(root.path(), "ana");
     let mut bo = Dev::new(root.path(), "bo", free_port());
-    bo.env.push(("CARDINAL_TEST_PULL_SECS".into(), "1".into()));
+    bo.env.push(("CARDINAL2_TEST_PULL_SECS".into(), "1".into()));
     bo.start();
     bo.cli(&["init", "--yes", "--name", "bo"]);
     bo.wait_mounted();
@@ -259,9 +275,9 @@ fn fetching_from_a_host_brings_only_what_is_shared() {
     wait("bo reads it", 20, || has_read(&bo, "Ana", "hello"));
 
     // Bo fetched from ana's host time and again, and holds only what they
-    // share: bo's own two spaces and that one.
+    // share: bo's own three spaces (account, files, journal) and that one.
     let spaces = std::fs::read_dir(bo.home.join("spaces")).unwrap().count();
-    assert_eq!(spaces, 3);
+    assert_eq!(spaces, 4);
     assert!(!bo.p("private.txt").exists());
 }
 
@@ -367,4 +383,134 @@ fn a_device_that_cannot_reach_its_host_does_not_keep_saying_so() {
         "{} entries written in five seconds with nothing to say",
         after - before
     );
+}
+
+/// Someone whose one device is their host, given only by a host name:
+/// `localhost`, which the machine's own resolver answers.
+fn hosted_by_name(root: &std::path::Path, name: &'static str) -> Dev {
+    let mut d = Dev::new(root, name, free_port());
+    d.start();
+    d.cli(&["init", "--yes", "--name", name]);
+    d.wait_mounted();
+    let at = format!("localhost:{}", d.port);
+    let said = d.cli(&["host", "--address", &at]);
+    // written with the address it stands for (D142)
+    assert!(said.contains(&at), "{said}");
+    assert!(said.contains(&format!("127.0.0.1:{}", d.port)), "{said}");
+    d
+}
+
+/// A host given by a host name is written with the addresses the name
+/// stands for (`hosts.md#grants`, D142), and the hosts carry messages at
+/// those addresses: neither side looks the other's name up, since an
+/// address answered.
+#[test]
+fn a_host_given_by_name_is_reached_at_its_addresses_with_no_lookup() {
+    if !fuse_available() {
+        eprintln!("skipping: /dev/fuse or fusermount3 is not available");
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let ana = hosted_by_name(root.path(), "ana");
+    let bo = hosted_by_name(root.path(), "bo");
+    through_hosts(&ana, &bo);
+
+    bo.cli(&["say", "Ana", "by address"]);
+    wait("ana reads it", 30, || {
+        has_read(&ana, "bo", "bo: by address")
+    });
+    ana.cli(&["say", "bo", "by address too"]);
+    wait("bo reads it", 30, || {
+        has_read(&bo, "Ana", "Ana: by address too")
+    });
+    assert!(!connected(&ana), "{}", ana.cli(&["contacts"]));
+    assert!(!connected(&bo), "{}", bo.cli(&["contacts"]));
+    let (looked_up_ana, looked_up_bo) = (
+        format!("looking up localhost:{}", ana.port),
+        format!("looking up localhost:{}", bo.port),
+    );
+    assert!(
+        !bo.log().contains(&looked_up_ana),
+        "bo looked ana's host up"
+    );
+    assert!(
+        !ana.log().contains(&looked_up_bo),
+        "ana looked bo's host up"
+    );
+}
+
+/// D387. A host is named at its address outside, and many routers do not
+/// lead back in from inside: whoever takes the invitation up in the same
+/// house finds the host at the other address the invitation gives.
+#[test]
+fn an_invitation_works_where_the_address_outside_does_not() {
+    use cardinal_contact::Invitation;
+    if !fuse_available() {
+        eprintln!("skipping: /dev/fuse or fusermount3 is not available");
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let ana = hosted(root.path(), "ana");
+    let bo = hosted(root.path(), "bo");
+    // nobody answers at the first (RFC 5737)
+    let (out, inside) = (
+        format!("203.0.113.5:{}", ana.port),
+        format!("127.0.0.1:{}", ana.port),
+    );
+    ana.cli(&["host", "--address", &out, "--address", &inside]);
+    let code = ana.cli(&["invite", "--name", "Ana"]);
+    let invitation = Invitation::from_text(code.trim()).unwrap();
+    let at = |e: &cardinal_contact::EndpointAddr| e.socket_addr().unwrap().to_string();
+    assert_eq!(at(invitation.endpoint.as_ref().unwrap()), out);
+    assert!(
+        invitation.also.iter().any(|e| at(e) == inside),
+        "{invitation:?}"
+    );
+    let began = std::time::Instant::now();
+    bo.cli(&["accept", code.trim()]);
+    let took = began.elapsed();
+    assert!(took < std::time::Duration::from_secs(5), "{took:?}");
+    wait("ana lists bo", 20, || ana.cli(&["contacts"]).contains("bo"));
+
+    // an address given by hand is the only one
+    let code = ana.cli(&["invite", "--address", &inside, "--name", "Ana"]);
+    let invitation = Invitation::from_text(code.trim()).unwrap();
+    assert!(invitation.also.is_empty(), "{invitation:?}");
+}
+
+/// An invitation names a host by an address, never
+/// by a name alone (D142), even where the host was given only a name. One
+/// written before D142 that names it by a name is still taken up: the
+/// name is looked up (`implementing.md#a-host-named-by-dns`).
+#[test]
+fn an_invitation_names_a_host_by_its_address() {
+    use cardinal_contact::{Address, EndpointAddr, Invitation};
+    use cardinal_link::CarrierKind;
+    if !fuse_available() {
+        eprintln!("skipping: /dev/fuse or fusermount3 is not available");
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let ana = hosted_by_name(root.path(), "ana");
+    let bo = hosted(root.path(), "bo");
+    let cy = hosted(root.path(), "cy");
+    let code = ana.cli(&["invite", "--name", "Ana"]);
+    let invitation = Invitation::from_text(code.trim()).unwrap();
+    assert_eq!(
+        invitation.endpoint.as_ref().unwrap().address(),
+        Some(Address::Ip("127.0.0.1".parse().unwrap())),
+        "{:?}",
+        invitation.endpoint
+    );
+    assert_eq!(invitation.endpoint.as_ref().unwrap().port(), Some(ana.port));
+    bo.cli(&["accept", code.trim()]);
+    wait("ana lists bo", 20, || ana.cli(&["contacts"]).contains("bo"));
+
+    // One carried by a name, as one written before D142 may be.
+    let at = format!("127.0.0.1:{}", ana.port);
+    let code = ana.cli(&["invite", "--address", &at, "--name", "Ana"]);
+    let mut invitation = Invitation::from_text(code.trim()).unwrap();
+    invitation.endpoint = Some(EndpointAddr::named(CarrierKind::Udp, "localhost", ana.port));
+    cy.cli(&["accept", &invitation.to_text()]);
+    wait("ana lists cy", 20, || ana.cli(&["contacts"]).contains("cy"));
 }

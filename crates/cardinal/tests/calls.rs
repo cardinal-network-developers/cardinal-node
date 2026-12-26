@@ -232,6 +232,95 @@ fn a_call_taken_on_another_device_is_not_missed() {
     assert_eq!(ended(&a)["how"], "cancelled");
 }
 
+/// Busy on one device (`calls.md`, Ending): the device that is on another
+/// call answers `end` with field 3 = 3, and the caller sends `end` with no
+/// field 3 to the person's other devices, which stop ringing at once: to
+/// them nobody answered, so it was missed there, and busy to the caller.
+#[test]
+fn busy_on_one_device_stops_the_others_ringing_as_missed() {
+    if !fuse_available() {
+        eprintln!("skipping: /dev/fuse or fusermount3 is not available");
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let (a, b, bo) = met(root.path());
+    let mut b2 = Dev::new(root.path(), "bo-phone", free_port());
+    b2.start();
+    pair(&b, &b2);
+    wait("bo's phone reaches ana", 60, || {
+        let c = try_ask(&b2, json!({"cmd": "contacts"}));
+        c["contacts"][0]["connected"] == true
+    });
+    // Cy, Bo's contact, calls him, and his laptop takes it.
+    let c = person(root.path(), "cy");
+    let at = format!("127.0.0.1:{}", b.port);
+    let code = b.cli(&["invite", "--address", &at, "--name", "Bo"]);
+    c.cli(&["accept", code.trim(), "--name", "Bo"]);
+    wait("cy reaches bo", 30, || {
+        let l = ask(&c, json!({"cmd": "contacts"}));
+        l["contacts"][0]["connected"] == true
+    });
+    ask(&c, json!({"cmd": "call-start", "who": "Bo"}));
+    wait("bo's laptop rings", 20, || standing(&b) == "ringing");
+    ask(&b, json!({"cmd": "call-answer"}));
+    wait("bo and cy talk", 20, || {
+        standing(&b) == "live" && standing(&c) == "live"
+    });
+    wait("the phone is quiet", 20, || standing(&b2).is_null());
+
+    // Ana rings Bo: the laptop is busy, and the phone, rung too, stops.
+    ask(&a, json!({"cmd": "call-start", "who": bo}));
+    wait("ana hears busy", 20, || standing(&a).is_null());
+    let e = ended(&a);
+    assert_eq!(e["how"], "busy", "{e}");
+    let id = e["id"].clone();
+    let started = Instant::now();
+    wait("the phone stops ringing", 10, || standing(&b2).is_null());
+    assert!(started.elapsed() < Duration::from_secs(10));
+    // it rang for Ana's call, and to it nobody answered
+    let e = ended(&b2);
+    assert_eq!(e["id"], id, "{e}");
+    assert_eq!(e["how"], "missed", "{e}");
+    // The laptop's call with Cy goes on.
+    assert_eq!(standing(&b), "live");
+    assert_eq!(standing(&c), "live");
+}
+
+/// D180 (`calls.md#formats`): a device that takes none of the formats a
+/// ring offers does not ring: it says someone called and it cannot take
+/// the call, and answers `end` with 4; the caller goes on ringing the
+/// person's other devices, and unanswered says that one could not take it.
+#[test]
+fn a_device_that_takes_none_of_the_formats_says_so_and_does_not_ring() {
+    if !fuse_available() {
+        eprintln!("skipping: /dev/fuse or fusermount3 is not available");
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let a = person_with(root.path(), "ana", &[("CARDINAL2_TEST_RINGS_SECS", "6")]);
+    let b = person(root.path(), "bo");
+    let at = format!("127.0.0.1:{}", a.port);
+    let code = a.cli(&["invite", "--address", &at, "--name", "Ana"]);
+    b.cli(&["accept", code.trim(), "--name", "Ana"]);
+    let bo = wait_name(&a);
+    wait("they are connected", 30, || {
+        let c = ask(&a, json!({"cmd": "contacts"}));
+        c["contacts"][0]["connected"] == true
+    });
+    ask(
+        &a,
+        json!({"cmd": "call-start", "who": bo, "format_names": ["a format nobody takes"]}),
+    );
+    wait("bo's device says it cannot take it", 15, || {
+        ended(&b)["how"] == "cannot_take"
+    });
+    assert!(standing(&b).is_null(), "it rang");
+    assert_eq!(standing(&a), "calling", "the others go on ringing");
+    wait("ana's call runs out", 30, || {
+        ended(&a)["how"] == "they_cannot_take"
+    });
+}
+
 /// A rung device whose time runs out before its caller's says nothing
 /// (`calls.md`, Ending): its caller does not take that for a no, and the
 /// person's other devices are not told it was said no to. The caller's own
@@ -246,7 +335,7 @@ fn a_ring_that_runs_out_is_not_a_no() {
         return;
     }
     let root = tempfile::tempdir().unwrap();
-    let (a, b, bo) = met_with(root.path(), &[("CARDINAL_TEST_RINGS_SECS", "3")]);
+    let (a, b, bo) = met_with(root.path(), &[("CARDINAL2_TEST_RINGS_SECS", "3")]);
     let mut b2 = Dev::new(root.path(), "bo-phone", free_port());
     b2.start();
     pair(&b, &b2);

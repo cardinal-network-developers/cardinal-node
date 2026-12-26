@@ -85,20 +85,32 @@ impl<'a> Frame<'a> {
     }
 }
 
-/// What a frame's signature says it is: a frame of the call's sound.
-const FRAME: &[u8] = b"cardinal call frame v1";
+/// What a frame's signature says it is: a frame of the call's sound. `v2`
+/// of each of these texts names the call's space (D350), `v1` did not.
+pub const FRAME: &[u8] = b"cardinal call frame v2";
 /// A viewport on a group call's video channel (`basics/video.md`), signed
 /// apart so that it can never be taken for sound.
-pub const VIEWPORT: &[u8] = b"cardinal call viewport v1";
+pub const VIEWPORT: &[u8] = b"cardinal call viewport v2";
 /// A word on a group call's video channel on whether a device's camera is
 /// on (`basics/video.md#cameras`), signed apart as a viewport is.
-pub const CAMERA: &[u8] = b"cardinal call camera v1";
+pub const CAMERA: &[u8] = b"cardinal call camera v2";
 
-/// What a frame's signature covers, so that it holds for this call only and
-/// for frames of the kind `what` says.
-fn signed_in(what: &[u8], call: &[u8; 16], voice: &Voice, n: u32, payload: &[u8]) -> Vec<u8> {
-    let mut m = Vec::with_capacity(32 + 16 + 12 + payload.len());
+/// What a frame's signature covers, so that it holds for this call only, in
+/// the group whose space is `space`, and for frames of the kind `what` says.
+/// A device's space key is one for all its spaces of suite 1, and whoever
+/// begins a call chooses its id, so the id alone would let a member of two
+/// groups play in one what was said in the other (D350).
+pub fn signed_in(
+    what: &[u8],
+    space: &[u8; 32],
+    call: &[u8; 16],
+    voice: &Voice,
+    n: u32,
+    payload: &[u8],
+) -> Vec<u8> {
+    let mut m = Vec::with_capacity(what.len() + 32 + 16 + 12 + payload.len());
     m.extend_from_slice(what);
+    m.extend_from_slice(space);
     m.extend_from_slice(call);
     m.extend_from_slice(voice);
     m.extend_from_slice(&n.to_be_bytes());
@@ -109,24 +121,25 @@ fn signed_in(what: &[u8], call: &[u8; 16], voice: &Voice, n: u32, payload: &[u8]
 /// A frame, signed.
 pub fn frame(
     key: &cardinal_crypto::SigningKey,
+    space: &[u8; 32],
     call: &[u8; 16],
     voice: &Voice,
     n: u32,
     payload: &[u8],
 ) -> Vec<u8> {
-    frame_of(FRAME, key, call, voice, n, payload)
+    frame_of(FRAME, key, (space, call), voice, n, payload)
 }
 
-/// A frame of the kind `what` says, signed.
+/// A frame of the kind `what` says, signed, on a call in a space.
 pub fn frame_of(
     what: &[u8],
     key: &cardinal_crypto::SigningKey,
-    call: &[u8; 16],
+    (space, call): (&[u8; 32], &[u8; 16]),
     voice: &Voice,
     n: u32,
     payload: &[u8],
 ) -> Vec<u8> {
-    let signature = key.sign(&signed_in(what, call, voice, n, payload));
+    let signature = key.sign(&signed_in(what, space, call, voice, n, payload));
     let mut out = Vec::with_capacity(HEADER + payload.len());
     out.extend_from_slice(voice);
     out.extend_from_slice(&n.to_be_bytes());
@@ -136,13 +149,18 @@ pub fn frame_of(
 }
 
 /// Whether a frame is signed by `key`.
-pub fn signed_by(f: &Frame<'_>, call: &[u8; 16], key: &[u8; 32]) -> bool {
-    signed_as(FRAME, f, call, key)
+pub fn signed_by(f: &Frame<'_>, space: &[u8; 32], call: &[u8; 16], key: &[u8; 32]) -> bool {
+    signed_as(FRAME, f, (space, call), key)
 }
 
 /// Whether a frame of the kind `what` says is signed by `key`.
-pub fn signed_as(what: &[u8], f: &Frame<'_>, call: &[u8; 16], key: &[u8; 32]) -> bool {
-    let m = signed_in(what, call, &f.voice, f.n, f.payload);
+pub fn signed_as(
+    what: &[u8],
+    f: &Frame<'_>,
+    (space, call): (&[u8; 32], &[u8; 16]),
+    key: &[u8; 32],
+) -> bool {
+    let m = signed_in(what, space, call, &f.voice, f.n, f.payload);
     cardinal_crypto::sign::verify(key, &m, &f.signature).is_ok()
 }
 
@@ -165,6 +183,12 @@ pub fn first_number() -> u32 {
     let ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis());
+    number_at(ms)
+}
+
+/// The number a first frame has at `ms`, milliseconds since 1970: it counts
+/// round at 2^32, every 994 days, next on 2027-03-01.
+fn number_at(ms: u128) -> u32 {
     (ms / 20) as u32
 }
 
@@ -728,6 +752,13 @@ impl Tree {
         out
     }
 
+    /// Whether something new of `voice` came within `within`.
+    pub fn heard_within(&self, voice: &Voice, within: Duration, now: Instant) -> bool {
+        self.heard
+            .get(voice)
+            .is_some_and(|t| now.duration_since(*t) < within)
+    }
+
     /// Whether `voice` was heard lately.
     pub fn heard_lately(&self, voice: &Voice, now: Instant) -> bool {
         self.heard
@@ -821,6 +852,66 @@ mod tests {
         assert!(s.fresh(3 + 5 * WINDOW - 1));
     }
 
+    /// A call in a group while the numbers start again from 0, as they next do
+    /// on 2027-03-01, with the clock given. Cy carries it between Ana and Bo.
+    /// Ana's clock is two seconds short of it and Bo's three past it, so Bo's
+    /// numbers are small from the first and Ana's go round on the way. Every
+    /// frame is new once, and no made-up one, however far on its number,
+    /// stands in the way of the real ones.
+    #[test]
+    fn a_call_goes_on_while_the_numbers_start_again() {
+        const ROUND: u128 = (1 << 32) * 20;
+        let top = 21 * ROUND;
+        assert_eq!(number_at(top), 0);
+        assert_eq!(number_at(top - 1), u32::MAX);
+        assert!(after(number_at(top), number_at(top - 20)), "a viewport's");
+        assert!(!after(number_at(top - 20), number_at(top)));
+
+        let (ana, bo) = ([1; 8], [2; 8]);
+        let start = Instant::now();
+        let (mut to_bo, mut to_ana) = (Tree::new(Some(bo)), Tree::new(Some(ana)));
+        let mut cy = Tree::new(Some([3; 8]));
+        cy.add_link(link(1), true, start);
+        cy.add_link(link(2), true, start);
+        to_ana.add_link(link(3), true, start);
+        to_bo.add_link(link(3), true, start);
+        let mut n = [number_at(top - 2_000), number_at(top + 3_000)];
+        assert!(n[0] > u32::MAX - 200 && n[1] < 200);
+        let mut now = start;
+        let mut speak = |n: &mut [u32; 2], frames: u32| {
+            for _ in 0..frames {
+                now += Duration::from_millis(20);
+                for (voice, k, far) in [(ana, 0, &mut to_bo), (bo, 1, &mut to_ana)] {
+                    let from = link(voice[0]);
+                    // made up, and as far on as a number can be
+                    for ahead in [1, 600, i32::MAX as u32] {
+                        let forged = n[k].wrapping_add(ahead);
+                        let got = cy.on_frame(&from, voice, forged, false, false, now);
+                        assert_eq!(got, Got::default());
+                    }
+                    let got = cy.on_frame(&from, voice, n[k], false, true, now);
+                    assert!(got.fresh, "{} of {voice:?} at Cy", n[k]);
+                    assert_eq!(got.forward, vec![link(3 - voice[0])]);
+                    assert!(!cy.is_new(&voice, n[k]), "and only once");
+                    let got = far.on_frame(&link(3), voice, n[k], false, true, now);
+                    assert!(got.fresh, "{} of {voice:?} passed on", n[k]);
+                    // how far Cy has it is no further than who heard it has
+                    let have = Word::Have(vec![(voice, n[k])]);
+                    assert!(far.on_word(&link(3), have, now).is_empty());
+                    n[k] = n[k].wrapping_add(1);
+                }
+            }
+        };
+        speak(&mut n, 250);
+        assert_eq!(n[0], number_at(top + 3_000), "Ana's went round");
+        // Ana leaves, and is back a second later by her clock.
+        n[0] = number_at(top + 4_000);
+        speak(&mut n, 50);
+        // What was heard before it went round is old, and stays so.
+        assert!(!cy.is_new(&ana, number_at(top - 2_000)));
+        assert!(!cy.is_new(&ana, number_at(top - 20)));
+    }
+
     #[test]
     fn a_frame_whose_signature_fails_goes_nowhere_and_is_not_remembered() {
         let (mut t, now) = tree(&[1, 2]);
@@ -832,21 +923,22 @@ mod tests {
     }
 
     #[test]
-    fn signatures_bind_the_voice_the_number_and_the_call() {
+    fn signatures_bind_the_voice_the_number_the_call_and_the_space() {
         let key = cardinal_crypto::SigningKey::generate();
         let v = voice_of(&key.public_key());
-        let call = [4; 16];
-        let b = frame(&key, &call, &v, 3, b"sound");
+        let (space, call) = ([6; 32], [4; 16]);
+        let b = frame(&key, &space, &call, &v, 3, b"sound");
         let f = Frame::parse(&b).unwrap();
-        assert!(signed_by(&f, &call, &key.public_key()));
-        assert!(!signed_by(&f, &[5; 16], &key.public_key()));
+        assert!(signed_by(&f, &space, &call, &key.public_key()));
+        assert!(!signed_by(&f, &space, &[5; 16], &key.public_key()));
+        assert!(!signed_by(&f, &[7; 32], &call, &key.public_key()));
         let mut moved = b.clone();
         moved[11] ^= 1;
         let f = Frame::parse(&moved).unwrap();
-        assert!(!signed_by(&f, &call, &key.public_key()));
+        assert!(!signed_by(&f, &space, &call, &key.public_key()));
         let other = cardinal_crypto::SigningKey::generate();
         let f = Frame::parse(&b).unwrap();
-        assert!(!signed_by(&f, &call, &other.public_key()));
+        assert!(!signed_by(&f, &space, &call, &other.public_key()));
     }
 
     /// With three links bringing the same voice, the third is told to stop
@@ -938,6 +1030,49 @@ mod tests {
             t.haves(false, now),
             vec![(link(2), Word::Have(vec![([0; 8], 77)]))]
         );
+    }
+
+    /// `calls.md#passing-frames-on`: a device sends `prune` or `graft`
+    /// about one voice on one link at most once a second: not again within
+    /// the second, again once it has passed, and the limit is for that
+    /// voice on that link only.
+    #[test]
+    fn prune_and_graft_go_at_most_once_a_second_for_a_voice_on_a_link() {
+        let (mut t, now) = tree(&[1, 2, 3, 4]);
+        let (v, w) = ([7; 8], [8; 8]);
+        let at = |ms: u64| now + Duration::from_millis(ms);
+        let mut n = 0u32;
+        // links 1 and 2 are v's parents, and bring each frame first
+        let mut frame = |t: &mut Tree, ms: u64| {
+            n += 1;
+            t.on_frame(&link(1), v, n, false, true, at(ms));
+            t.on_frame(&link(2), v, n, false, true, at(ms));
+            n
+        };
+        let k = frame(&mut t, 0);
+        assert!(t.on_frame(&link(3), v, k, false, true, at(0)).prune);
+        for ms in [1, 500, 999] {
+            let k = frame(&mut t, ms);
+            let again = t.on_frame(&link(3), v, k, false, true, at(ms));
+            assert!(!again.prune, "within the second, at {ms} ms");
+        }
+        // another link, the same voice: its own second
+        let k = frame(&mut t, 999);
+        assert!(t.on_frame(&link(4), v, k, false, true, at(999)).prune);
+        let k = frame(&mut t, 1000);
+        assert!(t.on_frame(&link(3), v, k, false, true, at(1000)).prune);
+        // a graft about v on link 3 waits its second too; one about w does not
+        let k = frame(&mut t, 1500);
+        let far = Word::Have(vec![(v, k + 100), (w, 50)]);
+        assert_eq!(t.on_word(&link(3), far, at(1500)), vec![w]);
+        let far = Word::Have(vec![(v, k + 100), (w, 50)]);
+        assert_eq!(t.on_word(&link(3), far, at(2000)), vec![v]);
+        // its own voice coming back: told `prune` once a second at most
+        let (mut t, now) = tree(&[1]);
+        let at = |ms: u64| now + Duration::from_millis(ms);
+        assert!(t.on_frame(&link(1), [0; 8], 1, false, true, at(0)).prune);
+        assert!(!t.on_frame(&link(1), [0; 8], 2, false, true, at(600)).prune);
+        assert!(t.on_frame(&link(1), [0; 8], 3, false, true, at(1000)).prune);
     }
 
     #[test]

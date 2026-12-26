@@ -1,0 +1,21 @@
+[package]
+name = "cardinal-look"
+description = "How a shared space appears: an application's document and a look in, a tree of plain boxes out. No window in it."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lib]
+name = "look"
+
+[dependencies]
+cardinal-encoding.workspace = true
+unicode-normalization = "0.1"
+serde = { version = "1", features = ["derive"] }
+serde_json.workspace = true
+
+[dev-dependencies]
+blake3.workspace = true
+proptest = "1"

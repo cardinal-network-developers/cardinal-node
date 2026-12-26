@@ -12,10 +12,10 @@ use std::sync::OnceLock;
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
-use crate::derive::{derive, Purpose};
+use crate::derive::{derive, derive_into, Purpose};
 use crate::hybrid::HybridKeyPair;
 use crate::random::random_bytes;
-use crate::sign::SigningKey;
+use crate::suite::{RootKey, ROOT_MATERIAL_LEN};
 use crate::{Error, MnemonicError};
 
 /// The BIP-39 English wordlist file, as published in the BIP repository
@@ -158,14 +158,19 @@ impl RecoveryPhrase {
         Zeroizing::new(entropy_to_words(&self.entropy).join(" "))
     }
 
-    /// The root key seed: `derive("root key", entropy)`.
-    pub fn root_seed(&self) -> Zeroizing<[u8; 32]> {
-        derive(Purpose::RootKey, &self.entropy[..])
+    /// The root's private key material: 80 bytes of `derive("root key",
+    /// entropy)`, the three seeds of `slh_keygen_internal` then the Ed25519
+    /// private key (`algorithms/root-1.md`, D195 #4).
+    pub fn root_material(&self) -> Zeroizing<[u8; ROOT_MATERIAL_LEN]> {
+        let mut out = Zeroizing::new([0u8; ROOT_MATERIAL_LEN]);
+        derive_into(Purpose::RootKey, &self.entropy[..], &mut out[..]);
+        out
     }
 
-    /// The root Ed25519 key, whose RFC 8032 secret is the root key seed.
-    pub fn root_signing_key(&self) -> SigningKey {
-        SigningKey::from_seed(&self.root_seed())
+    /// The root key: SLH-DSA-SHAKE-128s and Ed25519, from
+    /// [`root_material`](Self::root_material).
+    pub fn root_signing_key(&self) -> RootKey {
+        RootKey::from_material(&self.root_material())
     }
 
     /// The recovery seed: `derive("recovery key", entropy)`.
@@ -273,13 +278,17 @@ mod tests {
             p.recovery_key_pair().public_key(),
             q.recovery_key_pair().public_key()
         );
-        assert_eq!(
-            *p.root_seed(),
-            blake3::derive_key("cardinal 1 root key", &[9; 32])
-        );
+        let mut x = [0u8; 80];
+        blake3::Hasher::new_derive_key("cardinal 2 root key")
+            .update(&[9; 32])
+            .finalize_xof()
+            .fill(&mut x);
+        assert_eq!(*p.root_material(), x);
+        // its first 32 bytes are derive()'s 32-byte output
+        assert_eq!(x[..32], blake3::derive_key("cardinal 2 root key", &[9; 32]));
         assert_eq!(
             *p.recovery_seed(),
-            blake3::derive_key("cardinal 1 recovery key", &[9; 32])
+            blake3::derive_key("cardinal 2 recovery key", &[9; 32])
         );
     }
 }

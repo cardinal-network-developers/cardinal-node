@@ -25,6 +25,21 @@ fn write_header(t: u64, n: u64, out: &mut Vec<u8>) {
     write_varint((n << 3) | t, out);
 }
 
+/// The start of a record of `n` fields: its keys and values follow.
+pub(crate) fn record_header(n: usize, out: &mut Vec<u8>) {
+    write_header(T_RECORD, n as u64, out);
+}
+
+/// The start of a list of `n` values: they follow.
+pub(crate) fn list_header(n: usize, out: &mut Vec<u8>) {
+    write_header(T_LIST, n as u64, out);
+}
+
+/// The start of a byte string of `n` bytes: they follow.
+pub(crate) fn bytes_header(n: usize, out: &mut Vec<u8>) {
+    write_header(T_BYTES, n as u64, out);
+}
+
 fn header_len(n: u64) -> usize {
     varint_len(n << 3)
 }

@@ -138,11 +138,11 @@ fn a_paged_request_has_its_cursor_and_says_if_there_is_more() {
     }
 }
 
-/// The tables as `interface.md` gives them: `CARDINAL_API_TABLES=<file>`
+/// The tables as `interface.md` gives them: `CARDINAL2_API_TABLES=<file>`
 /// writes them there.
 #[test]
 fn tables_for_the_specification() {
-    let Some(path) = std::env::var_os("CARDINAL_API_TABLES") else {
+    let Some(path) = std::env::var_os("CARDINAL2_API_TABLES") else {
         return;
     };
     std::fs::write(path, markdown()).unwrap();
@@ -233,6 +233,9 @@ fn markdown() -> String {
             walk(&f.ty, &mut seen);
         }
     }
+    for f in ERROR_FIELDS {
+        walk(&f.ty, &mut seen);
+    }
     seen.sort_by_key(|r| r.name);
     out += "\n#### Records\n\n| Record | Fields |\n|---|---|\n";
     for r in seen {
@@ -242,7 +245,7 @@ fn markdown() -> String {
 }
 
 /// The tables of the last release (`released-tables.md`, as
-/// `CARDINAL_API_TABLES` wrote them from that release's source): what a
+/// `CARDINAL2_API_TABLES` wrote them from that release's source): what a
 /// client newer than a service still running may be answered with.
 const RELEASED: &str = include_str!("released-tables.md");
 
@@ -419,11 +422,17 @@ const RETIRED: &[&str] = &[
     "*policy*\t1\thistory_shared\tbool",
     "*policy*\t2\tpublic\tbool",
     "*policy*\t3\trotate_after\tuint",
+    // requests no longer answered (D212): no time decides what is kept
+    "recover-lost-at reply\t2\tlost_devices\t[*lost device*]",
+    "keep-work reply\t2\tkept\tuint",
+    "keep-work reply\t3\tset_aside\t[*set aside*]",
+    "*set aside*\t1\tentry\tbytes8",
+    "*set aside*\t2\tspace\tbytes8",
 ];
 
 /// What the last release always sent is always sent still, by the same
 /// number, name and type (`released-always.txt`, written from the tables of
-/// that release's source with `CARDINAL_API_RELEASED=write cargo test -p
+/// that release's source with `CARDINAL2_API_RELEASED=write cargo test -p
 /// cardinal-interface --lib released`, as `released-tables.md` is): a
 /// client reads a field the export calls always sent strictly, so a newer
 /// service that left one out, or made it optional, would have every older
@@ -431,7 +440,7 @@ const RETIRED: &[&str] = &[
 #[test]
 fn what_the_last_release_sent_always_is_still_sent_always() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/released-always.txt");
-    if std::env::var("CARDINAL_API_RELEASED").as_deref() == Ok("write") {
+    if std::env::var("CARDINAL2_API_RELEASED").as_deref() == Ok("write") {
         std::fs::write(&path, always_sent()).unwrap();
     }
     let had = std::fs::read_to_string(&path).expect("released-always.txt");
@@ -466,36 +475,84 @@ fn an_error_reply_is_status_and_why() {
 
 /// The oldest service a client works with, read strictly: three numbers,
 /// a pre-release before its release, anything else no version at all.
+/// It is the 2 line's first (D194): nothing of the 1 line is read.
 #[test]
 fn a_service_is_new_enough_from_the_oldest_this_interface_works_with() {
-    for v in [
-        "0.1.27",
-        "0.1.28",
-        "0.2.0",
-        "1.0.0",
-        "0.1.28-dev.20261126",
-        "0.10.0",
-    ] {
+    assert_eq!(MIN_SERVICE, "0.2.0");
+    for v in ["0.2.0", "0.2.1", "1.0.0", "0.2.1-dev.20261216", "0.10.0"] {
         assert!(new_enough(v), "{v}");
     }
     for v in [
-        "0.1.26",
-        "0.1.27-rc1",
+        "0.1.27",
+        "0.1.31",
+        "0.1.99",
+        "0.2.0-rc1",
         "0.0.99",
-        "v0.1.27",
-        "0.1",
-        "0.1.27.1",
-        "0.1.027",
+        "v0.2.0",
+        "0.2",
+        "0.2.0.1",
+        "0.2.00",
         "",
-        "0.1.x",
-        "0.1.27+build",
-        "0.1.27-",
-        "0.1.27-a..b",
-        " 0.1.27",
-        "-0.1.27",
+        "0.2.x",
+        "0.2.0+build",
+        "0.2.0-",
+        "0.2.0-a..b",
+        " 0.2.0",
+        "-0.2.0",
     ] {
         assert!(!new_enough(v), "{v}");
     }
-    // the service says its package's version, which is three numbers
+    // the service says its package's version, which may be a trial's
     assert!(new_enough(env!("CARGO_PKG_VERSION")));
+}
+
+/// D148: `contacts`, `locked-out` and `refresh` are standard, described in
+/// `interface.md`, not this implementation's own; `contacts` can also list
+/// everyone the device has seen, each marked as no contact, with where.
+#[test]
+fn contacts_locked_out_and_refresh_are_standard() {
+    for name in ["contacts", "locked-out", "refresh"] {
+        assert!(by_name(name).is_some(), "{name}");
+        assert!(!NODE_ONLY.contains(&name), "{name} is standard (D148)");
+    }
+    let contacts = by_name("contacts").unwrap();
+    let seen = contacts.args.iter().find(|f| f.name == "seen").unwrap();
+    assert_eq!((seen.n, ty_text(&seen.ty)), (4, "bool".to_owned()));
+    let Some(Ty::Recs(contact)) = contacts
+        .reply
+        .iter()
+        .find(|f| f.name == "contacts")
+        .map(|f| &f.ty)
+    else {
+        panic!("contacts lists contacts")
+    };
+    let field = |name: &str| contact.fields.iter().find(|f| f.name == name).unwrap();
+    assert_eq!(field("not_contact").n, 24);
+    assert_eq!(ty_text(&field("seen_in").ty), "[*seen in*]");
+}
+
+/// D148, as amended: a row of someone only seen says where beyond groups,
+/// in records the interface has already, and `names` answers of them.
+#[test]
+fn a_seen_row_says_who_introduced_them_and_what_they_were_heard_as() {
+    let contacts = by_name("contacts").unwrap();
+    let Some(Ty::Recs(contact)) = contacts
+        .reply
+        .iter()
+        .find(|f| f.name == "contacts")
+        .map(|f| &f.ty)
+    else {
+        panic!("contacts lists contacts")
+    };
+    let field = |name: &str| contact.fields.iter().find(|f| f.name == name).unwrap();
+    let introduced = field("introduced");
+    assert_eq!(
+        (introduced.n, ty_text(&introduced.ty)),
+        (26, "[*met*]".to_owned())
+    );
+    let heard = field("heard");
+    assert_eq!(
+        (heard.n, ty_text(&heard.ty)),
+        (27, "[*past name*]".to_owned())
+    );
 }

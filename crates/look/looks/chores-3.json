@@ -1,0 +1,157 @@
+{
+ "mood": {
+  "colour": "#ffb454",
+  "paper": "night",
+  "titles": "poster",
+  "words": "plain",
+  "corners": "round",
+  "air": "easy"
+ },
+ "home": {
+  "column": [
+   {
+    "each": "chore",
+    "group": "day",
+    "sort": "who",
+    "gap": 0,
+    "groupGap": 6,
+    "head": {
+     "group": true,
+     "as": "title",
+     "ink": "colour",
+     "pad": [
+      0,
+      0,
+      1,
+      0
+     ]
+    },
+    "show": {
+     "when": "done",
+     "show": {
+      "row": [
+       {
+        "tick": "done",
+        "size": 2
+       },
+       {
+        "person": "who",
+        "as": "name",
+        "size": 1,
+        "width": 3,
+        "wide": {
+         "width": 1
+        }
+       },
+       {
+        "text": "what",
+        "as": "body",
+        "ink": "soft",
+        "strike": "done",
+        "grow": true
+       }
+      ],
+      "gap": 3,
+      "pad": [
+       2,
+       0,
+       0,
+       0
+      ],
+      "align": "centre",
+      "wide": {
+       "pad": [
+        2,
+        0,
+        0,
+        1
+       ]
+      }
+     },
+     "else": {
+      "row": [
+       {
+        "tick": "done",
+        "size": 3
+       },
+       {
+        "column": [
+         {
+          "text": "who",
+          "as": "heading",
+          "ink": "colour"
+         },
+         {
+          "text": "what",
+          "as": "title"
+         },
+         {
+          "text": "note",
+          "as": "body",
+          "ink": "soft"
+         }
+        ],
+        "gap": 0,
+        "grow": true
+       },
+       {
+        "person": "who",
+        "as": "face",
+        "size": 4
+       }
+      ],
+      "gap": 4,
+      "pad": [
+       3,
+       0
+      ],
+      "align": "centre",
+      "line": "above",
+      "wide": {
+       "row": [
+        {
+         "tick": "done",
+         "size": 3
+        },
+        {
+         "person": "who",
+         "as": "face",
+         "size": 4
+        },
+        {
+         "text": "who",
+         "as": "title",
+         "width": 2
+        },
+        {
+         "column": [
+          {
+           "text": "what",
+           "as": "display"
+          },
+          {
+           "text": "note",
+           "as": "heading",
+           "ink": "soft"
+          }
+         ],
+         "gap": 1,
+         "grow": true
+        }
+       ],
+       "gap": 4
+      }
+     }
+    },
+    "done": "done"
+   }
+  ],
+  "pad": 4,
+  "wide": {
+   "pad": [
+    5,
+    6
+   ]
+  }
+ }
+}

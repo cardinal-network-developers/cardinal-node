@@ -46,6 +46,7 @@ pair-show reply	2	addrs	[text]
 pair-show reply	3	code	text
 pair-status reply	6	state	text
 pair-type reply	2	name	text
+starts-at-boot reply	2	on	bool
 contacts reply	2	contacts	[*contact*]
 contacts reply	3	more	bool
 contact-status reply	2	devices	[*contact's device*]
@@ -83,6 +84,20 @@ invitations reply	2	invitations	[*invitation*]
 invitations reply	3	more	bool
 introductions reply	2	introductions	[*introduction*]
 introductions reply	3	more	bool
+names reply	2	asked_as	[*claim*]
+names reply	3	contact	bool
+names reply	4	groups	[*seen in*]
+names reply	5	identity	bytes8
+names reply	6	introduced_as	[*claim*]
+names reply	8	name	text
+names reply	9	passed_on	[*claim*]
+names reply	10	past_names	[*past name*]
+names reply	14	more	bool
+contact-move reply	2	space	bytes32
+contact-move reply	3	sent	bool
+basic-nodes reply	2	nodes	[*basic node*]
+basic-nodes reply	3	more	bool
+basic-set reply	2	node	bytes16
 groups reply	2	groups	[*group*]
 groups reply	3	offers	[*offer*]
 groups reply	4	more	bool
@@ -106,6 +121,14 @@ group-leaving reply	5	name	text
 group-leaving reply	6	relayed_for	[*relayed for*]
 group-rejoin reply	2	group	bytes32
 group-rejoin reply	3	name	text
+locked-out reply	2	notices	[*locked out notice*]
+locked-out reply	3	you	[*locked out*]
+refresh reply	2	epoch	bytes16
+refresh reply	3	left_out	[text]
+refresh reply	4	space	bytes32
+group-move reply	2	group	bytes32
+group-move reply	3	was	bytes32
+group-start-fresh reply	2	group	bytes32
 clip-copy reply	2	devices	uint
 files reply	2	files	[*file*]
 files reply	3	path	text
@@ -143,6 +166,16 @@ space-usage reply	3	more	bool
 history-empty reply	2	bytes	uint
 history-empty reply	3	left	uint
 history-empty reply	4	objects	uint
+light reply	2	space	bytes32
+light reply	3	light	bool
+light reply	4	started	bool
+light reply	6	entries	uint
+light reply	7	skeletons	uint
+light reply	8	by_id	uint
+light reply	9	bytes	uint
+light reply	11	fetching	bool
+light reply	12	full_holders	[text]
+light reply	13	no_full_holder	bool
 guardians reply	2	asked	[text]
 guardians reply	3	changes	[*guardian change*]
 guardians reply	4	copy_full	[text]
@@ -202,18 +235,23 @@ recover reply	17	under_way	bool
 recover-start reply	2	fingerprint	text
 recover-invite reply	2	code	text
 recover-invite reply	3	fingerprint	text
-recover-lost-at reply	2	lost_devices	[*lost device*]
 recover-finish reply	2	account	bool
 recover-finish reply	3	lost_devices	[*lost device*]
 recover-finish reply	4	pair_again	[*pair again*]
 recover-finish reply	5	words	text
-keep-work reply	2	kept	uint
-keep-work reply	3	set_aside	[*set aside*]
 recovery-sheet reply	2	hosts	[*host*]
 restore-from-host reply	2	at	text
 recover-undo reply	2	group	bytes32
 recover-undo reply	3	kept_changes	[*kept change*]
 recover-kept-seen reply	2	kept_changes	[*kept change*]
+recover-stop-waiting reply	2	not_heard	[text]
+recover-stop-waiting reply	3	stopped	[text]
+review reply	2	spaces	[*review*]
+review reply	3	more	bool
+review-keep reply	2	kept	uint
+recover-steps reply	2	set_aside	[uint]
+recover-steps reply	3	no_longer_had	[bytes8]
+recover-steps reply	4	still_had	[bytes8]
 router reply	3	everywhere	bool
 router reply	5	named	[text]
 router reply	6	network	*network*
@@ -294,6 +332,7 @@ deleted reply	3	path	text
 deleted reply	4	more	bool
 undelete reply	2	id	bytes16
 undelete reply	3	path	text
+journal-replace reply	2	journal	bytes32
 --store reply	2	holds	*data held*
 --store reply	4	store	text
 *app offer*	2	from	text
@@ -304,9 +343,10 @@ undelete reply	3	path	text
 *app question*	3	name	text
 *app question*	4	program	text
 *app question*	6	what	text
+*app space*	1	name	text
+*app space*	2	space	bytes32
 *approval*	1	change	bool
 *approval*	2	covers	text
-*approval*	4	family	bytes32
 *approval*	5	id	bytes16
 *approval*	6	name	text
 *approval*	7	program	text
@@ -317,6 +357,13 @@ undelete reply	3	path	text
 *attached log*	3	id	bytes32
 *attachment*	1	name	text
 *attachment*	3	type	text
+*basic field*	1	key	uint
+*basic field*	2	value	bytes
+*basic node*	1	id	bytes16
+*basic node*	2	parent	bytes16
+*basic node*	3	author	bytes8
+*basic node*	4	mine	bool
+*basic node*	5	fields	[*basic field*]
 *bluetooth*	2	channels_in	uint
 *bluetooth*	4	mode	text
 *bluetooth*	5	on	bool
@@ -331,6 +378,13 @@ undelete reply	3	path	text
 *call ended*	3	id	bytes16
 *call ended*	4	name	text
 *call ended*	5	who	bytes8
+*carried work*	1	group	bytes32
+*carried work*	2	name	text
+*carried work*	3	messages	[bytes16]
+*carried work*	4	other	uint
+*claim*	1	by	text
+*claim*	2	by_id	bytes8
+*claim*	3	name	text
 *conditions*	1	helps	bool
 *conditions*	2	metered	bool
 *conflict*	1	copies	[text]
@@ -365,6 +419,7 @@ undelete reply	3	path	text
 *conversation*	10	relayed	bool
 *conversation*	12	trusted	bool
 *conversation*	13	unread	uint
+*conversation part*	1	space	bytes32
 *copies*	1	blobs	uint
 *copies*	2	count	uint
 *copies*	3	eligible	uint
@@ -407,6 +462,10 @@ undelete reply	3	path	text
 *file*	5	name	text
 *frames*	1	in	uint
 *frames*	2	new	uint
+*frozen member*	1	added	[text]
+*frozen member*	2	id	bytes8
+*frozen member*	3	name	text
+*frozen member*	4	owner	bool
 *group*	1	admin	bool
 *group*	2	did_not_stand	[bytes32]
 *group*	3	did_not_stand_changes	[*group change*]
@@ -416,14 +475,12 @@ undelete reply	3	path	text
 *group*	9	members	uint
 *group*	11	name	text
 *group*	12	not_posted	uint
-*group*	13	public	bool
 *group*	14	reach	*group reach*
 *group*	16	unread	uint
 *group change*	4	roles	[*role change*]
 *group change*	6	taken_out	[text]
 *group reach*	1	added	[text]
 *group reach*	2	ask	bool
-*group reach*	3	public	bool
 *group reach*	4	said_no	bool
 *group reach*	5	set	bool
 *group reach*	6	shared	bool
@@ -505,6 +562,13 @@ undelete reply	3	path	text
 *introduction*	3	id	bytes16
 *introduction*	4	kind	text
 *introduction*	5	name	text
+*introduction request*	1	from	text
+*introduction request*	3	id	bytes16
+*introduction request*	4	asked_for	text
+*introduction request*	5	identity	bytes8
+*introduction request*	6	name	text
+*introduction request*	7	own	bool
+*introduction request*	8	contact	bool
 *invitation*	1	cancelled	bool
 *invitation*	2	expired	bool
 *invitation*	3	hosts_only	bool
@@ -539,6 +603,20 @@ undelete reply	3	path	text
 *last message*	3	text	text
 *link key*	1	len	uint
 *link key*	2	x25519	bytes32
+*locked out*	1	epoch	bytes16
+*locked out*	2	name	text
+*locked out*	3	since	uint
+*locked out*	4	space	bytes32
+*locked out notice*	1	contested	bool
+*locked out notice*	2	current	bool
+*locked out notice*	3	epoch	bytes16
+*locked out notice*	4	frozen	bool
+*locked out notice*	5	identity	bytes32
+*locked out notice*	6	may_rotate	bool
+*locked out notice*	7	name	text
+*locked out notice*	8	owner	bool
+*locked out notice*	10	space	bytes32
+*locked out notice*	11	space_name	text
 *lost device*	1	key	bytes8
 *member*	1	contact	bool
 *member*	2	id	bytes8
@@ -547,6 +625,9 @@ undelete reply	3	path	text
 *member*	5	name	text
 *member*	8	role	text
 *member*	12	you	bool
+*members added*	1	members	[text]
+*members added*	2	name	text
+*members added*	3	space	bytes32
 *message*	1	attachments	[*attachment*]
 *message*	2	edited	bool
 *message*	4	id	bytes16
@@ -591,7 +672,6 @@ undelete reply	3	path	text
 *offer*	2	group	bytes32
 *offer*	3	members	uint
 *offer*	4	name	text
-*offer*	5	public	bool
 *offer*	6	reach	*group reach*
 *old versions*	3	keep	text
 *only here*	1	bytes	uint
@@ -603,11 +683,11 @@ undelete reply	3	path	text
 *other log*	3	id	bytes32
 *pair again*	1	key	bytes8
 *pairing*	4	state	text
+*past name*	1	first_seen	uint
+*past name*	2	heard	text
+*past name*	3	name	text
 *peer*	1	addr	text
 *place*	1	kind	text
-*policy*	1	history_shared	bool
-*policy*	2	public	bool
-*policy*	3	rotate_after	uint
 *progress*	1	bytes_fetched	uint
 *progress*	2	bytes_pending	uint
 *progress*	3	bytes_wanted	uint
@@ -637,6 +717,11 @@ undelete reply	3	path	text
 *relayed for*	2	a_id	bytes8
 *relayed for*	3	b	text
 *relayed for*	4	b_id	bytes8
+*review*	1	space	bytes32
+*review*	2	name	text
+*review*	3	group	bool
+*review*	4	latest	[*message*]
+*review*	5	held	bool
 *role change*	1	from	text
 *role change*	2	name	text
 *role change*	3	to	text
@@ -647,8 +732,11 @@ undelete reply	3	path	text
 *router*	5	network	*network*
 *router*	6	on	bool
 *router*	9	this_device	bool
-*set aside*	1	entry	bytes8
-*set aside*	2	space	bytes8
+*same name*	2	identity	bytes8
+*same name*	4	name	text
+*same name*	5	source	text
+*seen in*	1	group	bytes32
+*seen in*	2	group_name	text
 *shape*	3	is	text
 *signature*	1	key	bytes32
 *signature*	3	signature	bytes

@@ -60,14 +60,31 @@ pub fn split(secret: &[u8; 32], threshold: usize, n: usize) -> Option<Vec<Share>
     if threshold == 0 || threshold > n || n > 255 {
         return None;
     }
-    // coefficients[k][j]: the coefficient of x^k for byte j
+    // coefficients[k][j]: the coefficient of x^(k+1) for byte j
     let mut coefficients: Vec<Zeroizing<[u8; 32]>> = Vec::with_capacity(threshold);
-    coefficients.push(Zeroizing::new(*secret));
     for _ in 1..threshold {
         let mut c = Zeroizing::new([0u8; 32]);
         fill_random(&mut c[..]);
         coefficients.push(c);
     }
+    let given: Vec<&[u8; 32]> = coefficients.iter().map(|c| &**c).collect();
+    split_with(secret, &given, n)
+}
+
+/// [`split`] with the polynomials' other coefficients given, lowest degree
+/// first: `coefficients[k][j]` is the coefficient of `x^(k+1)` in byte
+/// `j`'s polynomial, whose constant term is `secret[j]`. The threshold is
+/// one more than their number. For test vectors; [`split`] draws them at
+/// random.
+pub fn split_with(secret: &[u8; 32], coefficients: &[&[u8; 32]], n: usize) -> Option<Vec<Share>> {
+    let threshold = coefficients.len() + 1;
+    if threshold > n || n > 255 {
+        return None;
+    }
+    let mut all: Vec<&[u8; 32]> = Vec::with_capacity(threshold);
+    all.push(secret);
+    all.extend_from_slice(coefficients);
+    let coefficients = all;
     let mut out = Vec::with_capacity(n);
     for i in 1..=n {
         let x = i as u8;

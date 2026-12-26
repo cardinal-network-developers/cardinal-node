@@ -12,9 +12,9 @@
 //! Elsewhere it behaves as before D72.
 //!
 //! Two switches: each device's own (`port_mapping` in its settings,
-//! `cardinal router on|off --this-device`), and one in the account that
+//! `cardinal2 router on|off --this-device`), and one in the account that
 //! turns off asking any router on every device of the person's
-//! (`cardinal router on|off`; a setting node named [`ROUTERS`]).
+//! (`cardinal2 router on|off`; a setting node named [`ROUTERS`]).
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -72,10 +72,10 @@ pub fn arp_lookup(table: &str, ip: Ipv4Addr) -> Option<Router> {
     })
 }
 
-/// What a test says the router is: `CARDINAL_TEST_ROUTER_MAC`, a hardware
+/// What a test says the router is: `CARDINAL2_TEST_ROUTER_MAC`, a hardware
 /// address, or `none`. `None` where it says nothing.
 fn test_router() -> Option<Option<Router>> {
-    let named = std::env::var("CARDINAL_TEST_ROUTER_MAC").ok()?;
+    let named = std::env::var("CARDINAL2_TEST_ROUTER_MAC").ok()?;
     Some(parse_router(&named))
 }
 
@@ -361,13 +361,13 @@ pub fn on_link_subnets(routes: &str) -> Vec<(Ipv4Addr, Ipv4Addr)> {
 /// Whether an address is on the local link: link-local, or in a subnet
 /// this device is on directly. Where the routes cannot be read, a private
 /// address counts. Loopback counts only where a test runs discovery on it
-/// (`CARDINAL_TEST_MDNS_INTERFACE` names a loopback address).
+/// (`CARDINAL2_TEST_MDNS_INTERFACE` names a loopback address).
 pub fn on_local_link(ip: std::net::IpAddr) -> bool {
     let std::net::IpAddr::V4(v4) = ip else {
         return false;
     };
     if v4.is_loopback() {
-        let test = std::env::var("CARDINAL_TEST_MDNS_INTERFACE").ok();
+        let test = std::env::var("CARDINAL2_TEST_MDNS_INTERFACE").ok();
         return test
             .and_then(|t| t.parse::<Ipv4Addr>().ok())
             .is_some_and(|t| t.is_loopback());

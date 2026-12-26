@@ -7,8 +7,10 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 
+# The "2" line's working name (Daniel, 2026-12-12): beside 0.1.x's
+# `cardinal`, never in its place.
 [[bin]]
-name = "cardinal"
+name = "cardinal2"
 path = "src/main.rs"
 
 [dependencies]
@@ -24,6 +26,15 @@ cardinal-encoding.workspace = true
 hex.workspace = true
 libc = "0.2"
 
+[target.'cfg(unix)'.dependencies]
+# photos of pages, made smaller for a model
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+cardinal-import.workspace = true
+cardinal-look.workspace = true
+cardinal-opens = { path = "../opens" }
+cardinal-space.workspace = true
+tempfile.workspace = true
+
 [dev-dependencies]
 # The tests ask the service by name (`cardinald::api::blocking`), which a
 # release build of the service and the command line has none of.
@@ -35,5 +46,7 @@ cardinal-contact.workspace = true
 cardinal-encoding.workspace = true
 cardinal-identity.workspace = true
 cardinal-link.workspace = true
+cardinal-look.workspace = true
+cardinal-photo.workspace = true
 cardinal-space.workspace = true
 cardinal-sync.workspace = true

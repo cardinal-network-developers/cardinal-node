@@ -1,0 +1,23 @@
+[package]
+name = "cardinal-opens"
+description = "Applications' spaces through Cardinal's application interface, for a window that draws them. No window in it."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lib]
+name = "opens"
+
+[dependencies]
+look = { package = "cardinal-look", path = "../look" }
+import = { package = "cardinal-import", path = "../import" }
+photo = { package = "cardinal-photo", path = "../photo" }
+cardinal-encoding.workspace = true
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
+nix = { version = "0.29", features = ["dir", "fs", "socket", "uio"] }
+socket2 = { version = "0.6", features = ["all"] }
+
+[dev-dependencies]
+cardinal-blob.workspace = true

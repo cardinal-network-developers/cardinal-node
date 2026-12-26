@@ -1,0 +1,56 @@
+```
+[cardinal: Recipes]
+[page: 1]
+[recipe]
+name: Aunt Tilda's Gingerbread
+about: makes 1 pan. Good with applesauce. It keeps a week if you hide it!
+minutes: 45
+serves: 9
+from: Aunt Tilda
+[ingredient]
+what: butter
+amount: ½ c
+[ingredient]
+what: brown sugar
+amount: ½ c
+[ingredient]
+what: egg
+amount: 1
+[ingredient]
+what: molasses (dark)
+amount: 1 c
+[ingredient]
+what: flour
+amount: 2½ c
+[ingredient]
+what: soda
+amount: 1½ tsp
+[ingredient]
+what: ginger
+amount: 2 tsp
+[ingredient]
+what: cinnamon
+amount: 1 tsp
+[ingredient]
+what: cloves
+amount: ¼ tsp
+[ingredient]
+what: salt
+amount: ½ tsp
+[ingredient]
+what: hot water
+amount: 1 c
+[step]
+words: Cream butter + sugar.
+[step]
+words: Beat in egg and molasses.
+[step]
+words: Sift the dry things together.
+[step]
+words: Stir in turns with the hot water.
+[step]
+words: Greased 9 x 9 pan.
+[step]
+words: 350° for 45 min.
+[end]
+```

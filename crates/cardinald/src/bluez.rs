@@ -76,7 +76,7 @@ impl BlueZ {
     pub fn new() -> BlueZ {
         BlueZ {
             bus: Mutex::new(None),
-            address: std::env::var("CARDINAL_TEST_BLUEZ_BUS").ok(),
+            address: std::env::var("CARDINAL2_TEST_BLUEZ_BUS").ok(),
             made: AtomicU64::new(0),
         }
     }

@@ -56,7 +56,7 @@ fn start(d: &mut Dev, mdns: Option<u16>) {
     match mdns {
         Some(port) => {
             c.arg("--mdns-port").arg(port.to_string());
-            c.env("CARDINAL_TEST_MDNS_INTERFACE", "127.0.0.1");
+            c.env("CARDINAL2_TEST_MDNS_INTERFACE", "127.0.0.1");
         }
         None => {
             c.arg("--no-discovery");
@@ -202,6 +202,115 @@ fn trusted_contacts_with_no_host_find_each_other_on_the_local_network() {
     stop(&mut bo);
 }
 
+/// A lost phone held the secret Ana gives her contacts, so removing it
+/// makes a new one, and Bo is given it: with nothing else to go by, he
+/// still recognizes her laptop on the local network.
+#[test]
+fn contacts_still_find_each_other_after_a_lost_device_is_removed() {
+    if !fuse_available() {
+        skipping("/dev/fuse or fusermount3 is not available");
+        return;
+    }
+    let Some(mdns) = loopback_mdns() else {
+        skipping("multicast on loopback is unavailable");
+        return;
+    };
+    let root = tempfile::tempdir().unwrap();
+    let mut ana = Dev::new(root.path(), "ana", free_port());
+    let mut phone = Dev::new(root.path(), "phone", free_port());
+    let mut bo = Dev::new(root.path(), "bo", free_port());
+    start(&mut ana, None);
+    start(&mut bo, None);
+    phone.start();
+    ana.cli(&["init", "--yes", "--name", "Ana"]);
+    bo.cli(&["init", "--yes", "--name", "Bo"]);
+    pair(&ana, &phone);
+    let at = format!("127.0.0.1:{}", ana.port);
+    let code = ana.cli(&["invite", "--address", &at, "--name", "Ana"]);
+    bo.cli(&["accept", code.trim(), "--name", "Ana"]);
+    wait("Ana lists Bo", 30, || ana.cli(&["contacts"]).contains("Bo"));
+    wait("each has the other's presence secret", 60, || {
+        let a = status_of(&ana, "Bo")["nearby"].clone();
+        a["they_give_secret"] == true && a["you_give_secret"] == true
+    });
+    wait("Ana's account names the phone", 30, || {
+        let all = ana.status()["devices"].clone();
+        let mut names = all.as_array().into_iter().flatten().map(|x| &x["name"]);
+        names.any(|n| n == "phone")
+    });
+    stop(&mut phone);
+    ana.cli(&["remove-device", "phone", "--lost"]);
+    assert!(
+        ana.log().contains("new discovery and presence secrets"),
+        "{}",
+        ana.log()
+    );
+    // written after the new secret, in the same space: Bo has both
+    ana.cli(&["say", "Bo", "lost my phone"]);
+    wait("Bo reads it", 30, || {
+        bo.cli(&["messages", "Ana"]).contains("lost my phone")
+    });
+
+    stop(&mut ana);
+    stop(&mut bo);
+    for d in [&mut ana, &mut bo] {
+        forget_addresses(&d.home);
+        d.port = free_port();
+        start(d, Some(mdns));
+    }
+    wait("they find each other", 60, || {
+        online(&ana, "Bo") && online(&bo, "Ana")
+    });
+    stop(&mut ana);
+    stop(&mut bo);
+}
+
+/// In the house, with the always-on device the only one of its person's that
+/// is on: it is named at its address outside, which many routers do not
+/// lead back in to from inside (D387). Whoever is in the house finds it on
+/// the house's own network, and it is an always-on device to them there.
+#[test]
+fn an_always_on_device_is_found_inside_where_its_address_outside_does_not_answer() {
+    let Some(mdns) = loopback_mdns() else {
+        skipping("multicast on loopback is unavailable");
+        return;
+    };
+    let root = tempfile::tempdir().unwrap();
+    let mut ana = Dev::new(root.path(), "ana", free_port());
+    let mut bo = Dev::new(root.path(), "bo", free_port());
+    start(&mut ana, None);
+    start(&mut bo, None);
+    ana.cli(&["init", "--yes", "--name", "Ana"]);
+    bo.cli(&["init", "--yes", "--name", "Bo"]);
+    // nobody answers there (RFC 5737)
+    ana.cli(&["host", "--address", &format!("203.0.113.5:{}", ana.port)]);
+    let at = format!("127.0.0.1:{}", ana.port);
+    let code = ana.cli(&["invite", "--address", &at, "--name", "Ana"]);
+    bo.cli(&["accept", code.trim(), "--name", "Ana"]);
+    wait("Bo has Ana's host and her secret", 60, || {
+        let b = status_of(&bo, "Ana");
+        b["nearby"]["they_give_secret"] == true
+            && b["nearby"]["you_give_secret"] == true
+            && b["their_reach"].to_string().contains("203.0.113.5")
+    });
+    stop(&mut ana);
+    stop(&mut bo);
+    for d in [&mut ana, &mut bo] {
+        forget_addresses(&d.home);
+        d.port = free_port();
+        start(d, Some(mdns));
+    }
+    wait("they find each other", 60, || {
+        online(&ana, "Bo") && online(&bo, "Ana")
+    });
+    bo.cli(&["say", "Ana", "home"]);
+    wait("Ana reads it", 30, || {
+        ana.cli(&["messages", "Bo"]).contains("home")
+    });
+    stop(&mut ana);
+    stop(&mut bo);
+}
+
 /// Every `peers.json` under `dir`: the addresses a device learned.
 fn forget_addresses(dir: &std::path::Path) {
     for e in std::fs::read_dir(dir).unwrap().flatten() {
@@ -222,11 +331,15 @@ fn forget_addresses(dir: &std::path::Path) {
 /// Then the other updates too, and comes back at an address the first has
 /// never seen, its own addresses forgotten: nothing but `c=` brings them
 /// together, and it does within a minute, the backoff notwithstanding.
-/// Needs `CARDINAL_OLD_BIN`, the release before (0.1.18).
+/// Needs `CARDINAL2_OLD_BIN`, the release before (0.1.18). Ignored since
+/// the fresh start (D116): the release before is 0.1.31, whose store this
+/// build refuses, so neither can update to this one; `versions.rs` checks
+/// what holds across it.
 #[test]
+#[ignore = "the fresh start (D116): this build does not read what the release before wrote; versions.rs checks the fresh start"]
 fn contacts_updated_one_after_the_other_find_each_other_again_on_the_lan() {
-    let Some(old) = std::env::var_os("CARDINAL_OLD_BIN") else {
-        skipping("CARDINAL_OLD_BIN is not set");
+    let Some(old) = std::env::var_os("CARDINAL2_OLD_BIN") else {
+        skipping("CARDINAL2_OLD_BIN is not set");
         return;
     };
     let Some(mdns) = loopback_mdns() else {

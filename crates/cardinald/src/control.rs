@@ -188,16 +188,36 @@ async fn ask_one(
     Ok(reply)
 }
 
+tokio::task_local! {
+    /// The control connection a request came on.
+    static CONNECTION: u64;
+}
+
+/// The next control connection's number.
+static NEXT_CONNECTION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// The control connection the request being answered came on, if any.
+fn connection_id() -> Option<u64> {
+    CONNECTION.try_with(|c| *c).ok()
+}
+
 /// Starts serving the local interface.
 pub fn serve(d: Arc<Daemon>) -> anyhow::Result<tokio::task::JoinHandle<()>> {
     let mut listener = Listener::bind(&d.paths.socket)
         .map_err(|e| anyhow::anyhow!("{e:#} for {}", d.paths.home.display()))?;
     Ok(tokio::spawn(async move {
         loop {
-            let Ok((r, w)) = listener.accept().await else {
-                continue;
-            };
-            tokio::spawn(connection(d.clone(), r, w));
+            let (r, w, _) = crate::transport::next_client(&mut listener).await;
+            // each connection numbered: what a window said on it of this
+            // device's conditions lapses as it closes (D291)
+            let id = NEXT_CONNECTION.fetch_add(1, Ordering::Relaxed);
+            let d = d.clone();
+            tokio::spawn(CONNECTION.scope(id, async move {
+                connection(d.clone(), r, w).await;
+                if d.conditions.lapse(id) {
+                    d.bump();
+                }
+            }));
         }
     }))
 }
@@ -233,7 +253,7 @@ async fn connection(d: Arc<Daemon>, mut r: Reader, mut w: Writer) {
                 continue;
             }
         };
-        // the two requests after which a connection is a stream
+        // the requests after which a connection is a stream
         if spec.n == api::WatchArgs::REQUEST.n {
             let a = match api::WatchArgs::read_request(&msg) {
                 Ok(a) => a,
@@ -276,6 +296,14 @@ async fn connection(d: Arc<Daemon>, mut r: Reader, mut w: Writer) {
                 continue;
             }
             crate::calls::media(&d, r, w).await;
+            return;
+        }
+        if spec.n == api::AppWindowArgs::REQUEST.n {
+            // it has no arguments, and any are passed over
+            let ok = api::typed::reply_message("app-window", &api::Done {});
+            if w.send(&ok).await.is_ok() {
+                crate::apps::window(d, r, w).await;
+            }
             return;
         }
         // Every request is typed, answered on its own way, with no names.
@@ -326,12 +354,44 @@ pub async fn by_name(d: &Arc<Daemon>, msg: &[u8]) -> Vec<u8> {
     checked(spec, reply)
 }
 
+/// Whether `reply`, the way by name's, says it has no handler for the
+/// request: one typed from the start, which nothing by name answers.
+#[cfg(any(test, debug_assertions))]
+fn not_by_name(reply: &[u8]) -> bool {
+    let Ok(r) = cardinal_encoding::Record::decode(reply) else {
+        return false;
+    };
+    let why = r.get(1).and_then(|v| v.as_text()).unwrap_or_default();
+    r.get(0).and_then(|v| v.as_uint()) == Some(status::FAILED) && why.starts_with("unknown command")
+}
+
+/// A request whose fields, each of the right type, do not go together, as
+/// `group-connect` with both `group` and `via` (D256): error 2.
+#[derive(Debug)]
+pub struct Malformed(pub &'static str);
+
+impl std::fmt::Display for Malformed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for Malformed {}
+
 /// A reply that failed, as a message.
 fn failed(e: &anyhow::Error) -> Vec<u8> {
+    // a leaving that asks first says what it asks as fields too
+    if let Some(asks) = e.downcast_ref::<crate::groups::LeaveAsks>() {
+        return api::error_reply_with(status::FAILED, &format!("{e:#}"), &asks.more());
+    }
     let st = if e.is::<crate::recovery::NeedsWords>() {
         status::NEEDS_WORDS
     } else if e.is::<crate::contacts::NeedsFor>() {
         status::NEEDS_FOR
+    } else if e.is::<crate::contacts::NobodyOn>() {
+        status::NOBODY_ON
+    } else if e.is::<Malformed>() {
+        status::MALFORMED
     } else {
         status::FAILED
     };
@@ -406,26 +466,29 @@ pub mod typed {
     use crate::api::typed::Reference;
     use crate::api::{self, CallArgs, FilesArgs, FilesReply, MessagesArgs, MessagesReply};
     use crate::api::{AcceptArgs, AcceptReply, InviteArgs, InviteReply};
-    use crate::api::{AppAnswerArgs, AppJoinArgs, AppJoinReply, AppOffersArgs, AppOffersReply};
+    use crate::api::{AppAnswerArgs, AppDeclineArgs, AppJoinArgs, AppJoinReply};
+    use crate::api::{AppOffersArgs, AppOffersReply};
     use crate::api::{AppQuestionsArgs, AppQuestionsReply, ApprovalRevokeArgs, ApprovalsArgs};
-    use crate::api::{ApprovalsReply, ContactArgs, ContactReply, DebugTreeArgs, DebugTreeReply};
+    use crate::api::{
+        ApprovalSetArgs, ApprovalsReply, ContactArgs, ContactReply, DebugTreeArgs, DebugTreeReply,
+    };
     use crate::api::{
         BluetoothArgs, BluetoothReply, HostArgs, HostOffArgs, HostReply, HostsReply, NetworkArgs,
         NetworkReply, PeerAddArgs, PeerAddReply, PeerRemoveArgs, RouterArgs, RouterReply,
     };
     use crate::api::{CallAnswerArgs, CallEndArgs, CallStartArgs};
     use crate::api::{
-        CancelInvitationArgs, GroupConfirmMoveArgs, GroupConfirmMoveReply, GroupConnectArgs,
-        GroupConnectReply, GroupLeavingArgs, GroupLeavingReply, GroupMovedSeenArgs,
-        GroupPostAgainArgs, GroupPostAgainReply, HelloArgs, HelloReply, IntroduceArgs,
-        IntroductionAcceptArgs, IntroductionAcceptReply, IntroductionDeclineArgs, ReadMarkersArgs,
-        ReadMarkersReply,
+        CancelInvitationArgs, CopiesArgs, CopiesReply, GroupConfirmMoveArgs, GroupConfirmMoveReply,
+        GroupConnectArgs, GroupConnectReply, GroupLeavingArgs, GroupLeavingReply,
+        GroupMovedSeenArgs, GroupPostAgainArgs, GroupPostAgainReply, GroupRefusedSeenArgs,
+        HelloArgs, HelloReply, IntroduceArgs, IntroductionAcceptArgs, IntroductionAcceptReply,
+        IntroductionDeclineArgs, ReadMarkersArgs, ReadMarkersReply,
     };
     use crate::api::{
         Checking, ClipArgs, ClipCopyArgs, ClipCopyReply, ClipReply, ConditionsArgs,
         ConditionsReply, DeviceRenameArgs, DeviceRenameReply, MeArgs, MeReply, NetworkChangedArgs,
         PairShowArgs, PairShowReply, PairStatusArgs, PairStatusReply, PairTypeArgs, PairTypeReply,
-        WakeArgs,
+        StartsAtBootArgs, StartsAtBootReply, WakeArgs,
     };
     use crate::api::{ConflictsArgs, ConflictsReply, DevicesArgs, DevicesReply};
     use crate::api::{ContactStatusArgs, ContactStatusReply, StatusArgs, StatusReply};
@@ -471,12 +534,13 @@ pub mod typed {
     use crate::api::{InspectOffArgs, InspectOffReply, InspectOnArgs, InspectOnReply};
     use crate::api::{InspectReply, InspectSpaceArgs, InspectSpaceReply};
     use crate::api::{
-        KeepWorkArgs, KeepWorkReply, KeptChangesReply, LostDevicesReply, RecoverArgs,
-        RecoverCancelArgs, RecoverCancelReply, RecoverFinishArgs, RecoverFinishReply,
-        RecoverInviteArgs, RecoverInviteReply, RecoverKeptSeenArgs, RecoverLostAtArgs,
-        RecoverReply, RecoverStartArgs, RecoverStartReply, RecoverStopWaitingArgs,
-        RecoverStopWaitingReply, RecoverUndoArgs, RecoverUndoReply, RecoveryCheckArgs,
-        RecoverySheetArgs, RecoverySheetReply, RestoreFromHostArgs, RestoreFromHostReply,
+        KeptChangesReply, RecoverArgs, RecoverCancelArgs, RecoverCancelReply, RecoverFinishArgs,
+        RecoverFinishReply, RecoverInviteArgs, RecoverInviteReply, RecoverKeptSeenArgs,
+        RecoverReply, RecoverStartArgs, RecoverStartReply, RecoverStepsArgs, RecoverStepsReply,
+        RecoverStopWaitingArgs, RecoverStopWaitingReply, RecoverUndoArgs, RecoverUndoReply,
+        RecoverWordsWrittenArgs, RecoveryCheckArgs, RecoverySheetArgs, RecoverySheetReply,
+        RestoreFromHostArgs, RestoreFromHostReply, ReviewArgs, ReviewKeepArgs, ReviewKeepReply,
+        ReviewReply,
     };
     use crate::api::{LightArgs, LightReply, UndeleteArgs, UndeleteReply};
     use crate::api::{RemoveDeviceArgs, RemoveDeviceReply, SetupBeginArgs, SetupBeginReply};
@@ -603,6 +667,11 @@ pub mod typed {
         };
         let mut typed = reply;
         let mut old = super::by_name(d, &msg).await;
+        // a request typed from the start (`names`, `locked-out`) has no
+        // way by name to be answered beside
+        if super::not_by_name(&old) {
+            return typed;
+        }
         for _ in 0..ASKS {
             if old == typed {
                 return typed;
@@ -697,12 +766,10 @@ pub mod typed {
 
     impl Answer for ConditionsArgs {
         async fn answer(d: &Arc<Daemon>, a: &Self) -> anyhow::Result<ConditionsReply> {
-            if let Some(plugged_in) = a.plugged_in {
-                let metered = a.metered.unwrap_or(false);
-                d.conditions.tell(crate::conditions::Told {
-                    plugged_in,
-                    metered,
-                });
+            // either alone, on this connection, until it closes (D291)
+            if a.plugged_in.is_some() || a.metered.is_some() {
+                d.conditions
+                    .told_by(a.plugged_in, a.metered, super::connection_id());
                 d.bump();
             }
             Ok(d.conditions.reply())
@@ -742,7 +809,7 @@ pub mod typed {
             let look = first && a.look == Some(true);
             let at = match a.at.as_deref().filter(|_| first) {
                 Some(at) => Some(at.parse().map_err(|_| {
-                    anyhow::anyhow!("{at} is not an address; it looks like 192.168.1.20:7171")
+                    anyhow::anyhow!("{at} is not an address; it looks like 192.168.1.20:7172")
                 })?),
                 None => None,
             };
@@ -766,6 +833,12 @@ pub mod typed {
         }
     }
 
+    impl Answer for CopiesArgs {
+        async fn answer(d: &Arc<Daemon>, a: &Self) -> anyhow::Result<CopiesReply> {
+            crate::settings::copies(d, a)
+        }
+    }
+
     impl Answer for CancelInvitationArgs {
         async fn answer(d: &Arc<Daemon>, a: &Self) -> anyhow::Result<Done> {
             crate::contacts::cancel_invitation(d, needed(a.id.as_ref(), "id")?.as_ref())
@@ -776,7 +849,8 @@ pub mod typed {
         async fn answer(d: &Arc<Daemon>, a: &Self) -> anyhow::Result<Done> {
             let who = needed(a.who.as_ref(), "who")?;
             let to = needed(a.to.as_ref(), "to")?;
-            crate::introductions::introduce(d, who.as_ref(), to.as_ref(), a.note.as_deref())
+            let (note, name) = (a.note.as_deref(), a.name.as_deref());
+            crate::introductions::introduce(d, who.as_ref(), to.as_ref(), note, name)
         }
     }
 
@@ -792,17 +866,156 @@ pub mod typed {
         }
     }
 
+    impl Answer for api::SpaceInviteArgs {
+        async fn answer(d: &Arc<Daemon>, a: &Self) -> anyhow::Result<api::SpaceInviteReply> {
+            let space = needed(a.space.as_ref(), "space")?;
+            let who = needed(a.who.as_ref(), "who")?;
+            crate::invited::invite(d, space.as_ref(), who.as_ref())
+        }
+    }
+
+    impl Answer for api::SpaceInvitationsArgs {
+        async fn answer(d: &Arc<Daemon>, _: &Self) -> anyhow::Result<api::SpaceInvitationsReply> {
+            Ok(crate::invited::list(d))
+        }
+    }
+
+    impl Answer for api::SpaceInvitationAcceptArgs {
+        async fn answer(
+            d: &Arc<Daemon>,
+            a: &Self,
+        ) -> anyhow::Result<api::SpaceInvitationAcceptReply> {
+            let id = needed(a.id.as_ref(), "id")?;
+            crate::invited::accept(d, id.as_ref(), a.name.as_deref()).await
+        }
+    }
+
+    impl Answer for api::SpaceInvitationDeclineArgs {
+        async fn answer(d: &Arc<Daemon>, a: &Self) -> anyhow::Result<Done> {
+            crate::invited::decline(d, needed(a.id.as_ref(), "id")?.as_ref())
+        }
+    }
+
+    impl Answer for api::SpaceInvitationWithdrawArgs {
+        async fn answer(d: &Arc<Daemon>, a: &Self) -> anyhow::Result<Done> {
+            crate::invited::withdraw(d, needed(a.id.as_ref(), "id")?.as_ref())
+        }
+    }
+
     impl Answer for GroupConnectArgs {
         async fn answer(d: &Arc<Daemon>, a: &Self) -> anyhow::Result<GroupConnectReply> {
-            let group = needed(a.group.as_ref(), "group")?;
-            let who = needed(a.who.as_ref(), "who")?;
-            crate::introductions::ask_in_group(d, group.as_ref(), who.as_ref(), a.note.as_deref())
+            // one of `group` and `via`, never both (D256)
+            match (a.group.as_ref(), a.via.as_ref()) {
+                (Some(_), Some(_)) => {
+                    Err(super::Malformed("group and via are never both given").into())
+                }
+                (None, Some(via)) => {
+                    let who = needed(a.who.as_ref(), "who")?;
+                    crate::introductions::ask_again(
+                        d,
+                        via.as_ref(),
+                        who.as_ref(),
+                        a.note.as_deref(),
+                    )
+                }
+                (group, None) => {
+                    let group = needed(group, "group")?;
+                    let who = needed(a.who.as_ref(), "who")?;
+                    crate::introductions::ask_in_group(
+                        d,
+                        group.as_ref(),
+                        who.as_ref(),
+                        a.note.as_deref(),
+                    )
+                }
+            }
         }
     }
 
     impl Answer for GroupPostAgainArgs {
         async fn answer(d: &Arc<Daemon>, a: &Self) -> anyhow::Result<GroupPostAgainReply> {
             crate::groups::post_again(d, needed(a.group.as_ref(), "group")?.as_ref())
+        }
+    }
+
+    impl Answer for GroupRefusedSeenArgs {
+        async fn answer(d: &Arc<Daemon>, a: &Self) -> anyhow::Result<Done> {
+            crate::groups::refused_seen(d, needed(a.group.as_ref(), "group")?.as_ref())
+        }
+    }
+
+    impl Answer for api::GroupNotAddedSeenArgs {
+        async fn answer(d: &Arc<Daemon>, a: &Self) -> anyhow::Result<Done> {
+            crate::groups::not_added_seen(d, needed(a.group.as_ref(), "group")?.as_ref())
+        }
+    }
+
+    impl Answer for api::GroupMoveArgs {
+        async fn answer(d: &Arc<Daemon>, a: &Self) -> anyhow::Result<api::GroupMoveReply> {
+            let group = needed(a.group.as_ref(), "group")?;
+            let suite = needed(a.suite, "suite")?;
+            crate::groups::group_move(d, group.as_ref(), suite)
+        }
+    }
+
+    impl Answer for api::BasicNodesArgs {
+        async fn answer(d: &Arc<Daemon>, a: &Self) -> anyhow::Result<api::BasicNodesReply> {
+            let space = needed(a.space.as_ref(), "space")?;
+            let kind = needed(a.kind.as_ref(), "kind")?;
+            crate::basics::nodes(d, space.as_ref(), kind)
+        }
+    }
+
+    impl Answer for api::BasicSetArgs {
+        async fn answer(d: &Arc<Daemon>, a: &Self) -> anyhow::Result<api::BasicSetReply> {
+            let space = needed(a.space.as_ref(), "space")?;
+            let kind = needed(a.kind.as_ref(), "kind")?;
+            let fields = a.fields.as_deref().unwrap_or_default();
+            let message = match (a.text.as_deref(), a.reply_to) {
+                (Some(text), reply_to) => Some(crate::basics::WithMessage { text, reply_to }),
+                (None, Some(_)) => anyhow::bail!("reply_to goes with text"),
+                (None, None) => None,
+            };
+            crate::basics::set(d, space.as_ref(), kind, a.node, a.parent, fields, message)
+        }
+    }
+
+    impl Answer for api::BasicDeleteArgs {
+        async fn answer(d: &Arc<Daemon>, a: &Self) -> anyhow::Result<Done> {
+            let space = needed(a.space.as_ref(), "space")?;
+            let node = needed(a.node, "node")?;
+            crate::basics::delete(d, space.as_ref(), node)
+        }
+    }
+
+    impl Answer for api::GroupHandOnArgs {
+        async fn answer(d: &Arc<Daemon>, a: &Self) -> anyhow::Result<Done> {
+            let group = needed(a.group.as_ref(), "group")?;
+            let who = needed(a.who.as_ref(), "who")?;
+            crate::groups::hand_on_ask(d, group.as_ref(), who.as_ref(), a.ask.unwrap_or(true))
+        }
+    }
+
+    impl Answer for api::GroupTakeOnArgs {
+        async fn answer(d: &Arc<Daemon>, a: &Self) -> anyhow::Result<Done> {
+            let group = needed(a.group.as_ref(), "group")?;
+            let yes = needed(a.yes, "yes")?;
+            crate::groups::take_on(d, group.as_ref(), yes)
+        }
+    }
+
+    impl Answer for api::GroupStartFreshArgs {
+        async fn answer(d: &Arc<Daemon>, a: &Self) -> anyhow::Result<api::GroupStartFreshReply> {
+            let group = needed(a.group.as_ref(), "group")?;
+            crate::groups::start_fresh(d, group.as_ref()).await
+        }
+    }
+
+    impl Answer for api::ContactMoveArgs {
+        async fn answer(d: &Arc<Daemon>, a: &Self) -> anyhow::Result<api::ContactMoveReply> {
+            let who = needed(a.who.as_ref(), "who")?;
+            let suite = needed(a.suite, "suite")?;
+            crate::contacts::contact_move(d, who.as_ref(), suite)
         }
     }
 
@@ -936,12 +1149,6 @@ pub mod typed {
         }
     }
 
-    impl Answer for RecoverLostAtArgs {
-        async fn answer(d: &Arc<Daemon>, a: &Self) -> anyhow::Result<LostDevicesReply> {
-            crate::recovering::set_lost_at(d, a.lost_at)
-        }
-    }
-
     impl Answer for RecoverCancelArgs {
         async fn answer(d: &Arc<Daemon>, _: &Self) -> anyhow::Result<RecoverCancelReply> {
             crate::recovering::cancel(d).await
@@ -951,20 +1158,29 @@ pub mod typed {
     impl Answer for RecoverFinishArgs {
         async fn answer(d: &Arc<Daemon>, a: &Self) -> anyhow::Result<RecoverFinishReply> {
             let without = a.without_account == Some(true);
-            crate::recovering::finish(d, without, a.lost_at).await
+            crate::recovering::finish(d, without).await
         }
     }
 
-    impl Answer for KeepWorkArgs {
-        async fn answer(d: &Arc<Daemon>, a: &Self) -> anyhow::Result<KeepWorkReply> {
-            let name = needed(a.name.as_deref(), "name")?;
-            crate::recovering::keep_work(d, name, a.up_to.as_deref())
+    impl Answer for ReviewArgs {
+        async fn answer(d: &Arc<Daemon>, _: &Self) -> anyhow::Result<ReviewReply> {
+            crate::review::list(d)
+        }
+    }
+
+    impl Answer for ReviewKeepArgs {
+        async fn answer(d: &Arc<Daemon>, a: &Self) -> anyhow::Result<ReviewKeepReply> {
+            let space = needed(a.space.as_ref(), "space")?;
+            let not_me = a.not_me.clone().unwrap_or_default();
+            crate::review::keep(d, space.as_ref(), &not_me)
         }
     }
 
     impl Answer for RecoveryCheckArgs {
         async fn answer(d: &Arc<Daemon>, a: &Self) -> anyhow::Result<Done> {
-            crate::recovery::root_from_words(d, needed(a.words.as_deref(), "words")?)?;
+            let _root = crate::recovery::root_from_words(d, needed(a.words.as_deref(), "words")?)?;
+            #[cfg(debug_assertions)]
+            crate::recovery::test_contest(d, &_root)?;
             Ok(Done {})
         }
     }
@@ -972,7 +1188,11 @@ pub mod typed {
     impl Answer for RecoverySheetArgs {
         async fn answer(d: &Arc<Daemon>, _: &Self) -> anyhow::Result<RecoverySheetReply> {
             Ok(RecoverySheetReply {
-                hosts: crate::host::hosts(d)?,
+                hosts: {
+                    let mut all = crate::host::hosts(d)?;
+                    all.extend(crate::returning::sheet(d));
+                    all
+                },
             })
         }
     }
@@ -981,8 +1201,27 @@ pub mod typed {
         async fn answer(d: &Arc<Daemon>, a: &Self) -> anyhow::Result<RestoreFromHostReply> {
             let words = needed(a.words.as_deref(), "words")?;
             let at = needed(a.at.as_deref(), "at")?;
-            let key = needed(a.key.as_ref(), "key")?;
+            let key = needed(a.key.as_deref(), "key")?;
             crate::host::restore(d, words, at, key).await
+        }
+    }
+
+    impl Answer for crate::api::HelpBackArgs {
+        async fn answer(d: &Arc<Daemon>, a: &Self) -> anyhow::Result<crate::api::HelpBackReply> {
+            let who = needed(a.who.as_ref(), "who")?;
+            crate::helped::start(d, who.as_ref(), a.at.as_deref()).await
+        }
+    }
+
+    impl Answer for crate::api::RestoreWithHelpArgs {
+        async fn answer(
+            d: &Arc<Daemon>,
+            a: &Self,
+        ) -> anyhow::Result<crate::api::RestoreWithHelpReply> {
+            let words = needed(a.words.as_deref(), "words")?;
+            let code = needed(a.code.as_deref(), "code")?;
+            let gone = a.all_gone.unwrap_or(false);
+            crate::helped::come_back(d, words, code, gone, a.name.as_deref()).await
         }
     }
 
@@ -995,7 +1234,30 @@ pub mod typed {
     impl Answer for RecoverKeptSeenArgs {
         async fn answer(d: &Arc<Daemon>, a: &Self) -> anyhow::Result<KeptChangesReply> {
             let none = Vec::new();
-            crate::recovering::kept_seen(d, a.to.as_ref().unwrap_or(&none))
+            crate::recovering::kept_seen(
+                d,
+                a.to.as_ref().unwrap_or(&none),
+                a.members.as_deref().unwrap_or_default(),
+            )
+        }
+    }
+
+    impl Answer for RecoverWordsWrittenArgs {
+        async fn answer(d: &Arc<Daemon>, _: &Self) -> anyhow::Result<Done> {
+            crate::recovering::words_written(d)?;
+            Ok(Done {})
+        }
+    }
+
+    impl Answer for RecoverStepsArgs {
+        async fn answer(d: &Arc<Daemon>, a: &Self) -> anyhow::Result<RecoverStepsReply> {
+            crate::recovering::set_steps(
+                d,
+                a.step,
+                a.set_aside != Some(false),
+                a.device.as_deref(),
+                a.had == Some(true),
+            )
         }
     }
 
@@ -1036,11 +1298,57 @@ pub mod typed {
         }
     }
 
+    // ---- Storing for contacts ----
+
+    impl Answer for api::StoreOfferArgs {
+        async fn answer(d: &Arc<Daemon>, a: &Self) -> anyhow::Result<api::StoreOfferReply> {
+            let who = needed(a.who.as_ref(), "who")?;
+            let terms = crate::storing::Terms {
+                bytes: a.bytes,
+                serve_mb: a.serve_mb,
+                days: a.days,
+            };
+            let devices = a.devices.as_deref().unwrap_or_default();
+            crate::storing::offer(d, who.as_ref(), devices, terms)
+        }
+    }
+
+    impl Answer for api::StoreAcceptArgs {
+        async fn answer(d: &Arc<Daemon>, a: &Self) -> anyhow::Result<api::StoreAcceptReply> {
+            crate::storing::accept(d, needed(a.who.as_ref(), "who")?.as_ref())
+        }
+    }
+
+    impl Answer for api::StoreSheetArgs {
+        async fn answer(d: &Arc<Daemon>, a: &Self) -> anyhow::Result<api::StoreSheetReply> {
+            let devices = crate::returning::shown(d, needed(a.who.as_ref(), "who")?.as_ref())?;
+            Ok(api::StoreSheetReply { devices })
+        }
+    }
+
+    impl Answer for api::StoreEndArgs {
+        async fn answer(d: &Arc<Daemon>, a: &Self) -> anyhow::Result<api::StoreEndReply> {
+            use crate::storing::Whose;
+            let who = needed(a.who.as_ref(), "who")?;
+            let whose = a.mine.map(|mine| match mine {
+                true => Whose::Mine,
+                false => Whose::Theirs,
+            });
+            crate::storing::end(d, who.as_ref(), whose, a.delete == Some(true))
+        }
+    }
+
+    impl Answer for api::StoringArgs {
+        async fn answer(d: &Arc<Daemon>, _: &Self) -> anyhow::Result<api::StoringReply> {
+            Ok(crate::storing::list(d))
+        }
+    }
+
     // ---- The service, and freeing space ----
 
     impl Answer for StopArgs {
         async fn answer(d: &Arc<Daemon>, _: &Self) -> anyhow::Result<Done> {
-            let _ = d.stopping.send(true);
+            d.stopping.send_replace(true);
             Ok(Done {})
         }
     }
@@ -1148,6 +1456,12 @@ pub mod typed {
         }
     }
 
+    impl Answer for api::MyPictureArgs {
+        async fn answer(d: &Arc<Daemon>, a: &Self) -> anyhow::Result<api::MyPictureReply> {
+            crate::cards::my_picture(d, a.picture.as_deref()).await
+        }
+    }
+
     impl Answer for PairShowArgs {
         async fn answer(d: &Arc<Daemon>, a: &Self) -> anyhow::Result<PairShowReply> {
             // what to call this device, where the window knows better
@@ -1173,8 +1487,9 @@ pub mod typed {
             let power = |p| super::joins_as_name(p).map(Into::into);
             Ok(match ps {
                 PairState::Idle => state("idle"),
-                PairState::Showing { code } => PairStatusReply {
+                PairState::Showing { code, addrs } => PairStatusReply {
                     code: Some(code),
+                    addrs: Some(addrs),
                     ..state("showing")
                 },
                 PairState::Joining {
@@ -1221,6 +1536,12 @@ pub mod typed {
             let words = a.words.as_deref();
             let name = crate::pair::type_code(d, code, at, admin, words, device.as_deref()).await?;
             Ok(PairTypeReply { name })
+        }
+    }
+
+    impl Answer for StartsAtBootArgs {
+        async fn answer(d: &Arc<Daemon>, a: &Self) -> anyhow::Result<StartsAtBootReply> {
+            super::starts_at_boot(d, a.on).await
         }
     }
 
@@ -1337,9 +1658,7 @@ pub mod typed {
     impl Answer for RestoreArgs {
         async fn answer(d: &Arc<Daemon>, a: &Self) -> anyhow::Result<RestoreReply> {
             let path = needed(a.path.as_deref(), "path")?;
-            let version = a
-                .version
-                .ok_or_else(|| anyhow::anyhow!("missing --version"))?;
+            let version = needed(a.version, "version")?;
             crate::file_history::restore(d, path, version).await
         }
     }
@@ -1381,13 +1700,14 @@ pub mod typed {
         async fn answer(d: &Arc<Daemon>, a: &Self) -> anyhow::Result<InviteReply> {
             let regard = regard(a.hosts_only, a.no_introductions);
             let meant_for = a.meant_for.as_deref();
-            crate::contacts::invite(
-                d,
-                a.address.as_deref(),
-                a.name.as_deref(),
-                regard,
-                meant_for,
-            )
+            let (address, name) = (a.address.as_deref(), a.name.as_deref());
+            if a.from_afar == Some(true) {
+                return crate::contacts::invite_from_afar(
+                    d, address, name, regard, meant_for, a.suite,
+                )
+                .await;
+            }
+            crate::contacts::invite_in(d, address, name, regard, meant_for, a.suite)
         }
     }
 
@@ -1483,11 +1803,13 @@ pub mod typed {
             match &a.group {
                 Some(group) => {
                     let id = needed(a.id.as_ref(), "id")?;
-                    crate::groups::delete_message(d, group.as_ref(), id.as_ref())?;
+                    let back = a.back == Some(true);
+                    crate::groups::delete_message(d, group.as_ref(), id.as_ref(), back)?;
                 }
                 None => {
                     let who = needed(a.who.as_ref(), "who")?;
                     let id = needed(a.id.as_ref(), "id")?;
+                    anyhow::ensure!(a.back != Some(true), crate::groups::NOT_PUT_BACK);
                     crate::contacts::delete_message(d, who.as_ref(), id.as_ref())?;
                 }
             }
@@ -1536,16 +1858,15 @@ pub mod typed {
             let for_call = a.for_call.unwrap_or(false);
             let people = a.people.as_deref().unwrap_or_default();
             let name = needed(a.name.as_deref(), "name")?;
-            crate::groups::create(d, name, people, for_call)
+            crate::groups::create_answering(d, name, people, for_call, a.reach, a.suite).await
         }
     }
 
     impl Answer for GroupAddArgs {
-        async fn answer(d: &Arc<Daemon>, a: &Self) -> anyhow::Result<Done> {
+        async fn answer(d: &Arc<Daemon>, a: &Self) -> anyhow::Result<api::GroupAddReply> {
             let group = needed(a.group.as_ref(), "group")?;
             let people = a.people.as_deref().unwrap_or_default();
-            crate::groups::add(d, group.as_ref(), people, a.shown.as_deref())?;
-            Ok(Done {})
+            crate::groups::add(d, group.as_ref(), people, a.shown.as_deref())
         }
     }
 
@@ -1575,9 +1896,21 @@ pub mod typed {
         }
     }
 
+    impl Answer for crate::api::LockedOutArgs {
+        async fn answer(d: &Arc<Daemon>, a: &Self) -> anyhow::Result<crate::api::LockedOutReply> {
+            crate::locked_out::list(d, a.space.as_ref())
+        }
+    }
+
+    impl Answer for crate::api::RefreshArgs {
+        async fn answer(d: &Arc<Daemon>, a: &Self) -> anyhow::Result<crate::api::RefreshReply> {
+            crate::locked_out::refresh(d, needed(a.space.as_ref(), "space")?)
+        }
+    }
+
     impl Answer for GroupRejoinArgs {
         async fn answer(d: &Arc<Daemon>, a: &Self) -> anyhow::Result<GroupCreateReply> {
-            crate::groups::rejoin(d, needed(a.group.as_ref(), "group")?)
+            crate::groups::rejoin(d, needed(a.group.as_ref(), "group")?).await
         }
     }
 
@@ -1624,7 +1957,14 @@ pub mod typed {
         async fn answer(d: &Arc<Daemon>, a: &Self) -> anyhow::Result<Done> {
             let group = needed(a.group.as_ref(), "group")?;
             let (name, introductions) = (a.name.as_deref(), a.introductions);
-            crate::groups::set(d, group.as_ref(), name, introductions, a.for_call)?;
+            let any = name.is_some() || introductions.is_some() || a.for_call.is_some();
+            if any || a.introduce_unasked.is_none() {
+                crate::groups::set(d, group.as_ref(), name, introductions, a.for_call)?;
+            }
+            // this person's own setting, in their account (D167, D182)
+            if let Some(unasked) = a.introduce_unasked {
+                crate::groups::set_introduce_unasked(d, group.as_ref(), unasked)?;
+            }
             Ok(Done {})
         }
     }
@@ -1707,7 +2047,11 @@ pub mod typed {
 
     impl Answer for ContactsArgs {
         async fn answer(d: &Arc<Daemon>, a: &Self) -> anyhow::Result<ContactsReply> {
-            Ok(crate::contacts::list(d, a.all == Some(true)))
+            Ok(crate::contacts::list(
+                d,
+                a.all == Some(true),
+                a.seen == Some(true),
+            ))
         }
     }
 
@@ -1874,7 +2218,7 @@ pub mod typed {
     impl Answer for HostArgs {
         async fn answer(d: &Arc<Daemon>, a: &Self) -> anyhow::Result<HostReply> {
             let addresses = a.addresses.as_deref().unwrap_or_default();
-            crate::host::enable(d, addresses)
+            crate::host::enable(d, addresses).await
         }
     }
 
@@ -1888,7 +2232,7 @@ pub mod typed {
         async fn answer(d: &Arc<Daemon>, a: &Self) -> anyhow::Result<PeerAddReply> {
             let addr = needed(a.addr.as_deref(), "addr")?.trim().to_owned();
             if !addr.contains(':') {
-                anyhow::bail!("give the address as host:port, e.g. myserver.example.com:7171");
+                anyhow::bail!("give the address as host:port, e.g. myserver.example.com:7172");
             }
             {
                 let mut c = d.config();
@@ -1913,7 +2257,7 @@ pub mod typed {
                 before != c.peers.len()
             };
             if !found {
-                anyhow::bail!("{addr} is not in the list; see `cardinal peer list`");
+                anyhow::bail!("{addr} is not in the list of peers this device was given");
             }
             d.book
                 .lock()
@@ -1939,21 +2283,34 @@ pub mod typed {
         }
     }
 
+    /// `names`: every name this device knows someone by, each with its
+    /// source (D141).
+    impl Answer for crate::api::NamesArgs {
+        async fn answer(d: &Arc<Daemon>, a: &Self) -> anyhow::Result<crate::api::NamesReply> {
+            let who = needed(a.who.as_ref(), "who")?;
+            crate::names::names(d, who.as_ref(), a.group.as_ref().map(Reference::as_ref))
+        }
+    }
+
     impl Answer for RemoveDeviceArgs {
         async fn answer(d: &Arc<Daemon>, a: &Self) -> anyhow::Result<RemoveDeviceReply> {
             let who = needed(a.who.as_ref(), "who")?;
             let lost = a.lost.unwrap_or(false);
-            super::remove_device(d, who.as_ref(), a.words.as_deref(), lost).await
+            let preview = a.preview.unwrap_or(false);
+            super::remove_device(d, who.as_ref(), a.words.as_deref(), lost, preview).await
         }
     }
 
-    /// `contact`: a new name, a picture, a category, or a setting, in that
-    /// order of what is given.
+    /// `contact`: a new name, a public name, a picture, a category, or a
+    /// setting, in that order of what is given.
     impl Answer for ContactArgs {
         async fn answer(d: &Arc<Daemon>, a: &Self) -> anyhow::Result<ContactReply> {
             let who = || needed(a.who.as_ref(), "who").map(Reference::as_ref);
             if let Some(name) = a.name.as_deref() {
                 return crate::contacts::rename(d, who()?, name);
+            }
+            if let Some(name) = a.public_name.as_deref() {
+                return crate::contacts::set_public_name(d, who()?, name);
             }
             if let Some(from) = a.picture.as_deref() {
                 return crate::names::set_picture(d, who()?, from).await;
@@ -2055,6 +2412,30 @@ pub mod typed {
         }
     }
 
+    impl Answer for crate::api::JournalReplaceArgs {
+        async fn answer(
+            d: &Arc<Daemon>,
+            _: &Self,
+        ) -> anyhow::Result<crate::api::JournalReplaceReply> {
+            let journal = crate::journal::replace(d)?;
+            Ok(crate::api::JournalReplaceReply { journal })
+        }
+    }
+
+    impl Answer for crate::api::PairStopArgs {
+        async fn answer(d: &Arc<Daemon>, _: &Self) -> anyhow::Result<Done> {
+            crate::pair::stop(d)?;
+            Ok(Done {})
+        }
+    }
+
+    impl Answer for crate::api::PairAgainArgs {
+        async fn answer(d: &Arc<Daemon>, _: &Self) -> anyhow::Result<Done> {
+            crate::pair::again(d)?;
+            Ok(Done {})
+        }
+    }
+
     impl Answer for UndeleteArgs {
         async fn answer(d: &Arc<Daemon>, a: &Self) -> anyhow::Result<UndeleteReply> {
             let path = needed(a.path.as_deref(), "path")?;
@@ -2075,22 +2456,30 @@ pub mod typed {
 
     impl Answer for AppAnswerArgs {
         async fn answer(d: &Arc<Daemon>, a: &Self) -> anyhow::Result<Done> {
-            crate::apps::answer(d, a)
+            crate::apps::answer(d, a).await
         }
     }
 
     impl Answer for ApprovalsArgs {
         async fn answer(d: &Arc<Daemon>, _: &Self) -> anyhow::Result<ApprovalsReply> {
-            Ok(cardinal_interface::new!(ApprovalsReply {
+            let mut out = cardinal_interface::new!(ApprovalsReply {
                 approvals: crate::apps::list_approvals(d),
                 more: false
-            }))
+            });
+            out.refused = Some(crate::apps::list_refused(d));
+            Ok(out)
         }
     }
 
     impl Answer for ApprovalRevokeArgs {
         async fn answer(d: &Arc<Daemon>, a: &Self) -> anyhow::Result<Done> {
             crate::apps::revoke(d, needed(a.id.as_ref(), "id")?.as_ref())
+        }
+    }
+
+    impl Answer for ApprovalSetArgs {
+        async fn answer(d: &Arc<Daemon>, a: &Self) -> anyhow::Result<Done> {
+            crate::apps::set_approval(d, a)
         }
     }
 
@@ -2103,9 +2492,106 @@ pub mod typed {
         }
     }
 
+    impl Answer for AppDeclineArgs {
+        async fn answer(d: &Arc<Daemon>, a: &Self) -> anyhow::Result<Done> {
+            crate::apps::decline(d, needed(a.space.as_ref(), "space")?.as_ref())
+        }
+    }
+
     impl Answer for AppJoinArgs {
         async fn answer(d: &Arc<Daemon>, a: &Self) -> anyhow::Result<AppJoinReply> {
-            crate::apps::join(d, needed(a.space.as_ref(), "space")?.as_ref())
+            crate::apps::join(d, needed(a.space.as_ref(), "space")?.as_ref(), a.reach).await
+        }
+    }
+
+    impl Answer for api::AppTakenArgs {
+        async fn answer(d: &Arc<Daemon>, _: &Self) -> anyhow::Result<api::AppTakenReply> {
+            Ok(cardinal_interface::new!(api::AppTakenReply {
+                taken: crate::apps::list_taken(d),
+                more: false
+            }))
+        }
+    }
+
+    impl Answer for api::AppTakenRevokeArgs {
+        async fn answer(d: &Arc<Daemon>, a: &Self) -> anyhow::Result<Done> {
+            crate::apps::revoke_taken_ref(d, needed(a.id.as_ref(), "id")?.as_ref())
+        }
+    }
+
+    impl Answer for api::AppLeaveArgs {
+        async fn answer(d: &Arc<Daemon>, a: &Self) -> anyhow::Result<api::AppLeaveReply> {
+            let space = needed(a.space.as_ref(), "space")?;
+            let admins = a.admins.as_deref().unwrap_or_default();
+            crate::apps::leave(d, space.as_ref(), admins, a.anyway.unwrap_or(false))
+        }
+    }
+
+    impl Answer for api::DeletedSpacesArgs {
+        async fn answer(d: &Arc<Daemon>, _: &Self) -> anyhow::Result<api::DeletedSpacesReply> {
+            Ok(cardinal_interface::new!(api::DeletedSpacesReply {
+                spaces: crate::deleted::list(d),
+                // the page says
+                more: false
+            }))
+        }
+    }
+
+    impl Answer for api::SpaceBringBackArgs {
+        async fn answer(d: &Arc<Daemon>, a: &Self) -> anyhow::Result<api::SpaceBringBackReply> {
+            crate::deleted::bring_back(d, needed(a.space.as_ref(), "space")?.as_ref()).await
+        }
+    }
+
+    impl Answer for api::SpaceEraseArgs {
+        async fn answer(d: &Arc<Daemon>, a: &Self) -> anyhow::Result<api::SpaceEraseReply> {
+            let space = needed(a.space.as_ref(), "space")?;
+            let words = needed(a.words.as_deref(), "words")?;
+            crate::deleted::erase_now(d, space.as_ref(), words).await
+        }
+    }
+
+    impl Answer for api::AppRenameArgs {
+        async fn answer(d: &Arc<Daemon>, a: &Self) -> anyhow::Result<api::AppRenameReply> {
+            let space = needed(a.space.as_ref(), "space")?;
+            let name = needed(a.name.as_deref(), "name")?;
+            crate::apps::rename_ref(d, space.as_ref(), name)
+        }
+    }
+
+    impl Answer for api::AppCheckArgs {
+        async fn answer(_: &Arc<Daemon>, a: &Self) -> anyhow::Result<api::AppCheckReply> {
+            let document = needed(a.document.as_deref(), "document")?;
+            crate::apps::check(document, a.look.as_deref())
+        }
+    }
+
+    impl Answer for api::CopyKeepArgs {
+        async fn answer(d: &Arc<Daemon>, a: &Self) -> anyhow::Result<api::CopyKeepReply> {
+            crate::sent_copies::keep(d, a).await
+        }
+    }
+
+    impl Answer for api::AppMembersArgs {
+        async fn answer(d: &Arc<Daemon>, a: &Self) -> anyhow::Result<api::AppMembersReply> {
+            let space = needed(a.space.as_ref(), "space")?;
+            let (r, leaving) = crate::groups::app_members(d, space.as_ref())?;
+            Ok(api::AppMembersReply {
+                space: r.group,
+                members: r.members,
+                name: r.name,
+                more: r.more,
+                next: r.next,
+                leaving,
+            })
+        }
+    }
+
+    impl Answer for api::AppTakeOnArgs {
+        async fn answer(d: &Arc<Daemon>, a: &Self) -> anyhow::Result<Done> {
+            let space = needed(a.space.as_ref(), "space")?;
+            let yes = needed(a.yes.as_ref(), "yes")?;
+            crate::apps::take_on(d, space.as_ref(), *yes).await
         }
     }
 
@@ -2127,7 +2613,11 @@ fn capitalized(cmd: &str, e: anyhow::Error) -> anyhow::Error {
         || cmd.starts_with("recover-")
         || cmd == "recover"
         || cmd == "accept";
-    if !ours || e.is::<crate::recovery::NeedsWords>() || e.is::<crate::contacts::NeedsFor>() {
+    if !ours
+        || e.is::<crate::recovery::NeedsWords>()
+        || e.is::<crate::contacts::NeedsFor>()
+        || e.is::<crate::contacts::NobodyOn>()
+    {
         return e;
     }
     let text = format!("{e:#}");
@@ -2204,12 +2694,9 @@ fn strings(req: &Value, name: &str) -> Vec<String> {
 #[cfg(any(test, debug_assertions, feature = "by-name"))]
 fn conditions(d: &Arc<Daemon>, req: &Value) -> anyhow::Result<Value> {
     let flag = |name| req.get(name).and_then(|v| v.as_bool());
-    if let Some(plugged_in) = flag("plugged_in") {
-        let metered = flag("metered").unwrap_or(false);
-        d.conditions.tell(crate::conditions::Told {
-            plugged_in,
-            metered,
-        });
+    let (plugged_in, metered) = (flag("plugged_in"), flag("metered"));
+    if plugged_in.is_some() || metered.is_some() {
+        d.conditions.told_by(plugged_in, metered, connection_id());
         d.bump();
     }
     Ok(d.conditions.json())
@@ -2336,9 +2823,7 @@ pub fn node_path(st: &State, node: &NodeId) -> String {
 fn require_files(d: &Daemon) -> anyhow::Result<[u8; 32]> {
     let core = d.core();
     if core.identity.is_none() {
-        anyhow::bail!(
-            "this device does not belong to anyone yet: run `cardinal init` or `cardinal pair`"
-        );
+        anyhow::bail!(crate::pair::BELONGS_TO_NO_ONE);
     }
     core.files_id().ok_or_else(|| {
         anyhow::anyhow!("your files have not arrived on this device yet; wait for it to sync")
@@ -2388,7 +2873,7 @@ async fn handle(d: &Arc<Daemon>, req: &Value) -> anyhow::Result<Value> {
         "devices" => Ok(json!({"devices": devices(d)})),
         #[cfg(any(test, debug_assertions, feature = "by-name"))]
         "stop" => {
-            let _ = d.stopping.send(true);
+            d.stopping.send_replace(true);
             Ok(json!({}))
         }
         #[cfg(any(test, debug_assertions, feature = "by-name"))]
@@ -2399,7 +2884,11 @@ async fn handle(d: &Arc<Daemon>, req: &Value) -> anyhow::Result<Value> {
         #[cfg(any(test, debug_assertions, feature = "by-name"))]
         "remove-device" => {
             let lost = req.get("lost").and_then(|v| v.as_bool()).unwrap_or(false);
-            remove_device_by_name(d, arg(req, "who")?, words(req), lost).await
+            let preview = req
+                .get("preview")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            remove_device_by_name(d, arg(req, "who")?, words(req), lost, preview).await
         }
         #[cfg(any(test, debug_assertions, feature = "by-name"))]
         "invite" => {
@@ -2445,7 +2934,7 @@ async fn handle(d: &Arc<Daemon>, req: &Value) -> anyhow::Result<Value> {
             let look = first && req.get("look").and_then(|v| v.as_bool()) == Some(true);
             let at = match req.get("at").and_then(|v| v.as_str()).filter(|_| first) {
                 Some(a) => Some(a.parse().map_err(|_| {
-                    anyhow::anyhow!("{a} is not an address; it looks like 192.168.1.20:7171")
+                    anyhow::anyhow!("{a} is not an address; it looks like 192.168.1.20:7172")
                 })?),
                 None => None,
             };
@@ -2454,7 +2943,8 @@ async fn handle(d: &Arc<Daemon>, req: &Value) -> anyhow::Result<Value> {
         #[cfg(any(test, debug_assertions, feature = "by-name"))]
         "contacts" => {
             let all = req.get("all").and_then(|v| v.as_bool()) == Some(true);
-            Ok(crate::contacts::list_by_name(d, all))
+            let seen = req.get("seen").and_then(|v| v.as_bool()) == Some(true);
+            Ok(crate::contacts::list_by_name(d, all, seen))
         }
         #[cfg(any(test, debug_assertions, feature = "by-name"))]
         "contact" => match (
@@ -2462,6 +2952,13 @@ async fn handle(d: &Arc<Daemon>, req: &Value) -> anyhow::Result<Value> {
             req.get("category").and_then(|v| v.as_str()),
         ) {
             (Some(name), _) => crate::contacts::rename_by_name(d, arg(req, "who")?, name),
+            (None, _) if req.get("public_name").is_some() => {
+                let name = req
+                    .get("public_name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                crate::contacts::set_public_name_by_name(d, arg(req, "who")?, name)
+            }
             (None, _) if req.get("picture").is_some() => {
                 let from = req.get("picture").and_then(|v| v.as_str()).unwrap_or("");
                 crate::names::set_picture_by_name(d, arg(req, "who")?, from).await
@@ -2504,7 +3001,8 @@ async fn handle(d: &Arc<Daemon>, req: &Value) -> anyhow::Result<Value> {
         ),
         #[cfg(any(test, debug_assertions, feature = "by-name"))]
         "delete-message" if req.get("group").is_some() => {
-            crate::groups::delete_message_by_name(d, arg(req, "group")?, arg(req, "id")?)
+            let back = req.get("back").and_then(serde_json::Value::as_bool) == Some(true);
+            crate::groups::delete_message_by_name(d, arg(req, "group")?, arg(req, "id")?, back)
         }
         #[cfg(any(test, debug_assertions, feature = "by-name"))]
         "groups" => Ok(crate::groups::list_by_name(d)),
@@ -2513,7 +3011,14 @@ async fn handle(d: &Arc<Daemon>, req: &Value) -> anyhow::Result<Value> {
         #[cfg(any(test, debug_assertions, feature = "by-name"))]
         "introduce" => {
             let note = req.get("note").and_then(|v| v.as_str());
-            crate::introductions::introduce_by_name(d, arg(req, "who")?, arg(req, "to")?, note)
+            let name = req.get("name").and_then(|v| v.as_str());
+            crate::introductions::introduce_by_name(
+                d,
+                arg(req, "who")?,
+                arg(req, "to")?,
+                note,
+                name,
+            )
         }
         #[cfg(any(test, debug_assertions, feature = "by-name"))]
         "introduction-accept" => crate::introductions::accept_by_name(d, arg(req, "id")?).await,
@@ -2568,7 +3073,8 @@ async fn handle(d: &Arc<Daemon>, req: &Value) -> anyhow::Result<Value> {
         #[cfg(any(test, debug_assertions, feature = "by-name"))]
         "group-leaving" => crate::groups::leaving_by_name(d, arg(req, "group")?),
         #[cfg(any(test, debug_assertions, feature = "by-name"))]
-        "group-rejoin" => crate::groups::rejoin_by_name(d, arg(req, "group")?),
+        "group-rejoin" => crate::groups::rejoin_by_name(d, arg(req, "group")?).await,
+
         #[cfg(any(test, debug_assertions, feature = "by-name"))]
         "group-join" => {
             let reach = answer_in(req, "reach")?;
@@ -2645,6 +3151,8 @@ async fn handle(d: &Arc<Daemon>, req: &Value) -> anyhow::Result<Value> {
         ),
         #[cfg(any(test, debug_assertions, feature = "by-name"))]
         "delete-message" => {
+            let back = req.get("back").and_then(serde_json::Value::as_bool) == Some(true);
+            anyhow::ensure!(!back, crate::groups::NOT_PUT_BACK);
             crate::contacts::delete_message_by_name(d, arg(req, "who")?, arg(req, "id")?)
         }
         #[cfg(any(test, debug_assertions, feature = "by-name"))]
@@ -2672,7 +3180,7 @@ async fn handle(d: &Arc<Daemon>, req: &Value) -> anyhow::Result<Value> {
         #[cfg(any(test, debug_assertions, feature = "by-name"))]
         "app-questions" => Ok(crate::apps::questions_by_name(d)),
         #[cfg(any(test, debug_assertions, feature = "by-name"))]
-        "app-answer" => crate::apps::answer_by_name(d, req),
+        "app-answer" => crate::apps::answer_by_name(d, req).await,
         #[cfg(any(test, debug_assertions, feature = "by-name"))]
         "approvals" => Ok(crate::apps::list_approvals_by_name(d)),
         #[cfg(any(test, debug_assertions, feature = "by-name"))]
@@ -2700,6 +3208,15 @@ async fn handle(d: &Arc<Daemon>, req: &Value) -> anyhow::Result<Value> {
         }
         #[cfg(any(test, debug_assertions, feature = "by-name"))]
         "recovery-check" => {
+            // with the test switch, the typed request alone writes the
+            // contest: answered again here beside it, it would find the
+            // words replaced
+            if cfg!(debug_assertions) && std::env::var_os("CARDINAL2_TEST_CONTEST").is_some() {
+                anyhow::bail!(
+                    "unknown command \"recovery-check\" by name while CARDINAL2_TEST_CONTEST \
+                     is set: it is answered typed"
+                );
+            }
             crate::recovery::root_from_words(d, arg(req, "words")?)?;
             Ok(json!({}))
         }
@@ -2714,7 +3231,7 @@ async fn handle(d: &Arc<Daemon>, req: &Value) -> anyhow::Result<Value> {
                         .collect()
                 })
                 .unwrap_or_default();
-            crate::host::enable_by_name(d, &addresses)
+            crate::host::enable_by_name(d, &addresses).await
         }
         #[cfg(any(test, debug_assertions, feature = "by-name"))]
         "host-off" => crate::host::disable_by_name(d),
@@ -2824,12 +3341,6 @@ async fn handle(d: &Arc<Daemon>, req: &Value) -> anyhow::Result<Value> {
         #[cfg(any(test, debug_assertions, feature = "by-name"))]
         "recover" => crate::recovering::status_by_name(d),
         #[cfg(any(test, debug_assertions, feature = "by-name"))]
-        "keep-work" => crate::recovering::keep_work_by_name(
-            d,
-            arg(req, "name")?,
-            req.get("up_to").and_then(Value::as_str),
-        ),
-        #[cfg(any(test, debug_assertions, feature = "by-name"))]
         "recover-start" => {
             let opt = |k: &str| req.get(k).and_then(Value::as_str);
             crate::recovering::start_by_name(d, opt("code"), opt("identity")).await
@@ -2837,10 +3348,6 @@ async fn handle(d: &Arc<Daemon>, req: &Value) -> anyhow::Result<Value> {
         #[cfg(any(test, debug_assertions, feature = "by-name"))]
         "recover-invite" => {
             crate::recovering::invite_by_name(d, req.get("at").and_then(Value::as_str)).await
-        }
-        #[cfg(any(test, debug_assertions, feature = "by-name"))]
-        "recover-lost-at" => {
-            crate::recovering::set_lost_at_by_name(d, req.get("lost_at").and_then(Value::as_u64))
         }
         #[cfg(any(test, debug_assertions, feature = "by-name"))]
         "recover-cancel" => crate::recovering::cancel_by_name(d).await,
@@ -2855,21 +3362,34 @@ async fn handle(d: &Arc<Daemon>, req: &Value) -> anyhow::Result<Value> {
                 .await
         }
         #[cfg(any(test, debug_assertions, feature = "by-name"))]
+        "recover-steps" => crate::recovering::set_steps_by_name(
+            d,
+            req.get("step").and_then(Value::as_u64),
+            req.get("set_aside").and_then(Value::as_bool) != Some(false),
+            req.get("device").and_then(Value::as_str),
+            req.get("had").and_then(Value::as_bool) == Some(true),
+        ),
+        #[cfg(any(test, debug_assertions, feature = "by-name"))]
+        "recover-words-written" => {
+            crate::recovering::words_written(d)?;
+            Ok(json!({}))
+        }
+        #[cfg(any(test, debug_assertions, feature = "by-name"))]
         "recover-finish" => {
             let without = req.get("without_account").and_then(Value::as_bool) == Some(true);
-            let lost_at = req.get("lost_at").and_then(Value::as_u64);
-            crate::recovering::finish_by_name(d, without, lost_at).await
+            crate::recovering::finish_by_name(d, without).await
         }
         #[cfg(any(test, debug_assertions, feature = "by-name"))]
         "restore-from-host" => {
-            crate::host::restore_by_name(d, arg(req, "words")?, arg(req, "at")?, arg(req, "key")?)
-                .await
+            let (words, at, key) = (arg(req, "words")?, arg(req, "at")?, arg(req, "key")?);
+            let r = crate::host::restore(d, words, at, key).await?;
+            Ok(json!({"at": r.at}))
         }
         #[cfg(any(test, debug_assertions, feature = "by-name"))]
         "peer-add" => {
             let addr = arg(req, "addr")?.trim().to_owned();
             if !addr.contains(':') {
-                anyhow::bail!("give the address as host:port, e.g. myserver.example.com:7171");
+                anyhow::bail!("give the address as host:port, e.g. myserver.example.com:7172");
             }
             {
                 let mut c = d.config();
@@ -2892,7 +3412,7 @@ async fn handle(d: &Arc<Daemon>, req: &Value) -> anyhow::Result<Value> {
                 before != c.peers.len()
             };
             if !found {
-                anyhow::bail!("{addr} is not in the list; see `cardinal peer list`");
+                anyhow::bail!("{addr} is not in the list of peers this device was given");
             }
             d.book
                 .lock()
@@ -3027,7 +3547,7 @@ async fn handle(d: &Arc<Daemon>, req: &Value) -> anyhow::Result<Value> {
             let n = tokio::task::spawn_blocking(move || -> anyhow::Result<usize> {
                 let m = d2.mount.lock().unwrap_or_else(|e| e.into_inner());
                 match m.as_ref() {
-                    Some(m) => m.flush(),
+                    Some(m) => m.flush_now(),
                     None => Ok(0),
                 }
             })
@@ -3050,7 +3570,9 @@ async fn handle(d: &Arc<Daemon>, req: &Value) -> anyhow::Result<Value> {
             let ps = d.pairing.lock().unwrap_or_else(|e| e.into_inner()).clone();
             Ok(match ps {
                 PairState::Idle => json!({"state": "idle"}),
-                PairState::Showing { code } => json!({"state": "showing", "code": code}),
+                PairState::Showing { code, addrs } => {
+                    json!({"state": "showing", "code": code, "addrs": addrs})
+                }
                 PairState::Joining {
                     admin_name, power, ..
                 } => {
@@ -3149,7 +3671,7 @@ async fn handle(d: &Arc<Daemon>, req: &Value) -> anyhow::Result<Value> {
                 .and_then(|v| v.as_str())
                 .map(std::path::PathBuf::from)
                 .or_else(|| d.config().mount.clone())
-                .unwrap_or_else(|| crate::paths::home_dir().join("Cardinal"));
+                .unwrap_or_else(crate::paths::default_mount);
             let d2 = d.clone();
             let p2 = path.clone();
             tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
@@ -3168,7 +3690,7 @@ async fn handle(d: &Arc<Daemon>, req: &Value) -> anyhow::Result<Value> {
                 }
                 d2.ensure_mounted();
                 if d2.mount.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
-                    anyhow::bail!("could not mount at {}; see `cardinal log`", p2.display());
+                    anyhow::bail!("{}", not_mounted(&d2, &p2));
                 }
                 Ok(())
             })
@@ -3192,7 +3714,7 @@ async fn handle(d: &Arc<Daemon>, req: &Value) -> anyhow::Result<Value> {
             let version = req
                 .get("version")
                 .and_then(|v| v.as_u64())
-                .ok_or_else(|| anyhow::anyhow!("missing --version"))?;
+                .ok_or_else(|| anyhow::anyhow!("missing argument version"))?;
             crate::file_history::restore_by_name(d, &path, version).await
         }
         #[cfg(any(test, debug_assertions, feature = "by-name"))]
@@ -3216,8 +3738,10 @@ async fn handle(d: &Arc<Daemon>, req: &Value) -> anyhow::Result<Value> {
             if mode != "full" && mode != "on-demand" {
                 anyhow::bail!("retention is `full` or `on-demand`");
             }
+            crate::keeping::refresh(d)?;
             d.config().retention = mode.to_owned();
             d.save_config()?;
+            crate::keeping::refresh(d)?;
             d.bump();
             // Record it in the account space for the other devices.
             d.housekeeping();
@@ -3228,12 +3752,12 @@ async fn handle(d: &Arc<Daemon>, req: &Value) -> anyhow::Result<Value> {
 }
 
 /// Shows the one folder at `path`, or where it was last, or at
-/// ~/Cardinal; where.
+/// `~/Cardinal Dev` (`paths::FOLDER`); where.
 async fn mount_at(d: &Arc<Daemon>, path: Option<&str>) -> anyhow::Result<std::path::PathBuf> {
     let path = path
         .map(std::path::PathBuf::from)
         .or_else(|| d.config().mount.clone())
-        .unwrap_or_else(|| crate::paths::home_dir().join("Cardinal"));
+        .unwrap_or_else(crate::paths::default_mount);
     let d2 = d.clone();
     let p2 = path.clone();
     tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
@@ -3252,12 +3776,22 @@ async fn mount_at(d: &Arc<Daemon>, path: Option<&str>) -> anyhow::Result<std::pa
         }
         d2.ensure_mounted();
         if d2.mount.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
-            anyhow::bail!("could not mount at {}; see `cardinal log`", p2.display());
+            anyhow::bail!("{}", not_mounted(&d2, &p2));
         }
         Ok(())
     })
     .await??;
     Ok(path)
+}
+
+/// Why the one folder is not shown at `path`.
+fn not_mounted(d: &Daemon, path: &std::path::Path) -> String {
+    let why = d.mount_unavailable.lock();
+    let why = why.unwrap_or_else(|e| e.into_inner()).clone();
+    why.unwrap_or_else(|| {
+        let at = path.display();
+        format!("could not mount at {at}; the service's log says why")
+    })
 }
 
 /// Shows the one folder nowhere, from now on.
@@ -3278,7 +3812,7 @@ async fn flush(d: &Arc<Daemon>) -> anyhow::Result<usize> {
     tokio::task::spawn_blocking(move || -> anyhow::Result<usize> {
         let m = d2.mount.lock().unwrap_or_else(|e| e.into_inner());
         match m.as_ref() {
-            Some(m) => m.flush(),
+            Some(m) => m.flush_now(),
             None => Ok(0),
         }
     })
@@ -3307,8 +3841,11 @@ fn set_retention(d: &Arc<Daemon>, mode: &str) -> anyhow::Result<()> {
     if mode != "full" && mode != "on-demand" {
         anyhow::bail!("retention is `full` or `on-demand`");
     }
+    // what it kept until now it goes on keeping (`keeping.rs`)
+    crate::keeping::refresh(d)?;
     d.config().retention = mode.to_owned();
     d.save_config()?;
+    crate::keeping::refresh(d)?;
     d.bump();
     // Record it in the account space for the other devices.
     d.housekeeping();
@@ -3344,10 +3881,11 @@ async fn speedtest(d: &Arc<Daemon>, asked: api::Ref<'_>) -> anyhow::Result<api::
             })
             .collect();
         let k = match matches.as_slice() {
-            [] => anyhow::bail!("no device called {who:?}; see `cardinal devices`"),
+            [] => anyhow::bail!("no device called {who:?} is in the list of your devices"),
             [k] => *k,
             _ => anyhow::bail!(
-                "several devices match {who:?}; use the key shown by `cardinal devices`"
+                "several devices match {who:?}: name one by its key, as the list of your \
+                 devices shows it"
             ),
         };
         let name = names
@@ -3403,10 +3941,11 @@ async fn speedtest_by_name(d: &Arc<Daemon>, who: &str) -> anyhow::Result<Value> 
             })
             .collect();
         let k = match matches.as_slice() {
-            [] => anyhow::bail!("no device called {who:?}; see `cardinal devices`"),
+            [] => anyhow::bail!("no device called {who:?} is in the list of your devices"),
             [k] => *k,
             _ => anyhow::bail!(
-                "several devices match {who:?}; use the key shown by `cardinal devices`"
+                "several devices match {who:?}: name one by its key, as the list of your \
+                 devices shows it"
             ),
         };
         let name = names
@@ -3428,6 +3967,77 @@ async fn speedtest_by_name(d: &Arc<Daemon>, who: &str) -> anyhow::Result<Value> 
     Ok(v)
 }
 
+/// Sets whether this device starts before anyone signs in, where `on` is
+/// given, and says whether it is and how it keeps its secrets (D147,
+/// amended again 2026-12-09). Set, secrets kept under a key in a store a
+/// person signs in to open move back to owner-only files now, with the key
+/// in hand, so that a start at boot needs nobody; a key the app gives on
+/// standard input stays. Cleared, they move under a key now where a store
+/// answers and the person did not choose files, as the start-time move
+/// does; otherwise at the next start that finds a store. The setting is
+/// saved before anything moves, so a move cut short is finished by the
+/// next start.
+///
+/// Set, the login the installed service runs in lingers too, so that the
+/// service does start then, and goes on when its person logs out; where the
+/// computer does not allow it nothing is changed, for the secrets would lie
+/// in files for nothing. Cleared, lingering is turned off again if this
+/// turned it on ([`crate::stays`], D376).
+pub(crate) async fn starts_at_boot(
+    d: &Arc<Daemon>,
+    on: Option<bool>,
+) -> anyhow::Result<api::StartsAtBootReply> {
+    let mut note = None;
+    if let Some(on) = on {
+        let _one = d.stays.changing.lock().await;
+        let lingers_now = on && crate::stays::keep_on(d).await?;
+        let was = {
+            let mut c = d.config();
+            c.turned_lingering_on |= lingers_now;
+            c.off_though_lingering &= !on;
+            std::mem::replace(&mut c.starts_at_boot, on)
+        };
+        if was != on || lingers_now {
+            if let Err(e) = d.save_config() {
+                d.config().starts_at_boot = was;
+                if lingers_now {
+                    let _ = crate::stays::let_go(d).await;
+                }
+                return Err(e);
+            }
+            tracing::info!("this device starts before anyone signs in: {on}");
+        }
+        if on {
+            let why = crate::secrets::STARTS_AT_BOOT_WHY;
+            d.paths.secrets.to_files(&d.paths.home, why)?;
+        } else {
+            let setting = d.config().secrets.clone();
+            let choice = crate::secrets::Choice::of(&setting)?.for_device(false);
+            d.paths.secrets.to_key(&d.paths.home, choice).await?;
+            // the last of it: with nobody signed in, the service ends here
+            note = crate::stays::let_go(d).await?;
+            let left = note.is_some();
+            if std::mem::replace(&mut d.config().off_though_lingering, left) != left {
+                d.save_config()?;
+            }
+        }
+        crate::stays::look(d).await;
+        d.bump();
+    }
+    let on = d.config().starts_at_boot;
+    Ok(api::StartsAtBootReply {
+        on,
+        stays_on: crate::stays::stays_on(d),
+        note,
+        secrets: d
+            .paths
+            .secrets
+            .shown()
+            .as_ref()
+            .map(crate::secrets::Shown::api),
+    })
+}
+
 pub(crate) fn reload(d: &Arc<Daemon>) -> anyhow::Result<()> {
     {
         let mut core = d.core();
@@ -3436,18 +4046,18 @@ pub(crate) fn reload(d: &Arc<Daemon>) -> anyhow::Result<()> {
         }
         *core = crate::core::Core::load(&d.paths, d.keys.clone())?;
     }
-    let (id, st) = {
+    let id = {
         let core = d.core();
         let Some(i) = core.identity.as_ref() else {
             anyhow::bail!("no identity was found in {}", d.paths.home.display());
         };
-        (i.id(), i.state())
+        i.id()
     };
     d.endpoint.set_identity(Some(cardinal_link::LocalIdentity {
         identity: id,
-        signing_key: d.keys.signing.clone(),
+        signing_key: d.keys.key(),
     }));
-    d.directory.update(Some(&st), &[]);
+    d.refresh_directory();
     let mut config = crate::config::Config::load(&d.paths.config())?;
     config.this_run = d.config().this_run.clone();
     *d.config() = config;
@@ -3526,6 +4136,7 @@ fn setup_finish(
         .map(str::to_owned)
         .unwrap_or_else(crate::config::default_person);
     anyhow::ensure!(!person.contains('\n'), "a name is one line");
+    crate::names::travels(&person)?;
     let (prepared, _) = held.take().expect("checked above");
     drop(held);
     crate::setup::install(&d.paths, prepared, &config, &person)?;
@@ -3583,12 +4194,14 @@ fn device_name_given(name: Option<&str>) -> anyhow::Result<Option<String>> {
         return Ok(None);
     }
     anyhow::ensure!(!name.contains('\n'), "a device's name is one line");
+    crate::names::travels(name)?;
     Ok(Some(name.to_owned()))
 }
 
 /// Names this device, before it belongs to anyone: in its settings, which
 /// is what it says it is when it is paired.
 fn rename_this_device(d: &Daemon, name: &str) -> anyhow::Result<()> {
+    crate::names::travels(name)?;
     let mut config = crate::config::Config::load(&d.paths.config())?;
     config.name = name.to_owned();
     config.this_run = d.config().this_run.clone();
@@ -3783,13 +4396,7 @@ pub(crate) fn status_reply(d: &Arc<Daemon>) -> api::StatusReply {
             .values()
             .map(|h| api::SpaceShown {
                 id: api::short_id(&h.id),
-                kind: match h.profile() {
-                    Some(cardinal_space::Profile::ACCOUNT) => "account",
-                    Some(cardinal_space::Profile::FILES) => "files",
-                    Some(_) => "other",
-                    None => "arriving",
-                }
-                .into(),
+                kind: space_kind(h).into(),
                 entries: h.set_len() as u64,
                 // set aside for want of a witness (`spaces.md#authors`)
                 set_aside: h
@@ -3798,6 +4405,22 @@ pub(crate) fn status_reply(d: &Arc<Daemon>) -> api::StatusReply {
                     .map_or(0, |s| s.validity().unwitnessed.len())
                     as u64,
                 valid: h.space.as_ref().map_or(0, |s| s.validity().valid.len()) as u64,
+                // this device cannot open an epoch of it, and its person
+                // is told (`spaces.md#a-member-who-cannot-open-an-epoch`)
+                locked_out: h.locked_out().and_then(|l| l.epoch_id()),
+                locked_out_since: h.locked_out().map(|l| l.since),
+                name: (h.locked_out().is_some() || !core.to_succeed_without(&h.id).is_empty())
+                    .then(|| core.space_called(&h.id)),
+                // held past a contested or frozen author's cut (D146)
+                held: Some(h.space.as_ref().map_or(0, |s| s.validity().held.len()) as u64),
+                // the owner is told to succeed it without them (D146)
+                succeed_without: Some(
+                    core.to_succeed_without(&h.id)
+                        .iter()
+                        .map(|who| core.member_called(&h.id, who))
+                        .collect::<Vec<_>>(),
+                )
+                .filter(|v| !v.is_empty()),
             })
             .collect();
         let conflicts = files
@@ -3809,7 +4432,7 @@ pub(crate) fn status_reply(d: &Arc<Daemon>) -> api::StatusReply {
     };
     // the whole id, beside the short one shown
     let identity_id = d.core().identity.as_ref().map(|i| i.id());
-    let (mounted, pending, not_saved, undone) = {
+    let (mounted, pending, not_saved, undone, recovered) = {
         let m = d.mount.lock().unwrap_or_else(|e| e.into_inner());
         match m.as_ref() {
             Some(m) => (
@@ -3817,8 +4440,9 @@ pub(crate) fn status_reply(d: &Arc<Daemon>) -> api::StatusReply {
                 m.has_pending(),
                 m.refused_count(),
                 m.undone_count(),
+                m.recovered_count(),
             ),
-            None => (None, false, 0, 0),
+            None => (None, false, 0, 0, 0),
         }
     };
     let progress = d.progress.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -3828,11 +4452,13 @@ pub(crate) fn status_reply(d: &Arc<Daemon>) -> api::StatusReply {
         error: None,
         state: state.into(),
         power: None,
+        addrs: None,
     };
     let pairing = match d.pairing.lock().unwrap_or_else(|e| e.into_inner()).clone() {
         PairState::Idle => None,
-        PairState::Showing { code } => Some(api::Pairing {
+        PairState::Showing { code, addrs } => Some(api::Pairing {
             code: Some(code),
+            addrs: Some(addrs),
             ..pairing("showing")
         }),
         PairState::Joining {
@@ -3852,6 +4478,9 @@ pub(crate) fn status_reply(d: &Arc<Daemon>) -> api::StatusReply {
     // expression would be held to its end
     let read_markers = crate::settings::read_markers_on(&d.core());
     let removed = d.core().removed();
+    // what this person writes and offers waits while their identity is
+    // contested or frozen (D146)
+    let writes_wait = d.core().writes_wait();
     let mount_unavailable = d
         .mount_unavailable
         .lock()
@@ -3871,7 +4500,17 @@ pub(crate) fn status_reply(d: &Arc<Daemon>) -> api::StatusReply {
         // the person's devices with a mailbox, reachable from outside: an
         // explicit host, or one that names itself (D72)
         always_on: always_on(d),
+        writes_wait,
+        // how secrets are kept at rest (D147)
+        secrets: d
+            .paths
+            .secrets
+            .shown()
+            .as_ref()
+            .map(crate::secrets::Shown::api),
         spaces,
+        reviews_waiting: Some(reviews_waiting(d)),
+        locked_out_notices: Some(locked_out_notices(d)),
         files_ready: files.is_some(),
         // whether this device may be inspected now, and until when
         inspection: d.inspection.shown(),
@@ -3882,6 +4521,8 @@ pub(crate) fn status_reply(d: &Arc<Daemon>) -> api::StatusReply {
         pending_changes: pending,
         not_saved: not_saved as u64,
         not_saved_undone: undone as u64,
+        recovered_files: Some(recovered as u64),
+        stops_at_logout: Some(crate::stays::stops_at_logout(d)),
         retention: cfg.retention.clone(),
         conflicts: conflicts as u64,
         // the setting, which is what main sent: the address it listens at
@@ -3911,6 +4552,21 @@ pub(crate) fn status_reply(d: &Arc<Daemon>) -> api::StatusReply {
     }
 }
 
+/// How many spaces hold work of a removed key that the person has not
+/// reviewed (D243): every space held here where some awaits their review,
+/// on whichever of their devices asks, the `keep` that reviews it being a
+/// space entry like any.
+fn reviews_waiting(d: &Daemon) -> u64 {
+    d.core().to_review().len() as u64
+}
+
+/// How many members' notices `locked-out` would list (D276), so that a
+/// window asks it only when there are some. Notices come only in entries
+/// of a space, whose arrival is a change to `watch`.
+fn locked_out_notices(d: &Daemon) -> u64 {
+    d.core().locked_out_notices(None).len() as u64
+}
+
 /// `status` as main had it, by name.
 #[cfg(any(test, debug_assertions, feature = "by-name"))]
 fn status(d: &Arc<Daemon>) -> Value {
@@ -3927,6 +4583,7 @@ fn status(d: &Arc<Daemon>) -> Value {
                     "id": hex::encode(&h.id[..8]),
                     "kind": match h.profile() {
                         Some(cardinal_space::Profile::ACCOUNT) => "account",
+                        Some(cardinal_space::Profile::JOURNAL) => "journal",
                         Some(cardinal_space::Profile::FILES) => "files",
                         Some(_) => "other",
                         None => "arriving",
@@ -3935,6 +4592,21 @@ fn status(d: &Arc<Daemon>) -> Value {
                     // set aside for want of a witness (`spaces.md#authors`)
                     "set_aside": h.space.as_ref().map_or(0, |s| s.validity().unwitnessed.len()),
                     "valid": h.space.as_ref().map_or(0, |s| s.validity().valid.len()),
+                    "locked_out": h.locked_out().map(|l| l.epoch.clone()),
+                    "locked_out_since": h.locked_out().map(|l| l.since),
+                    "name": (h.locked_out().is_some()
+                        || !core.to_succeed_without(&h.id).is_empty())
+                    .then(|| core.space_called(&h.id)),
+                    // held past a contested or frozen author's cut (D146)
+                    "held": h.space.as_ref().map_or(0, |s| s.validity().held.len()),
+                    // the owner is told to succeed it without them (D146)
+                    "succeed_without": Some(
+                        core.to_succeed_without(&h.id)
+                            .iter()
+                            .map(|who| core.member_called(&h.id, who))
+                            .collect::<Vec<_>>(),
+                    )
+                    .filter(|v| !v.is_empty()),
                 })
             })
             .collect();
@@ -3947,7 +4619,10 @@ fn status(d: &Arc<Daemon>) -> Value {
     };
     // the whole id, beside the short one shown
     let identity_id = d.core().identity.as_ref().map(|i| hex::encode(i.id()));
-    let (mounted, pending, not_saved, undone) = {
+    // what this person writes and offers waits while their identity is
+    // contested or frozen (D146)
+    let writes_wait = d.core().writes_wait();
+    let (mounted, pending, not_saved, undone, recovered) = {
         let m = d.mount.lock().unwrap_or_else(|e| e.into_inner());
         match m.as_ref() {
             Some(m) => (
@@ -3955,21 +4630,24 @@ fn status(d: &Arc<Daemon>) -> Value {
                 m.has_pending(),
                 m.refused_count(),
                 m.undone_count(),
+                m.recovered_count(),
             ),
-            None => (None, false, 0, 0),
+            None => (None, false, 0, 0, 0),
         }
     };
     let progress = d.progress.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let pairing = match d.pairing.lock().unwrap_or_else(|e| e.into_inner()).clone() {
         PairState::Idle => Value::Null,
-        PairState::Showing { code } => json!({"state": "showing", "code": code}),
+        PairState::Showing { code, addrs } => {
+            json!({"state": "showing", "code": code, "addrs": addrs})
+        }
         PairState::Joining {
             admin_name, power, ..
         } => json!({"state": "joining", "admin": admin_name, "power": joins_as(power)}),
         PairState::Joined { .. } => Value::Null,
         PairState::Failed(e) => json!({"state": "failed", "error": e}),
     };
-    json!({
+    let mut out = json!({
         "name": cfg.name,
         "router": crate::portmap::status(d),
         "bluetooth": crate::bluetooth::status(d),
@@ -3980,10 +4658,15 @@ fn status(d: &Arc<Daemon>) -> Value {
         "identity_id": identity_id,
         "listen": d.endpoint.tcp_addr().map(|a| a.to_string()),
         "devices": devices(d),
-        "hosts": crate::host::sheet(d).ok().and_then(|v| v["hosts"].as_array().map(Vec::len)),
+        "hosts": crate::host::own_sheet(d).ok().map(|h| h.len()),
         // the person's devices with a mailbox, reachable from outside: an
         // explicit host, or one that names itself (D72)
         "always_on": always_on(d),
+        "writes_wait": writes_wait,
+        // how secrets are kept at rest (D147)
+        "secrets": d.paths.secrets.shown().as_ref().map(crate::secrets::Shown::json),
+        "reviews_waiting": reviews_waiting(d),
+        "locked_out_notices": locked_out_notices(d),
         "spaces": spaces,
         "files_ready": files.is_some(),
         // whether this device may be inspected now, and until when
@@ -3995,6 +4678,7 @@ fn status(d: &Arc<Daemon>) -> Value {
         "pending_changes": pending,
         "not_saved": not_saved,
         "not_saved_undone": undone,
+        "recovered_files": recovered,
         "retention": cfg.retention,
         "conflicts": conflicts,
         "listen": cfg.listen,
@@ -4009,7 +4693,10 @@ fn status(d: &Arc<Daemon>) -> Value {
         "pairing": pairing,
         "peers": cfg.peers,
         "uptime_s": d.uptime().as_secs(),
-    })
+    });
+    // by itself: one more line above is more than the macro reads
+    out["stops_at_logout"] = json!(crate::stays::stops_at_logout(d));
+    out
 }
 
 /// The conflicts of a files space that its folder shows: of nodes that
@@ -4020,8 +4707,11 @@ fn status(d: &Arc<Daemon>) -> Value {
 fn shown_conflicts(sp: &cardinal_space::Space) -> Vec<&cardinal_space::Node> {
     let st = sp.state();
     let f = Files::new(sp);
-    let all = st.conflicts().into_iter();
+    // (a field may have several values that are one version, D383)
+    let is = |n: &cardinal_space::Node| n.delete_conflict || f.content(&n.id).len() > 1;
+    let all = st.conflicts().into_iter().filter(|n| is(n));
     all.filter(|n| f.belongs(&n.id) && (st.is_visible(&n.id) || n.delete_conflict))
+        .filter(|n| !st.is_taken_down(&n.id))
         .collect()
 }
 
@@ -4197,7 +4887,7 @@ fn debug_tree(d: &Daemon) -> anyhow::Result<api::DebugTreeReply> {
         return Ok(reply);
     };
     let tree = m.tree();
-    let t = tree.lock().unwrap_or_else(|e| e.into_inner());
+    let t = crate::fs::tree::lock(&tree);
     let mut items = Vec::new();
     let mut stack = vec![t.root];
     while let Some(ino) = stack.pop() {
@@ -4301,7 +4991,7 @@ fn debug_tree_by_name(d: &Daemon) -> anyhow::Result<Value> {
         return Ok(json!({"heads": heads, "epoch": epoch, "mounted": false}));
     };
     let tree = m.tree();
-    let t = tree.lock().unwrap_or_else(|e| e.into_inner());
+    let t = crate::fs::tree::lock(&tree);
     let mut items = Vec::new();
     let mut stack = vec![t.root];
     while let Some(ino) = stack.pop() {
@@ -4356,26 +5046,75 @@ fn words(req: &Value) -> Option<&str> {
     req.get("words").and_then(|v| v.as_str())
 }
 
+/// A space's kind, as `status`' *space* and `space-usage` give it (D291):
+/// `account`, `journal`, `files`, `other`, or `arriving` before it opens.
+pub(crate) fn space_kind(h: &crate::core::Holder) -> &'static str {
+    match h.profile() {
+        Some(cardinal_space::Profile::ACCOUNT) => "account",
+        Some(cardinal_space::Profile::JOURNAL) => "journal",
+        Some(cardinal_space::Profile::FILES) => "files",
+        Some(_) => "other",
+        None => "arriving",
+    }
+}
+
 /// How long a device gets to give up what it has, before its removal.
 const SYNC_WITHIN: Duration = Duration::from_secs(10);
+
+/// How long everyone else who holds a space with the person gets, all at
+/// once and beside that, those looked for first included.
+const HOLDERS_WITHIN: Duration = Duration::from_secs(5);
+
+/// How many contacts are looked for before a removal, those the person
+/// turned to last first; those in session here are asked whatever their
+/// number.
+const HOLDERS_LOOKED_FOR: usize = 32;
 
 /// How long a device gets to take the news of its own removal.
 const TELL_WITHIN: Duration = Duration::from_secs(3);
 
 /// For a device that is retired rather than lost (`spaces.md#authors`): gets
-/// what can be had of its work, from it first, and builds on that, so that
-/// nothing goes with its key.
+/// what can be had of its work, from it and from whoever else holds it, and
+/// builds on that, so that nothing goes with its key. Never for a lost one:
+/// it would hold up the removal, and what a thief wrote would be here to be
+/// built on before it.
 async fn keep_work_of(d: &Arc<Daemon>, key: &[u8; 32]) -> anyhow::Result<()> {
-    let mut sessions = d.own_sessions();
-    sessions.sort_by_key(|s| s.peer_identity().map(|p| p.signing_key) != Some(*key));
-    for s in sessions {
-        if tokio::time::timeout(SYNC_WITHIN, net::sync_all(d, &s))
-            .await
-            .is_err()
-        {
-            tracing::warn!("syncing with {} took too long", short(&s.peer_static()));
-        }
+    let mut asked = tokio::task::JoinSet::new();
+    for s in d.own_sessions() {
+        let d = d.clone();
+        asked.spawn(async move {
+            let done = tokio::time::timeout(SYNC_WITHIN, net::sync_all(&d, &s)).await;
+            if done.is_err() {
+                tracing::warn!("syncing with {} took too long", short(&s.peer_static()));
+            }
+        });
     }
+    for (who, space) in holders_to_ask(d) {
+        let d = d.clone();
+        asked.spawn(async move {
+            let ask = async {
+                if d.sessions_of(&who).is_empty() {
+                    crate::rendezvous::reach_now(&d, who, space).await;
+                }
+                for s in d.sessions_of(&who) {
+                    net::sync_all(&d, &s).await;
+                }
+            };
+            if tokio::time::timeout(HOLDERS_WITHIN, ask).await.is_err() {
+                tracing::debug!("asking {} took too long", short(&who));
+            }
+        });
+    }
+    for (who, s) in d.all_member_sessions() {
+        let d = d.clone();
+        asked.spawn(async move {
+            let ask = net::sync_all(&d, &s);
+            if tokio::time::timeout(HOLDERS_WITHIN, ask).await.is_err() {
+                tracing::debug!("asking {} took too long", short(&who));
+            }
+        });
+    }
+    while asked.join_next().await.is_some() {}
     let spaces: Vec<SpaceId> = d.core().spaces.keys().copied().collect();
     for space in &spaces {
         let entry = d.core().witness(space, key)?;
@@ -4383,12 +5122,28 @@ async fn keep_work_of(d: &Arc<Daemon>, key: &[u8; 32]) -> anyhow::Result<()> {
             d.push(space, vec![entry]);
         }
     }
-    // and its successions, which building on them does not keep
-    let kept = d.core().keep_successions_of(key);
+    // and the groups it handed on, which building on them does not keep
+    let kept = d.core().keep_hand_ons_of(key);
     for (space, bytes) in kept {
         d.push(&space, vec![bytes]);
     }
     Ok(())
+}
+
+/// The contacts asked for what a retired device wrote, each with the space
+/// the two share: every one in session here, and of the others the
+/// [`HOLDERS_LOOKED_FOR`] the person turned to last.
+fn holders_to_ask(d: &Daemon) -> Vec<([u8; 32], SpaceId)> {
+    let contacts = d.core().contacts();
+    let all = contacts.iter().filter(|c| c.connects());
+    let (mut ask, mut away): (Vec<_>, Vec<_>) = all
+        .map(|c| (c.identity, c.space))
+        .partition(|(who, _)| !d.sessions_of(who).is_empty());
+    let used = d.rendezvous.used_at();
+    away.sort_by_key(|(who, _)| std::cmp::Reverse(used.get(who).copied()));
+    away.truncate(HOLDERS_LOOKED_FOR);
+    ask.extend(away);
+    ask
 }
 
 /// Removes a device. A device that is `lost` or stolen gets nothing kept
@@ -4424,7 +5179,7 @@ fn find_device(d: &Daemon, asked: api::Ref) -> anyhow::Result<([u8; 32], String)
         .copied()
         .collect();
     match matches.as_slice() {
-        [] => anyhow::bail!("no device called {who:?}; see `cardinal devices`"),
+        [] => anyhow::bail!("no device called {who:?} is in the list of your devices"),
         [k] => Ok((
             *k,
             names
@@ -4433,7 +5188,10 @@ fn find_device(d: &Daemon, asked: api::Ref) -> anyhow::Result<([u8; 32], String)
                 .unwrap_or_else(|| account::short_key(k)),
         )),
         _ => {
-            anyhow::bail!("several devices match {who:?}; use the key shown by `cardinal devices`")
+            anyhow::bail!(
+                "several devices match {who:?}: name one by its key, as the list of your \
+                 devices shows it"
+            )
         }
     }
 }
@@ -4454,6 +5212,7 @@ fn rename_device(
         !name.chars().any(char::is_control),
         "a device's name is one line"
     );
+    crate::names::travels(name)?;
     let (key, _) = find_device(d, which)?;
     let (acc, nodes, taken) = {
         let core = d.core();
@@ -4494,6 +5253,7 @@ async fn remove_device(
     who: api::Ref<'_>,
     words: Option<&str>,
     lost: bool,
+    preview: bool,
 ) -> anyhow::Result<api::RemoveDeviceReply> {
     let me = d.keys.key();
     let (key, name) = find_device(d, who)?;
@@ -4514,29 +5274,60 @@ async fn remove_device(
         .identity
         .as_ref()
         .and_then(|i| i.state().power(&key));
-    let root = crate::recovery::signer(
-        d,
-        words,
-        |mine| mine >= Some(Power::Admin) && mine > target,
-        || {
-            if target >= Some(Power::Admin) {
-                format!("{name} is an admin device: no device can remove it")
-            } else {
-                format!("this device cannot remove {name} (it is not an admin device)")
-            }
-        },
-    )?;
+    if let Some(why) = crate::recovery::admin_stays(d, target, &name) {
+        anyhow::bail!(why);
+    }
+    let enough = |mine: Option<Power>| mine >= Some(Power::Admin) && mine > target;
+    let why = || {
+        if target >= Some(Power::Admin) {
+            format!("{name} is an admin device: no device can remove it")
+        } else {
+            format!("this device cannot remove {name} (it is not an admin device)")
+        }
+    };
+    // A preview (D305) signs nothing, so it needs no words (D310): where
+    // the removal would ask for them, it is checked as the root they give
+    // would sign it, and refused as the removal would be for any other
+    // reason. Then what it would show, with nothing written. What no
+    // longer counts is known only once it is removed.
+    let author = match preview {
+        false => None,
+        true => Some(match crate::recovery::signer(d, words, enough, why) {
+            Ok(Some(root)) => cardinal_crypto::IdentitySigner::fingerprint(&root),
+            Ok(None) => cardinal_crypto::IdentitySigner::fingerprint(&d.keys.device.signing),
+            Err(e) if e.is::<crate::recovery::NeedsWords>() => crate::recovery::root_in_effect(d)?,
+            Err(e) => return Err(e),
+        }),
+    };
+    if let Some(author) = author {
+        may_remove(d, &author, &key, &name)?;
+        let (keys_added, members_added) = removal_shown(&d.core(), &key);
+        let (kept_changes, waiting_changes) = changes_shown(d, &key, lost);
+        return Ok(api::RemoveDeviceReply {
+            dropped: 0,
+            name,
+            keys_added,
+            members_added,
+            carried: carried_shown(&d.core(), &key),
+            kept_changes,
+            waiting_changes,
+            // known once it is removed: `members_added` says whom it added
+            kept_members: None,
+        });
+    }
+    let root = crate::recovery::signer(d, words, enough, why)?;
+    let signer: &dyn cardinal_crypto::IdentitySigner = match &root {
+        Some(r) => r,
+        None => &d.keys.device.signing,
+    };
     if !lost {
         keep_work_of(d, &key).await?;
     }
-    let signer = root.as_ref().unwrap_or(&d.keys.device.signing);
+    // what it leaves, to be shown: worked out while the log still has it
+    let leaves = removal_shown(&d.core(), &key);
     let (entries, label) = {
         let mut core = d.core();
         let ident = core.identity.as_mut().expect("identity");
-        let current = ident
-            .enc
-            .first()
-            .map(|k| cardinal_crypto::HybridKeyPair::from_secret_bytes(&k.secret_bytes()));
         let removal = if lost {
             ident.log.remove_lost_key(signer, &key)
         } else {
@@ -4548,11 +5339,18 @@ async fn remove_device(
             )
         })?;
         ident.record_own(&e1)?;
-        let new = cardinal_crypto::HybridKeyPair::generate();
-        let e2 = ident
-            .log
-            .set_encryption_key(signer, &new, current.as_ref())?;
-        ident.record_own(&e2)?;
+        let mut entries = vec![(e1.encode(), e1.id())];
+        // While the identity is contested or frozen its encryption key
+        // stays the one from before the cut
+        // (`identity.md#contested-identities`): a new one would not count,
+        // and would be wrapped to every root in effect, a thief's among
+        // them. Only the removal is written.
+        if !ident.log.state().is_ambiguous() {
+            let new = cardinal_crypto::HybridKeyPair::generate();
+            let e2 = ident.log.set_encryption_key(signer, &new, &ident.enc)?;
+            ident.record_own(&e2)?;
+            entries.push((e2.encode(), e2.id()));
+        }
         drop(core);
         let mut core = d.core();
         let keys = d.keys.clone();
@@ -4561,7 +5359,6 @@ async fn remove_device(
                 i.enc = i.log.key_chain(k);
             }
         }
-        let entries = vec![(e1.encode(), e1.id()), (e2.encode(), e2.id())];
         (entries, core.identity_label())
     };
     let session = d
@@ -4583,6 +5380,16 @@ async fn remove_device(
     }
     d.identity_changed();
     d.push_identity(entries.into_iter().map(|(entry, _)| entry).collect());
+    // the lost device held the person's guardian keys: they are told whom
+    // for (D247)
+    if lost {
+        crate::guardians::note_loss(d);
+        // and what it did to the person's groups is listed to undo (D334)
+        crate::recovering::note_lost(d, &key);
+    }
+    // what others rest on of what it wrote is kept before anything else is
+    // written: where nothing counts, nothing can be (D338)
+    crate::recovering::keep_for_others(d);
     // Every space moves to keys it never held, now rather than at the next
     // write here. Any device's next write would do it, so one that fails
     // is not lost.
@@ -4625,15 +5432,121 @@ async fn remove_device(
             d.write_and_push(&a, ops)?;
         }
     }
-    // The person removed it: it leaves the lists that name it.
-    if let Some(link) = link {
-        crate::mailbox::take_out_removed(d, &link);
-    }
+    // The person removed it: it leaves the lists that name it, and what
+    // finds the person's devices nearby is made anew, now that no space
+    // tells it anything.
+    crate::recovering::after_removal(d, link.as_slice());
     let dropped = d.core().unwitnessed_by(&key);
+    let (keys_added, members_added) = leaves;
+    let (kept_changes, waiting_changes) = changes_shown(d, &key, lost);
+    let kept_members = match lost {
+        true => crate::recovering::kept_members_by(d, &key),
+        false => None,
+    };
+    // what it wrote that a successor carried, offered for deletion (D295)
     Ok(api::RemoveDeviceReply {
         dropped: dropped as u64,
         name,
+        keys_added,
+        members_added,
+        carried: carried_shown(&d.core(), &key),
+        kept_changes,
+        waiting_changes,
+        kept_members,
     })
+}
+
+/// The group changes the device `key` made, removed as `lost` or, in a
+/// preview, about to be (D334): those that stand, for the person to undo
+/// any they did not make, and those that count only once their review, or a
+/// yes of its own to a group handed on, keeps them. Neither for a device
+/// that is not lost: its work is kept, and is the person's.
+fn changes_shown(
+    d: &Daemon,
+    key: &[u8; 32],
+    lost: bool,
+) -> (Option<Vec<api::KeptChange>>, Option<Vec<api::GroupChange>>) {
+    if !lost {
+        return (None, None);
+    }
+    let waiting = crate::groups::changes_not_counting(&d.core(), key);
+    let mut kept = crate::recovering::kept_changes_of(d, &[*key]);
+    kept.retain(|k| !waiting.iter().any(|w| w.to == Some(k.to)));
+    let some = |v: Vec<_>| (!v.is_empty()).then_some(v);
+    (some(kept), (!waiting.is_empty()).then_some(waiting))
+}
+
+/// Whether the key `author` (its fingerprint) may remove `key`, the
+/// device called `name`, as the removal checks it, writing nothing: what
+/// a preview is refused by (D305, D310).
+fn may_remove(d: &Daemon, author: &[u8; 32], key: &[u8; 32], name: &str) -> anyhow::Result<()> {
+    let core = d.core();
+    let ident = core
+        .identity
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("this device does not belong to anyone"))?;
+    ident.log.check_removal_by(author, key).map_err(|e| {
+        anyhow::anyhow!("cannot remove {name}: {e} (only a device with more power can remove it)")
+    })
+}
+
+/// What the device `key` wrote that a successor carried, by group, offered
+/// for deletion (D295); `None` where there is none.
+fn carried_shown(core: &crate::core::Core, key: &[u8; 32]) -> Option<Vec<api::CarriedWork>> {
+    let carried: Vec<api::CarriedWork> = core
+        .carried_from(key)
+        .into_iter()
+        .map(|(group, messages, other)| api::CarriedWork {
+            name: core.space_called(&group),
+            group,
+            messages,
+            other,
+        })
+        .collect();
+    (!carried.is_empty()).then_some(carried)
+}
+
+/// What removing `key` leaves, for its person to be shown
+/// (`identity.md#evaluating-a-log`, `spaces.md#which-entries-are-valid`):
+/// the person's devices it added, which stay, by name; and the members it
+/// added to spaces held here, by space. Each `None` where there are none.
+pub(crate) fn removal_shown(
+    core: &crate::core::Core,
+    key: &[u8; 32],
+) -> (Option<Vec<String>>, Option<Vec<api::MembersAdded>>) {
+    let r = core.before_removing(key);
+    let names = core.device_names();
+    let keys: Vec<String> = r
+        .keys
+        .iter()
+        .map(|k| {
+            names
+                .get(k)
+                .cloned()
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| account::short_key(k))
+        })
+        .collect();
+    let mut members: Vec<api::MembersAdded> = Vec::new();
+    for (space, who) in &r.members {
+        let called = core.member_called(space, who);
+        match members.iter_mut().find(|m| m.space == *space) {
+            Some(m) => m.members.push(called),
+            None => members.push(api::MembersAdded {
+                members: vec![called],
+                name: core.space_called(space),
+                space: *space,
+            }),
+        }
+    }
+    members.sort_by(|a, b| a.name.cmp(&b.name).then(a.space.cmp(&b.space)));
+    for m in &mut members {
+        m.members.sort();
+    }
+    (
+        (!keys.is_empty()).then_some(keys),
+        (!members.is_empty()).then_some(members),
+    )
 }
 #[cfg(any(test, debug_assertions, feature = "by-name"))]
 #[allow(dead_code, clippy::all)]
@@ -4642,6 +5555,7 @@ async fn remove_device_by_name(
     who: &str,
     words: Option<&str>,
     lost: bool,
+    preview: bool,
 ) -> anyhow::Result<Value> {
     let me = d.keys.key();
     let (key, name) = find_device_by_name(d, who)?;
@@ -4662,29 +5576,61 @@ async fn remove_device_by_name(
         .identity
         .as_ref()
         .and_then(|i| i.state().power(&key));
-    let root = crate::recovery::signer(
-        d,
-        words,
-        |mine| mine >= Some(Power::Admin) && mine > target,
-        || {
-            if target >= Some(Power::Admin) {
-                format!("{name} is an admin device: no device can remove it")
-            } else {
-                format!("this device cannot remove {name} (it is not an admin device)")
-            }
-        },
-    )?;
+    if let Some(why) = crate::recovery::admin_stays(d, target, &name) {
+        anyhow::bail!(why);
+    }
+    let enough = |mine: Option<Power>| mine >= Some(Power::Admin) && mine > target;
+    let why = || {
+        if target >= Some(Power::Admin) {
+            format!("{name} is an admin device: no device can remove it")
+        } else {
+            format!("this device cannot remove {name} (it is not an admin device)")
+        }
+    };
+    // A preview (D305) signs nothing, so it needs no words (D310): where
+    // the removal would ask for them, it is checked as the root they give
+    // would sign it, and refused as the removal would be for any other
+    // reason. Then what it would show, with nothing written. What no
+    // longer counts is known only once it is removed.
+    let author = match preview {
+        false => None,
+        true => Some(match crate::recovery::signer(d, words, enough, why) {
+            Ok(Some(root)) => cardinal_crypto::IdentitySigner::fingerprint(&root),
+            Ok(None) => cardinal_crypto::IdentitySigner::fingerprint(&d.keys.device.signing),
+            Err(e) if e.is::<crate::recovery::NeedsWords>() => crate::recovery::root_in_effect(d)?,
+            Err(e) => return Err(e),
+        }),
+    };
+    let members_json = |all: Option<Vec<api::MembersAdded>>| {
+        all.map(|all| {
+            all.into_iter()
+                .map(|m| json!({"members": m.members, "name": m.name, "space": hex::encode(m.space)}))
+                .collect::<Vec<Value>>()
+        })
+    };
+    if let Some(author) = author {
+        may_remove(d, &author, &key, &name)?;
+        let (keys_added, members_added) = removal_shown(&d.core(), &key);
+        return Ok(json!({
+            "name": name,
+            "dropped": 0,
+            "keys_added": keys_added,
+            "members_added": members_json(members_added),
+        }));
+    }
+    let root = crate::recovery::signer(d, words, enough, why)?;
+    let signer: &dyn cardinal_crypto::IdentitySigner = match &root {
+        Some(r) => r,
+        None => &d.keys.device.signing,
+    };
     if !lost {
         keep_work_of(d, &key).await?;
     }
-    let signer = root.as_ref().unwrap_or(&d.keys.device.signing);
+    // what it leaves, to be shown: worked out while the log still has it
+    let leaves = removal_shown(&d.core(), &key);
     let (entries, label) = {
         let mut core = d.core();
         let ident = core.identity.as_mut().expect("identity");
-        let current = ident
-            .enc
-            .first()
-            .map(|k| cardinal_crypto::HybridKeyPair::from_secret_bytes(&k.secret_bytes()));
         let removal = if lost {
             ident.log.remove_lost_key(signer, &key)
         } else {
@@ -4696,11 +5642,18 @@ async fn remove_device_by_name(
             )
         })?;
         ident.record_own(&e1)?;
-        let new = cardinal_crypto::HybridKeyPair::generate();
-        let e2 = ident
-            .log
-            .set_encryption_key(signer, &new, current.as_ref())?;
-        ident.record_own(&e2)?;
+        let mut entries = vec![(e1.encode(), e1.id())];
+        // While the identity is contested or frozen its encryption key
+        // stays the one from before the cut
+        // (`identity.md#contested-identities`): a new one would not count,
+        // and would be wrapped to every root in effect, a thief's among
+        // them. Only the removal is written.
+        if !ident.log.state().is_ambiguous() {
+            let new = cardinal_crypto::HybridKeyPair::generate();
+            let e2 = ident.log.set_encryption_key(signer, &new, &ident.enc)?;
+            ident.record_own(&e2)?;
+            entries.push((e2.encode(), e2.id()));
+        }
         drop(core);
         let mut core = d.core();
         let keys = d.keys.clone();
@@ -4709,7 +5662,6 @@ async fn remove_device_by_name(
                 i.enc = i.log.key_chain(k);
             }
         }
-        let entries = vec![(e1.encode(), e1.id()), (e2.encode(), e2.id())];
         (entries, core.identity_label())
     };
     let session = d
@@ -4731,6 +5683,16 @@ async fn remove_device_by_name(
     }
     d.identity_changed();
     d.push_identity(entries.into_iter().map(|(entry, _)| entry).collect());
+    // the lost device held the person's guardian keys: they are told whom
+    // for (D247)
+    if lost {
+        crate::guardians::note_loss(d);
+        // and what it did to the person's groups is listed to undo (D334)
+        crate::recovering::note_lost(d, &key);
+    }
+    // what others rest on of what it wrote is kept before anything else is
+    // written: where nothing counts, nothing can be (D338)
+    crate::recovering::keep_for_others(d);
     // Every space moves to keys it never held, now rather than at the next
     // write here. Any device's next write would do it, so one that fails
     // is not lost.
@@ -4773,12 +5735,19 @@ async fn remove_device_by_name(
             d.write_and_push(&a, ops)?;
         }
     }
-    // The person removed it: it leaves the lists that name it.
-    if let Some(link) = link {
-        crate::mailbox::take_out_removed(d, &link);
-    }
+    // The person removed it: it leaves the lists that name it, and what
+    // finds the person's devices nearby is made anew, now that no space
+    // tells it anything.
+    crate::recovering::after_removal(d, link.as_slice());
     let dropped = d.core().unwitnessed_by(&key);
-    Ok(json!({"name": name, "dropped": dropped}))
+    let (keys_added, members_added) = leaves;
+    let members_added = members_json(members_added);
+    Ok(json!({
+        "name": name,
+        "dropped": dropped,
+        "keys_added": keys_added,
+        "members_added": members_added,
+    }))
 }
 
 /// A person's yes or no in a request, if it holds one.
@@ -4814,6 +5783,75 @@ fn always_on(d: &Daemon) -> Vec<String> {
 mod tests {
     use super::*;
 
+    /// Round 1220b: a leaving that asks first says what it asks as fields of
+    /// error 1 beside its words, whom to choose as `choose_admins` and whom
+    /// the person's devices passed messages between as `relayed_for`, so
+    /// that a window reads no names out of a sentence. A name with ", " in
+    /// it comes whole. Any other failure says nothing more.
+    #[test]
+    fn a_leaving_that_asks_says_it_in_fields() {
+        let asks = crate::groups::LeaveAsks {
+            why: "Who looks after Picnic? Choose one or more of Ben, Jr., Cy".into(),
+            choose_admins: vec![
+                api::Someone {
+                    id: [1; 8],
+                    name: "Ben, Jr.".into(),
+                },
+                api::Someone {
+                    id: [2; 8],
+                    name: "Cy".into(),
+                },
+            ],
+            relayed_for: Vec::new(),
+        };
+        let msg = failed(&anyhow::Error::new(asks));
+        let spec = &api::APP_LEAVE;
+        let r = api::decode_reply(spec, &msg).unwrap();
+        assert_eq!(r["ok"], false, "{r}");
+        assert_eq!(r["status"], status::FAILED, "{r}");
+        assert!(r["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("Who looks after Picnic?"));
+        let chosen: Vec<(&str, &str)> = r["choose_admins"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| (c["id"].as_str().unwrap(), c["name"].as_str().unwrap()))
+            .collect();
+        assert_eq!(
+            chosen,
+            [("0101010101010101", "Ben, Jr."), ("0202020202020202", "Cy")]
+        );
+        assert!(r.get("relayed_for").is_none(), "{r}");
+        // typed, as a window reads it
+        let typed = api::typed::read_reply::<api::AppLeaveArgs>(&msg)
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(typed.choose_admins.unwrap().len(), 2);
+        let passed = crate::groups::LeaveAsks {
+            why: "Your devices have been passing messages between Ben and Cy".into(),
+            choose_admins: Vec::new(),
+            relayed_for: vec![api::RelayedFor {
+                a: "Ben".into(),
+                a_id: [1; 8],
+                b: "Cy".into(),
+                b_id: [2; 8],
+            }],
+        };
+        let msg = failed(&anyhow::Error::new(passed));
+        let typed = api::typed::read_reply::<api::GroupLeaveArgs>(&msg)
+            .unwrap()
+            .unwrap_err();
+        assert!(typed.choose_admins.is_none(), "{typed:?}");
+        let pairs = typed.relayed_for.unwrap();
+        assert_eq!((pairs[0].a.as_str(), pairs[0].b.as_str()), ("Ben", "Cy"));
+        // anything else: why alone
+        let plain = failed(&anyhow::anyhow!("you are in no application's space x"));
+        let r = api::decode_reply(spec, &plain).unwrap();
+        assert!(r.get("choose_admins").is_none() && r.get("relayed_for").is_none());
+    }
+
     /// P14. An answer is true or false. Anything else where one belongs is
     /// not "nothing was said": joining a group with `"reach": "no"` named
     /// the person's hosts there.
@@ -4837,6 +5875,397 @@ mod tests {
             let why = with(odd.clone()).expect_err(&odd.to_string()).to_string();
             assert!(why.contains("true or false"), "{why}");
         }
+    }
+
+    /// D146, amended 2026-12-09 (`identity.md#contested-identities`): while
+    /// the person's identity is contested, only the guardians' recovery
+    /// removes an admin device, since only a root removes one and the
+    /// root's entries wait. Asked to remove one, lost or not, words or no
+    /// words, the service says so and points to the guardians; a device
+    /// that is not an admin is removed as before. The person's status says
+    /// that a stolen admin device is a reason to ask the guardians now.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_stolen_admin_device_in_a_contest_is_for_the_guardians() {
+        use cardinal_crypto::{HybridKeyPair, RecoveryPhrase};
+        use cardinal_identity::DeviceKeys;
+        let dir = tempfile::tempdir().unwrap();
+        let (paths, config, words) = crate::testing::set_up_words(dir.path());
+        let d = Daemon::start(paths, config).await.unwrap();
+        tokio::spawn(d.clone().run());
+        let root = RecoveryPhrase::parse(&words).unwrap().root_signing_key();
+        let (admin, phone) = (DeviceKeys::generate(), DeviceKeys::generate());
+        {
+            let mut core = d.core();
+            let ident = core.identity.as_mut().unwrap();
+            let id = ident.id();
+            let enc = ident
+                .enc
+                .first()
+                .map(|k| HybridKeyPair::from_secret_bytes(&k.secret_bytes()));
+            for (k, power) in [(&admin, Power::Admin), (&phone, Power::Device)] {
+                let e = ident
+                    .log
+                    .add_key(
+                        &d.keys.device.signing,
+                        &k.request(&id, power).unwrap(),
+                        enc.as_ref(),
+                    )
+                    .unwrap();
+                ident.record_own(&e).unwrap();
+            }
+            let named: Vec<([u8; 32], cardinal_crypto::HybridPublicKey)> = (0..2)
+                .map(|_| {
+                    let k = HybridKeyPair::generate();
+                    (cardinal_crypto::random_bytes(), k.public_key().clone())
+                })
+                .collect();
+            let e = ident
+                .log
+                .set_guardians(&root, &named, 2, 0, true, enc.as_ref())
+                .unwrap();
+            ident.record_own(&e).unwrap();
+            core.identity_updated();
+        }
+        let admin_hex = hex::encode(admin.key());
+        let phone_hex = hex::encode(phone.key());
+        // not contested: an admin device asks for the words, as ever
+        let asked = remove_device(&d, api::Ref::Typed(&admin_hex), None, true, false)
+            .await
+            .unwrap_err();
+        assert!(asked.is::<crate::recovery::NeedsWords>(), "{asked:#}");
+        // a thief with the words replaces the root; the person answers apart
+        {
+            let mut core = d.core();
+            let theirs = RecoveryPhrase::from_entropy(&[63; 32]);
+            core.replace_root(&root, &theirs, None).unwrap();
+            let hostile = core
+                .identity
+                .as_ref()
+                .unwrap()
+                .log
+                .replacement_of(&root.fingerprint())
+                .unwrap();
+            let mine = RecoveryPhrase::from_entropy(&[64; 32]);
+            core.replace_root(&root, &mine, Some(&hostile)).unwrap();
+            let me = core.identity.as_ref().unwrap().id();
+            assert_eq!(core.untrusted(&me), Some(crate::core::Untrusted::Contested));
+        }
+        for (lost, words) in [(true, None), (false, None), (true, Some(words.as_str()))] {
+            let why = remove_device(&d, api::Ref::Typed(&admin_hex), words, lost, false)
+                .await
+                .unwrap_err();
+            assert!(!why.is::<crate::recovery::NeedsWords>(), "{why:#}");
+            let why = why.to_string();
+            assert!(why.contains("manages your other devices"), "{why}");
+            assert!(why.contains("ask your guardians now"), "{why}");
+            assert!(
+                why.contains("recover you, starting on a new device"),
+                "{why}"
+            );
+            let by_name = remove_device_by_name(&d, &admin_hex, words, lost, false)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert_eq!(by_name, why);
+        }
+        assert!(d
+            .core()
+            .identity
+            .as_ref()
+            .unwrap()
+            .state()
+            .keys
+            .contains_key(&admin.key()));
+        // the person is told, in status too
+        let told = d.core().writes_wait().unwrap();
+        assert!(
+            told.contains("If a device of yours that manages the others was stolen"),
+            "{told}"
+        );
+        // a device that is not an admin: this admin device removes it. The
+        // encryption key stays the one from before the cut: no new one is
+        // written, which would be wrapped to the thief's root too.
+        let enc = |d: &Daemon| {
+            let core = d.core();
+            let st = core.identity.as_ref().unwrap().state();
+            st.encryption_key.as_ref().unwrap().entry
+        };
+        let before = enc(&d);
+        let entries = d.core().identity.as_ref().unwrap().all_entries().len();
+        let gone = remove_device(&d, api::Ref::Typed(&phone_hex), None, true, false)
+            .await
+            .unwrap();
+        assert_eq!(gone.dropped, 0);
+        let st = d.core().identity.as_ref().unwrap().state();
+        assert!(!st.keys.contains_key(&phone.key()) && st.contested);
+        assert_eq!(enc(&d), before);
+        let now = d.core().identity.as_ref().unwrap().all_entries().len();
+        assert_eq!(now, entries + 1, "the removal alone");
+    }
+
+    /// D305 (`remove-device` 4 `preview`): a preview answers what removing
+    /// a device would show, its carried work among it, and removes nothing;
+    /// it is refused as the removal would be. The phone's message was
+    /// carried by a fresh start: the preview and then the removal give
+    /// the same `carried`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_preview_of_a_removal_shows_it_and_removes_nothing() {
+        use cardinal_crypto::HybridKeyPair;
+        use cardinal_space::relationship;
+        let dir = tempfile::tempdir().unwrap();
+        let (paths, config) = crate::testing::set_up(dir.path());
+        // not run: a daemon at work writes on its own, such as whether this
+        // device helps others, and here what is written is counted
+        let d = Daemon::start(paths, config).await.unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let phone =
+            Arc::new(crate::keys::Keys::load_or_create(&other.path().join("device.key")).unwrap());
+        let g = {
+            let mut core = d.core();
+            let ident = core.identity.as_mut().unwrap();
+            let id = ident.id();
+            let enc = ident
+                .enc
+                .first()
+                .map(|k| HybridKeyPair::from_secret_bytes(&k.secret_bytes()));
+            let req = phone.device.request(&id, Power::Device).unwrap();
+            let e = ident
+                .log
+                .add_key(&d.keys.device.signing, &req, enc.as_ref())
+                .unwrap();
+            ident.record_own(&e).unwrap();
+            let listed = ident.log.list_space_key(&phone.device).unwrap();
+            ident.record_own(&listed).unwrap();
+            core.identity_updated();
+            let g = core.create_group("Choir", "Me", &[]).unwrap();
+            // the phone says something there, as the phone
+            let mine = std::mem::replace(&mut core.keys, phone.clone());
+            let c = relationship::conversation(core.spaces[&g].space.as_ref().unwrap()).unwrap();
+            let said = core.write_entry(&g, vec![relationship::create_message(c, "hi")]);
+            core.keys = mine;
+            said.unwrap();
+            g
+        };
+        let s = d.core().start_fresh(&*d.store, &g).unwrap().new;
+        // everything written, counted
+        let written = |d: &Daemon| {
+            let core = d.core();
+            let log = core.identity.as_ref().unwrap().all_entries().len();
+            let spaces: Vec<usize> = core
+                .spaces
+                .values()
+                .map(|h| h.space.as_ref().map_or(0, |sp| sp.dag().log_order().len()))
+                .collect();
+            (log, spaces)
+        };
+        let phone_hex = hex::encode(phone.key());
+        let before = written(&d);
+        let seen = remove_device(&d, api::Ref::Typed(&phone_hex), None, true, true)
+            .await
+            .unwrap();
+        assert_eq!(written(&d), before, "the preview wrote nothing");
+        let st = d.core().identity.as_ref().unwrap().state();
+        assert!(st.keys.contains_key(&phone.key()), "and removed nothing");
+        let carried = seen
+            .carried
+            .clone()
+            .expect("the phone's message was carried");
+        assert_eq!(carried.len(), 1);
+        assert_eq!(carried[0].group, s);
+        assert_eq!(carried[0].messages.len(), 1);
+        // refused as the removal would be, with nothing written
+        let me = hex::encode(d.keys.key());
+        let why = remove_device(&d, api::Ref::Typed(&me), None, true, true)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(why.contains("the device you are using"), "{why}");
+        assert_eq!(written(&d), before);
+        // the removal shows what the preview did
+        let gone = remove_device(&d, api::Ref::Typed(&phone_hex), None, true, false)
+            .await
+            .unwrap();
+        assert_eq!(gone.carried, seen.carried);
+        assert_eq!(gone.name, seen.name);
+        assert_eq!(gone.keys_added, seen.keys_added);
+        assert_eq!(gone.members_added, seen.members_added);
+        let st = d.core().identity.as_ref().unwrap().state();
+        assert!(!st.keys.contains_key(&phone.key()));
+    }
+
+    /// Whoever holds a removed device holds the person's discovery secret
+    /// and presence secret, and would recognize their other devices nearby
+    /// by them (`hosts.md#local-discovery`): a removal makes both anew, and
+    /// gives each trusted contact the new presence secret. The device was
+    /// told nothing of them, since the account's keys changed first.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_removal_makes_the_discovery_and_presence_secrets_anew() {
+        use cardinal_crypto::HybridKeyPair;
+        for lost in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let (paths, config) = crate::testing::set_up(dir.path());
+            let d = Daemon::start(paths, config).await.unwrap();
+            tokio::spawn(d.clone().run());
+            let phone = cardinal_identity::DeviceKeys::generate();
+            {
+                let mut core = d.core();
+                let ident = core.identity.as_mut().unwrap();
+                let id = ident.id();
+                let enc = ident
+                    .enc
+                    .first()
+                    .map(|k| HybridKeyPair::from_secret_bytes(&k.secret_bytes()));
+                let req = phone.request(&id, Power::Device).unwrap();
+                let e = ident
+                    .log
+                    .add_key(&d.keys.device.signing, &req, enc.as_ref())
+                    .unwrap();
+                ident.record_own(&e).unwrap();
+                core.identity_updated();
+            }
+            let acc = d.core().account_id().unwrap();
+            let presence: [u8; 32] = cardinal_crypto::random_bytes();
+            let op = crate::core::create_secret(crate::presence::PURPOSE, &presence);
+            d.write_and_push(&acc, vec![op]).unwrap();
+            let discovery = d.core().discovery_secret().unwrap();
+            assert_eq!(crate::presence::current(&d.core()), Some(presence));
+
+            let phone_hex = hex::encode(phone.key());
+            remove_device(&d, api::Ref::Typed(&phone_hex), None, lost, false)
+                .await
+                .unwrap();
+            let core = d.core();
+            let now = core.discovery_secret();
+            assert!(now.is_some_and(|s| s != discovery), "lost {lost}: {now:?}");
+            let held: Vec<[u8; 32]> = crate::presence::secrets(&core)
+                .into_iter()
+                .map(|(_, s)| s)
+                .collect();
+            assert!(!held.contains(&presence), "lost {lost}");
+        }
+    }
+
+    /// D310: a preview of a removal signs nothing, so it needs no words,
+    /// even of an admin device, whose removal asks for them; it is refused
+    /// as the removal would be for any other reason, wrong words among
+    /// them, and while contested. The way by name likewise.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_preview_of_a_removal_needs_no_words() {
+        use cardinal_crypto::{HybridKeyPair, RecoveryPhrase};
+        use cardinal_identity::DeviceKeys;
+        let dir = tempfile::tempdir().unwrap();
+        let (paths, config, words) = crate::testing::set_up_words(dir.path());
+        let d = Daemon::start(paths, config).await.unwrap();
+        tokio::spawn(d.clone().run());
+        let root = RecoveryPhrase::parse(&words).unwrap().root_signing_key();
+        let admin = DeviceKeys::generate();
+        {
+            let mut core = d.core();
+            let ident = core.identity.as_mut().unwrap();
+            let id = ident.id();
+            let enc = ident
+                .enc
+                .first()
+                .map(|k| HybridKeyPair::from_secret_bytes(&k.secret_bytes()));
+            let e = ident
+                .log
+                .add_key(
+                    &d.keys.device.signing,
+                    &admin.request(&id, Power::Admin).unwrap(),
+                    enc.as_ref(),
+                )
+                .unwrap();
+            ident.record_own(&e).unwrap();
+            core.identity_updated();
+        }
+        let admin_hex = hex::encode(admin.key());
+        let entries = |d: &Daemon| d.core().identity.as_ref().unwrap().all_entries().len();
+        let before = entries(&d);
+        // the removal asks for the words
+        let asked = remove_device(&d, api::Ref::Typed(&admin_hex), None, false, false)
+            .await
+            .unwrap_err();
+        assert!(asked.is::<crate::recovery::NeedsWords>(), "{asked:#}");
+        // its preview does not, either way, and removes nothing
+        for lost in [false, true] {
+            let seen = remove_device(&d, api::Ref::Typed(&admin_hex), None, lost, true)
+                .await
+                .unwrap();
+            assert_eq!(seen.dropped, 0);
+            assert!(!seen.name.is_empty());
+            let by_name = remove_device_by_name(&d, &admin_hex, None, lost, true)
+                .await
+                .unwrap();
+            assert_eq!(by_name["name"], seen.name.as_str());
+            assert_eq!(by_name["dropped"], 0);
+        }
+        // given, the words are the words: right, the same; wrong, refused
+        let seen = remove_device(&d, api::Ref::Typed(&admin_hex), Some(&words), true, true)
+            .await
+            .unwrap();
+        assert_eq!(seen.dropped, 0);
+        let wrong = RecoveryPhrase::from_entropy(&[7; 32])
+            .to_words()
+            .to_string();
+        let why = remove_device(&d, api::Ref::Typed(&admin_hex), Some(&wrong), true, true)
+            .await
+            .unwrap_err();
+        assert!(!why.is::<crate::recovery::NeedsWords>(), "{why:#}");
+        assert_eq!(entries(&d), before, "the previews wrote nothing");
+        assert!(d
+            .core()
+            .identity
+            .as_ref()
+            .unwrap()
+            .state()
+            .keys
+            .contains_key(&admin.key()));
+        // contested, an admin device is removed only by the guardians'
+        // recovery: its preview is refused as that removal is
+        {
+            let mut core = d.core();
+            let ident = core.identity.as_mut().unwrap();
+            let enc = ident
+                .enc
+                .first()
+                .map(|k| HybridKeyPair::from_secret_bytes(&k.secret_bytes()));
+            let named: Vec<([u8; 32], cardinal_crypto::HybridPublicKey)> = (0..2)
+                .map(|_| {
+                    let k = HybridKeyPair::generate();
+                    (cardinal_crypto::random_bytes(), k.public_key().clone())
+                })
+                .collect();
+            let e = ident
+                .log
+                .set_guardians(&root, &named, 2, 0, true, enc.as_ref())
+                .unwrap();
+            ident.record_own(&e).unwrap();
+            core.identity_updated();
+            let theirs = RecoveryPhrase::from_entropy(&[63; 32]);
+            core.replace_root(&root, &theirs, None).unwrap();
+            let hostile = core
+                .identity
+                .as_ref()
+                .unwrap()
+                .log
+                .replacement_of(&root.fingerprint())
+                .unwrap();
+            let mine = RecoveryPhrase::from_entropy(&[64; 32]);
+            core.replace_root(&root, &mine, Some(&hostile)).unwrap();
+        }
+        let why = remove_device(&d, api::Ref::Typed(&admin_hex), None, true, true)
+            .await
+            .unwrap_err();
+        assert!(!why.is::<crate::recovery::NeedsWords>(), "{why:#}");
+        assert!(
+            why.to_string().contains("manages your other devices"),
+            "{why}"
+        );
+        let by_name = remove_device_by_name(&d, &admin_hex, None, true, true)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(by_name, why.to_string());
     }
 }
 
@@ -4888,7 +6317,7 @@ fn find_device_by_name(d: &Daemon, who: &str) -> anyhow::Result<([u8; 32], Strin
         .copied()
         .collect();
     match matches.as_slice() {
-        [] => anyhow::bail!("no device called {who:?}; see `cardinal devices`"),
+        [] => anyhow::bail!("no device called {who:?} is in the list of your devices"),
         [k] => Ok((
             *k,
             names
@@ -4897,7 +6326,10 @@ fn find_device_by_name(d: &Daemon, who: &str) -> anyhow::Result<([u8; 32], Strin
                 .unwrap_or_else(|| account::short_key(k)),
         )),
         _ => {
-            anyhow::bail!("several devices match {who:?}; use the key shown by `cardinal devices`")
+            anyhow::bail!(
+                "several devices match {who:?}: name one by its key, as the list of your \
+                 devices shows it"
+            )
         }
     }
 }

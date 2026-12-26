@@ -274,7 +274,7 @@ pub async fn map(
                 ("NewInternalPort", port.to_string()),
                 ("NewInternalClient", client.to_string()),
                 ("NewEnabled", "1".into()),
-                ("NewPortMappingDescription", "Cardinal".into()),
+                ("NewPortMappingDescription", "Cardinal Contact".into()),
                 ("NewLeaseDuration", lease.to_string()),
             ],
         );

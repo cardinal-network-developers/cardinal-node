@@ -1,6 +1,6 @@
 //! Generates and checks `vectors/blob.json`.
 //!
-//! Run with `CARDINAL_WRITE_VECTORS=1` to rewrite the file after an
+//! Run with `CARDINAL2_WRITE_VECTORS=1` to rewrite the file after an
 //! intentional change; otherwise the test fails if the file differs from
 //! what this implementation produces.
 
@@ -16,12 +16,16 @@ fn check_or_write(name: &str, value: Json) {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../vectors")
         .join(name);
-    if std::env::var_os("CARDINAL_WRITE_VECTORS").is_some() {
+    if std::env::var_os("CARDINAL2_WRITE_VECTORS").is_some() {
         std::fs::write(&path, text).unwrap();
         return;
     }
-    let existing = std::fs::read_to_string(&path)
-        .unwrap_or_else(|e| panic!("{}: {e}; run with CARDINAL_WRITE_VECTORS=1", path.display()));
+    let existing = std::fs::read_to_string(&path).unwrap_or_else(|e| {
+        panic!(
+            "{}: {e}; run with CARDINAL2_WRITE_VECTORS=1",
+            path.display()
+        )
+    });
     assert!(
         existing == text,
         "{} is out of date with the implementation",
@@ -31,6 +35,12 @@ fn check_or_write(name: &str, value: Json) {
 
 fn hx(b: impl AsRef<[u8]>) -> String {
     hex::encode(b)
+}
+
+/// The text rendering of an encoding (`encoding.md#text-rendering`), for
+/// people, beside its hex: the strict form of `vectors/README.md`.
+fn tx(b: impl AsRef<[u8]>) -> String {
+    cardinal_encoding::decode(b.as_ref()).unwrap().to_string()
 }
 
 /// Deterministic test inputs: `BLAKE3("cardinal test vector " || label)`
@@ -77,7 +87,6 @@ fn blob_vectors() {
 
     // Small single chunk, with its full ciphertext.
     let hello = encrypt(&secret, b"hello, cardinal");
-    let public = encrypt(&ConvergenceSecret::public(), b"hello, cardinal");
     let empty_store = MemStore::new();
     let empty_ref = encode_bytes(b"", &secret, &empty_store).unwrap();
 
@@ -129,7 +138,7 @@ fn blob_vectors() {
     check_or_write(
         "blob.json",
         json!({
-            "description": "Blobs (blobs.md). gear[i] = first 8 bytes LE of BLAKE3(\"cardinal 1 gear\" || byte(i)) for i in 0..=255; gear_table_blake3 is BLAKE3 of the 256 entries as consecutive 8-byte little-endian words. Inputs are BLAKE3(\"cardinal test vector \" || label) extended to the given length. convergence secret = derive(\"convergence\", epoch key); key = BLAKE3.keyed_hash(secret, plaintext); ciphertext = ChaCha20-Poly1305(key, zero nonce, empty aad); id = BLAKE3(ciphertext). Index entry length for an index is the blob bytes it covers; an index naming level-L indexes has level L+1.",
+            "description": "Blobs (blobs.md). gear[i] = first 8 bytes LE of BLAKE3(\"cardinal 2 gear\" || byte(i)) for i in 0..=255; gear_table_blake3 is BLAKE3 of the 256 entries as consecutive 8-byte little-endian words. Inputs are BLAKE3(\"cardinal test vector \" || label) extended to the given length. convergence secret = derive(\"convergence\", epoch key); key = BLAKE3.keyed_hash(secret, plaintext); ciphertext = ChaCha20-Poly1305(key, zero nonce, empty aad); id = BLAKE3(ciphertext). Index entry length for an index is the blob bytes it covers; an index naming level-L indexes has level L+1. single_chunk.plaintext is the UTF-8 of \"hello, cardinal\".",
             "chunking": {
                 "min": MIN_SIZE,
                 "avg": AVG_SIZE,
@@ -143,14 +152,13 @@ fn blob_vectors() {
             "epoch_key": hx(epoch_key),
             "convergence_secret": hx(secret.as_bytes()),
             "single_chunk": {
-                "plaintext": "hello, cardinal",
+                "plaintext": hx(b"hello, cardinal"),
                 "key": hx(hello.key),
                 "ciphertext": hx(&hello.ciphertext),
                 "id": hx(hello.id),
-                "public_key": hx(public.key),
-                "public_id": hx(public.id),
             },
             "empty_blob_reference": hx(empty_ref.encode()),
+            "empty_blob_reference_text": tx(empty_ref.encode()),
             "pseudorandom": {
                 "label": "blob input",
                 "length": data.len(),
@@ -164,6 +172,7 @@ fn blob_vectors() {
                     "size": reference.size,
                     "levels": reference.levels,
                     "encoding": hx(reference.encode()),
+                    "encoding_text": tx(reference.encode()),
                 },
             },
             "zeros": {

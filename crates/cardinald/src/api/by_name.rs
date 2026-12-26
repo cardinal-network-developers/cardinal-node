@@ -225,6 +225,9 @@ pub type Unpaged = (u64, String, ErrorMore);
 /// a message alone is an error, `TOO_LARGE`, that says which item, by its
 /// place and its id: nothing is cut silently, and a client can ask for
 /// what comes after it.
+// What an error says grew with what leaving asks (round 1220b); an
+// unpaged answer is rare and goes at once to its reply.
+#[allow(clippy::result_large_err)]
 pub fn page(spec: &Request, req: &Json, mut reply: Json) -> Result<Json, Unpaged> {
     let Some(o) = reply.as_object_mut() else {
         return Ok(reply);
@@ -301,6 +304,7 @@ pub fn page(spec: &Request, req: &Json, mut reply: Json) -> Result<Json, Unpaged
             id => ErrorMore {
                 at: Some(at as u64),
                 id: id.and_then(Result::ok).map(Into::into),
+                ..ErrorMore::new()
             },
         };
         (
@@ -412,11 +416,6 @@ pub fn encode_reply(spec: &Request, reply: Result<&Json, (u64, &str)>) -> Vec<u8
         }
         Err((status, why)) => error_reply(status, why),
     }
-}
-
-/// An error reply that says more than why, typed.
-pub fn error_reply_with(status: u64, why: &str, more: &ErrorMore) -> Vec<u8> {
-    typed::error_message(status, why, more)
 }
 
 /// [`error_reply_with`] as it was by name, taking the fields of

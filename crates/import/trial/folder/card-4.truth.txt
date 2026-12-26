@@ -1,0 +1,47 @@
+[cardinal: Recipes]
+[page: 1]
+[recipe]
+name: Aunt Inger's Fish Pie
+minutes: 70
+serves: 5
+[ingredient]
+what: cod
+amount: 600 g
+[ingredient]
+what: smoked haddock
+amount: 200 g
+[ingredient]
+what: milk
+amount: 5 dl
+[ingredient]
+what: butter
+amount: 50 g
+[ingredient]
+what: flour
+amount: 4 tbsp
+[ingredient]
+what: eggs, hard boiled
+amount: 3
+[ingredient]
+what: potatoes
+amount: 1 kg
+[ingredient]
+what: nutmeg
+[ingredient]
+what: parsley
+amount: handful
+[step]
+words: Boil the potatoes & mash them with half the milk.
+[step]
+words: Poach the fish 7 min. in the rest of the milk. Keep the milk!
+[step]
+words: Melt butter, stir in flour, then the fish milk bit by bit, till it is thick. Nutmeg, salt.
+[step]
+words: Flake the fish in, with the parsley and the eggs in quarters.
+[step]
+words: Into the oval dish, mash on top, rough it up with a fork.
+[step]
+words: 190° for 35 min. until golden.
+[step]
+words: Good with peas. Can be made the day before, then 45 min.
+[end]

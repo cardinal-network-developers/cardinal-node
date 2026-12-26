@@ -2,11 +2,11 @@
 //! person's devices.
 
 use cardinal_crypto::{HybridKeyPair, RecoveryPhrase};
-use cardinal_encoding::Record;
+use cardinal_encoding::{Record, Value};
 use cardinal_identity::{Created, DeviceKeys, IdentityLog, Power};
 use cardinal_space::account::{self, Retention};
 use cardinal_space::files::{self, Content, FileKind, Files};
-use cardinal_space::relationship;
+use cardinal_space::{journal, relationship};
 use cardinal_space::{NodeKind, Profile, SealedEntry, Space, SpaceOp, ROOT};
 
 struct Person {
@@ -32,10 +32,11 @@ fn person(n: u8, extra_devices: usize) -> Person {
         let d = DeviceKeys::generate();
         log.add_key(
             &devices[0].signing,
-            &d.request(&log.id(), Power::Device),
+            &d.request(&log.id(), Power::Device).unwrap(),
             Some(&encryption),
         )
         .unwrap();
+        log.list_space_key(&d).unwrap();
         devices.push(d);
     }
     Person {
@@ -67,7 +68,7 @@ fn files_space_across_two_devices() {
     let (mut a, genesis) = Space::create(
         Profile::FILES,
         &p.log,
-        &d0.signing,
+        &d0.space,
         &[p.enc.public_key()],
         Some(1),
     )
@@ -82,7 +83,7 @@ fn files_space_across_two_devices() {
     let s = a
         .write(
             &p.log,
-            &d0.signing,
+            &d0.space,
             vec![
                 files::create_folder(ROOT, "docs"),
                 SpaceOp::create(
@@ -103,7 +104,7 @@ fn files_space_across_two_devices() {
     // now properly
     a.write(
         &p.log,
-        &d0.signing,
+        &d0.space,
         vec![files::create_folder(ROOT, "docs")],
         Some(3),
     )
@@ -112,7 +113,7 @@ fn files_space_across_two_devices() {
     let docs = files::created_node(&docs_entry, 0);
     a.write(
         &p.log,
-        &d0.signing,
+        &d0.space,
         vec![files::create_file(
             docs,
             "notes.txt",
@@ -133,14 +134,14 @@ fn files_space_across_two_devices() {
     // concurrent edits: a conflict, shown as a conflict copy
     a.write(
         &p.log,
-        &d0.signing,
+        &d0.space,
         vec![files::set_content(notes, &file(b"from a"))],
         Some(5),
     )
     .unwrap();
     b.write(
         &p.log,
-        &d1.signing,
+        &d1.space,
         vec![files::set_content(notes, &file(b"from b"))],
         Some(6),
     )
@@ -176,7 +177,7 @@ fn files_space_across_two_devices() {
     // editing the main file settles the conflict
     a.write(
         &p.log,
-        &d0.signing,
+        &d0.space,
         vec![files::set_content(notes, &file(b"merged"))],
         Some(7),
     )
@@ -190,7 +191,7 @@ fn files_space_across_two_devices() {
     // a move that would make a cycle is skipped
     a.write(
         &p.log,
-        &d0.signing,
+        &d0.space,
         vec![
             files::create_folder(docs, "inner"),
             SpaceOp::mv(docs, files::created_node(&[0; 32], 0), "x"),
@@ -205,7 +206,7 @@ fn files_space_across_two_devices() {
     );
     a.write(
         &p.log,
-        &d0.signing,
+        &d0.space,
         vec![files::create_folder(docs, "inner")],
         None,
     )
@@ -213,7 +214,7 @@ fn files_space_across_two_devices() {
     let inner = files::created_node(a.dag().log_order().last().unwrap(), 0);
     a.write(
         &p.log,
-        &d0.signing,
+        &d0.space,
         vec![SpaceOp::mv(docs, inner, "docs")],
         None,
     )
@@ -222,11 +223,11 @@ fn files_space_across_two_devices() {
 
     // delete yields to concurrent work: b edits while a deletes the folder
     sync(&a, &mut b, &enc1);
-    a.write(&p.log, &d0.signing, vec![SpaceOp::delete(docs)], None)
+    a.write(&p.log, &d0.space, vec![SpaceOp::delete(docs)], None)
         .unwrap();
     b.write(
         &p.log,
-        &d1.signing,
+        &d1.space,
         vec![files::set_content(notes, &file(b"still editing"))],
         None,
     )
@@ -241,11 +242,11 @@ fn files_space_across_two_devices() {
     assert_eq!(st.conflicts().len(), 1);
 
     // an uncontested delete, then restore
-    a.write(&p.log, &d0.signing, vec![SpaceOp::delete(docs)], None)
+    a.write(&p.log, &d0.space, vec![SpaceOp::delete(docs)], None)
         .unwrap();
     assert!(a.state().node(&notes).unwrap().deleted);
     assert!(Files::new(&a).list(&ROOT).is_empty());
-    a.write(&p.log, &d0.signing, vec![SpaceOp::restore(docs)], None)
+    a.write(&p.log, &d0.space, vec![SpaceOp::restore(docs)], None)
         .unwrap();
     assert!(!a.state().node(&notes).unwrap().deleted);
     assert_eq!(Files::new(&a).list(&ROOT).len(), 1);
@@ -259,25 +260,23 @@ fn files_space_across_two_devices() {
 #[test]
 fn removed_device_and_rotation() {
     let mut p = person(2, 1);
-    let d0 = DeviceKeys {
-        signing: cardinal_crypto::SigningKey::from_seed(&p.devices[0].signing.seed()),
-        link: HybridKeyPair::from_secret_bytes(&p.devices[0].link.secret_bytes()),
+    let copy = |d: &DeviceKeys| DeviceKeys {
+        signing: cardinal_crypto::DeviceKey::from_seed(&d.signing.seed()),
+        space: cardinal_crypto::SigningKey::from_seed(&d.space.seed()),
+        link: HybridKeyPair::from_secret_bytes(&d.link.secret_bytes()),
     };
-    let d1 = DeviceKeys {
-        signing: cardinal_crypto::SigningKey::from_seed(&p.devices[1].signing.seed()),
-        link: HybridKeyPair::from_secret_bytes(&p.devices[1].link.secret_bytes()),
-    };
+    let (d0, d1) = (copy(&p.devices[0]), copy(&p.devices[1]));
     let (mut a, _) = Space::create(
         Profile::FILES,
         &p.log,
-        &d0.signing,
+        &d0.space,
         &[p.enc.public_key()],
         None,
     )
     .unwrap();
     a.write(
         &p.log,
-        &d1.signing,
+        &d1.space,
         vec![files::create_folder(ROOT, "x")],
         None,
     )
@@ -292,7 +291,7 @@ fn removed_device_and_rotation() {
     p.log.remove_key(&d0.signing, &d1.key()).unwrap();
     let new_enc = HybridKeyPair::generate();
     p.log
-        .set_encryption_key(&d0.signing, &new_enc, Some(&p.enc))
+        .set_encryption_key(&d0.signing, &new_enc, std::slice::from_ref(&p.enc))
         .unwrap();
     p.enc = new_enc;
     a.set_identity(p.log.state());
@@ -303,8 +302,8 @@ fn removed_device_and_rotation() {
     // a keep op by an honest device keeps it
     a.write(
         &p.log,
-        &d0.signing,
-        vec![SpaceOp::keep(d1.key(), &[by_d1])],
+        &d0.space,
+        vec![SpaceOp::keep(d1.space_key(), &[by_d1])],
         None,
     )
     .unwrap();
@@ -316,7 +315,7 @@ fn removed_device_and_rotation() {
     // rotation wraps the new epoch to the new identity key only, and
     // carries the old epoch's key
     let (sealed, key) = a
-        .rotate(&p.log, &d0.signing, &[p.enc.public_key()], vec![], None)
+        .rotate(&p.log, &d0.space, &[p.enc.public_key()], vec![], None)
         .unwrap();
     assert_eq!(a.current_epoch(), Some(key.id()));
     assert_ne!(key.id(), epoch0);
@@ -332,7 +331,7 @@ fn removed_device_and_rotation() {
     let late = a
         .write(
             &p.log,
-            &d1.signing,
+            &d1.space,
             vec![files::create_folder(ROOT, "late")],
             None,
         )
@@ -354,7 +353,7 @@ fn an_answer_an_earlier_version_kept_in_the_account_is_not_read() {
     let (mut acct, _) = Space::create(
         Profile::ACCOUNT,
         &p.log,
-        &d0.signing,
+        &d0.space,
         &[p.enc.public_key()],
         None,
     )
@@ -370,9 +369,9 @@ fn an_answer_an_earlier_version_kept_in_the_account_is_not_read() {
         old(choir, "Choir", false),
         account::create_space(&[9; 32], "Band"),
     ];
-    let (made, _) = acct.write_entry(&p.log, &d0.signing, ops, None).unwrap();
+    let (made, _) = acct.write_entry(&p.log, &d0.space, ops, None).unwrap();
     let refuse = account::set_field(files::created_node(&made, 0), REFUSED, true);
-    acct.write(&p.log, &d0.signing, vec![refuse], None).unwrap();
+    acct.write(&p.log, &d0.space, vec![refuse], None).unwrap();
     let mut read: Vec<(String, bool)> = account::spaces(acct.state())
         .into_iter()
         .map(|s| (s.name, s.declined))
@@ -389,7 +388,7 @@ fn account_space_devices_and_placements() {
     let (mut acct, _) = Space::create(
         Profile::ACCOUNT,
         &p.log,
-        &d0.signing,
+        &d0.space,
         &[p.enc.public_key()],
         None,
     )
@@ -397,7 +396,7 @@ fn account_space_devices_and_placements() {
     let files_space = [9u8; 32];
     acct.write(
         &p.log,
-        &d0.signing,
+        &d0.space,
         vec![
             account::create_device(&d0.key(), "laptop", false, false),
             account::create_device(&p.devices[1].key(), "server", true, true),
@@ -410,7 +409,7 @@ fn account_space_devices_and_placements() {
     let space_node = files::created_node(&e, 2);
     acct.write(
         &p.log,
-        &d0.signing,
+        &d0.space,
         vec![account::create_placement(
             space_node,
             &d0.key(),
@@ -461,7 +460,7 @@ fn account_space_devices_and_placements() {
             _ => unreachable!(),
         })
         .collect();
-    let (odd_entry, _) = acct.write_entry(&p.log, &d0.signing, odd, None).unwrap();
+    let (odd_entry, _) = acct.write_entry(&p.log, &d0.space, odd, None).unwrap();
     assert!(acct.state().is_accepted(&odd_entry));
     let after = cardinal_encoding::Value::as_list(acct.state().canonical().get(1).unwrap())
         .unwrap()
@@ -478,7 +477,7 @@ fn account_space_devices_and_placements() {
     // not is malformed, and no placement (D85).
     acct.write(
         &p.log,
-        &d0.signing,
+        &d0.space,
         vec![
             account::create_placement_keeping(
                 space_node,
@@ -520,13 +519,13 @@ fn a_node_of_any_kind_anywhere_is_kept_and_not_shown() {
     let (mut a, genesis) = Space::create(
         Profile::FILES,
         &p.log,
-        &d0.signing,
+        &d0.space,
         &[p.enc.public_key()],
         None,
     )
     .unwrap();
     let write = |a: &mut Space, ops: Vec<SpaceOp>| {
-        let (id, _) = a.write_entry(&p.log, &d0.signing, ops, None).unwrap();
+        let (id, _) = a.write_entry(&p.log, &d0.space, ops, None).unwrap();
         assert!(a.validity().is_valid(&id));
         assert!(a.state().is_accepted(&id), "not accepted for state");
         id
@@ -660,7 +659,7 @@ fn a_node_of_any_kind_anywhere_is_kept_and_not_shown() {
     // apply an op they do not know, and the entry stays out of the state.
     let unknown_op = SpaceOp::from_record(Record::new().with(0, 40u32));
     let (id, _) = a
-        .write_entry(&p.log, &d0.signing, vec![unknown_op], None)
+        .write_entry(&p.log, &d0.space, vec![unknown_op], None)
         .unwrap();
     assert!(a.validity().is_valid(&id) && !a.state().is_accepted(&id));
 }
@@ -682,7 +681,7 @@ fn display_names_are_unique() {
     let (mut a, _) = Space::create(
         Profile::FILES,
         &p.log,
-        &d0.signing,
+        &d0.space,
         &[p.enc.public_key()],
         Some(1),
     )
@@ -690,7 +689,7 @@ fn display_names_are_unique() {
     for name in ["c", "c (2)", "c", "c.txt", "c.txt"] {
         a.write(
             &p.log,
-            &d0.signing,
+            &d0.space,
             vec![files::create_folder(ROOT, name)],
             Some(2),
         )
@@ -705,6 +704,119 @@ fn display_names_are_unique() {
 }
 
 #[test]
+fn every_name_shown_is_one_a_disk_can_hold() {
+    // One name with a slash in it, and the whole folder cannot be listed.
+    let p = person(4, 0);
+    let d0 = &p.devices[0];
+    let (mut a, _) = Space::create(
+        Profile::FILES,
+        &p.log,
+        &d0.space,
+        &[p.enc.public_key()],
+        None,
+    )
+    .unwrap();
+    let long = format!("{}.txt", "\u{e9}".repeat(200));
+    let mut write = |ops| a.write_entry(&p.log, &d0.space, ops, None).unwrap().0;
+    for name in ["a-b", "a/b", "", "..", "nul\0", &long, &long] {
+        write(vec![files::create_folder(ROOT, name)]);
+    }
+    let made = write(vec![files::create_file(
+        ROOT,
+        "f.md",
+        &file(b"1"),
+        0o644,
+        None,
+    )]);
+    let f = files::created_node(&made, 0);
+    let beside = |n: u8| SpaceOp::set_beside(f, files::FILE_CONTENT, Some(file(&[n]).to_value()));
+    write(vec![beside(2), beside(3)]);
+
+    let view = Files::with_device_names(&a, |_| "Kitchen/Laptop: \"A\"\\B\n".to_owned());
+    let names: Vec<String> = view.list(&ROOT).into_iter().map(|e| e.name).collect();
+    for n in &names {
+        assert!(!n.contains(['/', '\0']) && n.len() <= 255, "{n:?}");
+        assert!(!matches!(n.as_str(), "" | "." | ".."));
+        assert!(view.resolve(n).is_some(), "{n:?} opens");
+    }
+    let e = "\u{e9}";
+    let long = [
+        format!("{} (2).txt", e.repeat(123)),
+        format!("{}.txt", e.repeat(125)),
+    ];
+    let want = [
+        "_",
+        "_..",
+        "a-b",
+        "a-b (2)",
+        "f (conflict, Kitchen-Laptop- -A--B- 2).md",
+        "f (conflict, Kitchen-Laptop- -A--B-).md",
+        "f.md",
+        "nul-",
+        &long[0],
+        &long[1],
+    ];
+    assert_eq!(names, want);
+}
+
+#[test]
+fn a_version_of_a_file_in_conflict_is_dropped_or_replaced_alone() {
+    let p = person(5, 0);
+    let d0 = &p.devices[0];
+    let (mut a, _) = Space::create(
+        Profile::FILES,
+        &p.log,
+        &d0.space,
+        &[p.enc.public_key()],
+        None,
+    )
+    .unwrap();
+    let write = |a: &mut Space, ops| a.write_entry(&p.log, &d0.space, ops, None).unwrap().0;
+    let made = write(
+        &mut a,
+        vec![files::create_file(ROOT, "f", &file(b"1"), 0o644, None)],
+    );
+    let f = files::created_node(&made, 0);
+    let beside = |text: &[u8]| {
+        let value = Some(file(text).to_value());
+        SpaceOp::set_beside(f, files::FILE_CONTENT, value)
+    };
+    write(&mut a, vec![beside(b"2"), beside(b"3")]);
+    write(&mut a, vec![beside(b"4")]);
+    let held = |a: &Space| -> Vec<Content> {
+        let versions = Files::new(a).content(&f).into_iter();
+        versions.map(|v| v.content.unwrap()).collect()
+    };
+    let id = |a: &Space, k: usize| Files::new(a).content(&f)[k].id();
+    assert_eq!(held(&a), [b"1", b"2", b"3", b"4"].map(|b| file(b)));
+
+    // one of two that the same entry wrote
+    let gone = id(&a, 1);
+    let ops = Files::new(&a).without_versions(&f, |v| *v == gone, None);
+    write(&mut a, ops);
+    assert_eq!(held(&a), [b"1", b"3", b"4"].map(|b| file(b)));
+    // the one shown, with another put in its place
+    let (gone, last) = (id(&a, 2), id(&a, 0));
+    let ops = Files::new(&a).without_versions(&f, |v| *v == gone, Some(last));
+    write(&mut a, ops);
+    assert_eq!(held(&a), [b"3", b"1"].map(|b| file(b)));
+    // a save over the one shown
+    let ops = Files::new(&a).replace_version(&f, Some(id(&a, 1)), &file(b"5"));
+    write(&mut a, ops);
+    assert_eq!(held(&a), [b"3", b"5"].map(|b| file(b)));
+    // the last but one
+    let gone = id(&a, 1);
+    let ops = Files::new(&a).without_versions(&f, |v| *v == gone, None);
+    write(&mut a, ops);
+    assert_eq!(held(&a), [file(b"3")]);
+    // a version it has no longer, and the only one it has
+    let only = id(&a, 0);
+    let files = Files::new(&a);
+    assert!(files.without_versions(&f, |v| *v == gone, None).is_empty());
+    assert!(files.without_versions(&f, |v| *v == only, None).is_empty());
+}
+
+#[test]
 fn a_relationship_has_two_writers_no_owner_and_a_conversation() {
     let ana = person(11, 0);
     let bo = person(12, 0);
@@ -712,7 +824,7 @@ fn a_relationship_has_two_writers_no_owner_and_a_conversation() {
     let (mut a, genesis) = Space::create_with(
         Profile::RELATIONSHIP,
         &ana.log,
-        &ana.devices[0].signing,
+        &ana.devices[0].space,
         &[ana.enc.public_key(), bo.enc.public_key()],
         relationship::genesis_ops(ana.log.id(), bo.log.id()),
         None,
@@ -737,22 +849,28 @@ fn a_relationship_has_two_writers_no_owner_and_a_conversation() {
     assert_eq!(relationship::conversation(&b), Some(c));
 
     // Each writes, and each reads what the other wrote, in the same order.
-    // What Bo writes counts once his identity log is held, and not before.
+    // What Bo writes is taken once his identity log is held, and not
+    // before: it is not stored until then, and taken when it comes again
+    // (D207).
     let hi = relationship::create_message(c, "hello");
     let sealed = a
-        .write(&ana.log, &ana.devices[0].signing, vec![hi], Some(1))
+        .write(&ana.log, &ana.devices[0].space, vec![hi], Some(1))
         .unwrap();
     b.receive(sealed, &[&bo.enc]).unwrap();
     let back = relationship::create_message(c, "hello yourself");
     let sealed = b
-        .write(&bo.log, &bo.devices[0].signing, vec![back], Some(2))
+        .write(&bo.log, &bo.devices[0].space, vec![back], Some(2))
         .unwrap();
     assert_eq!(relationship::messages(&b).len(), 1);
     b.set_identity(bo.log.state());
     assert_eq!(relationship::messages(&b).len(), 2);
-    a.receive(sealed, &[&ana.enc]).unwrap();
+    assert!(matches!(
+        a.receive(sealed.clone(), &[&ana.enc]),
+        Err(cardinal_space::Error::KeyNotListed(_))
+    ));
     assert_eq!(relationship::messages(&a).len(), 1);
     a.set_identity(bo.log.state());
+    a.receive(sealed, &[&ana.enc]).unwrap();
     let said: Vec<(_, String)> = relationship::messages(&a)
         .into_iter()
         .map(|m| (m.author, m.text))
@@ -778,13 +896,18 @@ fn a_relationship_has_two_writers_no_owner_and_a_conversation() {
     let (id, s) = c2
         .write_entry(
             &stranger.log,
-            &stranger.devices[0].signing,
+            &stranger.devices[0].space,
             vec![forged],
             None,
         )
         .unwrap();
-    a.receive(s, &[&ana.enc]).unwrap();
+    // not stored until the stranger's log is held (D207)
+    assert!(matches!(
+        a.receive(s.clone(), &[&ana.enc]),
+        Err(cardinal_space::Error::KeyNotListed(_))
+    ));
     a.set_identity(stranger.log.state());
+    a.receive(s, &[&ana.enc]).unwrap();
     // the stranger's signature is the stranger's, and nobody added them
     assert!(a.validity().author_ok.contains(&id) && !a.validity().is_valid(&id));
     assert_eq!(relationship::messages(&a).len(), 2);
@@ -798,14 +921,14 @@ fn a_relationship_has_two_writers_no_owner_and_a_conversation() {
     // no role, whoever writes it, and both may go on writing.
     let add = SpaceOp::add_member(stranger.log.id(), cardinal_space::entry::READER);
     let (added, _) = a
-        .write_entry(&ana.log, &ana.devices[0].signing, vec![add], None)
+        .write_entry(&ana.log, &ana.devices[0].space, vec![add], None)
         .unwrap();
     assert!(!a.validity().is_valid(&added));
     let (named, _) = a
         .write_entry(
             &ana.log,
-            &ana.devices[0].signing,
-            vec![SpaceOp::succeed([5; 32])],
+            &ana.devices[0].space,
+            vec![SpaceOp::succeed_naming([5; 32], &[], [0; 32])],
             None,
         )
         .unwrap();
@@ -817,8 +940,8 @@ fn a_relationship_has_two_writers_no_owner_and_a_conversation() {
     let (theirs, sealed) = b
         .write_entry(
             &bo.log,
-            &bo.devices[0].signing,
-            vec![SpaceOp::succeed([5; 32])],
+            &bo.devices[0].space,
+            vec![SpaceOp::succeed_naming([5; 32], &[], [0; 32])],
             None,
         )
         .unwrap();
@@ -828,7 +951,7 @@ fn a_relationship_has_two_writers_no_owner_and_a_conversation() {
     assert!(!a.ended() && !b.ended());
     let more = relationship::create_message(c, "anyone there?");
     let (id, _) = a
-        .write_entry(&ana.log, &ana.devices[0].signing, vec![more], None)
+        .write_entry(&ana.log, &ana.devices[0].space, vec![more], None)
         .unwrap();
     assert!(a.validity().is_valid(&id));
     let rules = cardinal_space::validity::by_rules(a.dag(), &all).unwrap();
@@ -847,28 +970,23 @@ fn the_canonical_state_says_in_what_order_and_when_nodes_were_made() {
     let (mut a, _) = Space::create(
         Profile::FILES,
         &p.log,
-        &d0.signing,
+        &d0.space,
         &[p.enc.public_key()],
         None,
     )
     .unwrap();
     let folder = |name: &str| files::create_folder(ROOT, name);
     let (first, _) = a
-        .write_entry(
-            &p.log,
-            &d0.signing,
-            vec![folder("b"), folder("a")],
-            Some(100),
-        )
+        .write_entry(&p.log, &d0.space, vec![folder("b"), folder("a")], Some(100))
         .unwrap();
     let (second, _) = a
-        .write_entry(&p.log, &d0.signing, vec![folder("c")], None)
+        .write_entry(&p.log, &d0.space, vec![folder("c")], None)
         .unwrap();
     // deleted, a node keeps its place
     let made = |e, i| cardinal_space::entry::derived_id(&e, i);
     a.write(
         &p.log,
-        &d0.signing,
+        &d0.space,
         vec![SpaceOp::delete(made(first, 0))],
         Some(300),
     )
@@ -901,7 +1019,7 @@ fn a_restore_brings_back_what_its_delete_took_and_nothing_else() {
     let (mut a, genesis) = Space::create(
         Profile::FILES,
         &p.log,
-        &d0.signing,
+        &d0.space,
         &[p.enc.public_key()],
         None,
     )
@@ -910,7 +1028,7 @@ fn a_restore_brings_back_what_its_delete_took_and_nothing_else() {
     let genesis = SealedEntry::decode(&genesis.encode()).unwrap();
     let mut b = Space::open_genesis(&genesis, &[&enc1], Some(p.log.state())).unwrap();
     let write = |s: &mut Space, d: &DeviceKeys, ops: Vec<SpaceOp>| {
-        s.write_entry(&p.log, &d.signing, ops, None).unwrap().0
+        s.write_entry(&p.log, &d.space, ops, None).unwrap().0
     };
     let made = write(&mut a, d0, vec![files::create_folder(ROOT, "Trip")]);
     let trip = files::created_node(&made, 0);
@@ -992,7 +1110,7 @@ fn a_delete_of_what_is_deleted_does_nothing() {
     let (mut a, genesis) = Space::create(
         Profile::FILES,
         &p.log,
-        &d0.signing,
+        &d0.space,
         &[p.enc.public_key()],
         None,
     )
@@ -1001,7 +1119,7 @@ fn a_delete_of_what_is_deleted_does_nothing() {
     let genesis = SealedEntry::decode(&genesis.encode()).unwrap();
     let mut b = Space::open_genesis(&genesis, &[&enc1], Some(p.log.state())).unwrap();
     let write = |s: &mut Space, d: &DeviceKeys, ops: Vec<SpaceOp>| {
-        s.write_entry(&p.log, &d.signing, ops, None).unwrap().0
+        s.write_entry(&p.log, &d.space, ops, None).unwrap().0
     };
     let deleted = |s: &Space, n: &cardinal_space::NodeId| s.state().node(n).unwrap().deleted;
     let every_way = |s: &Space| {
@@ -1099,16 +1217,13 @@ fn written_beside_supersedes_and_deletes_nothing() {
     let (mut a, _) = Space::create(
         Profile::FILES,
         &p.log,
-        &d0.signing,
+        &d0.space,
         &[p.enc.public_key()],
         None,
     )
     .unwrap();
-    let write = |a: &mut Space, op: SpaceOp| {
-        a.write_entry(&p.log, &d0.signing, vec![op], None)
-            .unwrap()
-            .0
-    };
+    let write =
+        |a: &mut Space, op: SpaceOp| a.write_entry(&p.log, &d0.space, vec![op], None).unwrap().0;
     let made = write(
         &mut a,
         files::create_file(ROOT, "f", &file(b"v1"), 0o644, None),
@@ -1177,7 +1292,7 @@ fn no_space_is_public() {
     let (mut a, genesis) = Space::create(
         Profile::FILES,
         &p.log,
-        &d0.signing,
+        &d0.space,
         &[p.enc.public_key()],
         None,
     )
@@ -1186,7 +1301,7 @@ fn no_space_is_public() {
     let (set, sealed_set) = a
         .write_entry(
             &p.log,
-            &d0.signing,
+            &d0.space,
             vec![files::create_folder(ROOT, "x")],
             None,
         )
@@ -1220,7 +1335,8 @@ fn history_is_always_shared() {
     let start = Record::new()
         .with(0, 1u32)
         .with(1, 4u32)
-        .with(2, Record::new().with(1, false));
+        .with(2, Record::new().with(1, false))
+        .with(5, cardinal_space::entry::draft_protocol());
     let epoch0 = EpochKey::generate();
     let wraps = vec![epoch0.wrap(ana.enc.public_key())];
     let g = SpaceEntryBuilder::genesis(
@@ -1234,14 +1350,14 @@ fn history_is_always_shared() {
         cardinal_space::group::OWNER,
     ))
     .wraps(&wraps)
-    .sign(&dev.signing)
+    .sign(&dev.space)
     .unwrap();
     let genesis = SealedEntry::seal(&g, &epoch0, Some(wraps)).unwrap();
     let mut a = Space::open_genesis(&genesis, &[&ana.enc], Some(ana.log.state())).unwrap();
     assert!(a.validity().is_valid(&a.id()));
     a.write(
         &ana.log,
-        &dev.signing,
+        &dev.space,
         vec![files::create_folder(ROOT, "before")],
         None,
     )
@@ -1251,7 +1367,7 @@ fn history_is_always_shared() {
     let added = a
         .add_members(
             &ana.log,
-            &dev.signing,
+            &dev.space,
             &[(ben.log.id(), writer, ben.enc.public_key())],
             vec![],
             None,
@@ -1272,7 +1388,7 @@ fn history_is_always_shared() {
     let (_, k1) = a
         .rotate(
             &ana.log,
-            &dev.signing,
+            &dev.space,
             &[ana.enc.public_key(), ben.enc.public_key()],
             vec![],
             None,
@@ -1280,7 +1396,7 @@ fn history_is_always_shared() {
         .unwrap();
     a.add_members(
         &ana.log,
-        &dev.signing,
+        &dev.space,
         &[(cy.log.id(), writer, cy.enc.public_key())],
         vec![],
         None,
@@ -1309,25 +1425,27 @@ fn history_is_always_shared() {
             .with(1, Record::new().with(1, true)),
     );
     let (set, _) = a
-        .write_entry(&ana.log, &dev.signing, vec![old], None)
+        .write_entry(&ana.log, &dev.space, vec![old], None)
         .unwrap();
     assert!(!a.validity().is_valid(&set));
 }
 
 /// D112 (`spaces.md#control-operations`, `evolution.md#a-base-a-device-does-not-know`):
-/// a space speaks the base its genesis names, or this specification's
-/// where it names none. One naming a base this software does not know is
-/// not accepted: it does not open, by its wraps or by keys learned
-/// elsewhere.
+/// a space speaks the base its genesis names. One naming a base this
+/// software does not know is not accepted: it does not open, by its wraps
+/// or by keys learned elsewhere. No genesis is implicit
+/// (`evolution.md#declaring-what-you-speak`): one that names no base is
+/// malformed, and no entry is made or read of it.
 #[test]
 fn a_space_of_a_base_this_software_does_not_know() {
     use cardinal_space::{EpochKey, Keyring, SpaceEntryBuilder};
     let p = person(41, 0);
     let dev = &p.devices[0];
-    let genesis = |base: Option<[u8; 32]>| {
+    let one = cardinal_identity::suites::space_suite_1();
+    let genesis = |protocol: Option<Record>| {
         let mut start = Record::new().with(0, 1u32).with(1, 4u32);
-        if let Some(b) = base {
-            start.insert(5, Record::new().with(1, b));
+        if let Some(p) = protocol {
+            start.insert(5, p);
         }
         let epoch = EpochKey::generate();
         let wraps = vec![epoch.wrap(p.enc.public_key())];
@@ -1342,16 +1460,34 @@ fn a_space_of_a_base_this_software_does_not_know() {
             cardinal_space::group::OWNER,
         ))
         .wraps(&wraps)
-        .sign(&dev.signing)
-        .unwrap();
-        (SealedEntry::seal(&g, &epoch, Some(wraps)).unwrap(), epoch)
+        .sign(&dev.space);
+        g.map(|g| (SealedEntry::seal(&g, &epoch, Some(wraps)).unwrap(), epoch))
     };
-    for base in [None, Some([0; 32])] {
-        let (g, _) = genesis(base);
-        let sp = Space::open_genesis(&g, &[&p.enc], Some(p.log.state())).unwrap();
-        assert!(sp.validity().is_valid(&sp.id()), "{base:?}");
-    }
-    let (g, epoch) = genesis(Some([9; 32]));
+    let named = |base: [u8; 32], suite: Option<[u8; 32]>| {
+        Some(Record::new().with(1, base).with_opt(3, suite))
+    };
+    let (g, _) = genesis(named([0; 32], Some(one))).unwrap();
+    let sp = Space::open_genesis(&g, &[&p.enc], Some(p.log.state())).unwrap();
+    assert!(sp.validity().is_valid(&sp.id()));
+    assert!(matches!(
+        genesis(None),
+        Err(cardinal_space::Error::Malformed(
+            "a genesis names its protocol"
+        ))
+    ));
+    // a genesis of this base names its suite (D136): one that does not is
+    // malformed, and one naming a suite this software does not read is
+    // held, not accepted
+    assert!(matches!(
+        genesis(named([0; 32], None)),
+        Err(cardinal_space::Error::Malformed(
+            "a genesis names its suite"
+        ))
+    ));
+    let (g, _) = genesis(named([0; 32], Some([7; 32]))).unwrap();
+    let refused = Space::open_genesis(&g, &[&p.enc], Some(p.log.state()));
+    assert!(matches!(refused, Err(cardinal_space::Error::UnknownSuite(s)) if s == [7; 32]));
+    let (g, epoch) = genesis(named([9; 32], None)).unwrap();
     let refused = Space::open_genesis(&g, &[&p.enc], Some(p.log.state()));
     assert!(matches!(refused, Err(cardinal_space::Error::UnknownBase(b)) if b == [9; 32]));
     let mut ring = Keyring::new();
@@ -1361,6 +1497,147 @@ fn a_space_of_a_base_this_software_does_not_know() {
         refused,
         Err(cardinal_space::Error::UnknownBase(_))
     ));
+}
+
+/// D121 (`profiles.md#not-in-base-1`): account kinds 8, `storage label`,
+/// and 9, `token`, are not in base 1 (12 is, since D164). Nothing here
+/// writes them; one another device wrote is a node of a kind this software
+/// does not know: kept in the state, and read as nothing by every reading
+/// of the account.
+#[test]
+fn account_kinds_outside_base_1_are_kept_and_read_as_nothing() {
+    let p = person(43, 0);
+    let dev = &p.devices[0];
+    let (mut a, _) = Space::create(
+        Profile::ACCOUNT,
+        &p.log,
+        &dev.space,
+        &[p.enc.public_key()],
+        None,
+    )
+    .unwrap();
+    let id = [7u8; 32];
+    let ops = vec![
+        SpaceOp::create(
+            NodeKind::Uint(8),
+            ROOT,
+            "storage label",
+            Record::new().with(1, [1u8; 32]).with(2, id).with(3, 0u64),
+        ),
+        SpaceOp::create(
+            NodeKind::Uint(9),
+            ROOT,
+            "token",
+            Record::new().with(1, [2u8; 16]).with(2, id),
+        ),
+    ];
+    let before = a.state().canonical();
+    a.write(&p.log, &dev.space, ops, None).unwrap();
+    let kept: Vec<u64> = a
+        .state()
+        .children(&ROOT)
+        .iter()
+        .filter_map(|n| match n.kind {
+            NodeKind::Uint(k) => Some(k),
+            NodeKind::Named(_) => None,
+        })
+        .collect();
+    for k in [8, 9] {
+        assert!(kept.contains(&k), "kind {k} is kept: {kept:?}");
+    }
+    assert_ne!(a.state().canonical(), before);
+    let st = a.state();
+    assert!(account::contacts(st).is_empty());
+    assert!(account::spaces(st).is_empty());
+    assert!(account::hosts(st).is_empty());
+    assert!(account::invitations(st).is_empty());
+    assert!(account::personas(st).is_empty());
+    assert!(account::devices(st).is_empty());
+    // and nothing this software defines is numbered 8 or 9
+    for k in [
+        account::CONTACT,
+        account::SPACE,
+        account::HOST,
+        account::DEVICE,
+        account::SECRET,
+        account::SETTING,
+        account::PLACEMENT,
+        account::INVITATION,
+        account::INVITATION_USE,
+        account::SELF,
+        account::NOT_THIS_HOST,
+        account::NETWORK,
+        account::PERSONA,
+        account::GUARDIANS,
+        account::JOURNAL,
+    ] {
+        assert!(![8, 9].contains(&k), "kind {k}");
+    }
+}
+
+/// D116 (`evolution.md#the-base-is-frozen`): software made to a draft
+/// names the zero base in the protocol record of every genesis it writes,
+/// a space's as well as an identity's, and never leaves the record out.
+/// A space's names space suite 1 too, in field 3, by its draft name
+/// (D136); an identity's names no suite.
+#[test]
+fn every_genesis_written_here_names_the_zero_base() {
+    use cardinal_space::entry::{draft_protocol, Succession};
+    use cardinal_space::{EpochKey, SpaceOpBody, State};
+    let p = person(42, 0);
+    let dev = &p.devices[0];
+    let named = |sp: &Space| {
+        let g = sp.entry(&sp.id()).expect("its genesis");
+        let start = g.ops().iter().find_map(|o| match o.body() {
+            SpaceOpBody::Start { protocol, .. } => Some(protocol.clone()),
+            _ => None,
+        });
+        start.expect("a start")
+    };
+    let zero = Record::new().with(1, [0u8; 32]).with(
+        3,
+        *blake3::hash(b"cardinal draft space suite: 1").as_bytes(),
+    );
+    assert_eq!(draft_protocol(), zero);
+    let (made, _) = Space::create(
+        Profile::FILES,
+        &p.log,
+        &dev.space,
+        &[p.enc.public_key()],
+        None,
+    )
+    .unwrap();
+    assert_eq!(named(&made), zero);
+    // a successor's start has fields 3, 4, 6 and 8 all, or none (D168)
+    let from = Succession {
+        succeeds: Some(made.id()),
+        initial_state: Some(Record::new().with(1, vec![9u8; 32])),
+        cut: made.heads(),
+        ..Succession::default()
+    };
+    let (next, _) = Space::create_successor(
+        Profile::FILES,
+        &from,
+        EpochKey::generate(),
+        State::new(Profile::FILES),
+        &p.log,
+        &dev.space,
+        &[p.enc.public_key()],
+        vec![SpaceOp::add_member(
+            p.log.id(),
+            cardinal_space::group::OWNER,
+        )],
+        None,
+    )
+    .unwrap();
+    assert_eq!(named(&next), zero);
+    // and the identity's own genesis, field 5
+    let g = p.log.get(&p.log.id()).expect("the genesis");
+    assert_eq!(g.protocol(), Some(&cardinal_identity::Protocol::draft()));
+    assert_eq!(
+        cardinal_identity::Protocol::draft().to_record(),
+        Record::new().with(1, [0u8; 32])
+    );
 }
 
 /// D70 (`profiles.md#reach`). Two of a person's devices are both hosts,
@@ -1387,7 +1664,7 @@ fn every_token_given_is_known_however_the_entries_arrive() {
     let (mut a, genesis) = Space::create_with(
         Profile::RELATIONSHIP,
         &p.log,
-        &p.devices[0].signing,
+        &p.devices[0].space,
         &[p.enc.public_key(), other.enc.public_key()],
         relationship::genesis_ops(me, other.log.id()),
         None,
@@ -1402,7 +1679,7 @@ fn every_token_given_is_known_however_the_entries_arrive() {
     let first = a
         .write(
             &p.log,
-            &p.devices[0].signing,
+            &p.devices[0].space,
             vec![relationship::set_reach(&me, &[one(1)])],
             None,
         )
@@ -1410,7 +1687,7 @@ fn every_token_given_is_known_however_the_entries_arrive() {
     let second = a
         .write(
             &p.log,
-            &p.devices[0].signing,
+            &p.devices[0].space,
             vec![relationship::set_reach(&me, &[one(2)])],
             None,
         )
@@ -1446,7 +1723,7 @@ fn two_hosts_setting_the_reach_list_at_once_are_each_one_host() {
     let (mut space, _) = Space::create_with(
         Profile::RELATIONSHIP,
         &p.log,
-        &d0.signing,
+        &d0.space,
         &[p.enc.public_key(), other.enc.public_key()],
         relationship::genesis_ops(me, other.log.id()),
         None,
@@ -1461,15 +1738,15 @@ fn two_hosts_setting_the_reach_list_at_once_are_each_one_host() {
     };
     // What both had read: each host with an old token.
     let old = relationship::set_reach(&me, &[one(host0, 1), one(host1, 2)]);
-    space.write(&p.log, &d0.signing, vec![old], None).unwrap();
+    space.write(&p.log, &d0.space, vec![old], None).unwrap();
     // Each renews its own at the same moment.
     let by0 = relationship::set_reach(&me, &[one(host0, 11), one(host1, 2)]);
     let (first, _) = space
-        .write_entry(&p.log, &d0.signing, vec![by0], None)
+        .write_entry(&p.log, &d0.space, vec![by0], None)
         .unwrap();
     let by1 = relationship::set_reach(&me, &[one(host0, 1), one(host1, 12)]);
     let (second, _) = space
-        .write_concurrent(&p.log, &d1.signing, &[first], vec![by1], None)
+        .write_concurrent(&p.log, &d1.space, &[first], vec![by1], None)
         .unwrap();
     assert_eq!(space.state().reach_values(&me, 1).len(), 2);
     // Each host once, as the list later in log order has it.
@@ -1490,16 +1767,16 @@ fn two_hosts_setting_the_reach_list_at_once_are_each_one_host() {
     // names it once, where it first stands.
     let twice = [one(host0, 11), one(host1, 12), one(host0, 3), one(host0, 4)];
     let set = relationship::set_reach(&me, &twice);
-    space.write(&p.log, &d0.signing, vec![set], None).unwrap();
+    space.write(&p.log, &d0.space, vec![set], None).unwrap();
     assert_eq!(reach_of(&space, &me), [one(host0, 11), one(host1, 12)]);
     // An empty list beside one that names a host reads as empty.
     let no = relationship::set_reach(&me, &[]);
     let (no, _) = space
-        .write_entry(&p.log, &d0.signing, vec![no], None)
+        .write_entry(&p.log, &d0.space, vec![no], None)
         .unwrap();
     let yes = relationship::set_reach(&me, &[one(host1, 12)]);
     space
-        .write_concurrent(&p.log, &d1.signing, &[no], vec![yes], None)
+        .write_concurrent(&p.log, &d1.space, &[no], vec![yes], None)
         .unwrap();
     assert!(reach_of(&space, &me).is_empty());
 }
@@ -1509,6 +1786,99 @@ fn two_hosts_setting_the_reach_list_at_once_are_each_one_host() {
 /// came first. A contact's petname absent or empty is none: the name they
 /// suggest is shown, marked as theirs.
 #[test]
+fn a_name_that_travels_of_more_than_256_bytes_violates_the_profile() {
+    use cardinal_space::account::{Regard, DEVICE_NAME, SUGGESTED};
+    // D181, D198, D203 #1: the name in a self node, the one a contact
+    // suggests, a device's name: names that travel. One of more than 256
+    // bytes is malformed, never cut short; the op that holds it violates
+    // the profile, so its entry is not accepted for state, as a whole.
+    let p = person(6, 1);
+    let d0 = &p.devices[0];
+    let (mut acct, _) = Space::create(
+        Profile::ACCOUNT,
+        &p.log,
+        &d0.space,
+        &[p.enc.public_key()],
+        None,
+    )
+    .unwrap();
+    let long = "a".repeat(257);
+    let fits = "a".repeat(256);
+    let (e, _) = acct
+        .write_entry(
+            &p.log,
+            &d0.space,
+            vec![account::create_self(&long), account::create_self("Ana")],
+            None,
+        )
+        .unwrap();
+    assert!(!acct.state().is_accepted(&e), "the whole entry");
+    assert_eq!(account::self_node(acct.state()), None);
+    acct.write_entry(&p.log, &d0.space, vec![account::create_self(&fits)], None)
+        .unwrap();
+    assert_eq!(
+        account::self_node(acct.state()).map(|(_, n)| n),
+        Some(fits.clone())
+    );
+    let op = account::create_contact_suggesting(
+        &[3; 32],
+        "Cousin",
+        Some(&long),
+        &[7; 32],
+        Regard::default(),
+        None,
+    );
+    let (e, _) = acct.write_entry(&p.log, &d0.space, vec![op], None).unwrap();
+    assert!(!acct.state().is_accepted(&e));
+    assert!(account::contacts(acct.state()).is_empty());
+    let op = account::create_contact_suggesting(
+        &[3; 32],
+        "Cousin",
+        Some("Ana"),
+        &[7; 32],
+        Regard::default(),
+        None,
+    );
+    acct.write_entry(&p.log, &d0.space, vec![op], None).unwrap();
+    let c = account::contacts(acct.state());
+    assert_eq!(c[0].suggested.as_deref(), Some("Ana"));
+    // a `set` of the field, too
+    let set = SpaceOp::set(c[0].node, SUGGESTED, Some(Value::from(long.as_str())));
+    let (e, _) = acct
+        .write_entry(&p.log, &d0.space, vec![set], None)
+        .unwrap();
+    assert!(!acct.state().is_accepted(&e));
+    assert_eq!(
+        account::contacts(acct.state())[0].suggested.as_deref(),
+        Some("Ana")
+    );
+    // and a device's name
+    let (e, _) = acct
+        .write_entry(
+            &p.log,
+            &d0.space,
+            vec![account::create_device(&[5; 32], &long, false, false)],
+            None,
+        )
+        .unwrap();
+    assert!(!acct.state().is_accepted(&e));
+    let (dev, _) = acct
+        .write_entry(
+            &p.log,
+            &d0.space,
+            vec![account::create_device(&[5; 32], "phone", false, false)],
+            None,
+        )
+        .unwrap();
+    let node = files::created_node(&dev, 0);
+    let set = SpaceOp::set(node, DEVICE_NAME, Some(Value::from(long.as_str())));
+    let (e, _) = acct
+        .write_entry(&p.log, &d0.space, vec![set], None)
+        .unwrap();
+    assert!(!acct.state().is_accepted(&e));
+}
+
+#[test]
 fn the_lowest_self_node_counts_and_a_petname_may_be_none() {
     use cardinal_space::account::{Regard, PETNAME};
     let p = person(6, 1);
@@ -1516,22 +1886,17 @@ fn the_lowest_self_node_counts_and_a_petname_may_be_none() {
     let (mut acct, _) = Space::create(
         Profile::ACCOUNT,
         &p.log,
-        &d0.signing,
+        &d0.space,
         &[p.enc.public_key()],
         None,
     )
     .unwrap();
     assert_eq!(account::self_node(acct.state()), None);
     let (first, _) = acct
-        .write_entry(&p.log, &d0.signing, vec![account::create_self("Ana")], None)
+        .write_entry(&p.log, &d0.space, vec![account::create_self("Ana")], None)
         .unwrap();
     let (second, _) = acct
-        .write_entry(
-            &p.log,
-            &d0.signing,
-            vec![account::create_self("Ana L")],
-            None,
-        )
+        .write_entry(&p.log, &d0.space, vec![account::create_self("Ana L")], None)
         .unwrap();
     let (a, b) = (
         files::created_node(&first, 0),
@@ -1556,7 +1921,7 @@ fn the_lowest_self_node_counts_and_a_petname_may_be_none() {
         // as a release before kept it: no suggested name
         account::create_contact(&bo, "Bo", &[8; 32], Regard::default()),
     ];
-    let (made, _) = acct.write_entry(&p.log, &d0.signing, ops, None).unwrap();
+    let (made, _) = acct.write_entry(&p.log, &d0.space, ops, None).unwrap();
     let shown = |st: &cardinal_space::State| {
         let mut v: Vec<(String, bool, Option<String>)> = account::contacts(st)
             .into_iter()
@@ -1574,7 +1939,7 @@ fn the_lowest_self_node_counts_and_a_petname_may_be_none() {
     );
     let clear = account::set_field(files::created_node(&made, 0), PETNAME, "");
     let absent = SpaceOp::set(files::created_node(&made, 1), PETNAME, None);
-    acct.write(&p.log, &d0.signing, vec![clear, absent], None)
+    acct.write(&p.log, &d0.space, vec![clear, absent], None)
         .unwrap();
     // Bo suggested nothing that was kept: the start of their id.
     assert_eq!(
@@ -1598,7 +1963,7 @@ fn a_no_for_a_space_holds_for_its_successor() {
     let (mut acct, _) = Space::create(
         Profile::ACCOUNT,
         &p.log,
-        &d0.signing,
+        &d0.space,
         &[p.enc.public_key()],
         None,
     )
@@ -1606,7 +1971,7 @@ fn a_no_for_a_space_holds_for_its_successor() {
     let (old, new, host) = ([1u8; 32], [2u8; 32], [3u8; 32]);
     let write = |acct: &mut Space, ops: Vec<SpaceOp>| {
         if !ops.is_empty() {
-            acct.write(&p.log, &d0.signing, ops, None).unwrap();
+            acct.write(&p.log, &d0.space, ops, None).unwrap();
         }
     };
     // the successor's node, as a device that followed first wrote it
@@ -1647,7 +2012,7 @@ fn two_nodes_for_one_contact_are_judged_together() {
     let (mut acct, _) = Space::create(
         Profile::ACCOUNT,
         &p.log,
-        &d0.signing,
+        &d0.space,
         &[p.enc.public_key()],
         None,
     )
@@ -1657,7 +2022,7 @@ fn two_nodes_for_one_contact_are_judged_together() {
         account::create_contact(&cy, "Cy", &[7; 32], Regard::default()),
         account::create_contact(&cy, "Cy", &[8; 32], Regard::default()),
     ];
-    acct.write(&p.log, &d0.signing, ops, None).unwrap();
+    acct.write(&p.log, &d0.space, ops, None).unwrap();
     let all = account::contacts(acct.state());
     assert_eq!(account::nodes_of(&all, &cy).len(), 2);
     assert!(account::connects(&all, &cy));
@@ -1667,12 +2032,12 @@ fn two_nodes_for_one_contact_are_judged_together() {
     );
     let one = all[1].node;
     let hosts_only = account::set_field(one, TRUSTED, false);
-    acct.write(&p.log, &d0.signing, vec![hosts_only], None)
+    acct.write(&p.log, &d0.space, vec![hosts_only], None)
         .unwrap();
     let all = account::contacts(acct.state());
     assert!(!account::connects(&all, &cy) && !account::refused(&all, &cy));
     let refuse = account::set_field(one, REFUSED, true);
-    acct.write(&p.log, &d0.signing, vec![refuse], None).unwrap();
+    acct.write(&p.log, &d0.space, vec![refuse], None).unwrap();
     assert!(account::refused(&account::contacts(acct.state()), &cy));
 }
 
@@ -1690,7 +2055,7 @@ fn two_records_of_one_contact_merge_and_a_race_stays_safe() {
     let (mut a, genesis) = Space::create(
         Profile::ACCOUNT,
         &p.log,
-        &d0.signing,
+        &d0.space,
         &[p.enc.public_key()],
         None,
     )
@@ -1699,7 +2064,7 @@ fn two_records_of_one_contact_merge_and_a_race_stays_safe() {
     let genesis = SealedEntry::decode(&genesis.encode()).unwrap();
     let mut b = Space::open_genesis(&genesis, &[&enc1], Some(p.log.state())).unwrap();
     let write = |s: &mut Space, d: &DeviceKeys, ops: Vec<SpaceOp>, t: u64| {
-        s.write_entry(&p.log, &d.signing, ops, Some(t)).unwrap().0
+        s.write_entry(&p.log, &d.space, ops, Some(t)).unwrap().0
     };
     let cy = [3u8; 32];
     let rel = [7u8; 32];
@@ -1746,7 +2111,7 @@ fn two_records_of_one_contact_merge_and_a_race_stays_safe() {
         let (s, g) = Space::create(
             Profile::ACCOUNT,
             &p.log,
-            &d0.signing,
+            &d0.space,
             &[p.enc.public_key()],
             None,
         )
@@ -1802,6 +2167,54 @@ fn two_records_of_one_contact_merge_and_a_race_stays_safe() {
     assert!(one[0].refused && account::refused(&all, &cy));
 }
 
+/// D163 (`profiles.md#account`, "Two records of one contact"): records
+/// that name different relationship spaces are never merged, since that
+/// would drop a relationship. The next change is set on each, and none is
+/// deleted.
+#[test]
+fn two_records_naming_different_relationships_are_not_merged() {
+    use account::{Regard, PETNAME};
+    let p = person(11, 0);
+    let d0 = &p.devices[0];
+    let (mut a, _) = Space::create(
+        Profile::ACCOUNT,
+        &p.log,
+        &d0.space,
+        &[p.enc.public_key()],
+        None,
+    )
+    .unwrap();
+    let cy = [3u8; 32];
+    let ops = vec![
+        account::create_contact(&cy, "Cy", &[7u8; 32], Regard::default()),
+        account::create_contact(&cy, "Cyril", &[8u8; 32], Regard::default()),
+    ];
+    a.write_entry(&p.log, &d0.space, ops, Some(10)).unwrap();
+    assert_eq!(
+        account::nodes_of(&account::contacts(a.state()), &cy).len(),
+        2
+    );
+    let ops = account::contact_change(&a, &cy, &[(PETNAME, Some("C".into()))]);
+    assert!(!ops
+        .iter()
+        .any(|o| matches!(o.body(), cardinal_space::SpaceOpBody::Delete { .. })));
+    a.write_entry(&p.log, &d0.space, ops, Some(20)).unwrap();
+    let all = account::contacts(a.state());
+    let both = account::nodes_of(&all, &cy);
+    assert_eq!(both.len(), 2, "a relationship was dropped");
+    let mut spaces: Vec<[u8; 32]> = all
+        .iter()
+        .filter(|c| c.identity == cy)
+        .map(|c| c.space)
+        .collect();
+    spaces.sort();
+    assert_eq!(spaces, [[7u8; 32], [8u8; 32]]);
+    assert!(all
+        .iter()
+        .filter(|c| c.identity == cy)
+        .all(|c| c.petname == "C"));
+}
+
 /// A guardians node (`profiles.md#account`, kind 17) reads back as written,
 /// and one not written as its table says names nobody.
 #[test]
@@ -1811,7 +2224,7 @@ fn a_guardians_node_names_each_commitment() {
     let (mut acct, _) = Space::create(
         Profile::ACCOUNT,
         &p.log,
-        &d0.signing,
+        &d0.space,
         &[p.enc.public_key()],
         None,
     )
@@ -1824,7 +2237,7 @@ fn a_guardians_node_names_each_commitment() {
         Record::new().with(1, [6u8; 32]).with(2, "Bo and Cy"),
     );
     let ops = vec![account::create_guardians(&[5; 32], &named), bad];
-    acct.write(&p.log, &d0.signing, ops, Some(7)).unwrap();
+    acct.write(&p.log, &d0.space, ops, Some(7)).unwrap();
     let read = account::guardians_named(acct.state());
     assert_eq!(read.len(), 1);
     assert_eq!(
@@ -1850,13 +2263,13 @@ fn what_comes_back_gives_way_to_what_is_there() {
     let (mut a, _) = Space::create(
         Profile::FILES,
         &p.log,
-        &d0.signing,
+        &d0.space,
         &[p.enc.public_key()],
         Some(1),
     )
     .unwrap();
     let write = |s: &mut Space, ops: Vec<SpaceOp>| -> NodeId {
-        let (e, _) = s.write_entry(&p.log, &d0.signing, ops, None).unwrap();
+        let (e, _) = s.write_entry(&p.log, &d0.space, ops, None).unwrap();
         derived_id(&e, 0)
     };
     let shown = |s: &Space, dir: &NodeId| -> HashMap<String, NodeId> {
@@ -1978,7 +2391,7 @@ fn what_comes_back_gives_way_to_what_is_there() {
         EpochKey::generate(),
         back,
         &p.log,
-        &d0.signing,
+        &d0.space,
         &[p.enc.public_key()],
         vec![SpaceOp::add_member(p.log.id(), OWNER)],
         Some(2),
@@ -1993,4 +2406,967 @@ fn what_comes_back_gives_way_to_what_is_there() {
     assert_eq!(names["a.txt"], older);
     assert_eq!(names["a (2).txt"], newer);
     assert_eq!(names["b.txt"], here);
+}
+
+/// `spaces.md#distribution`: the wraps an entry carries are in random
+/// order, so where the writer's own falls says nothing: not first, nor
+/// anywhere else, every time. Each recipient still finds theirs.
+#[test]
+fn wraps_are_in_random_order() {
+    use cardinal_space::EpochKey;
+    let p = person(9, 0);
+    let others: Vec<HybridKeyPair> = (0..7).map(|_| HybridKeyPair::generate()).collect();
+    let mut recipients = vec![p.enc.public_key()];
+    recipients.extend(others.iter().map(HybridKeyPair::public_key));
+    let at = |sealed: &SealedEntry, keys: &HybridKeyPair| {
+        let wraps = sealed.wraps().unwrap();
+        assert_eq!(wraps.len(), 8);
+        let opens = |w| EpochKey::open_wraps(std::slice::from_ref(w), &sealed.epoch(), &[keys]);
+        let found: Vec<usize> = (0..8).filter(|i| opens(&wraps[*i]).is_some()).collect();
+        assert_eq!(found.len(), 1, "{found:?}");
+        found[0]
+    };
+    let (mut genesis_at, mut rotate_at) = (Vec::new(), Vec::new());
+    for _ in 0..16 {
+        let (mut s, genesis) = Space::create(
+            Profile::FILES,
+            &p.log,
+            &p.devices[0].space,
+            &recipients,
+            None,
+        )
+        .unwrap();
+        genesis_at.push(at(&genesis, &p.enc));
+        assert!(others.iter().all(|k| at(&genesis, k) < 8));
+        let (rotated, _) = s
+            .rotate(&p.log, &p.devices[0].space, &recipients, Vec::new(), None)
+            .unwrap();
+        rotate_at.push(at(&rotated, &p.enc));
+    }
+    assert!(
+        genesis_at.iter().any(|i| *i != genesis_at[0]),
+        "{genesis_at:?}"
+    );
+    assert!(
+        rotate_at.iter().any(|i| *i != rotate_at[0]),
+        "{rotate_at:?}"
+    );
+}
+
+/// D164 (`profiles.md#people-seen`): what a device saw of someone is kept
+/// in the journal (D235), a person seen node with a seen as node for each name and
+/// a seen in node for each group; keeping it again writes nothing, last
+/// seen is written again only 24 hours after the latest the journal
+/// holds, and first seen never.
+#[test]
+fn people_seen_are_kept_once_and_last_seen_daily() {
+    use journal::{SeenGroup, SeenName, Sighting, LAST_SEEN_EVERY_MS};
+    let p = person(51, 0);
+    let d0 = &p.devices[0];
+    let (mut a, _) = Space::create(
+        Profile::JOURNAL,
+        &p.log,
+        &d0.space,
+        &[p.enc.public_key()],
+        None,
+    )
+    .unwrap();
+    let (cy, group, adder) = ([3u8; 32], [7u8; 32], [8u8; 32]);
+    let at = |t: u64, name: &str, seen_now: bool| Sighting {
+        identity: cy,
+        first_seen: t,
+        last_seen: t,
+        seen_now,
+        names: vec![SeenName {
+            name: name.into(),
+            first_seen: t,
+            how: journal::SEEN_HELLO,
+        }],
+        groups: vec![SeenGroup {
+            space: group,
+            added_by: Some(adder),
+            first_seen: t,
+        }],
+    };
+    let keep = |a: &mut Space, s: &Sighting, now: u64| -> usize {
+        let entries = journal::seen_entries(a.state(), std::slice::from_ref(s), now, 96 * 1024);
+        let n = entries.len();
+        for ops in entries {
+            a.write_entry(&p.log, &d0.space, ops, None).unwrap();
+        }
+        n
+    };
+    let t0 = 1_000_000;
+    assert_eq!(keep(&mut a, &at(t0, "Cy", true), t0), 1);
+    let seen = journal::people_seen(a.state());
+    let cy_seen = &seen[&cy];
+    assert_eq!(cy_seen.nodes.len(), 1);
+    assert_eq!((cy_seen.first_seen, cy_seen.last_seen), (t0, t0));
+    assert_eq!(cy_seen.names.len(), 1);
+    assert_eq!(cy_seen.names[0].name, "Cy");
+    assert_eq!(
+        cy_seen.groups,
+        [SeenGroup {
+            space: group,
+            added_by: Some(adder),
+            first_seen: t0
+        }]
+    );
+    // the same again, within the day: nothing is written
+    let later = t0 + LAST_SEEN_EVERY_MS - 1;
+    assert_eq!(keep(&mut a, &at(later, "Cy", true), later), 0);
+    // a new name within the day: that name alone, last seen as it was
+    assert_eq!(keep(&mut a, &at(later, "Cyril", true), later), 1);
+    let cy_seen = &journal::people_seen(a.state())[&cy];
+    assert_eq!((cy_seen.first_seen, cy_seen.last_seen), (t0, t0));
+    let names: Vec<&str> = cy_seen.names.iter().map(|n| n.name.as_str()).collect();
+    assert_eq!(names, ["Cy", "Cyril"]);
+    assert_eq!(cy_seen.names[1].first_seen, later);
+    assert_eq!(cy_seen.groups.len(), 1, "the group once");
+    // a day after: last seen, and first seen as it was
+    let day = t0 + LAST_SEEN_EVERY_MS;
+    assert_eq!(keep(&mut a, &at(day, "Cy", true), day), 1);
+    let cy_seen = &journal::people_seen(a.state())[&cy];
+    assert_eq!((cy_seen.first_seen, cy_seen.last_seen), (t0, day));
+    // seen in a group alone, not now: no last seen, however late
+    let much_later = day + 10 * LAST_SEEN_EVERY_MS;
+    assert_eq!(keep(&mut a, &at(much_later, "Cy", false), much_later), 0);
+}
+
+/// D164: two person seen nodes for one identity, made at once by two
+/// devices, both count: the earliest first seen, the latest last seen, the
+/// nodes under both; and a last seen set at once on two devices reads as
+/// the latest. More is written under the lowest node.
+#[test]
+fn two_nodes_for_one_person_seen_both_count() {
+    use journal::{SeenName, Sighting, LAST_SEEN_EVERY_MS};
+    let p = person(52, 1);
+    let (d0, d1) = (&p.devices[0], &p.devices[1]);
+    let (mut a, genesis) = Space::create(
+        Profile::JOURNAL,
+        &p.log,
+        &d0.space,
+        &[p.enc.public_key()],
+        None,
+    )
+    .unwrap();
+    let enc1 = p.log.open_encryption_key(d1).unwrap();
+    let genesis = SealedEntry::decode(&genesis.encode()).unwrap();
+    let mut b = Space::open_genesis(&genesis, &[&enc1], Some(p.log.state())).unwrap();
+    let cy = [3u8; 32];
+    let saw = |t: u64, name: &str| Sighting {
+        identity: cy,
+        first_seen: t,
+        last_seen: t,
+        seen_now: true,
+        names: vec![SeenName {
+            name: name.into(),
+            first_seen: t,
+            how: journal::SEEN_INVITATION,
+        }],
+        groups: Vec::new(),
+    };
+    let keep = |s: &mut Space, d: &DeviceKeys, sight: &Sighting, now: u64| {
+        for ops in journal::seen_entries(s.state(), std::slice::from_ref(sight), now, 96 * 1024) {
+            s.write_entry(&p.log, &d.space, ops, None).unwrap();
+        }
+    };
+    keep(&mut a, d0, &saw(100, "Cy"), 100);
+    keep(&mut b, d1, &saw(50, "Cyril"), 50);
+    sync(&a, &mut b, &enc1);
+    sync(&b, &mut a, &p.enc);
+    for st in [a.state(), b.state()] {
+        let seen = journal::people_seen(st);
+        let c = &seen[&cy];
+        assert_eq!(c.nodes.len(), 2);
+        assert_eq!((c.first_seen, c.last_seen), (50, 100));
+        let names: Vec<&str> = c.names.iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(names, ["Cyril", "Cy"], "oldest first");
+    }
+    // nothing more to keep of what both saw
+    assert!(journal::seen_entries(
+        a.state(),
+        &[saw(100, "Cy"), saw(50, "Cyril")],
+        101,
+        96 * 1024
+    )
+    .is_empty());
+    // last seen, a day on, set at once on both: the latest is read
+    let (ta, tb) = (100 + LAST_SEEN_EVERY_MS, 200 + LAST_SEEN_EVERY_MS);
+    keep(&mut a, d0, &saw(ta, "Cy"), ta);
+    keep(&mut b, d1, &saw(tb, "Cy"), tb);
+    sync(&a, &mut b, &enc1);
+    sync(&b, &mut a, &p.enc);
+    let low = journal::people_seen(a.state())[&cy].nodes[0];
+    assert_eq!(journal::people_seen(a.state())[&cy].last_seen, tb);
+    assert_eq!(journal::people_seen(b.state())[&cy].last_seen, tb);
+    // a new name goes under the lowest node
+    keep(&mut a, d0, &saw(tb + 1, "C."), tb + 1);
+    let under: Vec<_> = a
+        .state()
+        .children(&low)
+        .into_iter()
+        .filter(|n| n.field(1).and_then(|v| v.as_text()) == Some("C."))
+        .collect();
+    assert_eq!(under.len(), 1);
+}
+
+/// D164 (amended 2026-12-12, and moved to the journal by D235: `seen as` is
+/// kind 2, `seen in` kind 3, and
+/// a name came in a hello, an invitation, or on a card (D371)): a person seen node, or
+/// one under it, that is not written as its table says is no record of
+/// anything; a deleted one forgets the person
+/// and what was under it.
+#[test]
+fn a_malformed_or_deleted_person_seen_is_read_as_nothing() {
+    let p = person(53, 0);
+    let d0 = &p.devices[0];
+    let (mut a, _) = Space::create(
+        Profile::JOURNAL,
+        &p.log,
+        &d0.space,
+        &[p.enc.public_key()],
+        None,
+    )
+    .unwrap();
+    let seen = |who: Record| SpaceOp::create(NodeKind::Uint(journal::PERSON_SEEN), ROOT, "", who);
+    let ops = vec![
+        // no last seen
+        seen(Record::new().with(1, [1u8; 32]).with(2, 5u64)),
+        // an id too short
+        seen(Record::new().with(1, [2u8; 8]).with(2, 5u64).with(3, 5u64)),
+        // a time that is text
+        seen(Record::new().with(1, [3u8; 32]).with(2, "5").with(3, 5u64)),
+        // well made, with a name of an unknown how (4), one well made, a seen in
+        // with a short id and one well made; and under it nodes of kinds 4
+        // and 1, which are `read position` and `person seen`, never names or
+        // groups seen
+        seen(Record::new().with(1, [4u8; 32]).with(2, 5u64).with(3, 6u64)),
+        SpaceOp::create_under(
+            NodeKind::Uint(journal::SEEN_AS),
+            3,
+            "",
+            Record::new().with(1, "Odd").with(2, 5u64).with(3, 4u64),
+        ),
+        SpaceOp::create_under(
+            NodeKind::Uint(journal::SEEN_AS),
+            3,
+            "",
+            Record::new().with(1, "Dee").with(2, 5u64).with(3, 1u64),
+        ),
+        SpaceOp::create_under(
+            NodeKind::Uint(journal::SEEN_IN),
+            3,
+            "",
+            Record::new().with(1, [7u8; 16]).with(3, 5u64),
+        ),
+        SpaceOp::create_under(
+            NodeKind::Uint(journal::SEEN_IN),
+            3,
+            "",
+            Record::new().with(1, [9u8; 32]).with(3, 7u64),
+        ),
+        SpaceOp::create_under(
+            NodeKind::Uint(journal::READ_POSITION),
+            3,
+            "",
+            Record::new().with(1, "Self").with(2, 5u64).with(3, 1u64),
+        ),
+        SpaceOp::create_under(
+            NodeKind::Uint(journal::PERSON_SEEN),
+            3,
+            "",
+            Record::new().with(1, [8u8; 32]).with(3, 5u64),
+        ),
+    ];
+    let (made, _) = a.write_entry(&p.log, &d0.space, ops, None).unwrap();
+    let seen = journal::people_seen(a.state());
+    assert_eq!(seen.keys().collect::<Vec<_>>(), [&[4u8; 32]]);
+    let d = &seen[&[4u8; 32]];
+    assert_eq!((d.first_seen, d.last_seen), (5, 6));
+    assert_eq!(d.names.len(), 1);
+    assert_eq!(d.names[0].name, "Dee");
+    assert_eq!(d.groups.len(), 1);
+    assert_eq!((d.groups[0].space, d.groups[0].first_seen), ([9u8; 32], 7));
+    let node = files::created_node(&made, 3);
+    a.write_entry(&p.log, &d0.space, vec![SpaceOp::delete(node)], None)
+        .unwrap();
+    assert!(journal::people_seen(a.state()).is_empty());
+}
+
+/// D237 (`profiles.md#read-positions`): the person's read position in a
+/// space is a node in the journal; two made at once by two devices both
+/// count, and moving the position sets every one of them. Field 2 left
+/// out, everything shown of that space is read; a value that is not a node
+/// id is no position.
+#[test]
+fn two_read_positions_for_one_space_both_count() {
+    let p = person(54, 1);
+    let (d0, d1) = (&p.devices[0], &p.devices[1]);
+    let (mut a, genesis) = Space::create(
+        Profile::JOURNAL,
+        &p.log,
+        &d0.space,
+        &[p.enc.public_key()],
+        None,
+    )
+    .unwrap();
+    let enc1 = p.log.open_encryption_key(d1).unwrap();
+    let genesis = SealedEntry::decode(&genesis.encode()).unwrap();
+    let mut b = Space::open_genesis(&genesis, &[&enc1], Some(p.log.state())).unwrap();
+    let (group, other) = ([5u8; 32], [6u8; 32]);
+    assert!(journal::read_positions(a.state(), &group).is_empty());
+    let ops = journal::position_ops(a.state(), &group, Some([1; 16]));
+    a.write_entry(&p.log, &d0.space, ops, None).unwrap();
+    let ops = journal::position_ops(b.state(), &group, Some([2; 16]));
+    b.write_entry(&p.log, &d1.space, ops, None).unwrap();
+    sync(&a, &mut b, &enc1);
+    sync(&b, &mut a, &p.enc);
+    for st in [a.state(), b.state()] {
+        assert_eq!(
+            journal::read_positions(st, &group),
+            [Some([1; 16]), Some([2; 16])]
+        );
+        assert!(journal::read_positions(st, &other).is_empty());
+    }
+    // moved: every node set, one position read
+    let ops = journal::position_ops(a.state(), &group, Some([3; 16]));
+    assert_eq!(ops.len(), 2);
+    a.write_entry(&p.log, &d0.space, ops, None).unwrap();
+    assert_eq!(journal::read_positions(a.state(), &group), [Some([3; 16])]);
+    // everything shown read: field 2 cleared
+    let ops = journal::position_ops(a.state(), &group, None);
+    a.write_entry(&p.log, &d0.space, ops, None).unwrap();
+    assert_eq!(journal::read_positions(a.state(), &group), [None]);
+    // a node whose field 2 is no node id stands for nothing
+    let bad = SpaceOp::create(
+        NodeKind::Uint(journal::READ_POSITION),
+        ROOT,
+        "read",
+        Record::new().with(1, other).with(2, "the last one"),
+    );
+    a.write_entry(&p.log, &d0.space, vec![bad], None).unwrap();
+    assert!(journal::read_positions(a.state(), &other).is_empty());
+    let all = journal::all_positions(a.state());
+    assert_eq!(all.keys().collect::<Vec<_>>(), [&group, &other]);
+}
+
+/// D251 (`profiles.md#account`, "A successor takes its place"): a device
+/// that follows a successor writes the journal's read position for the old
+/// space for the successor, where the journal holds none for it; where it
+/// holds one, nothing.
+#[test]
+fn a_successor_takes_the_read_position() {
+    let p = person(56, 0);
+    let d0 = &p.devices[0];
+    let (mut j, _) = Space::create(
+        Profile::JOURNAL,
+        &p.log,
+        &d0.space,
+        &[p.enc.public_key()],
+        None,
+    )
+    .unwrap();
+    let (old, new, none) = ([5u8; 32], [6u8; 32], [7u8; 32]);
+    assert!(journal::successor_position_ops(j.state(), &none, &new).is_empty());
+    let ops = journal::position_ops(j.state(), &old, Some([1; 16]));
+    j.write_entry(&p.log, &d0.space, ops, None).unwrap();
+    let ops = journal::successor_position_ops(j.state(), &old, &new);
+    assert_eq!(ops.len(), 1);
+    j.write_entry(&p.log, &d0.space, ops, None).unwrap();
+    assert_eq!(journal::read_positions(j.state(), &new), [Some([1; 16])]);
+    // the successor has one now: following again writes nothing
+    let ops = journal::position_ops(j.state(), &old, Some([2; 16]));
+    j.write_entry(&p.log, &d0.space, ops, None).unwrap();
+    assert!(journal::successor_position_ops(j.state(), &old, &new).is_empty());
+    assert_eq!(journal::read_positions(j.state(), &new), [Some([1; 16])]);
+}
+
+/// `profiles.md#journal`: two journals named at once are both read; the
+/// next writer copies into the one kept what it lacks of the other, and a
+/// copy into a fresh journal holds the whole current state. Copying again
+/// writes nothing.
+#[test]
+fn a_copy_gives_one_journal_what_the_other_holds() {
+    use journal::{SeenGroup, SeenName, Sighting};
+    let p = person(55, 0);
+    let d0 = &p.devices[0];
+    let new = |t| {
+        Space::create(
+            Profile::JOURNAL,
+            &p.log,
+            &d0.space,
+            &[p.enc.public_key()],
+            Some(t),
+        )
+        .unwrap()
+        .0
+    };
+    let (mut kept, mut other) = (new(1), new(2));
+    let saw = |who: u8, t: u64, name: &str, group: Option<u8>| Sighting {
+        identity: [who; 32],
+        first_seen: t,
+        last_seen: t,
+        seen_now: true,
+        names: vec![SeenName {
+            name: name.into(),
+            first_seen: t,
+            how: journal::SEEN_HELLO,
+        }],
+        groups: group
+            .map(|g| SeenGroup {
+                space: [g; 32],
+                added_by: None,
+                first_seen: t,
+            })
+            .into_iter()
+            .collect(),
+    };
+    let write = |s: &mut Space, entries: Vec<Vec<SpaceOp>>| {
+        for ops in entries {
+            s.write_entry(&p.log, &d0.space, ops, None).unwrap();
+        }
+    };
+    let e = journal::seen_entries(kept.state(), &[saw(3, 100, "Cy", None)], 100, 96 * 1024);
+    write(&mut kept, e);
+    let e = journal::seen_entries(
+        other.state(),
+        &[saw(3, 50, "Cyril", Some(7)), saw(4, 60, "Dee", None)],
+        60,
+        96 * 1024,
+    );
+    write(&mut other, e);
+    let e = journal::position_ops(kept.state(), &[5; 32], Some([1; 16]));
+    write(&mut kept, vec![e]);
+    let e = journal::position_ops(other.state(), &[5; 32], Some([2; 16]));
+    write(&mut other, vec![e]);
+    let e = journal::position_ops(other.state(), &[6; 32], None);
+    write(&mut other, vec![e]);
+    let copy = journal::copy_entries(&[other.state()], kept.state(), 96 * 1024);
+    assert!(!copy.is_empty());
+    write(&mut kept, copy);
+    let seen = journal::people_seen(kept.state());
+    assert_eq!(seen.keys().collect::<Vec<_>>(), [&[3; 32], &[4; 32]]);
+    let cy = &seen[&[3; 32]];
+    assert_eq!(cy.nodes.len(), 1, "under the node it had");
+    assert_eq!((cy.first_seen, cy.last_seen), (50, 100));
+    let names: Vec<&str> = cy.names.iter().map(|n| n.name.as_str()).collect();
+    assert_eq!(names, ["Cyril", "Cy"]);
+    assert_eq!(cy.groups.len(), 1);
+    assert_eq!(
+        journal::read_positions(kept.state(), &[5; 32]),
+        [Some([1; 16]), Some([2; 16])]
+    );
+    assert_eq!(journal::read_positions(kept.state(), &[6; 32]), [None]);
+    assert!(journal::copy_entries(&[other.state()], kept.state(), 96 * 1024).is_empty());
+    // into a fresh journal: everything both hold, in small entries too
+    let mut fresh = new(3);
+    let copy = journal::copy_entries(&[kept.state(), other.state()], fresh.state(), 200);
+    assert!(copy.len() > 1, "{}", copy.len());
+    write(&mut fresh, copy);
+    let no_nodes = |mut m: std::collections::BTreeMap<[u8; 32], journal::PersonSeen>| {
+        m.values_mut().for_each(|p| p.nodes.clear());
+        m
+    };
+    assert_eq!(
+        no_nodes(journal::people_seen(fresh.state())),
+        no_nodes(seen)
+    );
+    assert_eq!(
+        journal::all_positions(fresh.state()),
+        journal::all_positions(kept.state())
+    );
+}
+
+/// `profiles.md#journal`, "Starting it again": the account lists the new
+/// journal with a space node, its journal node names it in place of the
+/// old, and the old one's space node goes; with two named at once, the one
+/// dropped loses its journal node and its space node.
+#[test]
+fn the_account_names_one_journal_again() {
+    let p = person(56, 0);
+    let d0 = &p.devices[0];
+    let (mut a, _) = Space::create(
+        Profile::ACCOUNT,
+        &p.log,
+        &d0.space,
+        &[p.enc.public_key()],
+        None,
+    )
+    .unwrap();
+    let (j1, j2, j3) = ([1u8; 32], [2u8; 32], [3u8; 32]);
+    let ops = vec![
+        account::create_space(&j1, "Journal"),
+        account::create_journal(&j1),
+        account::create_space(&j2, "Journal"),
+        account::create_journal(&j2),
+    ];
+    a.write_entry(&p.log, &d0.space, ops, None).unwrap();
+    let named = account::journals(a.state());
+    assert_eq!(named.len(), 2);
+    let kept = named[0].1[0];
+    let dropped = if kept == j1 { j2 } else { j1 };
+    let ops = account::journals_dropped_ops(a.state(), &kept, &[dropped]);
+    a.write_entry(&p.log, &d0.space, ops, None).unwrap();
+    assert_eq!(account::journals(a.state()), [(named[0].0, vec![kept])]);
+    assert!(account::space_nodes(a.state(), &dropped).is_empty());
+    assert_eq!(account::space_nodes(a.state(), &kept).len(), 1);
+    // started again
+    let ops = account::journal_replaced_ops(a.state(), &j3);
+    a.write_entry(&p.log, &d0.space, ops, None).unwrap();
+    assert_eq!(account::journals(a.state()), [(named[0].0, vec![j3])]);
+    assert!(account::space_nodes(a.state(), &kept).is_empty());
+    assert_eq!(account::space_nodes(a.state(), &j3).len(), 1);
+    let listed: Vec<_> = account::spaces(a.state())
+        .into_iter()
+        .map(|s| s.space)
+        .collect();
+    assert_eq!(listed, [j3]);
+}
+
+/// D212 (`spaces.md#after-a-loss-the-person-reviews-each-space`): a lost
+/// device's messages are set aside, and shown marked, never hidden; the
+/// person's review keeps what was theirs in a `keep` marked reviewed
+/// (field 3), and what it leaves out is still set aside, now theirs to
+/// call not theirs. A `keep` not marked reviewed is no review.
+#[test]
+fn a_review_keeps_what_was_theirs_and_marks_the_rest() {
+    let mut ana = person(31, 1);
+    let bo = person(32, 0);
+    let (mut a, _) = Space::create_with(
+        Profile::RELATIONSHIP,
+        &ana.log,
+        &ana.devices[0].space,
+        &[ana.enc.public_key(), bo.enc.public_key()],
+        relationship::genesis_ops(ana.log.id(), bo.log.id()),
+        None,
+    )
+    .unwrap();
+    a.set_identities([ana.log.state(), bo.log.state()]);
+    let c = relationship::conversation(&a).unwrap();
+    let phone = &ana.devices[1];
+    let say = |a: &mut Space, log: &IdentityLog, text: &str| {
+        a.write(
+            log,
+            &phone.space,
+            vec![relationship::create_message(c, text)],
+            Some(1),
+        )
+        .unwrap();
+        *a.dag().log_order().last().unwrap()
+    };
+    let mine = say(&mut a, &ana.log, "mine");
+    let theirs = say(&mut a, &ana.log, "not mine");
+    assert_eq!(relationship::messages(&a).len(), 2);
+    assert!(relationship::set_aside_messages(&a).is_empty());
+    // the phone is lost: what it wrote that nothing witnessed is set aside
+    ana.log
+        .remove_lost_key(&ana.devices[0].signing, &phone.key())
+        .unwrap();
+    a.set_identities([ana.log.state(), bo.log.state()]);
+    assert!(relationship::messages(&a).is_empty());
+    let aside: Vec<String> = relationship::set_aside_messages(&a)
+        .into_iter()
+        .map(|m| m.text)
+        .collect();
+    assert_eq!(aside, ["mine", "not mine"]);
+    assert!(a.reviewed_keys(&ana.log.id()).is_empty());
+    // a keep not marked reviewed keeps, and is no review
+    let laptop = &ana.devices[0];
+    a.write(
+        &ana.log,
+        &laptop.space,
+        vec![SpaceOp::keep(phone.space_key(), &[mine])],
+        None,
+    )
+    .unwrap();
+    assert!(a.validity().is_valid(&mine));
+    assert!(a.reviewed_keys(&ana.log.id()).is_empty());
+    // the review: "not me from here" at the second
+    let (last, _) = a
+        .write_entry(
+            &ana.log,
+            &laptop.space,
+            vec![SpaceOp::keep_as(phone.space_key(), &[mine], true)],
+            None,
+        )
+        .unwrap();
+    let written = a.entry(&last).unwrap();
+    assert!(written.ops().iter().any(|o| matches!(
+        o.body(),
+        cardinal_space::SpaceOpBody::Keep { reviewed: true, .. }
+    )));
+    assert_eq!(
+        a.reviewed_keys(&ana.log.id()),
+        std::collections::HashSet::from([phone.space_key()])
+    );
+    let shown: Vec<String> = relationship::messages(&a)
+        .into_iter()
+        .map(|m| m.text)
+        .collect();
+    assert_eq!(shown, ["mine"]);
+    let aside = relationship::set_aside_messages(&a);
+    assert_eq!(aside.len(), 1);
+    assert_eq!(aside[0].text, "not mine");
+    assert_eq!(aside[0].entry, theirs);
+}
+
+/// An entry of `ops` signed as `p`'s device 0 would, on the heads of
+/// `space`, and taken in as if it had come from elsewhere: what a writer
+/// that does not go through [`Space::write`] puts in a space.
+fn written_raw(space: &mut Space, p: &Person, ops: Vec<SpaceOp>) -> cardinal_identity::EntryId {
+    use cardinal_space::SpaceEntryBuilder;
+    let d0 = &p.devices[0];
+    let e = SpaceEntryBuilder::new(
+        space.id(),
+        &space.heads(),
+        p.log.id(),
+        space.head_of(&p.log, &d0.space),
+        space.current_epoch().unwrap(),
+    )
+    .ops(ops)
+    .in_suite(space.space_suite())
+    .sign(&d0.space)
+    .unwrap();
+    let id = e.id();
+    space.insert_entry(e);
+    id
+}
+
+/// D264 (`state.md#nodes`): of the kinds the core profiles define, only a
+/// folder, a file and a link have a name. A `create` or `move` that gives
+/// any other the name it is not, the empty text, violates the profile, so
+/// its entry is not accepted for state, as a whole. A kind the profile
+/// does not define is not held to it.
+#[test]
+fn only_folders_files_and_links_have_names() {
+    let p = person(7, 0);
+    let d0 = &p.devices[0];
+    let (mut acct, _) = Space::create(
+        Profile::ACCOUNT,
+        &p.log,
+        &d0.space,
+        &[p.enc.public_key()],
+        None,
+    )
+    .unwrap();
+    let named = SpaceOp::create(
+        NodeKind::Uint(account::SETTING),
+        ROOT,
+        "setting",
+        Record::new().with(1, "a").with(2, true),
+    );
+    let unnamed = SpaceOp::create(
+        NodeKind::Uint(account::SETTING),
+        ROOT,
+        "",
+        Record::new().with(1, "b").with(2, true),
+    );
+    let e = written_raw(&mut acct, &p, vec![unnamed.clone(), named]);
+    assert!(!acct.state().is_accepted(&e), "the whole entry");
+    assert!(account::settings(acct.state()).is_empty());
+    let e = written_raw(&mut acct, &p, vec![unnamed]);
+    assert!(acct.state().is_accepted(&e));
+    let setting = files::created_node(&e, 0);
+    // a `move` that names it
+    let e = written_raw(&mut acct, &p, vec![SpaceOp::mv(setting, ROOT, "here")]);
+    assert!(!acct.state().is_accepted(&e));
+    let e = written_raw(&mut acct, &p, vec![SpaceOp::mv(setting, ROOT, "")]);
+    assert!(acct.state().is_accepted(&e));
+    // a kind the account profile does not define may have one
+    let odd = SpaceOp::create(NodeKind::Uint(999), ROOT, "mine", Record::new());
+    let e = written_raw(&mut acct, &p, vec![odd]);
+    assert!(acct.state().is_accepted(&e));
+
+    // in a relationship, a shared folder's folder and file have names; a
+    // message has none
+    let (mut rel, _) = Space::create_with(
+        Profile::RELATIONSHIP,
+        &p.log,
+        &d0.space,
+        &[p.enc.public_key()],
+        relationship::genesis_ops(p.log.id(), [8; 32]),
+        None,
+    )
+    .unwrap();
+    let shared = files::Kinds::SHARED;
+    let folder = SpaceOp::create(NodeKind::Uint(shared.folder), ROOT, "Trip", Record::new());
+    let e = written_raw(&mut rel, &p, vec![folder]);
+    assert!(rel.state().is_accepted(&e));
+    let conversation = relationship::conversation(&rel).unwrap();
+    let message = SpaceOp::create(
+        NodeKind::Uint(relationship::MESSAGE),
+        conversation,
+        "message",
+        Record::new().with(1, "hi").with(15, 1u64),
+    );
+    let e = written_raw(&mut rel, &p, vec![message]);
+    assert!(!rel.state().is_accepted(&e));
+
+    // nor do a journal's nodes
+    let (mut journal, _) = Space::create(
+        cardinal_space::journal::JOURNAL,
+        &p.log,
+        &d0.space,
+        &[p.enc.public_key()],
+        None,
+    )
+    .unwrap();
+    let seen = SpaceOp::create(
+        NodeKind::Uint(journal::PERSON_SEEN),
+        ROOT,
+        "seen",
+        Record::new().with(1, [3u8; 32]),
+    );
+    let e = written_raw(&mut journal, &p, vec![seen]);
+    assert!(!journal.state().is_accepted(&e));
+    // a setting among them (kind 5, D301)
+    let named = SpaceOp::create(
+        NodeKind::Uint(5),
+        ROOT,
+        "setting",
+        Record::new().with(1, "a").with(2, true),
+    );
+    let e = written_raw(&mut journal, &p, vec![named]);
+    assert!(!journal.state().is_accepted(&e));
+    assert!(journal::settings_starting(journal.state(), "").is_empty());
+}
+
+/// D264: whatever name a caller gives a node of a core kind that has
+/// none, the service writes the empty one, in a `create` and a `move`, in
+/// a genesis and after it. A folder keeps its name.
+#[test]
+fn the_service_writes_the_empty_name_for_core_kinds_but_folders_files_and_links() {
+    let p = person(9, 0);
+    let d0 = &p.devices[0];
+    let name_of = |space: &Space, e: &cardinal_identity::EntryId, i: usize| {
+        let op = &space.entry(e).unwrap().ops()[i];
+        op.record().text(3).unwrap().to_owned()
+    };
+    let (mut acct, _) = Space::create(
+        Profile::ACCOUNT,
+        &p.log,
+        &d0.space,
+        &[p.enc.public_key()],
+        None,
+    )
+    .unwrap();
+    let (e, _) = acct
+        .write_entry(
+            &p.log,
+            &d0.space,
+            vec![account::create_setting("a", true)],
+            None,
+        )
+        .unwrap();
+    assert!(acct.state().is_accepted(&e));
+    assert_eq!(name_of(&acct, &e, 0), "");
+    let setting = files::created_node(&e, 0);
+    let (e, _) = acct
+        .write_entry(
+            &p.log,
+            &d0.space,
+            vec![SpaceOp::mv(setting, ROOT, "x")],
+            None,
+        )
+        .unwrap();
+    assert!(acct.state().is_accepted(&e));
+    assert_eq!(name_of(&acct, &e, 0), "");
+
+    // a group's genesis: its conversation node
+    let (group, _) = Space::create_with(
+        cardinal_space::group::GROUP,
+        &p.log,
+        &d0.space,
+        &[p.enc.public_key()],
+        cardinal_space::group::genesis_ops(p.log.id(), "Club"),
+        None,
+    )
+    .unwrap();
+    let g = group.dag().log_order()[0];
+    assert_eq!(name_of(&group, &g, 2), "");
+
+    // a folder keeps its name
+    let (mut fs, _) = Space::create(
+        Profile::FILES,
+        &p.log,
+        &d0.space,
+        &[p.enc.public_key()],
+        None,
+    )
+    .unwrap();
+    let (e, _) = fs
+        .write_entry(
+            &p.log,
+            &d0.space,
+            vec![files::Kinds::FILES.create_folder(ROOT, "Trip")],
+            None,
+        )
+        .unwrap();
+    assert_eq!(name_of(&fs, &e, 0), "Trip");
+}
+
+/// How many copies a person wants (`blobs.md#how-many-copies`, D329): two
+/// settings and a field of a space's node. A malformed value counts as not
+/// written, the largest of several counts, and a successor keeps its
+/// predecessor's number.
+#[test]
+fn how_many_copies_a_person_asked_for() {
+    let p = person(6, 0);
+    let d0 = &p.devices[0];
+    let (mut acct, _) = Space::create(
+        Profile::ACCOUNT,
+        &p.log,
+        &d0.space,
+        &[p.enc.public_key()],
+        None,
+    )
+    .unwrap();
+    let write = |acct: &mut Space, ops: Vec<SpaceOp>| {
+        acct.write(&p.log, &d0.space, ops, None).unwrap();
+    };
+    let asked = |acct: &Space| {
+        let c = account::copies_asked(acct.state());
+        (c.copies, c.away)
+    };
+    assert_eq!(asked(&acct), (None, None));
+    // 0 copies and a text are malformed; 0 away is a number like any other
+    let malformed = [
+        account::create_setting(account::COPIES, 0u64),
+        account::create_setting(account::COPIES, "3"),
+        account::create_setting(account::COPIES_AWAY, 0u64),
+    ];
+    write(&mut acct, malformed.to_vec());
+    assert_eq!(asked(&acct), (None, Some(0)));
+    // two devices that each made one: the largest counts, and the next
+    // change leaves one node
+    write(
+        &mut acct,
+        vec![account::create_setting(account::COPIES, 2u64)],
+    );
+    write(
+        &mut acct,
+        vec![account::create_setting(account::COPIES, 3u64)],
+    );
+    assert_eq!(asked(&acct), (Some(3), Some(0)));
+    let ops = account::set_copies_ops(acct.state(), account::COPIES, Some(1));
+    write(&mut acct, ops);
+    assert_eq!(asked(&acct), (Some(1), Some(0)));
+    let named = |acct: &Space| account::settings_starting(acct.state(), account::COPIES).len();
+    assert_eq!(named(&acct), 2, "one of each name");
+    let ops = account::set_copies_ops(acct.state(), account::COPIES, None);
+    write(&mut acct, ops);
+    assert_eq!(asked(&acct), (None, Some(0)));
+
+    let (old, new) = ([1u8; 32], [2u8; 32]);
+    write(&mut acct, vec![account::create_space(&old, "Club")]);
+    assert_eq!(account::space_copies(acct.state(), &old), None);
+    let node = account::space_nodes(acct.state(), &old)[0];
+    let keep = |n: u64| vec![account::set_field(node, account::SPACE_COPIES, n)];
+    write(&mut acct, keep(0));
+    assert_eq!(account::space_copies(acct.state(), &old), None);
+    write(&mut acct, keep(2));
+    let follow = account::successor_ops(acct.state(), &old, &new, "Club");
+    write(&mut acct, follow);
+    assert_eq!(account::space_copies(acct.state(), &new), Some(2));
+    let set = |acct: &Space, v| account::set_space_copies_ops(acct.state(), &new, v);
+    let ops = set(&acct, Some(3));
+    write(&mut acct, ops);
+    assert_eq!(account::space_copies(acct.state(), &new), Some(3));
+    let ops = set(&acct, None);
+    write(&mut acct, ops);
+    assert_eq!(account::space_copies(acct.state(), &new), None);
+    let nowhere = account::set_space_copies_ops(acct.state(), &[9; 32], Some(2));
+    assert!(nowhere.is_empty(), "a space the account does not list");
+}
+
+/// D370 (`profiles.md#account`, "What the person calls a space"): a name
+/// set counts before one a node was made with, wherever along the
+/// succession it was set, and of several the one written last by its time;
+/// a rename afterwards stands whatever clock the others had.
+#[test]
+fn a_renamed_space_keeps_its_name_on_every_device_and_in_its_successor() {
+    let p = person(12, 1);
+    let (d0, d1) = (&p.devices[0], &p.devices[1]);
+    let (mut a, genesis) = Space::create(
+        Profile::ACCOUNT,
+        &p.log,
+        &d0.space,
+        &[p.enc.public_key()],
+        None,
+    )
+    .unwrap();
+    let enc1 = p.log.open_encryption_key(d1).unwrap();
+    let genesis = SealedEntry::decode(&genesis.encode()).unwrap();
+    let mut b = Space::open_genesis(&genesis, &[&enc1], Some(p.log.state())).unwrap();
+    let write = |s: &mut Space, d: &DeviceKeys, ops: Vec<SpaceOp>, t: u64| {
+        if !ops.is_empty() {
+            s.write_entry(&p.log, &d.space, ops, Some(t)).unwrap();
+        }
+    };
+    let called = |s: &Space, id: [u8; 32]| account::space_names(s).remove(&id).unwrap();
+    let (old, new, last) = ([1u8; 32], [2u8; 32], [4u8; 32]);
+    write(&mut a, d0, vec![account::create_space(&old, "List")], 10);
+    sync(&a, &mut b, &enc1);
+
+    // one device follows the space into its successor while the other,
+    // which has not, renames it: the successor goes by the new name
+    let follow = account::successor_ops(a.state(), &old, &new, "");
+    write(&mut a, d0, follow, 30);
+    let ops = account::rename_space_ops(&b, &old, "Groceries");
+    assert_eq!(ops.len(), 1);
+    write(&mut b, d1, ops, 20);
+    assert_eq!(called(&a, new), "List");
+    sync(&a, &mut b, &enc1);
+    sync(&b, &mut a, &p.enc);
+    for s in [&a, &b] {
+        assert_eq!((called(s, old), called(s, new)), {
+            ("Groceries".into(), "Groceries".into())
+        });
+        assert!(account::rename_space_ops(s, &new, "Groceries").is_empty());
+    }
+
+    // renamed on both at once: the later one, on both; and the next rename
+    // stands, though that device's clock is far behind
+    let ops = account::rename_space_ops(&a, &new, "Food");
+    write(&mut a, d0, ops, 5_000);
+    let ops = account::rename_space_ops(&b, &new, "Shop");
+    write(&mut b, d1, ops, 4_000);
+    sync(&a, &mut b, &enc1);
+    sync(&b, &mut a, &p.enc);
+    assert_eq!([called(&a, new), called(&b, new)], ["Food", "Food"]);
+    let ops = account::rename_space_ops(&b, &new, "Market");
+    write(&mut b, d1, ops, 40);
+    sync(&b, &mut a, &p.enc);
+    assert_eq!([called(&a, new), called(&b, new)], ["Market", "Market"]);
+
+    // followed again, it goes on; and a second node for it, made at once
+    // on another device, does not bring a name back
+    let follow = account::successor_ops(a.state(), &new, &last, "");
+    write(&mut a, d0, follow, 50);
+    assert_eq!(called(&a, last), "Market");
+    let ops = account::rename_space_ops(&a, &last, "Mine");
+    write(&mut a, d0, ops, 60);
+    write(
+        &mut b,
+        d1,
+        vec![account::create_space(&last, "List")],
+        9_000,
+    );
+    sync(&a, &mut b, &enc1);
+    sync(&b, &mut a, &p.enc);
+    assert_eq!([called(&a, last), called(&b, last)], ["Mine", "Mine"]);
+
+    // one the account does not list is listed by it; one said no to has no
+    // name
+    let ops = account::rename_space_ops(&a, &[5; 32], "Found");
+    write(&mut a, d0, ops, 70);
+    assert_eq!(called(&a, [5; 32]), "Found");
+    write(
+        &mut a,
+        d0,
+        vec![account::create_declined(&[6; 32], "No")],
+        80,
+    );
+    assert!(!account::space_names(&a).contains_key(&[6; 32]));
 }

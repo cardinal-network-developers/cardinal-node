@@ -26,7 +26,7 @@ pub struct Lock(#[allow(dead_code)] File);
 /// The lock file's path, where there is one: on Unix nothing is ever
 /// written to take the directory, and a `lock` there is not the node's.
 pub fn file(paths: &Paths) -> PathBuf {
-    paths.home.join("lock")
+    paths.lock()
 }
 
 #[cfg(unix)]
@@ -102,7 +102,7 @@ pub fn cannot(paths: &Paths, e: &io::Error) -> String {
     format!(
         "Cardinal cannot lock its data directory {} ({e}), which is how it keeps two services \
          off the same data. Some file systems do not allow it, network ones among them: keep \
-         the data on a local disk (`CARDINAL_HOME`). Nothing was changed.",
+         the data on a local disk (`CARDINAL2_HOME`). Nothing was changed.",
         paths.home.display()
     )
 }

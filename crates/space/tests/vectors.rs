@@ -1,6 +1,6 @@
 //! Generates and checks `vectors/state.json`.
 //!
-//! Run with `CARDINAL_WRITE_VECTORS=1` to rewrite the file after an
+//! Run with `CARDINAL2_WRITE_VECTORS=1` to rewrite the file after an
 //! intentional change; otherwise the test fails if the file differs from
 //! what this implementation produces.
 
@@ -15,12 +15,16 @@ fn check_or_write(name: &str, value: Json) {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../vectors")
         .join(name);
-    if std::env::var_os("CARDINAL_WRITE_VECTORS").is_some() {
+    if std::env::var_os("CARDINAL2_WRITE_VECTORS").is_some() {
         std::fs::write(&path, text).unwrap();
         return;
     }
-    let existing = std::fs::read_to_string(&path)
-        .unwrap_or_else(|e| panic!("{}: {e}; run with CARDINAL_WRITE_VECTORS=1", path.display()));
+    let existing = std::fs::read_to_string(&path).unwrap_or_else(|e| {
+        panic!(
+            "{}: {e}; run with CARDINAL2_WRITE_VECTORS=1",
+            path.display()
+        )
+    });
     assert!(
         existing == text,
         "{} is out of date with the implementation",
@@ -30,6 +34,12 @@ fn check_or_write(name: &str, value: Json) {
 
 fn hx(b: impl AsRef<[u8]>) -> String {
     hex::encode(b)
+}
+
+/// The text rendering of an encoding (`encoding.md#text-rendering`), for
+/// people, beside its hex: the strict form of `vectors/README.md`.
+fn tx(b: impl AsRef<[u8]>) -> String {
+    cardinal_encoding::decode(b.as_ref()).unwrap().to_string()
 }
 
 /// `BLAKE3("cardinal test vector " || label)`.
@@ -58,7 +68,10 @@ fn state_vectors() {
                 .with(0, 32u32)
                 .with(1, 1u32)
                 .with(2, ROOT)
-                .with(3, "Trip"),
+                .with(3, "Trip")
+                // empty fields, written empty: without them the op is one
+                // nobody defined (D197)
+                .with(4, Record::new()),
         ),
         SpaceOp::from_record(
             Record::new()
@@ -111,9 +124,10 @@ fn state_vectors() {
             1 those are the bytes 01 and 08. The file's parent is the id of the node made at \
             index 0. Inputs are fixed bytes, not secrets.",
         "signer_seed": hx(seed),
-        "ops": op_list.to_string(),
+        "ops_text": op_list.to_string(),
         "ops_encoding": hx(op_list.encode()),
         "entry": hx(entry.encode()),
+        "entry_text": tx(entry.encode()),
         "entry_id": hx(id),
         "nodes": [
             node(0, "Trip", trip, ROOT),
@@ -134,8 +148,9 @@ fn restore_vector(key: &SigningKey, author: [u8; 32], head: [u8; 32], epoch: [u8
     use std::collections::HashSet;
 
     let mut dag: Dag<SpaceEntry> = Dag::new();
-    // a genesis with no ops, whose id is the space's
+    // a genesis naming its base and nothing else, whose id is the space's
     let genesis = SpaceEntryBuilder::genesis(author, head, epoch)
+        .op(SpaceOp::start(cardinal_space::Profile::FILES))
         .time(1_700_000_100_000)
         .sign(key)
         .unwrap();
@@ -219,6 +234,10 @@ fn restore_vector(key: &SigningKey, author: [u8; 32], head: [u8; 32], epoch: [u8
     assert!(!after_restore.node(&a).unwrap().deleted);
     let then = flags(&after_restore);
     let canonical = after_restore.canonical().encode();
+    // a fresh start cut at e5 leaves c, deleted there, behind (D294)
+    let fresh = after_restore.without_deleted().unwrap();
+    assert!(fresh.node(&c).is_none() && fresh.node(&a).is_some());
+    let fresh_canonical = fresh.canonical().encode();
     // then, both on e5: one restores c, the other deletes Trip
     let e6 = write(&mut dag, &[e5], vec![SpaceOp::restore(c)]);
     let e7 = write(&mut dag, &[e5], vec![SpaceOp::delete(trip)]);
@@ -261,7 +280,8 @@ fn restore_vector(key: &SigningKey, author: [u8; 32], head: [u8; 32], epoch: [u8
     json!({
         "description": "A restore clears the flags its delete set, and no others \
             (state.md#deletion-yields-to-concurrent-work). A files space signed as the example \
-            above is, whose genesis (the first of `entries`) has no ops, and seven entries \
+            above is, whose genesis (the first of `entries`) holds only a \
+            `start` of the files profile naming the zero base, and seven entries \
             after it: e1 makes the folder Trip, e2 the files a, b and c \
             in it, e3 deletes c, e4 deletes Trip, and e5 restores Trip, each after the one \
             before. e4 flags Trip, a and b, and not c, which e3 had flagged. In the canonical \
@@ -270,7 +290,10 @@ fn restore_vector(key: &SigningKey, author: [u8; 32], head: [u8; 32], epoch: [u8
             took, counted from 1 in the order the records, sorted by node id, list the first \
             node each delete took, and 0 for a node not deleted: `after_deletes_numbers`. After e5 Trip, \
             a and b are back and c is still deleted: `after_restore` gives each node's flags \
-            and `after_restore_canonical` the canonical state's encoding. Then e6 restores c \
+            and `after_restore_canonical` the canonical state's encoding. A successor marked a \
+            fresh start (`start` field 9) cut at e5 starts from that state without the nodes \
+            deleted there, c alone (spaces.md#the-successor, D294): \
+            `fresh_start_after_restore_canonical`. Then e6 restores c \
             and e7 deletes Trip, both after e5 and so concurrent: the restore names c, which \
             touches c and everything above it, so the delete yields there; `after_both` has \
             Trip and c not deleted, Trip with a delete conflict, and a and b deleted, \
@@ -283,6 +306,7 @@ fn restore_vector(key: &SigningKey, author: [u8; 32], head: [u8; 32], epoch: [u8
         "in_a_successor": in_successor,
         "after_restore": then,
         "after_restore_canonical": hx(canonical),
+        "fresh_start_after_restore_canonical": hx(fresh_canonical),
         "after_both": flags(&both),
         "after_both_root": hx(both.root_hash()),
         "after_both_numbers": Json::Object(both_numbers),
@@ -312,6 +336,7 @@ fn conflict_successor_vector(
     assert!(initial.node(&a).unwrap().deleted);
     let mut dag: Dag<SpaceEntry> = Dag::new();
     let genesis = SpaceEntryBuilder::genesis(author, head, epoch)
+        .op(SpaceOp::start(cardinal_space::Profile::FILES))
         .time(1_700_000_300_000)
         .sign(key)
         .unwrap();
@@ -345,7 +370,8 @@ fn conflict_successor_vector(
     }
     json!({
         "description": "A successor whose initial state is the canonical state of `after_both`, \
-            and whose genesis (the first of `entries`) has no ops. s1 restores Trip, which the \
+            and whose genesis (the first of `entries`) holds only a \
+            `start` of the files profile naming the zero base. s1 restores Trip, which the \
             delete conflict kept: what the delete that yielded there took beneath it, a and b, \
             comes back with it, and Trip's delete conflict is cleared (`after_s1`, whose \
             canonical state's BLAKE3 is `after_s1_root`).",
@@ -377,6 +403,7 @@ fn successor_vector(
     let initial = State::from_canonical(Profile::FILES, &initial.canonical()).unwrap();
     let mut dag: Dag<SpaceEntry> = Dag::new();
     let genesis = SpaceEntryBuilder::genesis(author, head, epoch)
+        .op(SpaceOp::start(cardinal_space::Profile::FILES))
         .time(1_700_000_200_000)
         .sign(key)
         .unwrap();
@@ -440,7 +467,8 @@ fn successor_vector(
     };
     json!({
         "description": "A successor whose initial state is `after_deletes_canonical`, and \
-            whose genesis (the first of `entries`) has no ops. s1 restores Trip: Trip, a and b \
+            whose genesis (the first of `entries`) holds only a \
+            `start` of the files profile naming the zero base. s1 restores Trip: Trip, a and b \
             are back, and c, which another delete took, is not (`after_s1`). s2 deletes Trip, \
             s3 makes the file d in it, and s4 deletes Trip again, which does nothing, since \
             Trip is deleted already (state.md#deletion-yields-to-concurrent-work): d is not \

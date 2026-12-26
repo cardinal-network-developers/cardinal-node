@@ -5,7 +5,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use cardinal_crypto::{HybridKeyPair, SigningKey};
+use cardinal_crypto::HybridKeyPair;
 use cardinal_link::{
     Bind, CarrierKind, Endpoint, EndpointConfig, LocalIdentity, MemoryDirectory, Priority, Service,
     Session, Target,
@@ -21,13 +21,9 @@ async fn device(n: u8, dir: &Arc<MemoryDirectory>, tcp: bool) -> Device {
     let key = Arc::new(HybridKeyPair::from_seed(&[n; 32]));
     let id = LocalIdentity {
         identity: [0xaa; 32],
-        signing_key: Arc::new(SigningKey::from_seed(&[n; 32])),
+        signing_key: [n; 32],
     };
-    dir.add_device(
-        id.identity,
-        id.signing_key.public_key(),
-        key.public_key().clone(),
-    );
+    dir.add_device(id.identity, id.signing_key, key.public_key().clone());
     let mut c = EndpointConfig::new(key.clone(), dir.clone());
     c.identity = Some(id);
     c.connect_timeout = Duration::from_secs(3);
@@ -186,4 +182,147 @@ async fn a_direct_session_beats_one_through_a_host() {
     });
     assert!(s.is_err(), "the relayed session lost");
     assert!(!first.is_closed());
+}
+
+/// A direct path found while relayed is another path of the same session:
+/// the session moves to it, keeping its streams, and leaves the relay
+/// (`hosts.md#relay`, `link.md#paths-and-roaming`).
+#[tokio::test]
+async fn a_relayed_session_moves_to_a_direct_path() {
+    let dir = MemoryDirectory::new();
+    let host = device(1, &dir, false).await;
+    let a = device(2, &dir, false).await;
+    let b = device(3, &dir, false).await;
+    let (a_host, host_a) = to_host(&a, &host, CarrierKind::Udp).await;
+    let (_b_host, host_b) = to_host(&b, &host, CarrierKind::Udp).await;
+    host.endpoint.relay_open(6, &host_a, &host_b);
+    let t = Target::new(
+        host_a.remote_addr().unwrap(),
+        CarrierKind::Udp,
+        b.key.public_key(),
+    )
+    .through(&a_host, 6);
+    let (s, r) = tokio::join!(a.endpoint.connect(t), b.endpoint.accept());
+    let (s, r) = (s.unwrap(), r.unwrap());
+    assert!(s.is_relayed() && r.is_relayed());
+    // A stream open across the move.
+    let mut out = s.open_stream(Service::SYNC, Priority::Interactive).unwrap();
+    out.write_all(b"before ").await.unwrap();
+    let mut rx = r.accept_stream().await.unwrap();
+
+    assert!(a
+        .endpoint
+        .add_path(&s, b.endpoint.udp_addr().unwrap(), None)
+        .unwrap());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while s.is_relayed() || r.is_relayed() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("both ends move to the direct path");
+    assert!(
+        !s.is_closed() && !r.is_closed(),
+        "the same session, not another"
+    );
+    assert_eq!(s.remote_addr(), b.endpoint.udp_addr());
+
+    // The relay is no longer needed: what follows goes directly.
+    host.endpoint.relay_close(6);
+    out.write_all(b"after").await.unwrap();
+    out.shutdown().await.unwrap();
+    let mut got = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), rx.read_to_end(&mut got))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got, b"before after");
+    // The direct path is the current one now.
+    assert!(!a
+        .endpoint
+        .add_path(&s, b.endpoint.udp_addr().unwrap(), None)
+        .unwrap());
+}
+
+/// A channel is between two devices, not between the sessions it was opened
+/// on: when either makes a newer session with the host, by the same way or
+/// another, what runs through the channel goes on.
+async fn goes_on_over_a_newer_session(first: CarrierKind, then: CarrierKind) {
+    let dir = MemoryDirectory::new();
+    let host = device(1, &dir, true).await;
+    let a = device(2, &dir, false).await;
+    let b = device(3, &dir, false).await;
+    let (a_host, host_a) = to_host(&a, &host, first).await;
+    let (b_host, host_b) = to_host(&b, &host, first).await;
+    host.endpoint.relay_open(8, &host_a, &host_b);
+    let t = Target::new(
+        host_a.remote_addr().unwrap(),
+        CarrierKind::Udp,
+        b.key.public_key(),
+    )
+    .through(&a_host, 8);
+    let (s, r) = tokio::join!(a.endpoint.connect(t), b.endpoint.accept());
+    let (s, r) = (s.unwrap(), r.unwrap());
+
+    for (d, old) in [(&a, &a_host), (&b, &b_host)] {
+        let _newer = to_host(d, &host, then).await;
+        tokio::time::timeout(Duration::from_secs(2), old.closed())
+            .await
+            .expect("the newer session replaces it");
+        for (from, to) in [(&s, &r), (&r, &s)] {
+            let mut out = from
+                .open_stream(Service::SYNC, Priority::Interactive)
+                .unwrap();
+            out.write_all(b"still here").await.unwrap();
+            out.shutdown().await.unwrap();
+            let got = tokio::time::timeout(Duration::from_secs(5), async {
+                let mut got = Vec::new();
+                let mut rx = to.accept_stream().await.unwrap();
+                rx.read_to_end(&mut got).await.unwrap();
+                got
+            })
+            .await
+            .expect("what the relay carries goes on");
+            assert_eq!(got, b"still here");
+        }
+    }
+    assert!(!s.is_closed() && !r.is_closed(), "the same session");
+}
+
+#[tokio::test]
+async fn a_relay_goes_on_over_a_newer_session_with_the_host() {
+    goes_on_over_a_newer_session(CarrierKind::Udp, CarrierKind::Udp).await;
+}
+
+#[tokio::test]
+async fn a_relay_goes_on_over_a_newer_tcp_session_with_the_host() {
+    goes_on_over_a_newer_session(CarrierKind::Tcp, CarrierKind::Tcp).await;
+}
+
+#[tokio::test]
+async fn a_relay_goes_on_when_the_way_to_the_host_changes() {
+    goes_on_over_a_newer_session(CarrierKind::Udp, CarrierKind::Tcp).await;
+    goes_on_over_a_newer_session(CarrierKind::Tcp, CarrierKind::Udp).await;
+}
+
+/// A session with the host that ended, with no newer one, takes its
+/// channels with it.
+#[tokio::test]
+async fn a_relay_ends_with_a_session_not_replaced() {
+    let dir = MemoryDirectory::new();
+    let host = device(1, &dir, false).await;
+    let a = device(2, &dir, false).await;
+    let b = device(3, &dir, false).await;
+    let (a_host, host_a) = to_host(&a, &host, CarrierKind::Udp).await;
+    let (_b_host, host_b) = to_host(&b, &host, CarrierKind::Udp).await;
+    host.endpoint.relay_open(4, &host_a, &host_b);
+    host_a.close("over");
+    let t = Target::new(
+        host_a.remote_addr().unwrap(),
+        CarrierKind::Udp,
+        b.key.public_key(),
+    )
+    .through(&a_host, 4)
+    .within(Duration::from_millis(600));
+    assert!(a.endpoint.connect(t).await.is_err());
 }

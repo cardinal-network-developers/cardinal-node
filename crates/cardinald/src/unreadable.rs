@@ -89,7 +89,7 @@ pub fn classify(r: &CloseReason) -> Option<(String, bool, Option<String>)> {
         CloseReason::Protocol(w) => Some((plain(w), false, None)),
         CloseReason::Remote(w) => {
             let w = w.strip_prefix("protocol violation: ")?;
-            match w.rsplit_once("; cardinal ") {
+            match said_software(w) {
                 Some((what, v)) => Some((plain(what), true, version(v))),
                 None => Some((plain(w), true, None)),
             }
@@ -98,14 +98,47 @@ pub fn classify(r: &CloseReason) -> Option<(String, bool, Option<String>)> {
     }
 }
 
-/// A version as a peer said it, if it is one: digits and dots, at most
-/// [`VERSION_MOST`] bytes.
+/// What this device says it runs, at the end of a `close` for a protocol
+/// violation (`conn.rs`, `SessionConfig::software`): the line's name and
+/// its version, `cardinal2 0.2.0`.
+pub fn software() -> String {
+    format!("{} {}", cardinal_update::LINE, cardinal_update::VERSION)
+}
+
+/// The software a peer said it runs, split from what went before it: this
+/// line's `; cardinal2 X`, or 0.1.x's `; cardinal X` (0.1.31 still says
+/// it), whichever comes last.
+fn said_software(w: &str) -> Option<(&str, &str)> {
+    ["; cardinal2 ", "; cardinal "]
+        .iter()
+        .filter_map(|m| w.rfind(m).map(|at| (at, m.len())))
+        .max_by_key(|&(at, _)| at)
+        .map(|(at, n)| (&w[..at], &w[at + n..]))
+}
+
+/// What a version of this line may have after its number, a dot and digits
+/// following: a trial's `0.2.5-trial.4`. No other word, since what a peer
+/// says is not for showing as it says it.
+const NOT_FINAL: [&str; 4] = ["alpha", "beta", "rc", "trial"];
+
+/// A version as a peer said it, if it is one: digits and dots, with one of
+/// [`NOT_FINAL`] and its number after it or not, at most [`VERSION_MOST`]
+/// bytes.
 fn version(v: &str) -> Option<String> {
     let v = v.trim();
-    let ok = !v.is_empty()
+    let (number, suffix) = match v.split_once('-') {
+        Some((n, s)) => (n, Some(s)),
+        None => (v, None),
+    };
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let known = suffix.is_none_or(|s| {
+        s.split_once('.')
+            .is_some_and(|(word, n)| NOT_FINAL.contains(&word) && digits(n))
+    });
+    let ok = known
         && v.len() <= VERSION_MOST
-        && v.starts_with(|c: char| c.is_ascii_digit())
-        && v.chars().all(|c| c.is_ascii_digit() || c == '.');
+        && number.starts_with(|c: char| c.is_ascii_digit())
+        && number.chars().all(|c| c.is_ascii_digit() || c == '.');
     ok.then(|| v.to_owned())
 }
 
@@ -139,13 +172,80 @@ pub fn reads_again(close: Option<&CloseReason>) -> bool {
     close.is_none_or(|r| classify(r).is_none())
 }
 
+/// A device heard to say "not known", or heard saying what this one does
+/// not know (`link.md#streams`, `evolution.md#changing-the-wire` W2,
+/// D158): its sessions go on, and nothing is dialled less often; its
+/// person is told what this device knows.
+#[derive(Clone, Debug)]
+struct NotKnown {
+    /// 1, service not known, or 2, message not known.
+    reason: u64,
+    /// When it was first heard, in seconds since 1970.
+    since: u64,
+    /// The link key it was heard under: under another, it may speak
+    /// otherwise, and the note goes.
+    link: [u8; 32],
+}
+
+/// What is said of a device that speaks something this app doesn't
+/// (D132): no word of another release, or of updating.
+pub fn speaks_something(name: &str) -> String {
+    format!("{name} speaks something this app doesn't")
+}
+
 /// The record of such devices, by device key.
 #[derive(Default)]
-pub struct Unreadables(Mutex<HashMap<KeyId, Unreadable>>);
+pub struct Unreadables(
+    Mutex<HashMap<KeyId, Unreadable>>,
+    Mutex<HashMap<KeyId, NotKnown>>,
+);
 
 impl Unreadables {
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<KeyId, Unreadable>> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn not_known_lock(&self) -> std::sync::MutexGuard<'_, HashMap<KeyId, NotKnown>> {
+        self.1.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// `key`, under link key `link`, said it does not know a service
+    /// (`reason` 1) or a message (2) of this device's, or sent one this
+    /// device does not know. Returns whether it is new: the one time to
+    /// log it.
+    pub fn not_known(&self, key: KeyId, link: [u8; 32], reason: u64) -> bool {
+        let mut m = self.not_known_lock();
+        if m.get(&key).is_some_and(|n| n.link == link) {
+            return false;
+        }
+        m.insert(
+            key,
+            NotKnown {
+                reason,
+                since: SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs()),
+                link,
+            },
+        );
+        true
+    }
+
+    /// The note of [`not_known`](Self::not_known) for `key`, as `status`
+    /// and `contact-status` give it, where nothing unread is said instead.
+    fn not_known_of(&self, key: &KeyId, name: &str) -> Option<crate::api::Unreadable> {
+        let n = self.not_known_lock().get(key)?.clone();
+        Some(crate::api::Unreadable {
+            says: speaks_something(name),
+            reason: match n.reason {
+                1 => "service not known".into(),
+                _ => "message not known".into(),
+            },
+            theirs: true,
+            version: None,
+            since: n.since,
+            retry_in_s: 0,
+        })
     }
 
     /// A session with `key`, under link key `link`, closed for `reason`.
@@ -183,6 +283,9 @@ impl Unreadables {
     /// Whether `key`, now under link key `link`, may be dialled: not on
     /// the record, or its wait is over, or it has new keys.
     pub fn due(&self, key: &KeyId, link: &[u8; 32]) -> bool {
+        // under new keys it may speak otherwise
+        self.not_known_lock()
+            .retain(|k, n| k != key || n.link == *link);
         let mut m = self.lock();
         let Some(u) = m.get_mut(key) else {
             return true;
@@ -218,7 +321,10 @@ impl Unreadables {
     pub fn of(&self, key: &KeyId, name: &str) -> Option<crate::api::Unreadable> {
         let (u, left) = {
             let m = self.lock();
-            let u = m.get(key)?.clone();
+            let Some(u) = m.get(key).cloned() else {
+                drop(m);
+                return self.not_known_of(key, name);
+            };
             let left = u.backoff.left(Instant::now());
             (u, left)
         };
@@ -237,7 +343,18 @@ impl Unreadables {
     pub fn json(&self, key: &KeyId, name: &str) -> Option<Value> {
         let (u, left) = {
             let m = self.lock();
-            let u = m.get(key)?.clone();
+            let Some(u) = m.get(key).cloned() else {
+                drop(m);
+                let n = self.not_known_of(key, name)?;
+                return Some(json!({
+                    "says": n.says,
+                    "reason": n.reason,
+                    "theirs": n.theirs,
+                    "version": n.version,
+                    "since": n.since,
+                    "retry_in_s": n.retry_in_s,
+                }));
+            };
             let left = u.backoff.left(Instant::now());
             (u, left)
         };
@@ -259,28 +376,26 @@ fn release(v: &str) -> Vec<u64> {
         .collect()
 }
 
-/// The sentence for the person: who, which release where it is known, and
-/// what to update.
+/// The sentence for the person: who, and which release where it is known.
+/// It says what this device knows, never what to do: no "update", "newer"
+/// or "older" about another device's software (D132).
 pub fn says(u: &Unreadable, name: &str, ours: &str) -> String {
     match &u.version {
-        Some(v) if release(v) < release(ours) => {
-            format!("{name} speaks an older Cardinal ({v}). Update it to sync.")
-        }
-        Some(v) if release(v) > release(ours) => format!(
-            "{name} speaks a newer Cardinal ({v}) than this device ({ours}). Update this \
-             device to sync."
+        Some(v) if release(v) != release(ours) => format!(
+            "{name} speaks something this app doesn't: it runs Cardinal {v}, and this \
+             device {ours}. They do not sync."
         ),
         Some(v) => format!(
             "{name} sent something this device cannot read, though both run Cardinal {v}. \
              They do not sync."
         ),
         None if u.theirs => format!(
-            "{name} cannot read what this Cardinal ({ours}) sends: it runs another release. \
-             Update the older of the two to sync."
+            "{name} cannot read what this Cardinal ({ours}) sends: it speaks something this \
+             app doesn't. They do not sync."
         ),
         None => format!(
-            "{name} speaks a Cardinal this one ({ours}) cannot read: it runs another release. \
-             Update the older of the two to sync."
+            "{name} speaks something this app doesn't (this is Cardinal {ours}). They do not \
+             sync."
         ),
     }
 }
@@ -361,6 +476,60 @@ mod tests {
         assert!(u.get(&[1; 32]).is_none());
     }
 
+    /// This line says `cardinal2 <version>`, and both it and 0.1.x's
+    /// `cardinal <version>` (0.1.31 still says it) are read.
+    #[test]
+    fn the_software_said_is_read_from_this_line_and_from_0_1() {
+        assert_eq!(
+            software(),
+            format!("cardinal2 {}", cardinal_update::VERSION)
+        );
+        let said = |w: &str| classify(&CloseReason::Remote(format!("protocol violation: {w}")));
+        // what this device sends, as a peer of this line would read it
+        let (what, theirs, v) = said(&format!("bad frame; {}", software())).unwrap();
+        assert_eq!((what.as_str(), theirs), ("bad frame", true));
+        assert_eq!(v.as_deref(), Some(cardinal_update::VERSION));
+        // a trial's, whatever this build is
+        let (_, _, v) = said("bad frame; cardinal2 0.2.5-trial.4").unwrap();
+        assert_eq!(v.as_deref(), Some("0.2.5-trial.4"));
+        // this line's
+        let (what, _, v) = said("bad frame; cardinal2 0.2.0").unwrap();
+        assert_eq!((what.as_str(), v.as_deref()), ("bad frame", Some("0.2.0")));
+        // 0.1.x's
+        let (what, _, v) = said("bad frame; cardinal 0.1.31").unwrap();
+        assert_eq!((what.as_str(), v.as_deref()), ("bad frame", Some("0.1.31")));
+        // the last one said is the one read
+        let (what, _, v) = said("x; cardinal 0.1.31; cardinal2 0.2.1").unwrap();
+        assert_eq!(
+            (what.as_str(), v.as_deref()),
+            ("x; cardinal 0.1.31", Some("0.2.1"))
+        );
+        let (what, _, v) = said("x; cardinal2 0.2.1; cardinal 0.1.31").unwrap();
+        assert_eq!(
+            (what.as_str(), v.as_deref()),
+            ("x; cardinal2 0.2.1", Some("0.1.31"))
+        );
+        // nor is anything else taken for a version
+        for bad in [
+            "x; cardinal3 0.3.0",
+            "x; cardinal20.2.0",
+            "x; Cardinal 0.1.31",
+        ] {
+            let (_, _, v) = said(bad).unwrap();
+            assert!(v.is_none(), "{bad:?} kept as {v:?}");
+        }
+        // and the sentence for either names the release, D132-clean
+        for (them, ours) in [("0.1.31", "0.2.0"), ("0.2.0", "0.2.0")] {
+            let r = CloseReason::Remote(format!("protocol violation: x; cardinal2 {them}"));
+            let u = Unreadables::default();
+            let got = u.closed([6; 32], [7; 32], &r).unwrap();
+            let t = says(&got, "Ana's phone", ours);
+            assert!(t.contains(&format!("Cardinal {them}")), "{t}");
+            let l = t.to_lowercase();
+            assert!(!l.contains("update") && !l.contains("newer") && !l.contains("older"));
+        }
+    }
+
     #[test]
     fn only_a_protocol_violation_counts() {
         assert!(classify(&CloseReason::Idle).is_none());
@@ -372,9 +541,10 @@ mod tests {
     }
 
     /// The review of 2026-11-23: what a peer says is not for showing as it
-    /// says it. A version other than digits and dots is dropped, a reason
-    /// is plain text of at most 120 bytes, and neither changes the
-    /// sentence the person reads but where the version names a release.
+    /// says it. A version other than digits and dots, but for a trial's, is
+    /// dropped, a reason is plain text of at most 120 bytes, and neither
+    /// changes the sentence the person reads but where the version names a
+    /// release.
     #[test]
     fn what_a_peer_says_is_kept_plain_and_short() {
         let said = |w: &str| classify(&CloseReason::Remote(format!("protocol violation: {w}")));
@@ -388,6 +558,12 @@ mod tests {
             ".1",
             "v0.1.20",
             "0.1.20\u{202e}",
+            "0.1.20-evil.1",
+            "0.1.20-trial",
+            "0.1.20-trial.",
+            "0.1.20-trial.x",
+            "0.1.20-trial.1.2",
+            "-trial.4",
         ] {
             let (_, theirs, v) = said(&format!("x; cardinal {bad}")).unwrap();
             assert!(theirs && v.is_none(), "{bad:?} kept as {v:?}");
@@ -417,7 +593,7 @@ mod tests {
     }
 
     #[test]
-    fn the_sentence_names_the_release_to_update() {
+    fn the_sentence_says_what_it_knows_and_not_what_to_do() {
         let mut u = Unreadable {
             reason: "x".into(),
             theirs: false,
@@ -428,13 +604,28 @@ mod tests {
         };
         assert_eq!(
             says(&u, "Saint Joseph", "0.1.19"),
-            "Saint Joseph speaks an older Cardinal (0.1.18). Update it to sync."
+            "Saint Joseph speaks something this app doesn't: it runs Cardinal 0.1.18, and \
+             this device 0.1.19. They do not sync."
         );
+        // D132: what it knows, never what to do
+        let never = |t: String| {
+            let l = t.to_lowercase();
+            assert!(
+                !l.contains("update") && !l.contains("newer") && !l.contains("older"),
+                "{t}"
+            );
+            t
+        };
+        never(says(&u, "a", "0.1.19"));
         u.version = Some("0.1.20".into());
-        assert!(says(&u, "a", "0.1.19").contains("Update this device"));
+        assert!(never(says(&u, "a", "0.1.19")).contains("0.1.20"));
         u.version = Some("0.1.110".into());
-        assert!(says(&u, "a", "0.1.19").contains("newer"));
+        never(says(&u, "a", "0.1.19"));
+        u.version = Some("0.1.19".into());
+        never(says(&u, "a", "0.1.19"));
         u.version = None;
-        assert!(says(&u, "a", "0.1.19").contains("cannot read"));
+        assert!(never(says(&u, "a", "0.1.19")).contains("speaks something this app doesn't"));
+        u.theirs = true;
+        assert!(never(says(&u, "a", "0.1.19")).contains("cannot read"));
     }
 }

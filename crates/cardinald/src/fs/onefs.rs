@@ -8,27 +8,29 @@
 //! before. Only the root, the category folders, and moves between parts are
 //! answered here.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
-use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
-use cardinal_space::SpaceId;
+use cardinal_identity::EntryId;
+use cardinal_space::{files, SpaceId};
 use fuser::{
     FileAttr, FileType, Filesystem, ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory, ReplyEmpty,
     ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, Request, TimeOrNow,
 };
-use libc::{EACCES, EEXIST, EINVAL, EISDIR, ENOENT, EPERM, EXDEV};
+use libc::{EACCES, EEXIST, EINVAL, EISDIR, ENAMETOOLONG, ENOENT, EPERM, EXDEV};
 
 use super::commit;
 use super::ops::CardinalFs;
-use super::tree::{Inval, Kind, Snapshot, Tree, ROOT_INO};
+use super::tree::{self, Inval, Kind, Snapshot, Tree, ROOT_INO};
 use crate::daemon::Daemon;
 use crate::fetch::Others;
 use crate::onefolder::{self, Refused, Shown};
+use crate::order::{self, Held, Rank};
 
 /// How many bits of an inode number are a part's own.
 const PART_BITS: u32 = 40;
@@ -44,8 +46,10 @@ fn category_ino(index: usize) -> u64 {
     (CATEGORIES << PART_BITS) + index as u64 + 1
 }
 
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
+/// The parts of the mount, locked (`order.rs`).
+#[track_caller]
+pub(crate) fn lock(m: &Mutex<Parts>) -> Held<'_, Parts> {
+    order::take(m, Rank::Parts)
 }
 
 /// One space of the mount.
@@ -56,12 +60,20 @@ pub struct Part {
     pub tree: Arc<Mutex<Tree>>,
     fs: CardinalFs,
     /// Stops its committer.
-    pub stop: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
     /// Its committer.
-    pub scheduler: Option<std::thread::JoinHandle<()>>,
+    scheduler: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Part {
+    /// Stops its committer, which ends once the commit it may be at is
+    /// done.
+    pub fn stop(&mut self) -> Option<std::thread::JoinHandle<()>> {
+        self.stop.store(true, Ordering::Relaxed);
+        tree::lock(&self.tree).told.notify_all();
+        self.scheduler.take()
+    }
+
     /// Opens a part numbered `number` for `space`, shared with `others`
     /// if it is a relationship's or a group's.
     pub fn open(d: &Arc<Daemon>, number: u64, space: SpaceId, others: Option<Others>) -> Part {
@@ -71,17 +83,18 @@ impl Part {
                 let name = hex::encode(&space[..8]);
                 (
                     d.paths.staging().join("shared").join(&name),
-                    d.paths.home.join("local-shared").join(&name),
+                    d.paths.local_shared().join(&name),
                 )
             }
         };
         let _ = std::fs::create_dir_all(&staging);
         let tree = Tree::with_base(staging, local, number << PART_BITS);
         let tree = Arc::new(Mutex::new(tree));
+        let left: Option<HashSet<EntryId>>;
         {
             let core = d.core();
             let h = core.spaces.get(&space);
-            let mut t = lock(&tree);
+            let mut t = tree::lock(&tree);
             if let Some(sp) = h.and_then(|h| h.space.as_ref()) {
                 let version = h.map(|h| h.version).unwrap_or(0);
                 let snap = Snapshot::take_as(sp, version, &core.device_names(), core.me());
@@ -90,15 +103,23 @@ impl Part {
             // What `.cardinalignore` keeps on this device (`local.rs`).
             t.load_local(h.and_then(|h| h.space.as_ref()));
             t.ignore_seen = Some(t.ignore_texts(&d.store));
-            // What applications flushed before a crash, committed again.
-            let me = d.keys.key();
+            // What a run before this one left, stopped short: taken up
+            // once the space is there to take it up into.
             let sp = h.and_then(|h| h.space.as_ref());
-            let taken = t.replay_journal(|e| {
-                sp.and_then(|sp| sp.entry(e))
-                    .is_some_and(|x| x.signer() == me)
+            left = sp.filter(|_| t.has_leftovers()).map(|sp| {
+                let me = d.keys.key();
+                let own = |e: &EntryId| sp.entry(e).is_some_and(|x| sp.device_of(x) == me);
+                let shown = t.inodes.values().flat_map(|i| &i.seen);
+                shown.copied().filter(own).collect()
             });
-            if taken > 0 {
-                tracing::info!("taking up {taken} flushed files not yet saved");
+        }
+        // (without the core: contents are read and compared)
+        if let Some(own) = left {
+            let mut t = tree::lock(&tree);
+            match t.take_up(&own, |c, at| commit::same_content(&d.store, c, at)) {
+                Ok(0) => {}
+                Ok(taken) => tracing::info!("taking up {taken} files not yet saved"),
+                Err(e) => tracing::error!("cannot take up what was not saved yet: {e}"),
             }
         }
         let fs = CardinalFs::shared_with(d.clone(), tree.clone(), others);
@@ -182,7 +203,7 @@ impl Parts {
             .into_iter()
             .map(|(_, c)| c.to_owned())
             .collect();
-        let t = lock(&self.parts[&0].tree);
+        let t = tree::lock(&self.parts[&0].tree);
         let names: Vec<String> = t.inodes[&t.root].children.keys().cloned().collect();
         let mut taken: std::collections::HashSet<String> =
             names.iter().cloned().chain(cats.iter().cloned()).collect();
@@ -558,7 +579,7 @@ impl Filesystem for OneFs {
             Ok(n) => n,
             Err(e) => return reply.error(e),
         };
-        if let Err(e) = self.not_trash(newparent, nn) {
+        if let Err(e) = fits(nn).and_then(|()| self.not_trash(newparent, nn)) {
             return reply.error(e);
         }
         if newparent == ROOT_INO {
@@ -714,7 +735,7 @@ impl Filesystem for OneFs {
                 e.push((category_ino(i), FileType::Directory, c.to_owned()));
             }
             let names = g.root_names();
-            let t = lock(&g.parts[&0].tree);
+            let t = tree::lock(&g.parts[&0].tree);
             let root = &t.inodes[&t.root];
             for (shown, own) in names {
                 let Some(&c) = root.children.get(&own) else {
@@ -742,7 +763,7 @@ impl Filesystem for OneFs {
             people.sort_by(|a, b| a.1.cmp(&b.1));
             for (_, name, part) in people {
                 if let Some(p) = g.parts.get(part) {
-                    let root = lock(&p.tree).root;
+                    let root = tree::lock(&p.tree).root;
                     e.push((root, FileType::Directory, name.clone()));
                 }
             }
@@ -776,6 +797,14 @@ impl Filesystem for OneFs {
     }
 }
 
+/// Refuses a name no other device could show whole.
+fn fits(name: &str) -> Result<(), i32> {
+    match name.len() > files::LONGEST_NAME {
+        true => Err(ENAMETOOLONG),
+        false => Ok(()),
+    }
+}
+
 impl OneFs {
     /// Whether something new may be named `name` in `parent`: nothing new
     /// goes in a category, and a category's name is taken at the root.
@@ -784,6 +813,7 @@ impl OneFs {
             return Err(EPERM);
         }
         let n = name_str(name).ok_or(EINVAL)?;
+        fits(n)?;
         self.not_trash(parent, n)?;
         if parent == ROOT_INO && !lock(&self.parts).free_at_root(n) {
             return Err(EEXIST);
@@ -808,7 +838,7 @@ impl OneFs {
             return Ok(());
         }
         let g = lock(&self.parts);
-        let t = lock(&g.parts[&0].tree);
+        let t = tree::lock(&g.parts[&0].tree);
         let mut ino = parent;
         for _ in 0..10_000 {
             let Some(i) = t.inodes.get(&ino) else {

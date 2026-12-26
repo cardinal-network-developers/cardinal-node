@@ -28,10 +28,11 @@ fn person(n: u8, extra_devices: usize) -> Person {
         let d = DeviceKeys::generate();
         log.add_key(
             &devices[0].signing,
-            &d.request(&log.id(), Power::Device),
+            &d.request(&log.id(), Power::Device).unwrap(),
             Some(&encryption),
         )
         .unwrap();
+        log.list_space_key(&d).unwrap();
         devices.push(d);
     }
     Person {
@@ -53,7 +54,7 @@ fn relationship_of(ana: Person, bo: Person) -> Pair {
     let (mut a, genesis) = Space::create_with(
         Profile::RELATIONSHIP,
         &ana.log,
-        &ana.devices[0].signing,
+        &ana.devices[0].space,
         &[ana.enc.public_key(), bo.enc.public_key()],
         relationship::genesis_ops(ana.log.id(), bo.log.id()),
         None,
@@ -80,7 +81,7 @@ impl Pair {
     fn ana_writes(&mut self, ops: Vec<SpaceOp>) -> SealedEntry {
         let s = self
             .a
-            .write(&self.ana.log, &self.ana.devices[0].signing, ops, Some(1))
+            .write(&self.ana.log, &self.ana.devices[0].space, ops, Some(1))
             .unwrap();
         self.b.receive(s.clone(), &[&self.bo.enc]).unwrap();
         self.eval();
@@ -89,7 +90,7 @@ impl Pair {
     fn bo_writes(&mut self, ops: Vec<SpaceOp>) -> SealedEntry {
         let s = self
             .b
-            .write(&self.bo.log, &self.bo.devices[0].signing, ops, Some(1))
+            .write(&self.bo.log, &self.bo.devices[0].space, ops, Some(1))
             .unwrap();
         self.a.receive(s.clone(), &[&self.ana.enc]).unwrap();
         self.eval();
@@ -191,7 +192,7 @@ fn a_message_ana_has_not_seen_is_not_read_already() {
         let (id, s) =
             p.b.write_concurrent(
                 &p.bo.log,
-                &p.bo.devices[1].signing,
+                &p.bo.devices[1].space,
                 &apart,
                 vec![relationship::create_message(c, &text)],
                 Some(2),
@@ -233,7 +234,7 @@ fn two_devices_cannot_move_a_marker_backwards() {
         let laptop =
             p.a.write(
                 &p.ana.log,
-                &p.ana.devices[0].signing,
+                &p.ana.devices[0].space,
                 vec![relationship::set_read_marker(marker, all[3].id)],
                 Some(10 + round),
             )
@@ -244,7 +245,7 @@ fn two_devices_cannot_move_a_marker_backwards() {
         let (_, _) =
             p.a.write_concurrent(
                 &p.ana.log,
-                &p.ana.devices[1].signing,
+                &p.ana.devices[1].space,
                 &[head],
                 vec![relationship::set_read_marker(marker, all[1].id)],
                 Some(10 + round),
@@ -258,7 +259,7 @@ fn two_devices_cannot_move_a_marker_backwards() {
         // Next round starts from everything read, by a later entry.
         p.a.write(
             &p.ana.log,
-            &p.ana.devices[0].signing,
+            &p.ana.devices[0].space,
             vec![relationship::set_read_marker(marker, all[3].id)],
             Some(30 + round),
         )
@@ -283,7 +284,7 @@ fn cost_of_many_markers() {
             .map(|i| relationship::create_message(c, &format!("m{i}")))
             .collect();
         let s =
-            p.b.write(&p.bo.log, &p.bo.devices[0].signing, ops, Some(1))
+            p.b.write(&p.bo.log, &p.bo.devices[0].space, ops, Some(1))
                 .unwrap();
         bytes += s.encode().len();
         p.a.receive(s, &[&p.ana.enc]).unwrap();
@@ -297,7 +298,7 @@ fn cost_of_many_markers() {
             .map(|_| relationship::create_read_marker(c, last))
             .collect();
         let s =
-            p.b.write(&p.bo.log, &p.bo.devices[0].signing, ops, Some(1))
+            p.b.write(&p.bo.log, &p.bo.devices[0].space, ops, Some(1))
                 .unwrap();
         bytes += s.encode().len();
         p.a.receive(s, &[&p.ana.enc]).unwrap();

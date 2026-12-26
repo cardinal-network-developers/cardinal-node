@@ -7,6 +7,11 @@ use crate::{Id, SyncError};
 /// The most ids one blob request names.
 pub const MAX_BLOB_REQUEST: usize = 64;
 
+/// The largest ciphertext of a chunk or an index: 256 KiB + 16 bytes,
+/// which the largest chunk and an index of 3,000 entries both fit. A
+/// fetcher refuses a larger one, unread and unstored (`blobs.md#fetching`).
+pub const MAX_CIPHERTEXT: usize = 256 * 1024 + 16;
+
 /// A request `{0: 1, 1: ids}`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BlobRequest {
@@ -43,26 +48,30 @@ impl BlobRequest {
             .collect()
     }
 
-    /// The canonical encoding.
-    pub fn encode(&self) -> Vec<u8> {
-        Record::new()
-            .with(0, 1u64)
-            .with(
-                1,
-                Value::List(self.ids.iter().map(|i| Value::from(*i)).collect()),
-            )
-            .encode()
+    /// The record.
+    pub fn to_record(&self) -> Record {
+        let ids = self.ids.iter().map(|i| Value::from(*i)).collect();
+        Record::new().with(0, 1u64).with(1, Value::List(ids))
     }
 
-    /// Decodes a request; more than 64 ids is an error.
+    /// The canonical encoding.
+    pub fn encode(&self) -> Vec<u8> {
+        self.to_record().encode()
+    }
+
+    /// Decodes a request; more than 64 ids is malformed (D168).
     pub fn decode(bytes: &[u8]) -> Result<BlobRequest, SyncError> {
-        let r = Record::decode(bytes)?;
+        BlobRequest::from_record(&Record::decode(bytes)?)
+    }
+
+    /// Reads a request, as [`decode`](Self::decode) does.
+    pub fn from_record(r: &Record) -> Result<BlobRequest, SyncError> {
         if r.uint(0)? != 1 {
             return Err(SyncError::UnknownOp(r.uint(0)?));
         }
         let list = r.list(1)?;
         if list.len() > MAX_BLOB_REQUEST {
-            return Err(SchemaError::Invalid("more than 64 ids in a blob request").into());
+            return Err(SyncError::Malformed("more than 64 ids in a blob request"));
         }
         let ids = list
             .iter()
@@ -136,14 +145,16 @@ impl BlobReply {
         Ok(BlobReply { items })
     }
 
-    /// The held objects whose bytes hash to their id
-    /// (`BLAKE3(ciphertext) == id`); everything else is dropped.
+    /// The held objects within [`MAX_CIPHERTEXT`] whose bytes hash to
+    /// their id (`BLAKE3(ciphertext) == id`); everything else is dropped,
+    /// one over the bound before it is hashed.
     pub fn verified(self) -> Vec<(Id, Vec<u8>)> {
         self.items
             .into_iter()
             .filter_map(|i| match i {
                 BlobItem::Held { id, ciphertext }
-                    if blake3::hash(&ciphertext).as_bytes() == &id =>
+                    if ciphertext.len() <= MAX_CIPHERTEXT
+                        && blake3::hash(&ciphertext).as_bytes() == &id =>
                 {
                     Some((id, ciphertext))
                 }
@@ -182,6 +193,33 @@ mod tests {
         let too_many = BlobRequest {
             ids: vec![[0; 32]; 65],
         };
-        assert!(BlobRequest::decode(&too_many.encode()).is_err());
+        // malformed (D168 #2), and its stream reset saying so
+        assert!(matches!(
+            BlobRequest::decode(&too_many.encode()),
+            Err(SyncError::Malformed(_))
+        ));
+    }
+
+    /// `blobs.md#fetching` (D159): a chunk's or an index's ciphertext is at
+    /// most 256 KiB + 16 bytes, and a fetcher refuses a larger one, unread
+    /// and unstored, even where its bytes hash to its id.
+    #[test]
+    fn a_ciphertext_over_the_bound_is_refused() {
+        let held = |n: usize| {
+            let ciphertext = vec![7u8; n];
+            let id = *blake3::hash(&ciphertext).as_bytes();
+            BlobItem::Held { id, ciphertext }
+        };
+        let at = 256 * 1024 + 16;
+        let reply = BlobReply {
+            items: vec![held(at), held(at + 1)],
+        };
+        let got = reply.verified();
+        assert_eq!(
+            got.len(),
+            1,
+            "the largest allowed is taken, one more is not"
+        );
+        assert_eq!(got[0].1.len(), at);
     }
 }

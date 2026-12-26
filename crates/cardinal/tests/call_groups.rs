@@ -1,7 +1,7 @@
 //! Calls with several people (D92 to D94): a group made for a call, a ring
 //! that reaches someone the group is only offered to and whose answer
 //! joins it, and a ring for some of a group that nobody passes on
-//! (`profiles.md#calls-guidance`, `profiles.md#a-group-made-for-a-call`).
+//! (`calls.md`, `profiles.md#a-group-made-for-a-call`).
 //!
 //! Where a test needs a device to say on the wire what the node itself
 //! never would, it stops that person's daemon and speaks for their device
@@ -218,7 +218,7 @@ impl Speaker {
         let mut config = EndpointConfig::new(keys.link.clone(), directory);
         config.identity = Some(LocalIdentity {
             identity: me_id,
-            signing_key: keys.signing.clone(),
+            signing_key: keys.key(),
         });
         config.connect_timeout = Duration::from_secs(3);
         let bind = Bind {
@@ -367,9 +367,9 @@ fn in_a_group_only_offered_only_its_adder_rings() {
 }
 
 /// D93, with the always-on device asked about: answering a ring in a group
-/// only offered joins it, as `group-join` does. Without the answer about
-/// the host it fails with the question, writes nothing, and the call goes
-/// on ringing; with it, the person joins the group and the call.
+/// only offered joins it, as `group-join` does. He is asked about the
+/// host; with no answer, which is a no (D166), he joins the group and the
+/// call, and the group has no host of his.
 #[test]
 fn answering_joins_the_group_and_asks_about_the_host_first() {
     let root = tempfile::tempdir().unwrap();
@@ -401,21 +401,9 @@ fn answering_joins_the_group_and_asks_about_the_host_first() {
     assert_eq!(c["reach"]["who"], json!(["bo"]), "{c}");
     assert_eq!(state(&bo), "live", "bo was rung again");
 
-    // Not answered about the host: refused with the question, nothing
-    // written, still ringing.
-    std::thread::sleep(Duration::from_secs(1));
-    let before = entries(&cy, &g);
-    let why = refused(&cy, json!({"cmd": "call-answer", "join": true}));
-    assert!(why.contains("bo") && why.contains(&at), "{why}");
-    assert_eq!(state(&cy), "ringing");
-    assert!(joined(&cy, &g).is_none());
-    std::thread::sleep(Duration::from_secs(1));
-    assert_eq!(entries(&cy, &g), before);
-    // `reach` on no group call is refused elsewhere; here it is the answer
-    ask(
-        &cy,
-        json!({"cmd": "call-answer", "join": true, "reach": false}),
-    );
+    // Not answered about the host: no answer is a no (D166), written as
+    // his, and he joins the group and the call.
+    ask(&cy, json!({"cmd": "call-answer", "join": true}));
     wait("cy joined", 20, || joined(&cy, &g).is_some());
     assert!(offer(&cy, &g).is_none());
     assert_eq!(joined(&cy, &g).unwrap()["for_call"], true);
@@ -423,6 +411,7 @@ fn answering_joins_the_group_and_asks_about_the_host_first() {
     wait("cy linked", 20, || call(&cy)["linked"].as_u64() >= Some(1));
     let shared = &joined(&cy, &g).unwrap()["reach"];
     assert_eq!(shared["shared"], false, "{shared}");
+    assert_eq!(shared["said_no"], true, "{shared}");
     assert!(call(&cy).get("joins").is_none_or(Value::is_null));
 }
 
@@ -502,8 +491,13 @@ fn ringing_some_rings_only_them_and_refuses_the_rest() {
     assert!(call(&ana).is_null(), "a refused request started a call");
     rings_not(&bo, "a refused request rang");
 
-    // Dee leaves: ringing her is refused, saying she left.
-    ask(&dee, json!({"cmd": "group-leave", "group": g}));
+    // Dee leaves: ringing her is refused, saying she left. Her devices
+    // passed the others' joining entries on (D162), so she is warned that
+    // they may lose touch (D89), and leaves anyway.
+    ask(
+        &dee,
+        json!({"cmd": "group-leave", "group": g, "anyway": true}),
+    );
     wait("ana sees dee left", 30, || {
         let m = ask(&ana, json!({"cmd": "group-members", "group": g}));
         m["members"]
@@ -724,9 +718,11 @@ fn the_mark_is_set_only_by_a_genesis() {
     wait("cy reads quiet", 30, || joined(&cy, &n).is_some());
     wait("bo offered quiet", 30, || offer(&bo, &n).is_some());
     ask(&bo, json!({"cmd": "group-join", "group": n}));
+    // Ana's device may or may not have passed something between the two by
+    // now, which leaving would ask about (D89): not what is tested here.
     ask(
         &ana,
-        json!({"cmd": "group-leave", "group": n, "admins": ["Bo"]}),
+        json!({"cmd": "group-leave", "group": n, "admins": ["Bo"], "anyway": true}),
     );
     ask(&ana, json!({"cmd": "group-rejoin", "group": n}));
     // the command line makes one
@@ -790,7 +786,7 @@ fn declining_the_group_while_its_call_rings_stops_it() {
     ] {
         let why = refused(&cy, answer);
         assert!(
-            why.contains("adds you to Call") && why.contains("`join`"),
+            why.contains("adds you to Call") && why.contains("say that you join it too"),
             "{why}"
         );
         assert_eq!(state(&cy), "ringing");
@@ -1138,6 +1134,33 @@ fn a_kept_ring_is_dropped_by_its_callers_end() {
     ana.start_with(&["--no-mount"]);
     add_seen(&cy, &g, 3);
     rings_not(&cy, "a kept ring its caller ended");
+}
+
+/// A caller who gives up: every signal goes on a stream of its own, so the
+/// caller's `end` can come before their `ring`. That call does not ring, and
+/// counts as missed; the caller's next one rings.
+#[test]
+fn a_group_call_its_caller_gave_up_before_the_ring_came_does_not_ring() {
+    let root = tempfile::tempdir().unwrap();
+    let mut ana = person(root.path(), "ana");
+    let bo = person(root.path(), "bo");
+    meet(&ana, &bo);
+    let g = group_with(&ana, &[&bo], json!({}));
+    let space: [u8; 32] = unhex(&g);
+    let (ana_id, bo_id) = (identity_of(&bo, "Ana"), identity_of(&ana, "Bo"));
+    ana.stop();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let to_bo = rt.block_on(Speaker::open(&ana, ana_id, &bo, bo_id));
+    for (id, three) in [([30; 16], None), ([31; 16], Some(Wire::from(1u64)))] {
+        rt.block_on(to_bo.end(space, id));
+        std::thread::sleep(Duration::from_millis(500));
+        rt.block_on(to_bo.ring(space, id, ana_id, three));
+        rings_not(&bo, "a call its caller had given up");
+        assert_eq!(ended(&bo)["id"], hex::encode(id));
+        assert_eq!(ended(&bo)["how"], "missed");
+    }
+    rt.block_on(to_bo.ring(space, [32; 16], ana_id, None));
+    wait("the next call rings", 10, || state(&bo) == "ringing");
 }
 
 /// D93: a kept ring is kept for no longer than a call rings (45 s): one
@@ -1523,7 +1546,7 @@ fn adding_people_to_a_call_between_two_rings_both() {
     );
 }
 
-/// "A ring that comes before a call has ended" (`profiles.md#calls-guidance`):
+/// "A ring that comes before a call has ended" (`calls.md#a-ring-that-comes-before-a-call-has-ended`):
 /// Bo's device, rung by Ana between the two of them, keeps a ring of
 /// Ana's in a group, from her own device and naming her, until that call
 /// has ended, however long that takes within the time a call rings; then

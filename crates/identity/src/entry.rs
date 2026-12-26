@@ -6,7 +6,8 @@
 //! never changes. Each op is kept as its record together with a typed
 //! reading of the fields this implementation knows.
 
-use cardinal_crypto::{verify, verify_object_signature, HybridPublicKey, Sealed, SigningKey};
+use cardinal_crypto::suite::{Algorithm, IdentitySigner, ADD_KEY_CONTEXT};
+use cardinal_crypto::{HybridPublicKey, Sealed};
 use cardinal_encoding::kind::IDENTITY_ENTRY;
 use cardinal_encoding::{varint, Kind, Record, SignedObject, Value};
 
@@ -18,11 +19,10 @@ pub const MAX_ENTRY_SIZE: usize = 64 * 1024;
 /// An entry id, and an identity id (the id of its genesis entry).
 pub type EntryId = [u8; 32];
 
-/// An Ed25519 public key.
+/// A root, device or admin key, named by its fingerprint,
+/// `BLAKE3(algorithm id || key)` (`identity.md#keys-named-by-fingerprint`,
+/// D185): everywhere but where the whole key is carried.
 pub type KeyId = [u8; 32];
-
-/// The domain of an `add_key` proof of possession.
-pub const ADD_KEY_DOMAIN: &[u8] = b"cardinal add key";
 
 /// A key's power.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -86,13 +86,44 @@ impl Protocol {
             base: r.bytes_n(1)?,
         })
     }
+
+    /// Reads an identity's protocol record. An identity has no space
+    /// suite, since suites are proper to spaces: under this base a record
+    /// with field 3 is malformed (`evolution.md#declaring-what-you-speak`,
+    /// D136 amended 2026-12-09). That is this base's rule: a record naming
+    /// a base this software does not know is read for its base alone, its
+    /// field 3 unread, and held unjudged (D153). A space's genesis reads
+    /// its record with [`from_record`](Self::from_record), and its field 3
+    /// apart.
+    pub fn of_identity(r: &Record) -> Result<Protocol, Error> {
+        let p = Self::from_record(r)?;
+        if p.is_known() && r.contains(3) {
+            return Err(Error::Malformed(
+                "an identity's protocol record names no suite",
+            ));
+        }
+        Ok(p)
+    }
 }
 
 /// Whether this software knows `base`: the base this specification
-/// defines, whose drafts are 32 zero bytes, and no other. A genesis with no
-/// protocol record speaks it (D112).
+/// defines, whose drafts are 32 zero bytes, and no other. Every genesis
+/// names its base: one with no protocol record is malformed.
 pub fn known_base(base: &[u8; 32]) -> bool {
+    #[cfg(test)]
+    if ALSO_KNOWN.with(|k| k.get()) == Some(*base) {
+        return true;
+    }
     *base == [0; 32]
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A second base this crate's tests know, on their own thread alone,
+    /// read as this one: this software knows one base, and some rules
+    /// need two to show (D152).
+    pub(crate) static ALSO_KNOWN: std::cell::Cell<Option<[u8; 32]>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// A wrap `{1: target signing key, 2: fingerprint of the encryption key,
@@ -131,14 +162,19 @@ impl Wrap {
 pub enum OpBody {
     /// 1 `add_key`.
     AddKey {
-        /// The signing key.
+        /// The key's fingerprint, under its algorithm.
         key: KeyId,
+        /// 1: the whole public key.
+        public: Vec<u8>,
+        /// The algorithm id: field 7 for a device or admin key, the root
+        /// algorithm's for a root, which writes none (D200).
+        algorithm: [u8; 32],
         /// Its power (as written; may be out of range).
         power: u64,
         /// Its link key (device and admin keys).
         link_key: Option<HybridPublicKey>,
-        /// The proof of possession.
-        proof: Option<[u8; 64]>,
+        /// The proof of possession, a signature by the key added.
+        proof: Option<Vec<u8>>,
         /// The recovery public key (roots).
         recovery_key: Option<HybridPublicKey>,
     },
@@ -184,8 +220,10 @@ pub enum OpBody {
     },
     /// 6 `recover`.
     Recover {
-        /// The new root key.
+        /// The new root key's fingerprint.
         root: KeyId,
+        /// 1: the new root key, whole, 64 bytes.
+        root_public: Vec<u8>,
         /// Keys to keep.
         keep: Vec<KeyId>,
         /// Link key of the device that receives shares.
@@ -225,6 +263,17 @@ pub enum OpBody {
         /// The protocol record.
         protocol: Protocol,
     },
+    /// 11 `add_space_key` (D136, `identity.md#space-keys`): a space key of
+    /// a device or admin key, for one space suite. The base reads and keeps
+    /// it; the suite field 2 names says what field 3 must be.
+    AddSpaceKey {
+        /// 1: the device or admin key it is for.
+        key: KeyId,
+        /// 2: the space suite, by the hash of its document.
+        suite: [u8; 32],
+        /// 3: the space key, as that suite writes it.
+        public: Vec<u8>,
+    },
     /// An op the table does not define, whatever its key 0 holds (D104:
     /// there are no extension ops), or an op whose fields do not have the
     /// required types. No key may sign it.
@@ -236,6 +285,15 @@ pub enum OpBody {
 pub struct IdentityOp {
     record: Record,
     body: OpBody,
+}
+
+/// Whether a list of parents names one twice: each is named at most once,
+/// in any order (D171).
+fn repeats(parents: &[EntryId]) -> bool {
+    let mut sorted = parents.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    sorted.len() != parents.len()
 }
 
 fn bytes32(v: &Value) -> Result<[u8; 32], Error> {
@@ -252,9 +310,15 @@ fn list32(r: &Record, key: u64) -> Result<Vec<[u8; 32]>, Error> {
         .collect()
 }
 
+/// A list an op's row gives: absent is not written as its table says
+/// (D171), unlike an entry's parents, absent in a genesis.
+fn need_list32(r: &Record, key: u64) -> Result<Vec<[u8; 32]>, Error> {
+    r.list(key)?.iter().map(bytes32).collect()
+}
+
 fn sealed_list(r: &Record, key: u64) -> Result<Vec<Sealed>, Error> {
     let mut out = Vec::new();
-    for v in r.opt_list(key)?.unwrap_or(&[]) {
+    for v in r.list(key)? {
         let rec = v.as_record().ok_or(Error::Malformed("expected a record"))?;
         out.push(Sealed::from_record(rec)?);
     }
@@ -263,7 +327,7 @@ fn sealed_list(r: &Record, key: u64) -> Result<Vec<Sealed>, Error> {
 
 fn wrap_list(r: &Record, key: u64) -> Result<Vec<Wrap>, Error> {
     let mut out = Vec::new();
-    for v in r.opt_list(key)?.unwrap_or(&[]) {
+    for v in r.list(key)? {
         let rec = v.as_record().ok_or(Error::Malformed("expected a record"))?;
         out.push(Wrap::from_record(rec)?);
     }
@@ -292,14 +356,50 @@ impl IdentityOp {
             // a 32-byte key 0 named an extension once: no op now
             Some(Kind::Named(_)) | None => return Ok(OpBody::Malformed),
         };
+        // An op not written as its table says is allowed to no key (D137,
+        // `identity.md#operations`): a root has no link key and a device
+        // or admin no recovery key; a `recover` has both its keys; a
+        // `set_recovery` has a record for each commitment. And (D171) an
+        // op missing a field its row gives, unless the row says when it is
+        // absent, or with a field of another type: every list included,
+        // empty where there is nothing to list, and `set_recovery`'s
+        // threshold and delay.
         Ok(match n {
-            1 => OpBody::AddKey {
-                key: r.bytes_n(1)?,
-                power: r.uint(2)?,
-                link_key: opt_hybrid(r, 3)?,
-                proof: r.opt_bytes_n(5)?,
-                recovery_key: opt_hybrid(r, 6)?,
-            },
+            1 => {
+                let power = r.uint(2)?;
+                let link_key = opt_hybrid(r, 3)?;
+                let recovery_key = opt_hybrid(r, 6)?;
+                let named: Option<[u8; 32]> = r.opt_bytes_n(7)?;
+                // a device or admin key names its algorithm, a root none
+                // (D183, D200)
+                let (misshapen, algorithm) = match (power, named) {
+                    (1 | 2, Some(a)) => (recovery_key.is_some(), a),
+                    (1 | 2, None) => (true, [0; 32]),
+                    (3, None) => (link_key.is_some(), Algorithm::Root1.id()),
+                    (3, Some(_)) => (true, [0; 32]),
+                    (_, a) => (false, a.unwrap_or([0; 32])),
+                };
+                if misshapen {
+                    return Ok(OpBody::Malformed);
+                }
+                let public = r.bytes(1)?.to_vec();
+                // a key of the length its algorithm gives, and not weak; a
+                // root's algorithm signs as a root only (algorithms/root-1.md)
+                match Algorithm::from_id(&algorithm) {
+                    Some(Algorithm::Root1) if power != 3 => return Ok(OpBody::Malformed),
+                    Some(a) if a.is_weak(&public) => return Ok(OpBody::Malformed),
+                    _ => {}
+                }
+                OpBody::AddKey {
+                    key: cardinal_crypto::fingerprint(&algorithm, &public),
+                    public,
+                    algorithm,
+                    power,
+                    link_key,
+                    proof: r.opt_bytes(5)?.map(<[u8]>::to_vec),
+                    recovery_key,
+                }
+            }
             2 => OpBody::RemoveKey { key: r.bytes_n(1)? },
             3 => OpBody::SetEncryptionKey {
                 public: HybridPublicKey::from_record(r.record(1)?)?,
@@ -310,23 +410,55 @@ impl IdentityOp {
             4 => OpBody::Wrap {
                 wraps: wrap_list(r, 1)?,
             },
-            5 => OpBody::SetRecovery {
-                commitments: list32(r, 1)?,
-                threshold: r.opt_uint(2)?.unwrap_or(0),
-                delay: r.opt_uint(3)?.unwrap_or(0),
-                guardian_records: sealed_list(r, 4)?,
-                guardian_key: opt_hybrid(r, 5)?,
-                recovery_wraps: sealed_list(r, 6)?,
-                changes: r.opt_bytes_n(7)?,
-                controller: r.opt_bytes_n(8)?,
-            },
-            6 => OpBody::Recover {
-                root: r.bytes_n(1)?,
-                keep: list32(r, 2)?,
-                link_key: opt_hybrid(r, 3)?,
-                policy: r.bytes_n(4)?,
-                recovery_key: opt_hybrid(r, 5)?,
-            },
+            5 => {
+                let commitments = need_list32(r, 1)?;
+                let guardian_records = sealed_list(r, 4)?;
+                // at most 32 guardians (D179)
+                if guardian_records.len() != commitments.len()
+                    || commitments.len() > crate::guardians::MAX_GUARDIANS
+                {
+                    return Ok(OpBody::Malformed);
+                }
+                // A policy with no data recovery leaves field 5 out, and
+                // field 6 out or empty; one with a guardian key has its
+                // wraps (D171).
+                let guardian_key = opt_hybrid(r, 5)?;
+                let recovery_wraps = match guardian_key {
+                    None if !r.contains(6) => Vec::new(),
+                    _ => sealed_list(r, 6)?,
+                };
+                OpBody::SetRecovery {
+                    commitments,
+                    threshold: r.uint(2)?,
+                    delay: r.uint(3)?,
+                    guardian_records,
+                    guardian_key,
+                    recovery_wraps,
+                    changes: r.opt_bytes_n(7)?,
+                    controller: r.opt_bytes_n(8)?,
+                }
+            }
+            6 => {
+                let link_key = opt_hybrid(r, 3)?;
+                let recovery_key = opt_hybrid(r, 5)?;
+                if link_key.is_none() || recovery_key.is_none() {
+                    return Ok(OpBody::Malformed);
+                }
+                // a whole root key, 64 bytes, its Ed25519 half not of small
+                // order
+                let root_public = r.bytes(1)?.to_vec();
+                if Algorithm::Root1.is_weak(&root_public) {
+                    return Ok(OpBody::Malformed);
+                }
+                OpBody::Recover {
+                    root: Algorithm::Root1.fingerprint(&root_public),
+                    root_public,
+                    keep: need_list32(r, 2)?,
+                    link_key,
+                    policy: r.bytes_n(4)?,
+                    recovery_key,
+                }
+            }
             7 => OpBody::Endorse {
                 decision: r.bytes_n(1)?,
                 position: r.uint(2)?,
@@ -344,8 +476,16 @@ impl IdentityOp {
             9 => OpBody::Object {
                 decision: r.bytes_n(1)?,
             },
+            // one naming a suite under this base is not written as its
+            // table says; under a base this software does not know, its
+            // field 3 is unread (D153)
             10 => OpBody::SetProtocol {
-                protocol: Protocol::from_record(r.record(1)?)?,
+                protocol: Protocol::of_identity(r.record(1)?)?,
+            },
+            11 => OpBody::AddSpaceKey {
+                key: r.bytes_n(1)?,
+                suite: r.bytes_n(2)?,
+                public: r.bytes(3)?.to_vec(),
             },
             _ => OpBody::Malformed,
         })
@@ -361,22 +501,38 @@ impl IdentityOp {
         &self.body
     }
 
-    /// `add_key`. `proof` is required except for the genesis root.
+    /// `add_key` of the whole key `public` of `algorithm`. `proof` is
+    /// required except for the genesis root. Field 7 names the algorithm
+    /// of a device or admin key; a root writes none.
     pub fn add_key(
-        key: KeyId,
+        public: &[u8],
+        algorithm: Algorithm,
         power: Power,
         link_key: Option<&HybridPublicKey>,
-        proof: Option<[u8; 64]>,
+        proof: Option<Vec<u8>>,
         recovery_key: Option<&HybridPublicKey>,
     ) -> IdentityOp {
         let r = Record::new()
             .with(0, 1u32)
-            .with(1, key)
+            .with(1, public.to_vec())
             .with(2, power.value() as u32)
             .with_opt(3, link_key.map(|k| k.to_record()))
             .with_opt(5, proof)
-            .with_opt(6, recovery_key.map(|k| k.to_record()));
+            .with_opt(6, recovery_key.map(|k| k.to_record()))
+            .with_opt(7, (power != Power::Root).then(|| algorithm.id()));
         IdentityOp::from_record(r)
+    }
+
+    /// `add_space_key`: `public`, a space key of `suite`, for the device or
+    /// admin key `key`. Alone in its entry (D136).
+    pub fn add_space_key(key: KeyId, suite: [u8; 32], public: &[u8]) -> IdentityOp {
+        IdentityOp::from_record(
+            Record::new()
+                .with(0, 11u32)
+                .with(1, key)
+                .with(2, suite)
+                .with(3, public.to_vec()),
+        )
     }
 
     /// `remove_key`.
@@ -456,9 +612,9 @@ impl IdentityOp {
         IdentityOp::from_record(r)
     }
 
-    /// `recover`.
+    /// `recover`, naming the whole new root key.
     pub fn recover(
-        root: KeyId,
+        root: &[u8],
         keep: &[KeyId],
         link_key: &HybridPublicKey,
         policy: EntryId,
@@ -466,7 +622,7 @@ impl IdentityOp {
     ) -> IdentityOp {
         let r = Record::new()
             .with(0, 6u32)
-            .with(1, root)
+            .with(1, root.to_vec())
             .with(2, Value::list(keep.iter().map(|k| Value::from(*k))))
             .with(3, link_key.to_record())
             .with(4, policy)
@@ -511,60 +667,64 @@ impl IdentityOp {
     }
 }
 
-/// The message an added key signs to prove possession:
-/// `"cardinal add key" || binding || signing key || varint(power) ||
+/// The message an added key signs to prove possession, under the context
+/// `cardinal 2 add key`: `binding || fingerprint(key) || varint(power) ||
 /// encoding of link key`, where `binding` is the identity id, or the root
-/// key in the genesis entry. With no link key (roots), the last part is
-/// empty.
+/// key's fingerprint in the genesis entry. A root has no link key, so its
+/// proof ends at `varint(power)` whatever `link_key` says
+/// (`identity.md#operations`).
 pub fn add_key_proof_message(
     binding: &[u8; 32],
     key: &KeyId,
     power: u64,
     link_key: Option<&HybridPublicKey>,
 ) -> Vec<u8> {
-    let mut m = Vec::with_capacity(16 + 64 + 9 + 1300);
-    m.extend_from_slice(ADD_KEY_DOMAIN);
+    let mut m = Vec::with_capacity(32 + 32 + 9 + 1300);
     m.extend_from_slice(binding);
     m.extend_from_slice(key);
     m.extend_from_slice(&varint(power));
-    if let Some(k) = link_key {
-        m.extend_from_slice(&k.encode());
+    match link_key {
+        Some(k) if power != Power::Root.value() => m.extend_from_slice(&k.encode()),
+        _ => {}
     }
     m
 }
 
-/// The proof of possession by `key` of joining with `binding` at `power`.
+/// The proof of possession by `key` of joining with `binding` at `power`:
+/// its signature, in its own algorithm, under `cardinal 2 add key`.
 pub fn add_key_proof(
-    key: &SigningKey,
+    key: &dyn IdentitySigner,
     binding: &[u8; 32],
     power: Power,
     link_key: Option<&HybridPublicKey>,
-) -> [u8; 64] {
-    key.sign(&add_key_proof_message(
-        binding,
-        &key.public_key(),
-        power.value(),
-        link_key,
-    ))
+) -> Result<Vec<u8>, Error> {
+    let m = add_key_proof_message(binding, &key.fingerprint(), power.value(), link_key);
+    Ok(key.sign_ctx(ADD_KEY_CONTEXT, &m)?)
 }
 
-/// Checks an `add_key` proof.
+/// Checks an `add_key` proof by the whole key `public` of `algorithm`.
 pub fn check_add_key_proof(
     binding: &[u8; 32],
-    key: &KeyId,
+    algorithm: Algorithm,
+    public: &[u8],
     power: u64,
     link_key: Option<&HybridPublicKey>,
-    proof: &[u8; 64],
+    proof: &[u8],
 ) -> bool {
-    verify(
-        key,
-        &add_key_proof_message(binding, key, power, link_key),
-        proof,
-    )
-    .is_ok()
+    let key = algorithm.fingerprint(public);
+    let m = add_key_proof_message(binding, &key, power, link_key);
+    algorithm.verify(public, ADD_KEY_CONTEXT, &m, proof).is_ok()
 }
 
 /// An identity entry: a signed object with exactly one signature.
+///
+/// Or an entry held **unjudged** (D118,
+/// `evolution.md#a-base-a-device-does-not-know`): a genesis whose protocol
+/// record names a base this software does not know, whatever its signature
+/// records hold, or an entry of such a log
+/// ([`decode_unjudged`](Self::decode_unjudged)). Its signature is not
+/// checked, its ops are not read, and it counts for nothing: it is kept,
+/// and judged once the software knows its base.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IdentityEntry {
     signed: SignedObject,
@@ -572,38 +732,107 @@ pub struct IdentityEntry {
     parents: Vec<EntryId>,
     ops: Vec<IdentityOp>,
     protocol: Option<Protocol>,
+    unjudged: bool,
 }
 
 impl IdentityEntry {
     /// Decodes and checks an entry: kind 2, exactly one valid signature,
     /// at most 64 KiB, and the field shapes of `identity.md#entries`.
     /// Whether the entry is *valid* in its log is decided by evaluation.
+    ///
+    /// The body, and a genesis's protocol record, are read first: a genesis
+    /// that names a base this software does not know is held unjudged,
+    /// whatever its signature records hold (D118). Anything else whose
+    /// signature records are not suite 1's is malformed.
     pub fn decode(bytes: &[u8]) -> Result<IdentityEntry, Error> {
-        if bytes.len() > MAX_ENTRY_SIZE {
-            return Err(Error::TooLarge);
-        }
-        Self::from_signed(SignedObject::decode(bytes)?)
+        Self::from_signed(SignedObject::decode_any_suite(bytes)?)
     }
 
-    /// Checks a signed object as an identity entry (see [`decode`](Self::decode)).
-    pub fn from_signed(signed: SignedObject) -> Result<IdentityEntry, Error> {
-        if signed.encode().len() > MAX_ENTRY_SIZE {
-            return Err(Error::TooLarge);
-        }
+    /// Reads an entry of a log held unjudged, one whose genesis names a
+    /// base this software does not know: its kind, its identity and its
+    /// parents, whatever its signature records hold. Nothing else of it is
+    /// read or checked: the signed-object frame and the log's frame (each
+    /// parent once), and none of this base's sizes, since a later base's
+    /// entries may be larger (D176). Only such a log takes one
+    /// ([`IdentityLog::insert`](crate::IdentityLog::insert)).
+    pub fn decode_unjudged(bytes: &[u8]) -> Result<IdentityEntry, Error> {
+        let signed = SignedObject::decode_any_suite(bytes)?;
         let r = signed.inner();
         if r.kind()? != Kind::Core(IDENTITY_ENTRY) {
             return Err(Error::Malformed("not an identity entry"));
         }
+        let identity: EntryId = r.bytes_n(1)?;
+        let parents = list32(r, 2)?;
+        if parents.is_empty() {
+            return Err(Error::Malformed("a non-genesis entry has parents"));
+        }
+        if repeats(&parents) {
+            return Err(Error::Malformed("repeated parent"));
+        }
+        Ok(IdentityEntry {
+            identity: Some(identity),
+            parents,
+            ops: Vec::new(),
+            protocol: None,
+            unjudged: true,
+            signed,
+        })
+    }
+
+    /// Whether this entry is held unjudged (D118): see [`IdentityEntry`].
+    pub fn is_unjudged(&self) -> bool {
+        self.unjudged
+    }
+
+    /// Checks a signed object as an identity entry (see [`decode`](Self::decode)).
+    pub fn from_signed(signed: SignedObject) -> Result<IdentityEntry, Error> {
+        let r = signed.inner();
+        if r.kind()? != Kind::Core(IDENTITY_ENTRY) {
+            return Err(Error::Malformed("not an identity entry"));
+        }
+        // A genesis names its base before anything that base decides: its
+        // signatures, their lengths, and how its ops are written (D118).
+        // No genesis is implicit: one with no protocol record is
+        // malformed, in a draft and after the freeze
+        // (`evolution.md#declaring-what-you-speak`).
+        if !r.contains(1) {
+            let p = r
+                .opt_record(5)?
+                .ok_or(Error::Malformed("a genesis names its protocol"))?;
+            // its base first; under this base, an identity's protocol
+            // record names no suite (D153)
+            let protocol = Protocol::of_identity(p)?;
+            if !protocol.is_known() {
+                return Ok(IdentityEntry {
+                    signed,
+                    identity: None,
+                    parents: Vec::new(),
+                    ops: Vec::new(),
+                    protocol: Some(protocol),
+                    unjudged: true,
+                });
+            }
+        }
+        // This base's bound: the signed object as encoded, signatures
+        // included, at most 65,536 bytes (D171). Not of a genesis of a
+        // base this software does not know, above.
+        if signed.encode().len() > MAX_ENTRY_SIZE {
+            return Err(Error::TooLarge);
+        }
+        if signed.is_other_suite() {
+            return Err(Error::Malformed("a signature record of another suite"));
+        }
         if signed.signatures().len() != 1 {
             return Err(Error::Malformed("an entry has exactly one signature"));
         }
-        verify_object_signature(&signed, &signed.signatures()[0])
-            .map_err(|_| Error::BadSignature)?;
+        // The signature record names its key by fingerprint: it is checked
+        // once the key is found, in the `add_key` that added it, in the
+        // entry's causal past, or in the entry itself
+        // (`identity.md#keys-named-by-fingerprint`; IdentityLog's gate).
         let identity: Option<EntryId> = r.opt_bytes_n(1)?;
         let parents = list32(r, 2)?;
-        if r.contains(4) {
-            return Err(Error::Malformed("field 4 is reserved"));
-        }
+        // Field 4 is reserved: never written, and read as any unknown key
+        // is (encoding.md#unknown-fields), kept as it was signed.
         match identity {
             None if r.contains(2) => {
                 return Err(Error::Malformed("genesis has no parents"));
@@ -616,15 +845,13 @@ impl IdentityEntry {
             }
             _ => {}
         }
-        let mut sorted = parents.clone();
-        sorted.sort_unstable();
-        sorted.dedup();
-        if sorted.len() != parents.len() {
+        if repeats(&parents) {
             return Err(Error::Malformed("repeated parent"));
         }
+        // always there, empty where there is nothing to say: absent is not
+        // empty (`identity.md#entries`)
         let ops = r
-            .opt_list(3)?
-            .unwrap_or(&[])
+            .list(3)?
             .iter()
             .map(|v| {
                 v.as_record()
@@ -634,7 +861,7 @@ impl IdentityEntry {
             })
             .collect::<Result<Vec<_>, _>>()?;
         let protocol = match r.opt_record(5)? {
-            Some(p) => Some(Protocol::from_record(p)?),
+            Some(p) => Some(Protocol::of_identity(p)?),
             None => None,
         };
         Ok(IdentityEntry {
@@ -643,6 +870,7 @@ impl IdentityEntry {
             parents,
             ops,
             protocol,
+            unjudged: false,
         })
     }
 
@@ -677,9 +905,40 @@ impl IdentityEntry {
         self.protocol.as_ref()
     }
 
-    /// The signing key.
+    /// The signing key's fingerprint. An entry held unjudged may have none
+    /// of 32 bytes: then 32 zero bytes, which name no key.
     pub fn signer(&self) -> KeyId {
-        self.signed.signatures()[0].key
+        self.signed.signatures().first().map_or([0; 32], |s| s.key)
+    }
+
+    /// Whether its one signature verifies by the whole key `public` of
+    /// `algorithm`, which its signature record names by fingerprint.
+    pub fn verifies_by(&self, algorithm: Algorithm, public: &[u8]) -> bool {
+        self.signed.signatures().len() == 1
+            && cardinal_crypto::verify_identity_signature(
+                &self.signed,
+                &self.signed.signatures()[0],
+                algorithm,
+                public,
+            )
+            .is_ok()
+    }
+
+    /// The whole keys this entry names, with their algorithms: each
+    /// `add_key`'s and each `recover`'s new root, by fingerprint.
+    pub fn keys_named(&self) -> impl Iterator<Item = (KeyId, [u8; 32], &[u8])> {
+        self.ops.iter().filter_map(|op| match op.body() {
+            OpBody::AddKey {
+                key,
+                public,
+                algorithm,
+                ..
+            } => Some((*key, *algorithm, public.as_slice())),
+            OpBody::Recover {
+                root, root_public, ..
+            } => Some((*root, Algorithm::Root1.id(), root_public.as_slice())),
+            _ => None,
+        })
     }
 
     /// The signed object.
@@ -715,12 +974,6 @@ impl EntryBuilder {
             protocol: Some(protocol),
             ..EntryBuilder::default()
         }
-    }
-
-    /// A genesis entry with no protocol record, which speaks this
-    /// specification's base (D112).
-    pub fn genesis_of_this_base() -> EntryBuilder {
-        EntryBuilder::default()
     }
 
     /// An entry of `identity` following `parents`.
@@ -763,10 +1016,10 @@ impl EntryBuilder {
             .with_opt(5, self.protocol.as_ref().map(Protocol::to_record))
     }
 
-    /// Signs the entry with `key`.
-    pub fn sign(self, key: &SigningKey) -> Result<IdentityEntry, Error> {
+    /// Signs the entry with `key`, under `cardinal 2 object` over its id.
+    pub fn sign(self, key: &dyn IdentitySigner) -> Result<IdentityEntry, Error> {
         let mut obj = SignedObject::new(self.record());
-        key.sign_object(&mut obj);
+        cardinal_crypto::sign_identity_object(&mut obj, key)?;
         IdentityEntry::from_signed(obj)
     }
 }
@@ -774,10 +1027,14 @@ impl EntryBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[allow(unused_imports)]
+    use cardinal_crypto::suite::{Algorithm, IdentitySigner};
+    #[allow(unused_imports)]
+    use cardinal_crypto::{DeviceKey, RootKey};
 
     #[test]
     fn round_trip_preserves_unknown_fields() {
-        let root = SigningKey::from_seed(&[1; 32]);
+        let root = DeviceKey::from_seed(&[1; 32]);
         let op = Record::new()
             .with(0, 2u32)
             .with(1, [5u8; 32])
@@ -800,49 +1057,302 @@ mod tests {
         // what an extension op would have been is no op (D104)
         assert_eq!(back.ops()[2].body(), &OpBody::Malformed);
         assert_eq!(back.record().text(12).unwrap(), "future");
-        assert_eq!(back.signer(), root.public_key());
+        assert_eq!(back.signer(), root.fingerprint());
         assert_eq!(back.identity(), [7; 32]);
     }
 
     #[test]
+    fn field_4_is_reserved() {
+        // Identity entries carry no time. One that carries field 4 is an
+        // entry with a key this implementation does not know: read, and
+        // kept as it was signed (encoding.md#unknown-fields).
+        let root = DeviceKey::from_seed(&[1; 32]);
+        let with = EntryBuilder::new([7; 32], &[[3; 32]])
+            .extra_field(4, 1_700_000_000u64)
+            .sign(&root)
+            .unwrap();
+        let back = IdentityEntry::decode(&with.encode()).unwrap();
+        assert_eq!(back, with);
+        assert_eq!(back.record().uint(4).unwrap(), 1_700_000_000);
+        let without = EntryBuilder::new([7; 32], &[[3; 32]]).sign(&root).unwrap();
+        assert!(!without.record().contains(4));
+        assert_ne!(without.id(), with.id());
+    }
+
+    #[test]
     fn rejects_bad_shapes() {
-        let k = SigningKey::from_seed(&[1; 32]);
-        // a tampered signature
+        let k = DeviceKey::from_seed(&[1; 32]);
+        // a tampered signature: read, and it does not verify by its key,
+        // which the log finds by its fingerprint
         let e = EntryBuilder::genesis(Protocol::draft()).sign(&k).unwrap();
+        assert_eq!(e.signer(), k.fingerprint());
+        assert!(e.verifies_by(Algorithm::MlDsa44, k.public_key()));
         let mut bytes = e.encode();
         let n = bytes.len();
         bytes[n - 1] ^= 1;
-        assert_eq!(IdentityEntry::decode(&bytes), Err(Error::BadSignature));
+        let tampered = IdentityEntry::decode(&bytes).unwrap();
+        assert!(!tampered.verifies_by(Algorithm::MlDsa44, k.public_key()));
+        // nor by another key, nor as another algorithm
+        let other = DeviceKey::from_seed(&[2; 32]);
+        assert!(!e.verifies_by(Algorithm::MlDsa44, other.public_key()));
+        assert!(!e.verifies_by(Algorithm::Root1, k.public_key()));
         // two signatures
-        let other = SigningKey::from_seed(&[2; 32]);
         let mut obj = e.signed().clone();
-        cardinal_crypto::sign_object(&mut obj, &[&k, &other]);
+        obj.sign_with(&[k.fingerprint(), other.fingerprint()], |_, _| {
+            vec![0; 2420]
+        });
         assert!(IdentityEntry::from_signed(obj).is_err());
         // the same body signed by another key is another entry
         let mut obj = e.signed().clone();
-        other.sign_object(&mut obj);
+        cardinal_crypto::sign_identity_object(&mut obj, &other).unwrap();
         let theirs = IdentityEntry::from_signed(obj).unwrap();
         assert_ne!(theirs.id(), e.id());
-        assert_eq!(theirs.signer(), other.public_key());
+        assert_eq!(theirs.signer(), other.fingerprint());
         // a signature made for one does not pass on the other
         let mut obj = e.signed().clone();
-        let stolen = theirs.signed().signatures()[0].clone();
-        obj.sign_with(&[stolen.key], |_, _| stolen.signature);
-        assert_eq!(obj.id(), theirs.id());
-        let mut obj = e.signed().clone();
-        let mine = obj.signatures()[0].signature;
-        obj.sign_with(&[other.public_key()], |_, _| mine);
-        assert_eq!(IdentityEntry::from_signed(obj), Err(Error::BadSignature));
+        let mine = obj.signatures()[0].signature.clone();
+        obj.sign_with(&[other.fingerprint()], |_, _| mine.clone());
+        let passed_off = IdentityEntry::from_signed(obj).unwrap();
+        assert!(!passed_off.verifies_by(Algorithm::MlDsa44, other.public_key()));
         // a non-genesis entry without parents
         assert!(EntryBuilder::new([1; 32], &[]).sign(&k).is_err());
+        // no ops is an empty list, and an entry without the list is
+        // malformed
+        let later = EntryBuilder::new([1; 32], &[[3; 32]]).record();
+        let signed = |r: Record| {
+            let mut obj = SignedObject::new(r);
+            cardinal_crypto::sign_identity_object(&mut obj, &k).unwrap();
+            IdentityEntry::from_signed(obj)
+        };
+        assert!(later.list(3).unwrap().is_empty() && signed(later.clone()).is_ok());
+        let mut without = later;
+        without.remove(3);
+        assert!(signed(without).is_err());
+    }
+
+    /// D171: an op missing a field its row gives, unless the row says when
+    /// it is absent, or with a field of another type, is not written as
+    /// its table says: `set_recovery`'s threshold and delay, and every
+    /// list, included. A policy with no data recovery leaves field 5 out
+    /// and field 6 out or empty; a field 5 present and empty is malformed.
+    #[test]
+    fn an_op_missing_a_field_its_row_gives_is_malformed() {
+        let read = |r: Record| IdentityOp::from_record(r).body().clone();
+        let malformed = |r: Record| read(r) == OpBody::Malformed;
+        let policy = IdentityOp::set_recovery_unguarded(None, None)
+            .record()
+            .clone();
+        assert!(!malformed(policy.clone()));
+        let without = |r: &Record, k: u64| {
+            let mut r = r.clone();
+            r.remove(k);
+            r
+        };
+        // threshold and delay: absent is not 0
+        assert!(malformed(without(&policy, 2)));
+        assert!(malformed(without(&policy, 3)));
+        assert!(malformed(policy.clone().with(2, "two")));
+        // the lists of commitments and records, empty where none
+        assert!(malformed(without(&policy, 1)));
+        assert!(malformed(without(&policy, 4)));
+        // field 6 out or empty with no field 5
+        assert!(!malformed(policy.clone().with(6, Value::List(Vec::new()))));
+        // a field 5 present and empty
+        assert!(malformed(policy.clone().with(5, Record::new())));
+        assert!(malformed(policy.clone().with(5, Vec::<u8>::new())));
+        // a guardian key with no field 6
+        let g = cardinal_crypto::HybridKeyPair::from_seed(&[3; 32]);
+        let keyed = policy.clone().with(5, g.public_key().to_record());
+        assert!(malformed(keyed.clone()));
+        assert!(!malformed(keyed.with(6, Value::List(Vec::new()))));
+        // set_encryption_key's lists
+        let sek = IdentityOp::set_encryption_key(g.public_key(), &[], &[], &[])
+            .record()
+            .clone();
+        assert!(!malformed(sek.clone()));
+        for k in [2, 3, 4] {
+            assert!(malformed(without(&sek, k)), "field {k}");
+        }
+        assert!(malformed(sek.with(4, 7u32)));
+        // wrap's list, and recover's keys to keep
+        assert!(malformed(Record::new().with(0, 4u32)));
+        let rec = IdentityOp::recover(&[1; 64], &[], g.public_key(), [2; 32], g.public_key())
+            .record()
+            .clone();
+        assert!(!malformed(rec.clone()));
+        assert!(malformed(without(&rec, 2)));
+    }
+
+    /// D179: a policy names at most 32 guardians; one naming more is not
+    /// written as its table says.
+    #[test]
+    fn a_policy_names_at_most_32_guardians() {
+        let g = cardinal_crypto::HybridKeyPair::from_seed(&[3; 32]);
+        let record = cardinal_crypto::seal(g.public_key(), b"r", b"x");
+        let policy = |n: usize| {
+            IdentityOp::set_recovery(
+                &vec![[1; 32]; n],
+                n as u64,
+                0,
+                &vec![record.clone(); n],
+                None,
+                &[],
+                None,
+                None,
+            )
+        };
+        assert!(matches!(policy(32).body(), OpBody::SetRecovery { .. }));
+        assert_eq!(policy(33).body(), &OpBody::Malformed);
+    }
+
+    /// D171: each parent at most once, in any order; and the 64 KiB bound
+    /// is the signed object as encoded, signatures included.
+    #[test]
+    fn parents_in_any_order_each_once_and_the_bound_is_the_signed_object() {
+        let k = DeviceKey::from_seed(&[1; 32]);
+        let signed = |parents: Vec<[u8; 32]>, pad: usize| {
+            let body = Record::new()
+                .with(0, IDENTITY_ENTRY as u32)
+                .with(1, [7u8; 32])
+                .with(2, Value::list(parents.into_iter().map(Value::from)))
+                .with(3, Value::List(Vec::new()))
+                .with(9, vec![0u8; pad]);
+            let mut obj = SignedObject::new(body);
+            cardinal_crypto::sign_identity_object(&mut obj, &k).unwrap();
+            obj
+        };
+        let e = IdentityEntry::from_signed(signed(vec![[3; 32], [2; 32]], 0)).unwrap();
+        assert_eq!(e.parents(), &[[3; 32], [2; 32]]);
+        let twice = signed(vec![[3; 32], [2; 32], [3; 32]], 0);
+        assert!(IdentityEntry::from_signed(twice.clone()).is_err());
+        assert!(IdentityEntry::decode_unjudged(&twice.encode()).is_err());
+        // padded to exactly 65,536 bytes as encoded, then one more
+        let base = signed(vec![[3; 32]], 1000).encode().len();
+        let mut pad = 1000 + MAX_ENTRY_SIZE - base;
+        while signed(vec![[3; 32]], pad).encode().len() > MAX_ENTRY_SIZE {
+            pad -= 1;
+        }
+        let at = signed(vec![[3; 32]], pad);
+        assert_eq!(at.encode().len(), MAX_ENTRY_SIZE);
+        assert!(IdentityEntry::from_signed(at).is_ok());
+        let over = signed(vec![[3; 32]], pad + 1);
+        assert!(over.encode().len() > MAX_ENTRY_SIZE);
+        assert_eq!(
+            IdentityEntry::from_signed(over.clone()),
+            Err(Error::TooLarge)
+        );
+        // of a log held unjudged, none of this base's sizes (D176)
+        assert!(IdentityEntry::decode_unjudged(&over.encode()).is_ok());
     }
 
     #[test]
     fn proof_of_possession() {
-        let k = SigningKey::from_seed(&[4; 32]);
-        let p = add_key_proof(&k, &[1; 32], Power::Admin, None);
-        assert!(check_add_key_proof(&[1; 32], &k.public_key(), 2, None, &p));
-        assert!(!check_add_key_proof(&[1; 32], &k.public_key(), 1, None, &p));
-        assert!(!check_add_key_proof(&[2; 32], &k.public_key(), 2, None, &p));
+        let k = DeviceKey::from_seed(&[4; 32]);
+        let p = add_key_proof(&k, &[1; 32], Power::Admin, None).unwrap();
+        let check = |b: &[u8; 32], power, p: &[u8]| {
+            check_add_key_proof(b, Algorithm::MlDsa44, k.public_key(), power, None, p)
+        };
+        assert!(check(&[1; 32], 2, &p));
+        assert!(!check(&[1; 32], 1, &p));
+        assert!(!check(&[2; 32], 2, &p));
+        // as another algorithm, or by another key, it is no proof
+        assert!(!check_add_key_proof(
+            &[1; 32],
+            Algorithm::Root1,
+            k.public_key(),
+            2,
+            None,
+            &p
+        ));
+        let other = DeviceKey::from_seed(&[5; 32]);
+        assert!(!check_add_key_proof(
+            &[1; 32],
+            Algorithm::MlDsa44,
+            other.public_key(),
+            2,
+            None,
+            &p
+        ));
+    }
+
+    /// D195 #5: the proof is signed under the context `cardinal 2 add key`,
+    /// over `binding || fingerprint(key) || varint(power) || link key`; a
+    /// signature of the same message under another context is no proof.
+    #[test]
+    fn the_proof_is_signed_under_its_context() {
+        let k = DeviceKey::from_seed(&[4; 32]);
+        let m = add_key_proof_message(&[1; 32], &k.fingerprint(), 2, None);
+        let mut expect = [1u8; 32].to_vec();
+        expect.extend_from_slice(&k.fingerprint());
+        expect.push(2);
+        assert_eq!(m, expect);
+        let p = add_key_proof(&k, &[1; 32], Power::Admin, None).unwrap();
+        assert!(Algorithm::MlDsa44
+            .verify(k.public_key(), b"cardinal 2 add key", &m, &p)
+            .is_ok());
+        let other = k.sign(b"cardinal 2 object", &m).unwrap();
+        assert!(!check_add_key_proof(
+            &[1; 32],
+            Algorithm::MlDsa44,
+            k.public_key(),
+            2,
+            None,
+            &other
+        ));
+    }
+
+    /// D183, D195 #3, D200: an `add_key` of a device or admin key names its
+    /// algorithm in field 7, a root's names none; a key of the wrong length,
+    /// or weak, is not written as the table says; a root's Ed25519 half of
+    /// small order likewise; an algorithm this software does not have is
+    /// read, to hold the log unjudged.
+    #[test]
+    fn add_key_names_its_algorithm_and_refuses_weak_keys() {
+        let k = DeviceKey::from_seed(&[4; 32]);
+        let link = cardinal_crypto::HybridKeyPair::from_seed(&[1; 32]);
+        let add = |public: &[u8], power: u64, alg: Option<[u8; 32]>| {
+            let r = Record::new()
+                .with(0, 1u32)
+                .with(1, public.to_vec())
+                .with(2, power)
+                .with_opt(3, (power != 3).then(|| link.public_key().to_record()))
+                .with_opt(6, (power == 3).then(|| link.public_key().to_record()))
+                .with_opt(7, alg);
+            IdentityOp::from_record(r)
+        };
+        let ml = Some(Algorithm::MlDsa44.id());
+        assert!(matches!(
+            add(k.public_key(), 1, ml).body(),
+            OpBody::AddKey { key, .. } if *key == k.fingerprint()
+        ));
+        assert_eq!(add(k.public_key(), 1, None).body(), &OpBody::Malformed);
+        assert_eq!(
+            add(&k.public_key()[..1311], 2, ml).body(),
+            &OpBody::Malformed
+        );
+        let mut weak = k.public_key().to_vec();
+        weak[32..].fill(0);
+        assert_eq!(add(&weak, 1, ml).body(), &OpBody::Malformed);
+        // a device key may not be of the root's algorithm
+        let root = [7u8; 64];
+        assert_eq!(
+            add(&root, 1, Some(Algorithm::Root1.id())).body(),
+            &OpBody::Malformed
+        );
+        // a root names no algorithm, and is 64 bytes, its Ed25519 half not
+        // of small order
+        assert!(matches!(add(&root, 3, None).body(), OpBody::AddKey { .. }));
+        assert_eq!(add(&root, 3, ml).body(), &OpBody::Malformed);
+        assert_eq!(add(&root[..63], 3, None).body(), &OpBody::Malformed);
+        let mut small = root;
+        small[32..].fill(0);
+        small[32] = 1;
+        assert_eq!(add(&small, 3, None).body(), &OpBody::Malformed);
+        // an algorithm this software does not have is read, not refused
+        let unknown = [9u8; 32];
+        assert!(matches!(
+            add(&[1; 2000], 1, Some(unknown)).body(),
+            OpBody::AddKey { algorithm, .. } if *algorithm == unknown
+        ));
     }
 }

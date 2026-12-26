@@ -1,12 +1,12 @@
 //! The relationship profile (`profiles.md#relationship`): two identities,
 //! both writers and neither an owner, and a conversation between them.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use cardinal_encoding::{Record, Value};
 use cardinal_identity::EntryId;
 
-use crate::entry::{IdentityId, NodeId, NodeKind, SpaceOp, WRITER};
+use crate::entry::{IdentityId, NodeId, NodeKind, SpaceOp, SpaceOpBody, WRITER};
 use crate::grant::Endpoint;
 use crate::space::Space;
 use crate::state::{reach_node_id, Node, State, AUTHOR_OWNED_FIELD, ROOT};
@@ -23,13 +23,20 @@ pub const REACTION: u64 = 3;
 pub const INTRODUCTION: u64 = 8;
 
 /// `create` of an introduction: `introducer` would like the other member of
-/// this space to meet `introduced`, by the name `name`. Made by the
-/// introducer; or, with `introducer` another, a request that they make one,
-/// by someone who would like to meet `introduced` (`profiles.md#group`).
+/// this space to meet `introduced`. Made by the introducer; or, with
+/// `introducer` another, a request that they make one, by someone who would
+/// like to meet `introduced` (`profiles.md#group`).
+///
+/// Each name says who claims it (D143): `claim` is the introducer's own name
+/// for them (field 3), `self_given` the name they give themselves, as the
+/// introducer last heard it (field 8). Either is left out where there is
+/// none, or it is empty. A petname is never one of them: it is a claim its
+/// person makes to themselves.
 pub fn create_introduction(
     introducer: &IdentityId,
     introduced: &IdentityId,
-    name: &str,
+    claim: Option<&str>,
+    self_given: Option<&str>,
     note: Option<&str>,
     group: Option<&crate::entry::SpaceId>,
     invitation: Option<Record>,
@@ -41,10 +48,11 @@ pub fn create_introduction(
         Record::new()
             .with(1, *introducer)
             .with(2, *introduced)
-            .with(3, name)
+            .with_opt(3, given(claim))
             .with_opt(4, note)
             .with_opt(5, invitation.map(Value::Record))
-            .with_opt(6, group.copied()),
+            .with_opt(6, group.copied())
+            .with_opt(8, given(self_given)),
     )
 }
 
@@ -59,8 +67,13 @@ pub struct Introduction {
     pub introducer: IdentityId,
     /// Who is introduced.
     pub introduced: IdentityId,
-    /// The name suggested for them.
-    pub name: String,
+    /// The name the introducer gives them, the introducer's own claim
+    /// (field 3). An introduction written before D143 whose field 3 meant
+    /// the introduced person's own name is read the same way.
+    pub claim: Option<String>,
+    /// The name they give themselves, as the introducer last heard it
+    /// (field 8).
+    pub self_given: Option<String>,
     /// What the introducer says.
     pub note: Option<String>,
     /// The invitation, once the other side said yes.
@@ -69,6 +82,11 @@ pub struct Introduction {
     pub group: Option<crate::entry::SpaceId>,
     /// The member it was for said no.
     pub declined: bool,
+}
+
+/// A name as an introduction carries it: trimmed, and none where empty.
+fn given(name: Option<&str>) -> Option<&str> {
+    name.map(str::trim).filter(|n| !n.is_empty())
 }
 
 /// The introductions in a relationship space. What one says, who
@@ -80,7 +98,7 @@ pub fn introductions(space: &Space) -> Vec<Introduction> {
     let dag = space.dag();
     let nodes = state.children(&ROOT).into_iter();
     nodes
-        .filter(|n| n.kind == NodeKind::Uint(INTRODUCTION) && !n.deleted)
+        .filter(|n| n.kind == NodeKind::Uint(INTRODUCTION) && !n.gone())
         .filter_map(|n| {
             let by = |k: u64, maker: bool| {
                 n.values(k).iter().rev().find_map(|v| {
@@ -92,13 +110,21 @@ pub fn introductions(space: &Space) -> Vec<Introduction> {
             };
             let field = |k| by(k, true);
             let id = |k| -> Option<IdentityId> { field(k)?.as_bytes()?.try_into().ok() };
+            // the names an introduction carries travel: one of more than
+            // 256 bytes is malformed, read as none (D181)
+            let text = |k| {
+                let t = field(k).and_then(Value::as_text).map(str::trim);
+                t.filter(|t| !t.is_empty() && cardinal_encoding::name_fits(t))
+                    .map(str::to_owned)
+            };
             let invitation = n.values(5).iter().rev().find_map(|v| v.value.as_ref());
             Some(Introduction {
                 node: n.id,
                 creator: n.creator,
                 introducer: id(1)?,
                 introduced: id(2)?,
-                name: field(3).and_then(Value::as_text).unwrap_or("").to_owned(),
+                claim: text(3),
+                self_given: text(8),
                 note: field(4).and_then(Value::as_text).map(str::to_owned),
                 invitation: invitation.and_then(Value::as_record).cloned(),
                 group: field(6)
@@ -193,6 +219,40 @@ pub fn presence_of(state: &State, who: &IdentityId) -> Vec<[u8; 32]> {
     all.sort();
     all.dedup();
     all
+}
+
+/// The reach node's field `locked out` (`profiles.md#reach`,
+/// `spaces.md#a-member-who-cannot-open-an-epoch`, D144): the id of the
+/// newest epoch of this space whose entries the member holds and cannot
+/// open. Every role may write it, as any field of their own reach node.
+pub const LOCKED_OUT: u64 = 3;
+
+/// Sets, or with `None` clears, the epoch `author` says they are locked
+/// out of: field 3 of their reach node. The other fields stay as they are.
+pub fn set_locked_out(author: &IdentityId, epoch: Option<crate::EpochId>) -> SpaceOp {
+    SpaceOp::set(reach_node_id(author), LOCKED_OUT, epoch.map(Value::from))
+}
+
+/// Every epoch `who` says in their reach node here that they are locked
+/// out of, each with the entry that said it: more than one where two of
+/// their devices set it at the same moment. A value that is not 16 bytes
+/// names no epoch, and is passed over.
+pub fn locked_out_of(state: &State, who: &IdentityId) -> Vec<(crate::EpochId, EntryId)> {
+    let values = state.reach_values(who, LOCKED_OUT).iter();
+    let named =
+        values.filter_map(|v| Some((v.value.as_ref()?.as_bytes()?.try_into().ok()?, v.entry)));
+    let mut all: Vec<(crate::EpochId, EntryId)> = named.collect();
+    all.sort();
+    all.dedup();
+    all
+}
+
+/// Whether `who`'s reach node here holds anything in field 3, an epoch or
+/// a value that names none: what a device of theirs clears once it can
+/// read again.
+pub fn says_locked_out(state: &State, who: &IdentityId) -> bool {
+    let values = state.reach_values(who, LOCKED_OUT).iter();
+    values.into_iter().any(|v| v.value.is_some())
 }
 
 /// The first 7 bytes of `name`, read as an unsigned big-endian integer:
@@ -462,6 +522,44 @@ pub fn create_with(
     )
 }
 
+/// Message field: an invitation record, as a move sends it
+/// (`profiles.md#relationship`, D218).
+pub const MESSAGE_INVITATION: u64 = 4;
+
+/// `create` of a message that carries an invitation in its `invitation`
+/// field, never as text: how a move sends one
+/// (`contact.md#moving-a-relationship`, D218).
+pub fn create_invitation_message(conversation: NodeId, invitation: Record) -> SpaceOp {
+    SpaceOp::create(
+        NodeKind::Uint(MESSAGE),
+        conversation,
+        "message",
+        Record::new()
+            .with(MESSAGE_INVITATION, Value::Record(invitation))
+            .with(AUTHOR_OWNED_FIELD, 1u64),
+    )
+}
+
+/// The invitations messages of the conversation carry in their
+/// `invitation` field, each with the message's author, in the order the
+/// messages are kept (`profiles.md#relationship`, D218).
+pub fn invitations_sent(space: &Space) -> Vec<(IdentityId, Record)> {
+    let Some(conversation) = conversation(space) else {
+        return Vec::new();
+    };
+    let state = space.state();
+    state
+        .children(&conversation)
+        .into_iter()
+        .filter(|n| n.kind == NodeKind::Uint(MESSAGE) && !n.gone())
+        .filter_map(|n| {
+            let v = n.values(MESSAGE_INVITATION).iter().rev();
+            let r = v.into_iter().find_map(|v| v.value.as_ref())?.as_record()?;
+            Some((n.creator, r.clone()))
+        })
+        .collect()
+}
+
 /// The files a message carries, put in the shared folder as well
 /// (`profiles.md#shared-folder`): one `create` each, under the root, for the
 /// same entry as the message.
@@ -506,6 +604,47 @@ fn read_attachments(v: Option<&Value>) -> Vec<Attachment> {
         .collect()
 }
 
+/// The copies in the space's folder of the files that the message `message`
+/// carries, which its writer's software made with it ([`shared_files`]):
+/// the files made in the same entry whose content is one of its
+/// attachments; where a successor carried them, and the entry is not here,
+/// those the same person made at the same moment. They are nodes of the
+/// space like any file, nobody's own, so whoever takes the message down
+/// deletes them beside it.
+pub fn folder_copies<'a>(space: &'a Space, message: &NodeId) -> Vec<&'a Node> {
+    let state = space.state();
+    let Some(m) = state.node(message) else {
+        return Vec::new();
+    };
+    let carried = read_attachments(m.values(2).iter().rev().find_map(|v| v.value.as_ref()));
+    let blob = |r: &Record| crate::files::BlobRef::from_record(r).map(|b| b.id);
+    let carried: Vec<[u8; 32]> = carried.iter().filter_map(|a| blob(&a.blob)).collect();
+    if carried.is_empty() {
+        return Vec::new();
+    }
+    let with_it = |n: &Node| match state.is_carried(&m.id) {
+        false => n.created_in == m.created_in,
+        true => {
+            let moment = n.created.is_some() && n.created == m.created;
+            moment && n.creator == m.creator && state.is_carried(&n.id)
+        }
+    };
+    let kinds = crate::files::Kinds::SHARED;
+    let mut found: Vec<&Node> = state
+        .nodes()
+        .filter(|n| kinds.file_kind(n.kind) == crate::files::FileKind::File && with_it(n))
+        .filter(|n| !n.author_owned())
+        .filter(
+            |n| match n.field(1).and_then(crate::files::Content::from_value) {
+                Some(crate::files::Content::Blob(b)) => carried.contains(&b.id),
+                _ => false,
+            },
+        )
+        .collect();
+    found.sort_by_key(|n| n.id);
+    found
+}
+
 /// Changes what a message says. Its history keeps what it said before.
 pub fn edit_message(message: NodeId, text: &str) -> SpaceOp {
     SpaceOp::set(message, 1, Some(Value::from(text)))
@@ -536,13 +675,32 @@ pub fn create_read_marker(conversation: NodeId, last: NodeId) -> SpaceOp {
     )
 }
 
+/// `create` of a member's read marker naming no message: in a
+/// relationship that moved, before the new space holds any, it says that
+/// all of the old space shown is read (`profiles.md#relationship`, D224).
+pub fn create_read_marker_none(conversation: NodeId) -> SpaceOp {
+    SpaceOp::create(
+        NodeKind::Uint(READ_MARKER),
+        conversation,
+        "read",
+        Record::new().with(AUTHOR_OWNED_FIELD, 1u64),
+    )
+}
+
+/// Whether `who` has a read marker in the space's conversation, naming a
+/// message or none: in a relationship that moved, one in a later space
+/// covers every message shown of the earlier ones (D224).
+pub fn has_read_marker(space: &Space, who: &IdentityId) -> bool {
+    read_marker(space, who).is_some()
+}
+
 /// Moves a read marker to the message `last`.
 pub fn set_read_marker(marker: NodeId, last: NodeId) -> SpaceOp {
     SpaceOp::set(marker, 1, Some(last.into()))
 }
 
 fn is_marker_of<'a>(who: &'a IdentityId) -> impl Fn(&&Node) -> bool + 'a {
-    move |n| n.kind == NodeKind::Uint(READ_MARKER) && !n.deleted && n.creator == *who
+    move |n| n.kind == NodeKind::Uint(READ_MARKER) && !n.gone() && n.creator == *who
 }
 
 /// A read marker of `who`'s, to move rather than make another. Their devices
@@ -621,6 +779,26 @@ pub struct Message {
     pub reactions: Vec<Reaction>,
     /// Files that came with it.
     pub attachments: Vec<Attachment>,
+    /// The space's owner has taken it down
+    /// (`state.md#what-the-owner-takes-down`, D335): shown as that, where
+    /// it stood, with nothing of what it held.
+    pub taken_down: bool,
+}
+
+impl Message {
+    /// The same message with nothing of its content, as one taken down is
+    /// given.
+    fn emptied(self) -> Message {
+        Message {
+            text: String::new(),
+            reply_to: None,
+            edited: false,
+            reactions: Vec::new(),
+            attachments: Vec::new(),
+            taken_down: true,
+            ..self
+        }
+    }
 }
 
 /// A member's reaction to a message.
@@ -664,8 +842,12 @@ pub fn the_conversation(space: &Space) -> Option<NodeId> {
     it.then_some(n.id)
 }
 
-/// The messages of a relationship space, in log order, which every device
-/// computes the same way (`profiles.md#relationship`).
+/// The messages of a relationship space, in the order they became valid on
+/// this device, and what became valid together in log order
+/// (`profiles.md#relationship`, D53). Two devices may give messages
+/// written at the same moment in different orders. One the space's owner
+/// has taken down is among them, emptied, whether or not its writer has
+/// deleted it too: everyone is shown where it stood that it was.
 pub fn messages(space: &Space) -> Vec<Message> {
     let Some(conversation) = conversation(space) else {
         return Vec::new();
@@ -674,14 +856,14 @@ pub fn messages(space: &Space) -> Vec<Message> {
     let mut found: Vec<(Place, Message)> = state
         .children(&conversation)
         .into_iter()
-        .filter(|n| n.kind == NodeKind::Uint(MESSAGE) && !n.deleted)
+        .filter(|n| n.kind == NodeKind::Uint(MESSAGE) && (!n.deleted || n.taken_down))
         .filter_map(|n| {
             let at = place_of(space, n)?;
             let reply_to = n.values(3).iter().rev().find_map(|v| v.value.as_ref());
             let reply_to = reply_to.and_then(Value::as_bytes);
             let reactions = state.children(&n.id).into_iter();
             let reactions = reactions
-                .filter(|r| r.kind == NodeKind::Uint(REACTION) && !r.deleted)
+                .filter(|r| r.kind == NodeKind::Uint(REACTION) && !r.gone())
                 .filter_map(|r| {
                     Some(Reaction {
                         id: r.id,
@@ -694,7 +876,10 @@ pub fn messages(space: &Space) -> Vec<Message> {
                 id: n.id,
                 entry: n.created_in,
                 author: n.creator,
-                text: text_of(n)?,
+                text: match text_of(n) {
+                    None if n.taken_down => String::new(),
+                    text => text?,
+                },
                 time: n.created,
                 reply_to: reply_to.and_then(|b| NodeId::try_from(b).ok()),
                 edited: n.values(1).iter().any(|v| v.entry != n.created_in),
@@ -702,12 +887,100 @@ pub fn messages(space: &Space) -> Vec<Message> {
                 attachments: read_attachments(
                     n.values(2).iter().rev().find_map(|v| v.value.as_ref()),
                 ),
+                taken_down: false,
+            };
+            let message = match n.taken_down {
+                true => message.emptied(),
+                false => message,
             };
             Some((at, message))
         })
         .collect();
     found.sort_by(|(a, _), (b, _)| a.cmp(b));
     found.into_iter().map(|(_, m)| m).collect()
+}
+
+/// The messages that entries set aside wrote (`spaces.md#authors`): entries
+/// by a key since removed that no witness or `keep` vouches for, so not
+/// applied. Software shows them marked, never hidden
+/// ([D212](spaces.md#after-a-loss-the-person-reviews-each-space)). In log
+/// order, each as it was written: no edit or reaction of a set-aside
+/// message counts either. One the owner took down before it was set aside
+/// stays emptied: whoever wrote it does not bring it back by removing the
+/// device they wrote it on.
+pub fn set_aside_messages(space: &Space) -> Vec<Message> {
+    let Some(conversation) = conversation(space) else {
+        return Vec::new();
+    };
+    let aside = &space.validity().unwitnessed;
+    if aside.is_empty() {
+        return Vec::new();
+    }
+    let dag = space.dag();
+    // the owner's last word on each node, as state would have it
+    let owner = space.owner();
+    let mut downs: HashMap<NodeId, bool> = HashMap::new();
+    for x in dag.log_order() {
+        let e = dag.get(x).filter(|_| space.validity().is_valid(x));
+        for op in e
+            .filter(|e| Some(e.author()) == owner)
+            .iter()
+            .flat_map(|e| e.ops())
+        {
+            match op.body() {
+                SpaceOpBody::Delete {
+                    node,
+                    beside: false,
+                } => downs.insert(*node, true),
+                SpaceOpBody::Restore { node } => downs.insert(*node, false),
+                _ => None,
+            };
+        }
+    }
+    let mut out = Vec::new();
+    for x in dag.log_order() {
+        if !aside.contains(x) {
+            continue;
+        }
+        let Some(e) = dag.get(x) else { continue };
+        for (i, o) in e.ops().iter().enumerate() {
+            let crate::entry::SpaceOpBody::Create {
+                kind,
+                parent,
+                fields,
+                ..
+            } = o.body()
+            else {
+                continue;
+            };
+            if *kind != NodeKind::Uint(MESSAGE) || *parent != conversation {
+                continue;
+            }
+            let Some(text) = fields.get(1).and_then(Value::as_text) else {
+                continue;
+            };
+            let reply_to = fields.get(3).and_then(Value::as_bytes);
+            let id = crate::entry::derived_id(x, i);
+            let message = Message {
+                id,
+                entry: *x,
+                author: e.author(),
+                text: text.to_owned(),
+                time: e.time(),
+                reply_to: reply_to.and_then(|b| NodeId::try_from(b).ok()),
+                edited: false,
+                reactions: Vec::new(),
+                attachments: read_attachments(fields.get(2)),
+                taken_down: false,
+            };
+            let down = Some(e.author()) != owner && downs.get(&id) == Some(&true);
+            out.push(match down {
+                true => message.emptied(),
+                false => message,
+            });
+        }
+    }
+    out
 }
 
 /// Where a message comes in the order [`messages`] gives them, for a page
@@ -718,11 +991,17 @@ pub struct Place((u8, usize), String, NodeId);
 
 fn place_of(space: &Space, n: &Node) -> Option<Place> {
     // A message a successor carried comes first, where the initial state
-    // ranks it, with the time it was written (`state.md#canonical-state`);
-    // then by log order, and within an entry as the tree sorts children.
+    // ranks it, with the time it was written (`state.md#canonical-state`).
+    // Within an entry, as the tree sorts children.
+    // Then in the order they became valid on this device (D53); a
+    // message with no place there, as in a space with no conversation of
+    // its own, last in log order.
     let at = match space.state().carried_rank(&n.id) {
         Some(rank) => (0, rank as usize),
-        None => (1, space.dag().position(&n.created_in)?),
+        None => match space.shown_at(&n.created_in) {
+            Some(at) => (1, at as usize),
+            None => (2, space.dag().position(&n.created_in)?),
+        },
     };
     Some(Place(at, n.name.clone(), n.id))
 }
@@ -744,25 +1023,22 @@ pub fn before_place(space: &Space, messages: &[Message], place: &Place) -> usize
 //
 // A relationship between a recovery helper and a guardian carries the
 // recovery: what the guardian's device proposes, and identity entries each
-// side carries to the other. The specification says they travel through the
-// relationship, not how; these two node kinds are this implementation's
-// (DEVIATIONS.md, Guardians).
+// side carries to the other
+// (`profiles.md#guardians-and-recovery-normative`). The kinds are the
+// specification's, 12 to 17 (D119).
 
-/// Recovery proposal kind: what a guardian's persona proposes for a
-/// `recover`. Not in the specification, which numbers relationship kinds
-/// up to 11; numbered well past them (DEVIATIONS.md).
-pub const RECOVERY_PROPOSAL: u64 = 64;
-/// Carried entry kind: one identity entry, carried for a recovery. Not in
-/// the specification.
-pub const CARRIED: u64 = 65;
-/// Held copy kind: a set its author gives the other member to hold for
-/// them, sealed, as a person gives their guardians a copy of their account
-/// and a guardian's persona gives a recovery helper what it holds. Not in
-/// the specification, which says only that these are given and kept
-/// current through the relationship (D80).
-pub const HELD_COPY: u64 = 66;
-/// Guardian persona kind (`profiles.md#relationship`, D79): the persona
-/// its author guards the other member through, and that persona's log.
+/// Recovery proposal kind (16): what a guardian's persona proposes for a
+/// `recover` (`profiles.md#guardians-and-recovery-normative`).
+pub const RECOVERY_PROPOSAL: u64 = 16;
+/// Carried entry kind (17): one identity entry, carried for a recovery.
+pub const CARRIED: u64 = 17;
+/// Held copy kind (14): a set its author gives the other member to hold
+/// for them, sealed, as a person gives their guardians a copy of their
+/// account and a guardian's persona gives a recovery helper what it holds.
+pub const HELD_COPY: u64 = 14;
+/// Guardian persona kind (12, `profiles.md#relationship`, D79): the
+/// persona its author guards the other member through, and that persona's
+/// log.
 pub const GUARDIAN_PERSONA: u64 = 12;
 
 /// A guardian's proposal, as a relationship space holds it.
@@ -975,9 +1251,8 @@ pub fn held_node(space: &Space, author: &IdentityId, label: &[u8; 32]) -> Option
         .map(|n| n.id)
 }
 
-/// Guardian request kind: "would you guard me?". Not in the specification,
-/// which says only that the person asks.
-pub const GUARDIAN_REQUEST: u64 = 67;
+/// Guardian request kind (13): "would you guard me?".
+pub const GUARDIAN_REQUEST: u64 = 13;
 
 /// `create` of a guardian request: its author asks the other member to
 /// guard them.
@@ -986,7 +1261,7 @@ pub fn create_guardian_request() -> SpaceOp {
         NodeKind::Uint(GUARDIAN_REQUEST),
         ROOT,
         "guardian request",
-        Record::new().with(1, true).with(AUTHOR_OWNED_FIELD, 1u64),
+        Record::new().with(AUTHOR_OWNED_FIELD, 1u64),
     )
 }
 
@@ -1045,10 +1320,9 @@ pub fn held_account(space: &Space, author: &IdentityId) -> Option<[u8; 32]> {
         .and_then(|n| as_created(n, 1)?.as_bytes()?.try_into().ok())
 }
 
-/// Held copy full kind: the author holds the set `1` for the other member,
-/// and it reached their cap: it no longer updates. Not in the
-/// specification.
-pub const HELD_FULL: u64 = 68;
+/// Held copy full kind (15): the author holds the set `1` for the other
+/// member, and it reached their cap: it no longer updates.
+pub const HELD_FULL: u64 = 15;
 
 /// `create` of a held copy full node.
 pub fn create_held_full(label: &[u8; 32]) -> SpaceOp {
@@ -1083,6 +1357,11 @@ pub const HOST_END: u64 = 20;
 /// that serves, with its grant in field 1.
 pub const HOST_SERVING: u64 = 21;
 
+/// A host offer's field: what it is for. Left out, reach.
+pub const OFFER_FOR: u64 = 1;
+/// [`OFFER_FOR`]: storage. Any other value is malformed.
+pub const FOR_STORAGE: u64 = 1;
+
 fn author_owned() -> Record {
     Record::new().with(AUTHOR_OWNED_FIELD, 1u64)
 }
@@ -1090,11 +1369,22 @@ fn author_owned() -> Record {
 /// The ops of an offer to host the other member, served by the devices
 /// whose signed grants are `grants`.
 pub fn create_host_offer(grants: &[Vec<u8>]) -> Vec<SpaceOp> {
+    offer_ops(author_owned(), grants)
+}
+
+/// The ops of an offer to store for the other member, an offer of its own
+/// (`hosts.md#storing-for-a-contact`, D331): a yes to being hosted is not
+/// a yes to this, nor the other way round.
+pub fn create_storage_offer(grants: &[Vec<u8>]) -> Vec<SpaceOp> {
+    offer_ops(author_owned().with(OFFER_FOR, FOR_STORAGE), grants)
+}
+
+fn offer_ops(fields: Record, grants: &[Vec<u8>]) -> Vec<SpaceOp> {
     let mut ops = vec![SpaceOp::create(
         NodeKind::Uint(HOST_OFFER),
         ROOT,
         "host offer",
-        author_owned(),
+        fields,
     )];
     for g in grants {
         let fields = author_owned().with(1, g.clone());
@@ -1165,10 +1455,29 @@ pub struct Hosting {
     pub ended_by: Option<IdentityId>,
 }
 
-/// The offers to host in a relationship space, in the order they were
-/// made. Only the offer's author's serving nodes count, and only the other
+/// The offers to host for reach in a relationship space, in the order they
+/// were made. Only the offer's author's serving nodes count, and only the other
 /// member's yes; an end counts from either.
 pub fn hostings(space: &Space) -> Vec<Hosting> {
+    offers_for(space, None)
+}
+
+/// The offers to store for the other member, read as [`hostings`] are
+/// (`hosts.md#storing-for-a-contact`). An offer for anything else is
+/// malformed, and neither gives it.
+pub fn storings(space: &Space) -> Vec<Hosting> {
+    offers_for(space, Some(FOR_STORAGE))
+}
+
+fn offers_for(space: &Space, what: Option<u64>) -> Vec<Hosting> {
+    // every value it holds has to say so: a conflict is not a yes to either
+    let is_for = |n: &Node| match n.values(OFFER_FOR) {
+        [] => what.is_none(),
+        vs => {
+            let said = |v: &crate::state::FieldValue| v.value.as_ref().and_then(Value::as_uint);
+            what.is_some() && vs.iter().all(|v| said(v) == what)
+        }
+    };
     let state = space.state();
     let dag = space.dag();
     let members = space.validity().identities();
@@ -1176,6 +1485,7 @@ pub fn hostings(space: &Space) -> Vec<Hosting> {
         .children(&ROOT)
         .into_iter()
         .filter(|n| n.kind == NodeKind::Uint(HOST_OFFER) && !n.deleted)
+        .filter(|n| is_for(n))
         .map(|o| {
             let under = state.children(&o.id);
             let of = |k: u64| under.iter().filter(move |c| c.kind == NodeKind::Uint(k));
@@ -1214,4 +1524,42 @@ pub fn hostings(space: &Space) -> Vec<Hosting> {
         .collect();
     found.sort_by_key(|(at, _)| *at);
     found.into_iter().map(|(_, h)| h).collect()
+}
+
+/// The guardian and recovery kinds are the specification's, 12 to 17
+/// (`profiles.md#guardians-and-recovery-normative`, D119), and each is
+/// written with the fields its table gives, 15 among them.
+#[cfg(test)]
+#[test]
+fn guardian_kinds_are_the_specifications() {
+    let kind_and_fields = |op: SpaceOp| {
+        let r = op.record();
+        let kind = r.get(1).and_then(Value::as_uint).expect("a kind");
+        let fields: Vec<u64> = r.record(4).expect("fields").keys().collect();
+        (kind, fields)
+    };
+    let id = [1u8; 32];
+    let written = [
+        kind_and_fields(create_guardian_persona(&id, &[])),
+        kind_and_fields(create_guardian_request()),
+        kind_and_fields(create_held(&id)),
+        kind_and_fields(create_held_full(&id)),
+        kind_and_fields(create_proposal(&id, &[id], &id)),
+        kind_and_fields(create_carried(&id, b"entry")),
+    ];
+    assert_eq!(
+        written,
+        [
+            (12, vec![1, 2, 15]),
+            (13, vec![15]),
+            (14, vec![1, 15]),
+            (15, vec![1, 15]),
+            (16, vec![1, 2, 3, 15]),
+            (17, vec![1, 2, 15]),
+        ]
+    );
+    assert_eq!(
+        kind_and_fields(create_held_account(&id)),
+        (14, vec![1, 2, 15])
+    );
 }

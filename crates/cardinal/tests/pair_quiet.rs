@@ -74,7 +74,7 @@ fn start(d: &mut Dev, ip: &str, mdns: u16, args: &[&str]) {
         .arg("--mdns-port")
         .arg(mdns.to_string())
         .args(args)
-        .env("CARDINAL_TEST_MDNS_INTERFACE", "127.0.0.1")
+        .env("CARDINAL2_TEST_MDNS_INTERFACE", "127.0.0.1")
         .stdout(Stdio::null())
         .stderr(log)
         .spawn()
@@ -148,7 +148,7 @@ fn show(d: &Dev) -> Showing {
         line.clear();
         assert!(out.read_line(&mut line).unwrap() > 0, "pair ended early");
         let l = line.trim();
-        if let Some(c) = l.strip_prefix("cardinal pair ") {
+        if let Some(c) = l.strip_prefix("cardinal2 pair ") {
             code = Some(c.to_owned());
         }
         if let Some(i) = l.find("--at ") {
@@ -200,7 +200,8 @@ fn with_discovery_off_pairing_is_by_the_code_and_the_address_alone() {
     let said = String::from_utf8_lossy(&typed.stderr);
     assert!(!typed.status.success());
     assert!(
-        said.contains("does not look for others on the local network") && said.contains("--at"),
+        said.contains("does not look for others on the local network: give it the address shown with the code")
+            && said.contains(&format!("`cardinal2 pair {} --at <address>`", showing.code)),
         "{said}"
     );
     assert!(typing.elapsed() < Duration::from_secs(10), "{said}");
@@ -272,4 +273,208 @@ fn with_discovery_on_a_code_is_found_and_no_socket_is_on_every_address() {
     let mut rest = String::new();
     std::io::Read::read_to_string(&mut showing.out, &mut rest).unwrap();
     assert!(showing.child.wait().unwrap().success(), "{rest}");
+}
+
+/// The code a showing's command line shows, with what it said once it
+/// ended, and whether it ended well.
+fn ended(mut s: Showing) -> (bool, String) {
+    let mut rest = String::new();
+    std::io::Read::read_to_string(&mut s.out, &mut rest).unwrap();
+    (s.child.wait().unwrap().success(), rest)
+}
+
+/// A code on show can be stopped (D315): `cardinal2 pair --stop` ends it,
+/// the command line waiting on it says so and ends, the socket is closed,
+/// the advertisement ends, and the code typed finds nothing. While it
+/// shows, `pair-status` and `status`'s `pairing` give its addresses; once
+/// stopped, `pair-status` says `idle` and `status` no pairing. Stopping
+/// with no code on show does nothing.
+#[test]
+fn a_code_stopped_is_no_longer_listened_for_nor_advertised() {
+    let Some((_group, mdns)) = listener() else {
+        skipping("multicast on loopback is unavailable");
+        return;
+    };
+    let root = tempfile::tempdir().unwrap();
+    let mut a = Dev::new(root.path(), "laptop", free_port());
+    let mut b = Dev::new(root.path(), "phone", free_port());
+    start(&mut a, "127.0.0.1", mdns, &[]);
+    start(&mut b, "127.0.0.1", mdns, &[]);
+    a.cli(&["init", "--yes", "--name", "Ana"]);
+    let on_mdns = |d: &Dev| udp_sockets(d).iter().filter(|s| s.port() == mdns).count();
+    let before = on_mdns(&b);
+    let showing = show(&b);
+    wait("the code advertised", 5, || on_mdns(&b) > before);
+    // where it listens, while it shows, as `pair-show` gave it
+    let st = ask(&b, &serde_json::json!({"cmd": "pair-status"}));
+    assert_eq!(st["state"], "showing", "{st}");
+    assert_eq!(st["code"], showing.code.as_str(), "{st}");
+    let at = showing.at.to_string();
+    assert_eq!(st["addrs"], serde_json::json!([at]), "{st}");
+    let status = ask(&b, &serde_json::json!({"cmd": "status"}));
+    assert_eq!(status["pairing"]["state"], "showing", "{status}");
+    assert_eq!(
+        status["pairing"]["addrs"],
+        serde_json::json!([at]),
+        "{status}"
+    );
+
+    let said = b.cli(&["pair", "--stop"]);
+    assert!(said.contains("Stopped"), "{said}");
+    let code = showing.code.clone();
+    let (ok, rest) = ended(showing);
+    assert!(
+        !ok,
+        "the command line waiting on the code ends, and says why: {rest}"
+    );
+    let st = ask(&b, &serde_json::json!({"cmd": "pair-status"}));
+    assert_eq!(st["state"], "idle", "{st}");
+    assert!(st.get("addrs").is_none_or(|v| v.is_null()), "{st}");
+    let status = ask(&b, &serde_json::json!({"cmd": "status"}));
+    assert!(
+        status.get("pairing").is_none_or(|v| v.is_null()),
+        "{status}"
+    );
+    // no longer listened for, nor advertised
+    wait("the code's socket closed", 5, || {
+        !udp_sockets(&b).iter().any(|s| s.to_string() == at)
+    });
+    wait("the advertisement ended", 5, || on_mdns(&b) == before);
+    // the code typed finds nothing, by the network or by the address
+    let o = a.try_cli(&["pair", &code]);
+    assert!(
+        !o.status.success(),
+        "{}",
+        String::from_utf8_lossy(&o.stdout)
+    );
+    let o = a.try_cli(&["pair", &code, "--at", &at]);
+    assert!(
+        !o.status.success(),
+        "{}",
+        String::from_utf8_lossy(&o.stdout)
+    );
+    assert!(!b.log().contains("paired with"), "{}", b.log());
+    // with none on show, stopping does nothing
+    let said = b.cli(&["pair", "--stop"]);
+    assert!(said.contains("shows no code"), "{said}");
+    assert_eq!(
+        ask(&b, &serde_json::json!({"cmd": "pair-status"}))["state"],
+        "idle"
+    );
+    // and a new code pairs
+    let mut showing = show(&b);
+    let typed = a.cli(&["pair", &showing.code]);
+    assert!(typed.contains("Added"), "{typed}");
+    let mut rest = String::new();
+    std::io::Read::read_to_string(&mut showing.out, &mut rest).unwrap();
+    assert!(showing.child.wait().unwrap().success(), "{rest}");
+}
+
+/// One code at a time (D315): showing a new code ends the one before. The
+/// command line that showed the first says so and ends; the first code
+/// typed fails, at its own address; `pair-status` says the second, with
+/// the addresses `pair-show` gave, and the second pairs.
+#[test]
+fn showing_a_new_code_ends_the_one_before() {
+    let root = tempfile::tempdir().unwrap();
+    let mut a = Dev::new(root.path(), "laptop", free_port());
+    let mut b = Dev::new(root.path(), "phone", free_port());
+    let mdns = free_port();
+    start(&mut a, "127.0.0.1", mdns, &["--no-discovery"]);
+    start(&mut b, "127.0.0.1", mdns, &["--no-discovery"]);
+    a.cli(&["init", "--yes", "--name", "Ana"]);
+    let first = show(&b);
+    let second = ask(&b, &serde_json::json!({"cmd": "pair-show"}));
+    let code = second["code"].as_str().unwrap().to_owned();
+    assert_ne!(code, first.code);
+    let (old_code, old_at) = (first.code.clone(), first.at.to_string());
+    let (ok, rest) = ended(first);
+    assert!(
+        !ok,
+        "the command line that showed the first code ends: {rest}"
+    );
+    let st = ask(&b, &serde_json::json!({"cmd": "pair-status"}));
+    assert_eq!(st["state"], "showing", "{st}");
+    assert_eq!(st["code"], code.as_str(), "{st}");
+    assert_eq!(st["addrs"], second["addrs"], "{st}");
+    wait("the first code's socket closed", 5, || {
+        !udp_sockets(&b).iter().any(|s| s.to_string() == old_at)
+    });
+    let o = a.try_cli(&["pair", &old_code, "--at", &old_at]);
+    assert!(
+        !o.status.success(),
+        "{}",
+        String::from_utf8_lossy(&o.stdout)
+    );
+    // the first one's end changed nothing of the second
+    let st = ask(&b, &serde_json::json!({"cmd": "pair-status"}));
+    assert_eq!(
+        (&st["state"], &st["code"]),
+        (&"showing".into(), &code.as_str().into()),
+        "{st}"
+    );
+    let at = second["addrs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|a| a.as_str().filter(|a| a.starts_with("127.")))
+        .unwrap()
+        .to_owned();
+    let typed = a.cli(&["pair", &code, "--at", &at]);
+    assert!(typed.contains("Added"), "{typed}");
+    wait("joined", 30, || {
+        ask(&b, &serde_json::json!({"cmd": "pair-status"}))["state"] == "joined"
+    });
+}
+
+/// A pairing that failed is cleared by stopping it (D317): with the code
+/// typed wrong too often, `pair-status` says `failed` and `status` gives
+/// it; once stopped, `pair-status` says `idle` and `status` no pairing,
+/// and the command line says it was cleared. Stopping again does nothing.
+#[test]
+fn a_failed_pairing_is_cleared_by_stopping() {
+    let root = tempfile::tempdir().unwrap();
+    let mut a = Dev::new(root.path(), "laptop", free_port());
+    let mut b = Dev::new(root.path(), "phone", free_port());
+    let mdns = free_port();
+    start(&mut a, "127.0.0.1", mdns, &["--no-discovery"]);
+    start(&mut b, "127.0.0.1", mdns, &["--no-discovery"]);
+    a.cli(&["init", "--yes", "--name", "Ana"]);
+    let shown = ask(&b, &serde_json::json!({"cmd": "pair-show"}));
+    let code = shown["code"].as_str().unwrap().to_owned();
+    let at = shown["addrs"][0].as_str().unwrap().to_owned();
+    // the same channel, another last word: typed wrong
+    let (head, last) = code.rsplit_once('-').unwrap();
+    let other = if last == "zoo" { "zone" } else { "zoo" };
+    let wrong = format!("{head}-{other}");
+    for _ in 0..3 {
+        let o = a.try_cli(&["pair", &wrong, "--at", &at]);
+        assert!(
+            !o.status.success(),
+            "{}",
+            String::from_utf8_lossy(&o.stdout)
+        );
+    }
+    wait("the pairing failed", 30, || {
+        ask(&b, &serde_json::json!({"cmd": "pair-status"}))["state"] == "failed"
+    });
+    let status = ask(&b, &serde_json::json!({"cmd": "status"}));
+    assert_eq!(status["pairing"]["state"], "failed", "{status}");
+
+    let said = b.cli(&["pair", "--stop"]);
+    assert!(said.contains("cleared"), "{said}");
+    let st = ask(&b, &serde_json::json!({"cmd": "pair-status"}));
+    assert_eq!(st["state"], "idle", "{st}");
+    assert!(st.get("error").is_none_or(|v| v.is_null()), "{st}");
+    let status = ask(&b, &serde_json::json!({"cmd": "status"}));
+    assert!(
+        status.get("pairing").is_none_or(|v| v.is_null()),
+        "{status}"
+    );
+    let said = b.cli(&["pair", "--stop"]);
+    assert!(said.contains("shows no code"), "{said}");
+    assert_eq!(
+        ask(&b, &serde_json::json!({"cmd": "pair-status"}))["state"],
+        "idle"
+    );
 }

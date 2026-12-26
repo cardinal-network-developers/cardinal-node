@@ -26,6 +26,12 @@ pub enum Error {
     WrongSpace,
     /// The author's identity log is not known.
     UnknownAuthor,
+    /// The entry's signature cannot be checked yet: the author's identity
+    /// log, as this device holds it, does not list the key its signature
+    /// record names. It is not stored; it is taken when it comes again,
+    /// once the log lists the key (`spaces.md#authors`, D207). Holds the
+    /// author's identity id, whose log to get.
+    KeyNotListed([u8; 32]),
     /// The operation is not allowed.
     NotAllowed(&'static str),
     /// From the identity crate.
@@ -33,6 +39,37 @@ pub enum Error {
     /// The space's genesis names a base this software does not know, so it
     /// cannot check the space (`evolution.md#a-base-a-device-does-not-know`).
     UnknownBase([u8; 32]),
+    /// The space's genesis names a space suite this software does not read,
+    /// so it cannot check the space
+    /// (`evolution.md#a-space-suite-a-device-does-not-know`, D136).
+    UnknownSuite([u8; 32]),
+}
+
+impl Error {
+    /// Whether a sealed entry that gives this fails a check a member makes,
+    /// so that no later knowledge can make it one: it is dropped, and not
+    /// fetched again (`spaces.md#entries-and-sealed-entries`, D346). What
+    /// only cannot be checked or opened yet has not failed, nor has what is
+    /// another space's.
+    pub fn is_final(&self) -> bool {
+        match self {
+            Error::Encoding(_)
+            | Error::Crypto(_)
+            | Error::BadSignature
+            | Error::TooLarge
+            | Error::Malformed(_)
+            | Error::Decrypt
+            | Error::Mismatch(_) => true,
+            Error::NoEpochKey
+            | Error::WrongSpace
+            | Error::UnknownAuthor
+            | Error::KeyNotListed(_)
+            | Error::NotAllowed(_)
+            | Error::Identity(_)
+            | Error::UnknownBase(_)
+            | Error::UnknownSuite(_) => false,
+        }
+    }
 }
 
 impl fmt::Display for Error {
@@ -48,10 +85,11 @@ impl fmt::Display for Error {
             Error::Mismatch(why) => write!(f, "sealed entry does not match: {why}"),
             Error::WrongSpace => f.write_str("entry of another space"),
             Error::UnknownAuthor => f.write_str("unknown author"),
+            Error::KeyNotListed(_) => f.write_str("its key is not listed in its author's log yet"),
             Error::NotAllowed(why) => write!(f, "not allowed: {why}"),
             Error::Identity(e) => write!(f, "identity: {e}"),
-            Error::UnknownBase(_) => {
-                f.write_str("it speaks a newer protocol than this software: update to check it")
+            Error::UnknownBase(_) | Error::UnknownSuite(_) => {
+                f.write_str("it uses a format this app doesn't read")
             }
         }
     }

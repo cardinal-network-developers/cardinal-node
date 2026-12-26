@@ -1,22 +1,29 @@
 //! Host grants (`hosts.md#grants`): a device's signed statement that it
-//! serves an identity, and where. A person's always-on device grants itself
-//! to its own identity, and the account space records the grant.
+//! serves an identity, and where. A grant is between two identities, never
+//! one with itself (D107): a person's own host says so in its device node
+//! in the account instead (`hosts.md#a-persons-own-host`).
 
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 
-use cardinal_crypto::{HybridPublicKey, SigningKey};
+use cardinal_crypto::suite::{Algorithm, IdentitySigner};
+use cardinal_crypto::HybridPublicKey;
 use cardinal_encoding::kind::HOST_GRANT;
 use cardinal_encoding::{Kind, Record, SignedObject, Value};
 use cardinal_identity::KeyId;
 
-/// The mailbox service.
+// Grant field 3 names roles, not services on the wire, and keeps its
+// meaning whatever the link calls them later (`hosts.md#grants`, D128). The
+// numbers are those of the link's services today; they are not read from
+// the link's table.
+
+/// The mailbox role.
 pub const MAILBOX: u64 = 3;
-/// The rendezvous service.
+/// The rendezvous role.
 pub const RENDEZVOUS: u64 = 4;
-/// The relay service.
+/// The relay role.
 pub const RELAY: u64 = 5;
-/// The storage service.
+/// The storage role.
 pub const STORAGE: u64 = 6;
 
 const UDP: u64 = 1;
@@ -111,6 +118,27 @@ impl Endpoint {
     pub fn socket_addr(&self) -> Option<SocketAddr> {
         Some(SocketAddr::new(self.host()?.parse().ok()?, self.port()?))
     }
+
+    /// Whether it names its host by a host name, on a carrier this version
+    /// knows.
+    pub fn is_name(&self) -> bool {
+        self.usable() && self.socket_addr().is_none()
+    }
+
+    /// The same endpoint at `addr`: what a host name stands for, written
+    /// beside it (`hosts.md#grants`, D142).
+    pub fn at(&self, addr: SocketAddr) -> Endpoint {
+        let address = match addr.ip() {
+            IpAddr::V4(a) => Value::from(a.octets().to_vec()),
+            IpAddr::V6(a) => Value::from(a.octets().to_vec()),
+        };
+        let record = self
+            .record
+            .clone()
+            .with(2, address)
+            .with(3, addr.port() as u64);
+        Endpoint { record }
+    }
 }
 
 impl fmt::Display for Endpoint {
@@ -148,18 +176,6 @@ impl Quota {
     /// Reads field 9 as its table has it: `{1: outstanding, 2: per day,
     /// 3: relay bytes}`.
     fn from_record(r: &Record) -> Option<Quota> {
-        Quota::from_keys(r, [1, 2, 3])
-    }
-
-    /// Reads what a grant 0.1.29 or before wrote: the first of its
-    /// numbered classes in field 4, `{1: number, 2: outstanding, 3: per
-    /// day, 4: relay bytes}`, read as the one quota.
-    fn from_class(r: &Record) -> Option<Quota> {
-        r.get(1)?.as_uint()?;
-        Quota::from_keys(r, [2, 3, 4])
-    }
-
-    fn from_keys(r: &Record, keys: [u64; 3]) -> Option<Quota> {
         let limit = |k: u64| -> Option<Option<u64>> {
             match r.get(k) {
                 None => Some(None),
@@ -167,9 +183,9 @@ impl Quota {
             }
         };
         Some(Quota {
-            outstanding: limit(keys[0])?,
-            per_day: limit(keys[1])?,
-            relay_bytes: limit(keys[2])?,
+            outstanding: limit(1)?,
+            per_day: limit(2)?,
+            relay_bytes: limit(3)?,
         })
     }
 }
@@ -181,7 +197,7 @@ pub struct Grant {
     pub host: [u8; 32],
     /// The identity it serves.
     pub served: [u8; 32],
-    /// Its services.
+    /// Its services, field 3: roles, not services on the wire (D128).
     pub services: Vec<u64>,
     /// Its quota (field 9): none, no limit but the host's own.
     pub quota: Option<Quota>,
@@ -198,8 +214,10 @@ pub struct Grant {
 }
 
 impl Grant {
-    /// The signed object, as bytes.
-    pub fn sign(&self, key: &SigningKey) -> Vec<u8> {
+    /// The signed object, as bytes: signed by a device key of the host
+    /// identity, under `cardinal 2 object` over its id
+    /// (`hosts.md#grants`, `crypto.md#context-strings`).
+    pub fn sign(&self, key: &dyn IdentitySigner) -> Result<Vec<u8>, cardinal_crypto::Error> {
         let inner = Record::new()
             .with(0, HOST_GRANT)
             .with(1, self.host)
@@ -214,17 +232,27 @@ impl Grant {
             )
             .with(8, self.link_key.to_record());
         let mut o = SignedObject::new(inner);
-        key.sign_object(&mut o);
-        o.encode()
+        cardinal_crypto::sign_identity_object(&mut o, key)?;
+        Ok(o.encode())
     }
 
-    /// Reads a signed grant, if it is one and its signature holds. Returns
-    /// who signed it: whether that key may speak for the host is for the
-    /// host identity's log to say.
-    pub fn open(bytes: &[u8]) -> Option<(Grant, KeyId)> {
+    /// Reads a signed grant, if it is one and its signature holds by the
+    /// whole key `find` gives for the fingerprint its signature record
+    /// names (from the host identity's log). Returns who signed it: whether
+    /// that key may speak for the host is for that log to say. One whose
+    /// host and served identity are the same is no grant
+    /// (`hosts.md#grants`, D107).
+    pub fn open(
+        bytes: &[u8],
+        find: impl Fn(&KeyId) -> Option<(Algorithm, Vec<u8>)>,
+    ) -> Option<(Grant, KeyId)> {
         let o = SignedObject::decode(bytes).ok()?;
-        cardinal_crypto::verify_object(&o).ok()?;
-        let signer = o.signatures().first()?.key;
+        let [sig] = o.signatures() else {
+            return None;
+        };
+        let signer = sig.key;
+        let (algorithm, public) = find(&signer)?;
+        cardinal_crypto::verify_identity_signature(&o, sig, algorithm, &public).ok()?;
         let r = o.inner();
         if r.kind().ok()? != Kind::Core(HOST_GRANT) {
             return None;
@@ -245,15 +273,10 @@ impl Grant {
                 .iter()
                 .map(Value::as_uint)
                 .collect::<Option<_>>()?,
-            // field 9; or, from a grant written before D107, the first
-            // class of field 4, which is retired
-            quota: match (r.get(9), r.get(4)) {
-                (Some(q), _) => Some(Quota::from_record(q.as_record()?)?),
-                (None, Some(v)) => match v.as_list()?.first() {
-                    Some(c) => Some(Quota::from_class(c.as_record()?)?),
-                    None => None,
-                },
-                (None, None) => None,
+            // field 9; field 4 is retired (D107), read as any unknown key
+            quota: match r.get(9) {
+                Some(q) => Some(Quota::from_record(q.as_record()?)?),
+                None => None,
             },
             // left out, no limit; there, a uint, or it is no grant
             storage_bytes: limit(5)?,
@@ -266,6 +289,9 @@ impl Grant {
                 .collect(),
             link_key: HybridPublicKey::from_record(r.get(8)?.as_record()?).ok()?,
         };
+        if grant.host == grant.served {
+            return None;
+        }
         Some((grant, signer))
     }
 }
@@ -273,12 +299,17 @@ impl Grant {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The whole key of `key`, as a host identity's log gives it.
+    fn found(key: &cardinal_crypto::DeviceKey) -> Option<(Algorithm, Vec<u8>)> {
+        Some((Algorithm::MlDsa44, key.public_key().to_vec()))
+    }
     use cardinal_crypto::HybridKeyPair;
 
     fn grant() -> Grant {
         Grant {
             host: [1; 32],
-            served: [1; 32],
+            served: [4; 32],
             services: vec![STORAGE],
             quota: None,
             storage_bytes: None,
@@ -294,10 +325,10 @@ mod tests {
 
     #[test]
     fn a_grant_reads_back_with_its_signer() {
-        let key = SigningKey::from_seed(&[2; 32]);
-        let (read, signer) = Grant::open(&grant().sign(&key)).unwrap();
+        let key = cardinal_crypto::DeviceKey::from_seed(&[2; 32]);
+        let (read, signer) = Grant::open(&grant().sign(&key).unwrap(), |_| found(&key)).unwrap();
         assert_eq!(read, grant());
-        assert_eq!(signer, key.public_key());
+        assert_eq!(signer, key.fingerprint());
         assert_eq!(read.endpoints[0].to_string(), "192.168.1.20:7171");
         assert_eq!(read.endpoints[1].to_string(), "[fd00::20]:7171");
         assert_eq!(read.endpoints[2].socket_addr(), None);
@@ -307,12 +338,16 @@ mod tests {
     /// limit, and 0 means none; a value of another type is no grant.
     #[test]
     fn a_limit_left_out_is_none_and_zero_is_zero() {
-        let key = SigningKey::from_seed(&[2; 32]);
-        let open = |g: &Grant| Grant::open(&g.sign(&key)).unwrap().0;
+        let key = cardinal_crypto::DeviceKey::from_seed(&[2; 32]);
+        let open = |g: &Grant| {
+            Grant::open(&g.sign(&key).unwrap(), |_| found(&key))
+                .unwrap()
+                .0
+        };
         let unlimited = grant();
         let read = open(&unlimited);
         assert_eq!((read.storage_bytes, read.retention_days), (None, None));
-        let inner = SignedObject::decode(&unlimited.sign(&key)).unwrap();
+        let inner = SignedObject::decode(&unlimited.sign(&key).unwrap()).unwrap();
         assert!(inner.inner().get(5).is_none() && inner.inner().get(6).is_none());
         let zero = Grant {
             storage_bytes: Some(0),
@@ -341,17 +376,17 @@ mod tests {
             .with(7, Value::list(Vec::<Record>::new()))
             .with(8, g.link_key.to_record());
         let mut o = SignedObject::new(wrong);
-        key.sign_object(&mut o);
-        assert_eq!(Grant::open(&o.encode()), None);
+        cardinal_crypto::sign_identity_object(&mut o, &key).unwrap();
+        assert_eq!(Grant::open(&o.encode(), |_| found(&key)), None);
     }
 
     /// `hosts.md#grants`: the one quota (field 9) reads back, a limit
-    /// left out as none; a grant written before D107, with its classes in
-    /// field 4, reads its first class as the quota, and field 4 is never
-    /// written.
+    /// left out as none. Field 4 is retired (D107): never written, and read
+    /// as any unknown key is, so a grant whose only quota is classes in
+    /// field 4 has no quota, and is kept as it was signed.
     #[test]
-    fn the_quota_reads_back_and_an_old_class_is_read_as_it() {
-        let key = SigningKey::from_seed(&[2; 32]);
+    fn the_quota_reads_back_and_retired_field_4_is_no_quota() {
+        let key = cardinal_crypto::DeviceKey::from_seed(&[2; 32]);
         let quota = Quota {
             outstanding: Some(256),
             per_day: Some(0),
@@ -361,8 +396,8 @@ mod tests {
             quota: Some(quota.clone()),
             ..grant()
         };
-        let bytes = g.sign(&key);
-        assert_eq!(Grant::open(&bytes).unwrap().0, g);
+        let bytes = g.sign(&key).unwrap();
+        assert_eq!(Grant::open(&bytes, |_| found(&key)).unwrap().0, g);
         let inner = SignedObject::decode(&bytes).unwrap();
         assert!(inner.inner().get(4).is_none() && inner.inner().get(9).is_some());
         let base = grant();
@@ -379,17 +414,49 @@ mod tests {
             )
             .with(8, base.link_key.to_record());
         let mut o = SignedObject::new(old);
-        key.sign_object(&mut o);
-        assert_eq!(Grant::open(&o.encode()).unwrap().0.quota, Some(quota));
+        cardinal_crypto::sign_identity_object(&mut o, &key).unwrap();
+        let (read, _) = Grant::open(&o.encode(), |_| found(&key)).unwrap();
+        assert_eq!(read.quota, None);
+        assert_eq!(read, base);
+    }
+
+    /// `hosts.md#grants`: a grant's host identity and its served identity
+    /// are never the same; one that names the same identity twice, as a
+    /// device granting itself did before D107, is no grant.
+    #[test]
+    fn a_grant_to_itself_is_no_grant() {
+        let key = cardinal_crypto::DeviceKey::from_seed(&[2; 32]);
+        let to_itself = Grant {
+            served: grant().host,
+            ..grant()
+        };
+        assert_eq!(
+            Grant::open(&to_itself.sign(&key).unwrap(), |_| found(&key)),
+            None
+        );
+        assert!(Grant::open(&grant().sign(&key).unwrap(), |_| found(&key)).is_some());
     }
 
     #[test]
     fn a_changed_grant_does_not_open() {
-        let key = SigningKey::from_seed(&[2; 32]);
-        let mut bytes = grant().sign(&key);
+        let key = cardinal_crypto::DeviceKey::from_seed(&[2; 32]);
+        let mut bytes = grant().sign(&key).unwrap();
         let at = bytes.len() / 2;
         bytes[at] ^= 1;
-        assert_eq!(Grant::open(&bytes), None);
+        assert_eq!(Grant::open(&bytes, |_| found(&key)), None);
+    }
+
+    /// What a host name stands for is written as the same endpoint at an
+    /// address (D142).
+    #[test]
+    fn a_name_is_written_again_at_an_address() {
+        let named = Endpoint::parse("nuc.lan:7171").unwrap();
+        assert!(named.is_name());
+        let at = named.at("192.0.2.7:7171".parse().unwrap());
+        assert_eq!(at, Endpoint::parse("192.0.2.7:7171").unwrap());
+        assert!(!at.is_name());
+        let v6 = named.at("[2001:db8::7]:7172".parse().unwrap());
+        assert_eq!(v6, Endpoint::parse("[2001:db8::7]:7172").unwrap());
     }
 
     #[test]
@@ -410,7 +477,7 @@ mod tests {
     /// is skipped where a host is looked for, and kept as it came.
     #[test]
     fn an_endpoint_that_cannot_be_used_is_skipped_and_kept() {
-        let key = SigningKey::from_seed(&[2; 32]);
+        let key = cardinal_crypto::DeviceKey::from_seed(&[2; 32]);
         let radio = Record::new()
             .with(1, [0x52u8; 8])
             .with(2, "anything its document says")
@@ -433,8 +500,9 @@ mod tests {
             .with(7, Value::list(given.iter().cloned()))
             .with(8, g.link_key.to_record());
         let mut o = SignedObject::new(inner);
-        key.sign_object(&mut o);
-        let (read, _) = Grant::open(&o.encode()).expect("it is taken for malformed");
+        cardinal_crypto::sign_identity_object(&mut o, &key).unwrap();
+        let (read, _) =
+            Grant::open(&o.encode(), |_| found(&key)).expect("it is taken for malformed");
         // each is there, in order, as it came
         let kept: Vec<Record> = read.endpoints.iter().map(Endpoint::to_record).collect();
         assert_eq!(kept, given);
@@ -445,7 +513,9 @@ mod tests {
             .filter_map(Endpoint::socket_addr)
             .collect();
         assert_eq!(usable, ["192.0.2.1:7171".parse().unwrap()]);
-        // signed again, the grant says what it said
-        assert_eq!(read.sign(&key), o.encode());
+        // signed again, the grant says what it said: the same body, under
+        // a signature as hedged as ever
+        let again = SignedObject::decode(&read.sign(&key).unwrap()).unwrap();
+        assert_eq!(again.body(), o.body());
     }
 }

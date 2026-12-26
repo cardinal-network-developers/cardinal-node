@@ -6,7 +6,7 @@ use crate::directory::MemoryDirectory;
 use crate::handshake::{
     finish_initiation, initiate, receive_initiation, respond, InitiationParams,
 };
-use cardinal_crypto::{HybridKeyPair, SigningKey};
+use cardinal_crypto::{HybridKeyPair, HybridPublicKey};
 
 struct Pair {
     a: Conn,
@@ -18,11 +18,11 @@ fn ids() -> (LocalIdentity, LocalIdentity) {
     (
         LocalIdentity {
             identity: [0xaa; 32],
-            signing_key: Arc::new(SigningKey::from_seed(&[1; 32])),
+            signing_key: [1; 32],
         },
         LocalIdentity {
             identity: [0xbb; 32],
-            signing_key: Arc::new(SigningKey::from_seed(&[2; 32])),
+            signing_key: [2; 32],
         },
     )
 }
@@ -33,37 +33,40 @@ fn pair_with(
     b_id: Option<LocalIdentity>,
     b_admission: Admission,
 ) -> Pair {
+    pair_by(config, a_id, b_id, b_admission, true)
+}
+
+/// [`pair_with`], its handshake with ML-KEM or, as a restore's, without:
+/// then two made so share every key and hash, as the two legs of someone
+/// in the middle who broke X25519 do.
+fn pair_by(
+    config: SessionConfig,
+    a_id: Option<LocalIdentity>,
+    b_id: Option<LocalIdentity>,
+    b_admission: Admission,
+    kem: bool,
+) -> Pair {
     let ka = HybridKeyPair::from_seed(b"a");
     let kb = HybridKeyPair::from_seed(b"b");
     let dir = MemoryDirectory::new();
     if let Some(i) = &a_id {
-        dir.add_device(
-            i.identity,
-            i.signing_key.public_key(),
-            ka.public_key().clone(),
-        );
+        dir.add_device(i.identity, i.signing_key, ka.public_key().clone());
     }
     if let Some(i) = &b_id {
-        dir.add_device(
-            i.identity,
-            i.signing_key.public_key(),
-            kb.public_key().clone(),
-        );
+        dir.add_device(i.identity, i.signing_key, kb.public_key().clone());
     }
     let p = InitiationParams {
         local: &ka,
         remote_x25519: *kb.public_key().x25519(),
-        remote_kem: Some(kb.public_key().kem()),
+        remote_kem: kem.then(|| kb.public_key().kem()),
         secret: None,
         counter: 10,
         sender_index: 1,
     };
     let pending = initiate(&p, &[3; 32], [0; 3], |k| k.encapsulate()).unwrap();
-    let r = receive_initiation(&kb, pending.packet(), |_| true, &[], false).unwrap();
-    let (kb_keys, resp) = respond(r, Some(ka.public_key().kem()), 2, &[4; 32], |k| {
-        k.encapsulate()
-    })
-    .unwrap();
+    let r = receive_initiation(&kb, pending.packet(), |_| true, &[], !kem).unwrap();
+    let to_a = kem.then(|| ka.public_key().kem());
+    let (kb_keys, resp) = respond(r, to_a, 2, &[4; 32], |k| k.encapsulate()).unwrap();
     let done = finish_initiation(pending, &ka, &resp[..]).unwrap();
     let now = Instant::now();
     let mk = |role, li, ri, keys, peer: &HybridKeyPair, id, adm, path| {
@@ -75,6 +78,7 @@ fn pair_with(
                 keys,
                 peer_static: *peer.public_key().x25519(),
                 peer_link_key: Some(peer.public_key().clone()),
+                encapsulated: kem,
                 local_identity: id,
                 directory: dir.clone(),
                 admission: adm,
@@ -190,7 +194,7 @@ fn establishes_with_proofs_and_first_rekey() {
     assert_eq!(p.b.peer_identity.unwrap().identity, [0xaa; 32]);
     assert!(p.b.peer_identity.unwrap().verified_by_log);
     let ev = p.b.drain_events();
-    assert!(matches!(ev[0], ConnEvent::Confirmed { counter: 10 }));
+    assert!(matches!(ev[0], ConnEvent::Confirmed));
     assert!(ev.iter().any(|e| matches!(e, ConnEvent::Established)));
 }
 
@@ -204,15 +208,60 @@ fn proof_comes_first_then_rekey() {
     // Decrypt with the responder to look at the frames.
     let r1 = p.b.recv_cur.open(0, &mut first).unwrap();
     let f1 = decode_frames(&first[r1]).unwrap();
-    assert!(matches!(f1[0], Frame::DeviceProof(Some(_))));
+    assert!(matches!(f1[0], Frame::DeviceClaim(Some(_))));
     let r2 = p.b.recv_cur.open(1, &mut second).unwrap();
     let f2 = decode_frames(&second[r2]).unwrap();
     assert!(matches!(f2[0], Frame::Rekey(_)));
-    assert!(
-        second.len() > packet::DATA_MAX_LEN,
-        "rekey packet is oversized"
-    );
-    assert!(second.len() + 16 <= DATA_MAX_LEN_REKEY + 16);
+    // The rekey frame fills its packet alone, within the one limit (D135).
+    assert_eq!(f2.len(), 1);
+    assert!(second.len() + 16 <= packet::DATA_MAX_LEN + 16);
+}
+
+#[test]
+fn a_full_data_packet_is_1224_bytes_and_is_taken() {
+    // D135: every packet that is not relayed is at most 1224 bytes, so a
+    // relay's 8-byte header brings it to exactly 1232.
+    let mut p = pair();
+    p.pump();
+    let id =
+        p.a.open_stream(Service::BLOB, Priority::Background)
+            .unwrap();
+    write_all(&mut p.a, id, &[7u8; 10_000]);
+    let (_, pkt) = p.a.poll_transmit(p.now).unwrap();
+    let mut v = pkt.to_vec();
+    // The stream frame's header leaves a few bytes unused.
+    assert!(v.len() > 1200 && v.len() <= 1224, "{}", v.len());
+    assert!(p.b.recv_packet(&mut v, &Path::Mem(2), p.now));
+}
+
+#[test]
+fn a_rekey_waits_for_no_acknowledgement() {
+    // With something to acknowledge and a rekey queued, the rekey goes alone
+    // and the acknowledgement follows in the next packet.
+    let mut p = pair();
+    p.pump();
+    let id =
+        p.b.open_stream(Service::BLOB, Priority::Background)
+            .unwrap();
+    write_all(&mut p.b, id, b"hello");
+    let (_, pkt) = p.b.poll_transmit(p.now).unwrap();
+    let mut v = pkt.to_vec();
+    assert!(p.a.recv_packet(&mut v, &Path::Mem(1), p.now));
+    p.a.control.push_front(Frame::Rekey(vec![0; 1184]));
+    let mut frames = Vec::new();
+    for i in 0..2 {
+        // The acknowledgement of one packet waits for the ack delay.
+        let now = p.now + MAX_ACK_DELAY * i;
+        let (_, pkt) = p.a.poll_transmit(now).unwrap();
+        let mut v = pkt.to_vec();
+        assert!(v.len() <= packet::DATA_MAX_LEN);
+        let counter = packet::read_u64(&v, 8);
+        let r = p.b.recv_cur.open(counter, &mut v).unwrap();
+        frames.push(decode_frames(&v[r]).unwrap());
+    }
+    assert_eq!(frames[0].len(), 1);
+    assert!(matches!(frames[0][0], Frame::Rekey(_)));
+    assert!(frames[1].iter().any(|f| matches!(f, Frame::Ack { .. })));
 }
 
 #[test]
@@ -617,13 +666,68 @@ fn data_before_proofs_is_refused() {
     );
 }
 
+/// A side that has checked the other's claim, and knows its own was, may send
+/// anything (`link.md#identity-binding`), and need not wait for the first
+/// rekey as this one does. Here each side in turn is another program that
+/// does not: what it sends comes after its claim and before the rekey is
+/// done, and is taken at once, on a carrier that keeps the order and on one
+/// that does not.
+#[test]
+fn a_frame_after_the_claims_is_taken_before_the_first_rekey_is_done() {
+    let early = |id| {
+        [
+            Frame::ObservedAddress("192.0.2.1:9".parse().unwrap()),
+            Frame::Stream(StreamFrame {
+                id,
+                offset: 0,
+                data: Bytes::from_static(b"early"),
+                fin: true,
+                service: Some(Service::SYNC),
+                priority: None,
+            }),
+        ]
+    };
+    let packet = |c: &mut Conn, now| c.poll_transmit(now).expect("a packet").1.to_vec();
+    for reliable in [true, false] {
+        let mut p = pair();
+        (p.a.reliable, p.b.reliable) = (reliable, reliable);
+        // the initiator's claim is answered before its rekey is
+        let (mut claim, mut rekey) = (packet(&mut p.a, p.now), packet(&mut p.a, p.now));
+        assert!(p.b.recv_packet(&mut claim, &Path::Mem(2), p.now));
+        let mut answer = packet(&mut p.b, p.now);
+        assert!(p.a.recv_packet(&mut answer, &Path::Mem(1), p.now));
+        assert!(p.a.peer_proof_done && p.b.peer_proof_done);
+        // the initiator's word, before the rekey comes and after it, and
+        // then the responder's, before its reply
+        let mut one = p.a.seal_frames(&early(1), p.now).to_vec();
+        let mut two = p.a.seal_frames(&early(3), p.now).to_vec();
+        assert!(p.b.recv_packet(&mut one, &Path::Mem(2), p.now));
+        assert!(p.b.recv_packet(&mut rekey, &Path::Mem(2), p.now));
+        assert!(p.b.recv_packet(&mut two, &Path::Mem(2), p.now));
+        let mut three = p.b.seal_frames(&early(2), p.now).to_vec();
+        assert!(p.a.recv_packet(&mut three, &Path::Mem(1), p.now));
+        assert!(!p.a.established && !p.b.established);
+        for c in [&p.a, &p.b] {
+            assert!(c.close.is_none(), "{:?}", c.close);
+            assert!(c.observed_by_peer.is_some(), "taken at once");
+        }
+        p.pump();
+        assert!(p.a.established && p.b.established);
+        assert_eq!(p.b.accept_stream().map(|s| s.0), Some(1));
+        assert_eq!(p.b.accept_stream().map(|s| s.0), Some(3));
+        assert_eq!(p.a.accept_stream().map(|s| s.0), Some(2));
+        assert_eq!(read_all(&mut p.b, 1), b"early");
+        assert_eq!(read_all(&mut p.a, 2), b"early");
+    }
+}
+
 #[test]
 fn bad_device_proof_closes() {
     // The responder's directory does not list the initiator's identity.
     let (ia, ib) = ids();
     let stranger = LocalIdentity {
         identity: [0xcc; 32],
-        signing_key: Arc::new(SigningKey::from_seed(&[9; 32])),
+        signing_key: [9; 32],
     };
     let mut p = pair_with(
         SessionConfig::default(),
@@ -633,12 +737,51 @@ fn bad_device_proof_closes() {
     );
     p.a.local_identity = Some(stranger);
     p.a.control.clear();
-    let proof = p.a.own_proof();
+    let proof = p.a.own_claim();
     p.a.control.push_back(proof);
     p.a.start_rekey(p.now);
     p.pump();
     assert!(matches!(p.b.close, Some(CloseReason::Identity)));
     assert!(!p.a.established);
+}
+
+/// D191 (`link.md#identity-binding`): the receiver checks that the log
+/// lists, as the claimed key's link key, the whole hybrid key the session
+/// used. A log whose link key has this session's X25519 half beside
+/// another ML-KEM half does not bind the claim, and the session closes.
+#[test]
+fn a_claim_binds_both_halves_of_the_link_key() {
+    let (ia, ib) = ids();
+    let mut p = pair_with(
+        SessionConfig::default(),
+        Some(ia.clone()),
+        Some(ib),
+        Admission::Known,
+    );
+    let ka = HybridKeyPair::from_seed(b"a");
+    let other = HybridKeyPair::from_seed(b"someone else");
+    let lying = MemoryDirectory::new();
+    lying.add_device(
+        ia.identity,
+        ia.signing_key,
+        HybridPublicKey::new(*ka.public_key().x25519(), other.public_key().kem().clone()),
+    );
+    p.b.directory = lying;
+    p.pump();
+    assert!(matches!(p.b.close, Some(CloseReason::Identity)));
+    // and with the whole key, as the log has it, the claim holds
+    let (ia, ib) = ids();
+    let mut p = pair_with(
+        SessionConfig::default(),
+        Some(ia.clone()),
+        Some(ib),
+        Admission::Known,
+    );
+    let honest = MemoryDirectory::new();
+    honest.add_device(ia.identity, ia.signing_key, ka.public_key().clone());
+    p.b.directory = honest;
+    p.pump();
+    assert!(p.b.established && p.b.close.is_none());
 }
 
 #[test]
@@ -667,6 +810,36 @@ fn empty_proof_only_with_secret() {
     p.pump();
     assert!(p.b.established);
     assert!(p.b.peer_identity.is_none());
+}
+
+/// D156 (`link.md#identity-binding`): an initiator that left its proof out
+/// has no proof in that session, and a `device proof` it sends later is a
+/// protocol error, which closes the session. Its empty proof sent again, as
+/// a resend does, is not.
+#[test]
+fn a_proof_after_one_left_out_closes_the_session() {
+    let (ia, ib) = ids();
+    let secret = || Admission::Secret {
+        id: 1,
+        expected: ExpectedPeer::default(),
+    };
+    let mut p = pair_with(SessionConfig::default(), None, Some(ib.clone()), secret());
+    p.pump();
+    assert!(p.b.established);
+    assert!(p.b.peer_identity.is_none());
+    p.a.control.push_back(Frame::DeviceClaim(None));
+    p.pump();
+    assert!(p.b.close.is_none(), "an empty proof again is a resend");
+    p.a.control.push_back(Frame::DeviceClaim(Some(DeviceClaim {
+        identity: ia.identity,
+        key: ia.signing_key,
+    })));
+    p.pump();
+    assert!(
+        matches!(p.b.close, Some(CloseReason::Protocol(_))),
+        "{:?}",
+        p.b.close
+    );
 }
 
 #[test]
@@ -713,12 +886,55 @@ fn reset_and_close() {
     write_all(&mut p.a, id, b"abc");
     p.pump();
     let (bid, _, _) = p.b.accept_stream().unwrap();
-    p.a.stream_reset(id, 7);
+    p.a.stream_reset(id, 3);
     p.pump();
-    assert_eq!(p.b.streams.get(&bid).and_then(|s| s.reset_remote), Some(7));
+    assert_eq!(p.b.streams.get(&bid).and_then(|s| s.reset_remote), Some(3));
     p.a.close_local(CloseReason::Local("done".into()));
     p.pump();
     assert_eq!(p.b.close, Some(CloseReason::Remote("done".into())));
+}
+
+/// `link.md#streams` (D158): a reset's reason is 0 to 3, and one a device
+/// does not know is read as 0. Hearing 1 (service not known) or 2 (message
+/// not known) on a stream this side opened is said, with the stream's
+/// service, so its person can be told; 0 and 3 are not, nor a reset of a
+/// stream the peer opened.
+#[test]
+fn a_reset_saying_not_known_is_heard() {
+    let mut p = pair();
+    p.pump();
+    p.a.drain_events();
+    let heard = |c: &mut Conn| -> Vec<(Service, u64)> {
+        c.drain_events()
+            .into_iter()
+            .filter_map(|e| match e {
+                ConnEvent::NotKnown { service, reason } => Some((service, reason)),
+                _ => None,
+            })
+            .collect()
+    };
+    for (reason, read_as) in [(0, 0), (1, 1), (2, 2), (3, 3), (7, 0)] {
+        let id =
+            p.a.open_stream(Service::SYNC, Priority::Interactive)
+                .unwrap();
+        write_all(&mut p.a, id, b"abc");
+        p.pump();
+        let (bid, _, _) = p.b.accept_stream().unwrap();
+        p.b.stream_reset(bid, reason);
+        p.pump();
+        assert_eq!(
+            p.a.stream_reset_by_peer(id),
+            Some(read_as),
+            "reason {reason}"
+        );
+        let want: Vec<(Service, u64)> = if matches!(read_as, 1 | 2) {
+            vec![(Service::SYNC, read_as)]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(heard(&mut p.a), want, "reason {reason}");
+        assert!(heard(&mut p.b).is_empty(), "the opener's echo is no news");
+    }
 }
 
 #[test]
@@ -1080,7 +1296,7 @@ fn bulk_over(
             (mark, at_mark) = (now, got);
         }
         if id.is_none() {
-            id = p.a.open_stream(Service::SYNC, priority);
+            id = p.a.open_stream(Service::SYNC, priority).ok();
         }
         if let (Some(id), true) = (id, written < total) {
             if let Poll::Ready(Ok(n)) = p.a.stream_write(id, &mut cx, &data[written..]) {
@@ -1169,4 +1385,590 @@ fn window_growth_has_a_budget() {
     assert_eq!(reserve_from(&grown, 10, 4), 0);
     grown.fetch_sub(6, std::sync::atomic::Ordering::AcqRel);
     assert_eq!(reserve_from(&grown, 10, 8), 6);
+}
+
+/// A frame of a type the receiver does not know is ignored: the session
+/// stays open, the frames that came with it are taken, and data flows on.
+#[test]
+fn a_frame_of_an_unknown_type_closes_nothing() {
+    let mut p = pair();
+    p.pump();
+    let id =
+        p.a.open_stream(Service::SYNC, Priority::Interactive)
+            .unwrap();
+    for t in [0u64, 15, 99] {
+        p.a.control.push_back(Frame::Unknown(t));
+    }
+    write_all(&mut p.a, id, b"after");
+    p.pump();
+    assert_eq!(p.a.close, None);
+    assert_eq!(p.b.close, None);
+    let (bid, _, _) = p.b.accept_stream().unwrap();
+    assert_eq!(read_all(&mut p.b, bid), b"after");
+    p.a.control.push_back(Frame::Unknown(200));
+    let bid2 =
+        p.b.open_stream(Service::SYNC, Priority::Interactive)
+            .unwrap();
+    write_all(&mut p.b, bid2, b"back");
+    p.pump();
+    assert_eq!(p.b.close, None);
+    let (aid, _, _) = p.a.accept_stream().unwrap();
+    assert_eq!(read_all(&mut p.a, aid), b"back");
+}
+
+/// A link between the two sides of a pair: what `a` sends on `Mem(a)`
+/// arrives at `b` on `Mem(b)` after `one_way`, and back.
+struct Link {
+    a: u64,
+    b: u64,
+    one_way: Duration,
+    up: bool,
+}
+
+/// Two sessions over unreliable links with delays, on a clock of the test's.
+struct Net {
+    p: Pair,
+    links: Vec<Link>,
+    /// Packets on their way: when they arrive, whether to `b`, on which
+    /// path, and the bytes.
+    q: Vec<(Instant, bool, u64, Vec<u8>)>,
+    /// What was sent: when, whether by `a`, on which path, and the bytes.
+    log: Vec<(Instant, bool, u64, Vec<u8>)>,
+    /// Both sides ping this often, so the session is in use.
+    traffic: Option<Duration>,
+}
+
+fn mem_id(p: &Path) -> u64 {
+    match p {
+        Path::Mem(i) => *i,
+        other => panic!("{other:?}"),
+    }
+}
+
+impl Net {
+    fn new(fast: Duration) -> Net {
+        let p = lossy_pair();
+        Net {
+            p,
+            links: vec![Link {
+                a: 1,
+                b: 2,
+                one_way: fast,
+                up: true,
+            }],
+            q: Vec::new(),
+            log: Vec::new(),
+            traffic: Some(Duration::from_millis(200)),
+        }
+    }
+
+    fn link(&mut self, a: u64) -> &mut Link {
+        self.links.iter_mut().find(|l| l.a == a).expect("link")
+    }
+
+    fn send(&mut self, by_a: bool, path: &Path, pkt: Vec<u8>) {
+        let now = self.p.now;
+        let id = mem_id(path);
+        self.log.push((now, by_a, id, pkt.clone()));
+        let l = self
+            .links
+            .iter()
+            .find(|l| if by_a { l.a == id } else { l.b == id })
+            .expect("a link for the path");
+        if l.up {
+            let to = if by_a { l.b } else { l.a };
+            self.q.push((now + l.one_way, by_a, to, pkt));
+        }
+    }
+
+    fn run(&mut self, d: Duration) {
+        let end = self.p.now + d;
+        let mut next_ping = self.p.now;
+        while self.p.now < end {
+            let now = self.p.now;
+            self.q.sort_by_key(|x| x.0);
+            while self.q.first().is_some_and(|x| x.0 <= now) {
+                let (_, to_b, path, mut v) = self.q.remove(0);
+                if to_b {
+                    self.p.b.recv_packet(&mut v, &Path::Mem(path), now);
+                } else {
+                    self.p.a.recv_packet(&mut v, &Path::Mem(path), now);
+                }
+            }
+            if let Some(every) = self.traffic {
+                if now >= next_ping {
+                    self.p.a.control.push_back(Frame::Ping);
+                    self.p.b.control.push_back(Frame::Ping);
+                    next_ping = now + every;
+                }
+            }
+            self.p.a.handle_timeout(now);
+            self.p.b.handle_timeout(now);
+            while let Some((path, pk)) = self.p.a.poll_transmit(now) {
+                self.send(true, &path, pk.to_vec());
+            }
+            while let Some((path, pk)) = self.p.b.poll_transmit(now) {
+                self.send(false, &path, pk.to_vec());
+            }
+            let mut next: Vec<Instant> = self
+                .p
+                .a
+                .poll_timeout()
+                .into_iter()
+                .chain(self.p.b.poll_timeout())
+                .chain(self.q.iter().map(|x| x.0))
+                .collect();
+            if self.traffic.is_some() {
+                next.push(next_ping);
+            }
+            let n = next
+                .into_iter()
+                .filter(|t| *t > now)
+                .min()
+                .unwrap_or(now + Duration::from_millis(10));
+            self.p.now = n
+                .min(now + Duration::from_millis(50))
+                .max(now + Duration::from_millis(1));
+        }
+    }
+
+    /// Packets of more than a path challenge or response that `a` (or `b`)
+    /// sent on path `id` since `since`.
+    fn traffic_on(&self, by_a: bool, id: u64, since: Instant) -> usize {
+        self.log
+            .iter()
+            .filter(|(t, a, i, _)| *t >= since && *a == by_a && *i == id)
+            .count()
+    }
+}
+
+/// A path a device adds on its own is validated and kept beside the
+/// current one, and traffic stays on the path with the lower round trip
+/// (`link.md#paths-and-roaming`).
+#[test]
+fn a_probed_path_is_kept_but_traffic_stays_on_the_faster_one() {
+    let ms = Duration::from_millis;
+    let mut n = Net::new(ms(5));
+    n.links.push(Link {
+        a: 11,
+        b: 12,
+        one_way: ms(40),
+        up: true,
+    });
+    assert!(n.p.a.probe_path(Path::Mem(11), n.p.now));
+    n.run(Duration::from_secs(12));
+    assert!(n.p.a.path.same(&Path::Mem(1)), "a moved to the slower path");
+    assert!(n.p.b.path.same(&Path::Mem(2)), "b moved to the slower path");
+    let validated = |c: &Conn, id| {
+        c.paths
+            .iter()
+            .any(|p| p.path.same(&Path::Mem(id)) && p.validated)
+    };
+    assert!(validated(&n.p.a, 11), "a keeps the second path");
+    assert!(validated(&n.p.b, 12), "b keeps the second path");
+    assert_eq!(n.p.a.paths.len(), 2);
+}
+
+/// Of two validated paths, traffic goes on the one with the lowest
+/// smoothed round trip, and follows when the round trips change.
+#[test]
+fn traffic_goes_on_the_path_with_the_lowest_round_trip() {
+    let ms = Duration::from_millis;
+    let mut n = Net::new(ms(30));
+    n.links.push(Link {
+        a: 11,
+        b: 12,
+        one_way: ms(5),
+        up: true,
+    });
+    n.p.a.probe_path(Path::Mem(11), n.p.now);
+    n.run(Duration::from_secs(12));
+    assert!(n.p.a.path.same(&Path::Mem(11)), "a uses the faster path");
+    assert!(n.p.b.path.same(&Path::Mem(12)), "b uses the faster path");
+    let t = n.p.now;
+    n.run(Duration::from_secs(2));
+    assert_eq!(
+        n.traffic_on(true, 1, t),
+        0,
+        "nothing but checks on the slow path"
+    );
+    assert!(n.traffic_on(true, 11, t) > 5);
+
+    // The first path becomes the faster one: both go back.
+    n.link(1).one_way = ms(2);
+    n.link(11).one_way = ms(60);
+    n.run(Duration::from_secs(40));
+    assert!(n.p.a.path.same(&Path::Mem(1)), "a goes back");
+    assert!(n.p.b.path.same(&Path::Mem(2)), "b goes back");
+}
+
+/// A path kept beside the current one that stops answering its checks is
+/// given up, and nothing more is sent on it.
+#[test]
+fn a_path_that_stops_answering_is_given_up() {
+    let ms = Duration::from_millis;
+    let mut n = Net::new(ms(5));
+    n.links.push(Link {
+        a: 11,
+        b: 12,
+        one_way: ms(40),
+        up: true,
+    });
+    n.p.a.probe_path(Path::Mem(11), n.p.now);
+    n.run(Duration::from_secs(3));
+    assert_eq!(n.p.a.paths.len(), 2);
+    n.link(11).up = false;
+    n.run(Duration::from_secs(15));
+    assert_eq!(n.p.a.paths.len(), 1, "a gave the path up");
+    assert_eq!(n.p.b.paths.len(), 1, "b gave the path up");
+    let t = n.p.now;
+    n.run(Duration::from_secs(10));
+    assert_eq!(n.traffic_on(true, 11, t), 0);
+    assert!(n.p.a.close.is_none() && n.p.b.close.is_none());
+}
+
+/// A session not in use does not check its paths: checks are not traffic,
+/// and do not hold it open past the idle timeout.
+#[test]
+fn checking_paths_does_not_keep_an_idle_session_open() {
+    let ms = Duration::from_millis;
+    let mut n = Net::new(ms(5));
+    n.links.push(Link {
+        a: 11,
+        b: 12,
+        one_way: ms(10),
+        up: true,
+    });
+    n.p.a.probe_path(Path::Mem(11), n.p.now);
+    n.run(Duration::from_secs(2));
+    n.traffic = None;
+    // The periodic rekey's own packets count as use, and hold an idle
+    // session open by themselves: kept out of the way here.
+    n.p.a.config.rekey_interval = Duration::from_secs(3600);
+    n.run(Duration::from_secs(200));
+    assert!(n.p.a.close.is_some() && n.p.b.close.is_some());
+}
+
+/// When the path traffic is on stops working, traffic moves to another
+/// validated path: one that answers is the lowest round trip there is.
+#[test]
+fn traffic_leaves_a_path_that_stopped_working() {
+    let ms = Duration::from_millis;
+    let mut n = Net::new(ms(5));
+    n.links.push(Link {
+        a: 11,
+        b: 12,
+        one_way: ms(40),
+        up: true,
+    });
+    n.p.a.probe_path(Path::Mem(11), n.p.now);
+    n.run(Duration::from_secs(3));
+    assert!(n.p.a.path.same(&Path::Mem(1)));
+    n.link(1).up = false;
+    n.run(Duration::from_secs(5));
+    assert!(n.p.a.path.same(&Path::Mem(11)), "a left the dead path");
+    assert!(n.p.b.path.same(&Path::Mem(12)), "b left the dead path");
+    assert!(n.p.a.close.is_none() && n.p.b.close.is_none());
+    let t = n.p.now;
+    n.run(Duration::from_secs(2));
+    assert!(n.traffic_on(true, 11, t) > 5, "a's traffic flows");
+    assert!(n.traffic_on(false, 12, t) > 5, "b's traffic flows");
+}
+
+/// Real-time traffic goes on the two paths with the lowest round trips, so
+/// one losing it costs nothing; the peer takes the first copy and drops
+/// the second as a replay. Other traffic goes on one path.
+#[test]
+fn real_time_traffic_is_sent_on_two_paths() {
+    let ms = Duration::from_millis;
+    let mut n = Net::new(ms(5));
+    n.links.push(Link {
+        a: 11,
+        b: 12,
+        one_way: ms(40),
+        up: true,
+    });
+    n.p.a.probe_path(Path::Mem(11), n.p.now);
+    n.run(Duration::from_secs(3));
+    n.traffic = None;
+    n.run(Duration::from_millis(200));
+    let mut voice = n.p.b.subscribe([7; 16], Priority::RealTime);
+    let mut game = n.p.b.subscribe([8; 16], Priority::Background);
+    let t = n.p.now;
+    n.p.a
+        .send_datagram([7; 16], Priority::RealTime, Bytes::from_static(b"voice"))
+        .unwrap();
+    n.run(Duration::from_millis(200));
+    let sent: Vec<_> = n.log.iter().filter(|x| x.0 >= t && x.1).collect();
+    let on = |id| {
+        sent.iter()
+            .filter(|x| x.2 == id)
+            .map(|x| x.3.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(on(1).len(), 1, "{sent:?}");
+    assert_eq!(on(1), on(11), "the same packet on both paths");
+    assert_eq!(voice.try_recv().unwrap(), Bytes::from_static(b"voice"));
+    assert!(voice.try_recv().is_err(), "one copy arrives");
+
+    let t = n.p.now;
+    n.p.a
+        .send_datagram([8; 16], Priority::Background, Bytes::from_static(b"state"))
+        .unwrap();
+    n.run(Duration::from_millis(200));
+    let sent: Vec<_> = n.log.iter().filter(|x| x.0 >= t && x.1).collect();
+    assert_eq!(sent.iter().filter(|x| x.2 == 1).count(), 1);
+    assert_eq!(sent.iter().filter(|x| x.2 == 11).count(), 0);
+    assert_eq!(game.try_recv().unwrap(), Bytes::from_static(b"state"));
+}
+
+/// A relayed session, the host's two legs `one_way` in all, and the direct
+/// path beside it, which `a` probes.
+fn relayed(one_way: Duration, direct: Duration) -> Net {
+    let (ra, rb) = (Path::MEM_RELAYED, Path::MEM_RELAYED + 1);
+    let mut n = Net::new(one_way);
+    for (c, id) in [(&mut n.p.a, ra), (&mut n.p.b, rb)] {
+        c.path = Path::Mem(id);
+        c.paths[0].path = Path::Mem(id);
+    }
+    n.links[0] = Link {
+        a: ra,
+        b: rb,
+        one_way,
+        up: true,
+    };
+    n.links.push(Link {
+        a: 11,
+        b: 12,
+        one_way: direct,
+        up: true,
+    });
+    n.p.a.probe_path(Path::Mem(11), n.p.now);
+    n
+}
+
+fn relays(n: &Net) -> (bool, bool) {
+    (n.p.a.path.is_relayed(), n.p.b.path.is_relayed())
+}
+
+/// A validated direct path comes before a relay, whatever their round
+/// trips, in a session nothing else goes on too (D363).
+#[test]
+fn a_direct_path_comes_before_a_faster_relay() {
+    let ms = Duration::from_millis;
+    for traffic in [Some(ms(200)), None] {
+        let mut n = relayed(ms(5), ms(40));
+        n.traffic = traffic;
+        n.run(ms(500));
+        assert_eq!(relays(&n), (false, false), "both leave the relay");
+        n.run(Duration::from_secs(60));
+        assert_eq!(relays(&n), (false, false), "and stay off it");
+        assert!(n.p.a.close.is_none() && n.p.b.close.is_none());
+    }
+}
+
+/// A relay found beside a direct path is kept, and no traffic moves to it.
+#[test]
+fn a_relay_beside_a_direct_path_is_not_moved_to() {
+    let ms = Duration::from_millis;
+    let mut n = Net::new(ms(40));
+    n.links.push(Link {
+        a: Path::MEM_RELAYED,
+        b: Path::MEM_RELAYED + 1,
+        one_way: ms(5),
+        up: true,
+    });
+    n.p.a.probe_path(Path::Mem(Path::MEM_RELAYED), n.p.now);
+    n.run(Duration::from_secs(20));
+    assert_eq!(relays(&n), (false, false));
+    assert_eq!(n.p.a.validated_paths(), 2);
+}
+
+/// When the direct path dies the session is back on the relay in seconds,
+/// and goes to a direct path again only when one has held beside it for
+/// [`RELAY_HOLD`]: a path up and down every few seconds moves it once.
+#[test]
+fn a_direct_path_that_comes_and_goes_does_not_swing_the_session() {
+    let secs = Duration::from_secs;
+    let ms = Duration::from_millis;
+    let mut n = relayed(ms(15), ms(5));
+    n.run(secs(2));
+    assert_eq!(relays(&n), (false, false));
+    n.link(11).up = false;
+    n.run(secs(5));
+    assert_eq!(relays(&n), (true, true), "back on the relay");
+
+    // found again and lost again, each time for a few seconds
+    let fell = n.p.now;
+    let mut moves = 0;
+    let mut was = relays(&n);
+    while n.p.now < fell + secs(24) {
+        n.link(11).up = !n.link(11).up;
+        for _ in 0..40 {
+            n.p.a.probe_path(Path::Mem(11), n.p.now);
+            n.p.b.probe_path(Path::Mem(12), n.p.now);
+            n.run(ms(100));
+            moves += usize::from(relays(&n) != was);
+            was = relays(&n);
+        }
+    }
+    assert_eq!(moves, 0, "it stays where it works");
+
+    // and once it holds, the relay is left, also where nothing is sent
+    n.link(11).up = true;
+    n.p.a.probe_path(Path::Mem(11), n.p.now);
+    n.run(secs(1));
+    n.traffic = None;
+    n.run(RELAY_HOLD);
+    assert_eq!(relays(&n), (false, false), "a path that holds is taken");
+}
+
+/// What a call sends while the session goes from the relay to the direct
+/// path, and back when that dies: every packet arrives, none later than the
+/// slower path takes. The way there loses nothing by itself; on the way back
+/// the copy on the second path carries it.
+#[test]
+fn a_call_goes_on_while_the_session_changes_paths() {
+    let secs = Duration::from_secs;
+    let ms = Duration::from_millis;
+    for (twice, dies) in [(true, true), (false, false)] {
+        let mut n = relayed(ms(30), ms(10));
+        n.p.a.config.duplicate_real_time = twice;
+        let mut voice = n.p.b.subscribe([7; 16], Priority::RealTime);
+        let mut said = Vec::new();
+        let mut heard = Vec::new();
+        for i in 0u16..500 {
+            if i == 250 {
+                assert_eq!(relays(&n), (false, false));
+                n.link(11).up = !dies;
+            }
+            let data = Bytes::copy_from_slice(&i.to_be_bytes());
+            said.push(data.clone());
+            n.p.a
+                .send_datagram([7; 16], Priority::RealTime, data)
+                .unwrap();
+            n.run(ms(20));
+            while let Ok(d) = voice.try_recv() {
+                let sent = u16::from_be_bytes(d[..].try_into().unwrap());
+                assert!(i - sent <= 2, "{sent} came at {i}");
+                heard.push(d);
+            }
+        }
+        n.run(secs(1));
+        while let Ok(d) = voice.try_recv() {
+            heard.push(d);
+        }
+        heard.sort();
+        assert_eq!(heard, said, "copies {twice}");
+        assert_eq!(relays(&n), (dies, dies));
+    }
+}
+
+/// `link.md#streams`: a peer that opens streams and ends none is cut off at
+/// the limit, and nothing more is kept for it.
+#[test]
+fn streams_without_end_close_the_session() {
+    let mut p = pair();
+    p.pump();
+    let opened = |n: usize| {
+        Frame::Stream(StreamFrame {
+            id: 2 * n as u64 + 1,
+            offset: 0,
+            fin: false,
+            service: Some(Service::SYNC),
+            priority: Some(Priority::Background),
+            data: Bytes::from_static(b"x"),
+        })
+    };
+    let now = p.now;
+    for n in 0..MAX_INCOMING_STREAMS {
+        p.b.on_frame(opened(n), &Path::Mem(2), now);
+    }
+    assert!(p.b.close.is_none(), "closed below the limit");
+    p.b.on_frame(opened(MAX_INCOMING_STREAMS), &Path::Mem(2), now);
+    assert!(
+        matches!(&p.b.close, Some(CloseReason::Protocol(_))),
+        "{:?}",
+        p.b.close
+    );
+    assert!(p.b.streams.len() <= MAX_INCOMING_STREAMS);
+}
+
+/// Only streams that are open count, on either side: a session carries any
+/// number one after another. This side opens no more at once than its own
+/// limit, which the peer never closes the session for.
+#[test]
+fn ended_streams_do_not_count_towards_the_limits() {
+    let mut p = pair();
+    p.pump();
+    for _ in 0..2 * MAX_INCOMING_STREAMS {
+        let id =
+            p.a.open_stream(Service::SYNC, Priority::Background)
+                .unwrap();
+        p.a.stream_reset(id, 0);
+        p.a.stream_dropped(id);
+        if p.a.streams.len() >= MAX_LOCAL_STREAMS / 2 {
+            p.pump();
+            while let Some((id, _, _)) = p.b.accept_stream() {
+                p.b.stream_dropped(id);
+            }
+            p.pump();
+        }
+    }
+    assert!(p.a.streams.is_empty(), "{} left", p.a.streams.len());
+    let ids: Vec<u64> = (0..MAX_LOCAL_STREAMS)
+        .map(|_| {
+            p.a.open_stream(Service::SYNC, Priority::Background)
+                .unwrap()
+        })
+        .collect();
+    assert!(matches!(
+        p.a.open_stream(Service::SYNC, Priority::Background),
+        Err(LinkError::TooManyStreams)
+    ));
+    let mut cx = Context::from_waker(std::task::Waker::noop());
+    for id in &ids {
+        let wrote = p.a.stream_write(*id, &mut cx, b"x");
+        assert!(matches!(wrote, Poll::Ready(Ok(1))));
+    }
+    p.pump();
+    assert!(p.a.close.is_none() && p.b.close.is_none());
+}
+
+/// `hosts.md#restore` (D350): a restore `prove` signs what the mandatory
+/// rekey made. Someone in the middle who broke X25519 can hold two sessions
+/// with one handshake hash, and gets two bindings all the same.
+#[test]
+fn a_relayed_handshake_gives_each_leg_a_restore_binding_of_its_own() {
+    let leg = || {
+        let (a, b) = ids();
+        pair_by(
+            SessionConfig::default(),
+            Some(a),
+            Some(b),
+            Admission::Known,
+            false,
+        )
+    };
+    let (mut device, mut host) = (leg(), leg());
+    // the same `h` and the same keys on both legs, before the rekey
+    assert_eq!(device.a.handshake_hash, host.b.handshake_hash);
+    assert_eq!(*device.a.ck, *host.b.ck);
+    for p in [&device, &host] {
+        assert_eq!(p.a.restore_binding(), None, "none before the rekey");
+        assert_eq!(p.b.restore_binding(), None, "none before the rekey");
+    }
+    device.pump();
+    host.pump();
+    let of = |p: &Pair| {
+        let at_a = p.a.restore_binding().expect("the rekey completed");
+        assert_eq!(Some(at_a), p.b.restore_binding(), "both ends of a leg");
+        at_a
+    };
+    assert_eq!(device.a.handshake_hash, host.b.handshake_hash);
+    assert_ne!(of(&device), of(&host), "each leg its own");
+    // a later rekey leaves it as it is
+    let first = of(&device);
+    device.a.set_ck(Zeroizing::new([9; 32]));
+    assert_eq!(device.a.restore_binding(), Some(first));
 }

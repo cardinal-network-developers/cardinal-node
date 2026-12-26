@@ -1,0 +1,51 @@
+{
+ "mood": { "colour": "#20476f", "second": "#a3281f", "paper": "cream", "titles": "hand", "words": "book", "corners": "square", "air": "easy" },
+ "home": {
+  "column": [
+   { "column": [
+     { "space": "name", "as": "display" },
+     { "row": [ { "say": "Kept by", "as": "small", "italic": true }, { "people": true } ], "gap": 2, "align": "centre" }
+   ], "fill": "second", "pad": [5, 4, 4, 4], "gap": 3, "on": "narrow" },
+   { "row": [
+     { "column": [
+       { "column": [
+         { "space": "name", "as": "display" },
+         { "row": [ { "say": "Kept by", "as": "body", "italic": true }, { "people": true } ], "gap": 2, "align": "centre" }
+       ], "gap": 4 },
+       { "first": "recipe", "show": { "when": "photo", "show": { "column": [ { "picture": "photo", "shape": "tall" } ], "fill": "card", "pad": 2, "lift": true } } }
+     ], "fill": "second", "pad": [6, 5], "gap": 6, "width": 4, "on": "wide" },
+     { "each": "recipe", "group": "course", "gap": 0, "groupGap": 5, "grow": true, "pad": [5, 4], "columns": 1,
+       "wide": { "pad": [6, 6], "columns": 2, "gap": 4 },
+       "head": { "group": true, "as": "title", "ink": "colour" },
+       "show": { "row": [
+         { "when": "photo", "show": { "column": [ { "picture": "photo", "shape": "square" } ], "fill": "card", "pad": 1, "lift": true, "width": 4 } },
+         { "column": [
+           { "text": "name", "as": "heading" },
+           { "text": "about", "as": "small", "italic": true, "ink": "soft", "lines": 2 },
+           { "row": [ { "text": "minutes", "unit": "minutes", "as": "small" }, { "text": "from", "before": "from ", "as": "small" } ], "gap": 2, "wrap": true }
+         ], "gap": 1, "grow": true }
+       ], "gap": 4, "pad": [3, 0], "align": "centre", "line": "above", "wide": { "pad": [3, 0, 0, 0] } } }
+   ] }
+  ] },
+ "open": { "recipe": { "column": [
+   { "column": [], "fill": "second", "pad": [2, 0, 0, 0] },
+   { "column": [
+     { "text": "name", "as": "display", "ink": "colour" },
+     { "row": [ { "text": "from", "before": "From ", "as": "body", "italic": true }, { "text": "serves", "before": "Serves ", "as": "body", "italic": true }, { "text": "minutes", "unit": "minutes", "as": "body", "italic": true } ], "gap": 4, "wrap": true }
+   ], "gap": 1, "pad": [5, 4, 4, 4], "wide": { "pad": [5, 6, 5, 6] } },
+   { "column": [
+      { "column": [
+        { "column": [ { "picture": "photo", "shape": "wide" }, { "text": "about", "as": "heading", "ink": "colour" } ], "fill": "card", "pad": 2, "gap": 2, "lift": true },
+        { "each": "ingredient", "gap": 0, "show": { "row": [ { "when": "amount", "show": { "text": "amount", "as": "body", "strong": true, "width": 3 }, "else": { "column": [], "width": 3 } }, { "text": "what", "as": "body", "grow": true } ], "gap": 3, "pad": [2, 0], "line": "below" } }
+      ], "gap": 5 },
+      { "each": "step", "numbers": true, "gap": 4, "show": { "text": "words", "as": "title" } }
+     ], "gap": 5, "pad": [0, 4],
+     "wide": { "row": [
+      { "column": [
+        { "column": [ { "picture": "photo", "shape": "square" }, { "text": "about", "as": "heading", "ink": "colour" } ], "fill": "card", "pad": 2, "gap": 2, "lift": true }
+      ], "width": 3 },
+      { "each": "ingredient", "gap": 0, "width": 3, "show": { "row": [ { "when": "amount", "show": { "text": "amount", "as": "body", "strong": true, "width": 4 }, "else": { "column": [], "width": 4 } }, { "text": "what", "as": "body", "grow": true } ], "gap": 2, "pad": [2, 0], "line": "below" } },
+      { "each": "step", "numbers": true, "gap": 4, "grow": true, "show": { "text": "words", "as": "title" } }
+     ], "gap": 5, "pad": [0, 6] } }
+ ] } }
+}

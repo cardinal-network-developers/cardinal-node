@@ -58,15 +58,15 @@ fn copies_and_speedtest() {
     let mut b = Dev::new(root.path(), "beta", free_port());
     for d in [&mut a, &mut b] {
         for (k, v) in [
-            ("CARDINAL_TEST_CHECK_INTERVAL_MS", "1500"),
-            ("CARDINAL_TEST_CHECK_MIN_AGE_MS", "2000"),
-            ("CARDINAL_TEST_SPEEDTEST_MS", "1000"),
+            ("CARDINAL2_TEST_CHECK_INTERVAL_MS", "1500"),
+            ("CARDINAL2_TEST_CHECK_MIN_AGE_MS", "2000"),
+            ("CARDINAL2_TEST_SPEEDTEST_MS", "1000"),
         ] {
             d.env.push((k.into(), v.into()));
         }
     }
     a.env
-        .push(("CARDINAL_TEST_BLOB_DELAY_MS".into(), "3000".into()));
+        .push(("CARDINAL2_TEST_BLOB_DELAY_MS".into(), "3000".into()));
     a.start();
     let out = a.cli(&["init", "--yes", "--name", "alpha"]);
     assert!(out.contains("Set up"), "{out}");
@@ -86,7 +86,7 @@ fn copies_and_speedtest() {
     assert!(
         st.contains(
             "Your files are only on this device. Keep a copy on another device: run \
-             `cardinal pair` on it."
+             `cardinal2 pair` on it."
         ),
         "{st}"
     );
@@ -173,7 +173,7 @@ fn copies_and_speedtest() {
 
     // A device without the speed test (0.1.3 and earlier) says so.
     b.env
-        .push(("CARDINAL_TEST_NO_SPEEDTEST".into(), "1".into()));
+        .push(("CARDINAL2_TEST_NO_SPEEDTEST".into(), "1".into()));
     b.stop();
     b.start();
     wait("beta online again", 30, || {
@@ -182,7 +182,10 @@ fn copies_and_speedtest() {
             .is_some_and(|d| d.iter().any(|d| d["name"] == "beta" && d["online"] == true))
     });
     let out = a.cli(&["speedtest"]);
-    assert_eq!(out.trim(), "beta runs an older version without speedtest");
+    assert_eq!(
+        out.trim(),
+        "beta speaks something this app doesn't: no speedtest"
+    );
 }
 
 /// `blobs.md#counting-copies`: "A chunk produced counts for its holder
@@ -202,7 +205,7 @@ fn a_copy_of_new_files_is_counted_once_it_is_there() {
     for d in [&mut a, &mut b] {
         // the hour is left as it is
         d.env
-            .push(("CARDINAL_TEST_CHECK_INTERVAL_MS".into(), "1500".into()));
+            .push(("CARDINAL2_TEST_CHECK_INTERVAL_MS".into(), "1500".into()));
     }
     a.start();
     a.cli(&["init", "--yes", "--name", "alpha"]);

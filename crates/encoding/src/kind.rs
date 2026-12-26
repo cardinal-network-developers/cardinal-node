@@ -73,13 +73,14 @@ pub const HOST_GRANT: u64 = 9;
 pub const RETIRED_PUBLIC_ADDRESS: u64 = 10;
 /// Envelope (`hosts.md#envelopes`).
 pub const ENVELOPE: u64 = 11;
-/// Bundle (`sync.md#sneakernet-and-delay-tolerant-carriage`).
-pub const BUNDLE: u64 = 12;
+/// Retired: the bundle (D124). Never given to anything else.
+pub const RETIRED_BUNDLE: u64 = 12;
 /// Canonical state (`state.md#canonical-state`).
 pub const CANONICAL_STATE: u64 = 13;
-/// Kinds 14 through 63 are reserved for the specification until the base
-/// is frozen.
-pub const RESERVED: std::ops::RangeInclusive<u64> = 14..=63;
+/// Application document (`profiles.md#the-application-document`).
+pub const APPLICATION_DOCUMENT: u64 = 14;
+/// Kinds 15 through 63 are never used: the base never grows (D128).
+pub const NEVER_USED: std::ops::RangeInclusive<u64> = 15..=63;
 
 /// The registry name of core kind `n`, if assigned.
 pub fn core_kind_name(n: u64) -> Option<&'static str> {
@@ -93,8 +94,8 @@ pub fn core_kind_name(n: u64) -> Option<&'static str> {
         ENVELOPE_PAYLOAD => "envelope payload",
         HOST_GRANT => "host grant",
         ENVELOPE => "envelope",
-        BUNDLE => "bundle",
         CANONICAL_STATE => "canonical state",
+        APPLICATION_DOCUMENT => "application document",
         _ => return None,
     })
 }
@@ -114,7 +115,21 @@ mod tests {
         assert_eq!(Kind::from_value(&Value::from(-1i32)), None);
         assert_eq!(Kind::from_value(&Value::from("x")), None);
         assert_eq!(Kind::Core(5).core_name(), Some("blob index"));
-        assert_eq!(Kind::Core(14).core_name(), None);
+        assert_eq!(Kind::Core(14).core_name(), Some("application document"));
         assert_eq!(Value::from(Kind::Named([1; 32])), Value::from([1u8; 32]));
+    }
+
+    /// The registry as base 1 has it: kinds 8, 10 and 12 retired (12 with
+    /// bundles, D124), and 15 to 63 never used (D128).
+    #[test]
+    fn retired_and_never_used_kinds_have_no_name() {
+        for n in [RETIRED_JOIN_REQUEST, RETIRED_PUBLIC_ADDRESS, RETIRED_BUNDLE] {
+            assert_eq!(core_kind_name(n), None, "kind {n}");
+        }
+        for n in NEVER_USED {
+            assert_eq!(core_kind_name(n), None, "kind {n}");
+        }
+        let named: Vec<u64> = (0..=64).filter(|n| core_kind_name(*n).is_some()).collect();
+        assert_eq!(named, [1, 2, 3, 4, 5, 6, 7, 9, 11, 13, 14]);
     }
 }

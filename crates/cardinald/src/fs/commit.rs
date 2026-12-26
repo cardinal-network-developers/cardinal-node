@@ -13,30 +13,31 @@
 //! made: see [`write_pending`].
 
 use std::collections::{HashMap, HashSet};
+use std::io::Read;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use cardinal_blob::{BlobWriter, ConvergenceSecret, FsStore, ObjectStore, INLINE_LIMIT};
+use cardinal_blob::{
+    BlobReader, BlobWriter, ConvergenceSecret, FsStore, NoFetch, ObjectStore, ReuseMap,
+    INLINE_LIMIT,
+};
 use cardinal_identity::EntryId;
-use cardinal_space::files::{self, Content, Files};
+use cardinal_space::files::{self, Content, Files, VersionId};
 use cardinal_space::state::named_nodes;
 use cardinal_space::{NodeId, Space, SpaceId, SpaceOp, SpaceOpBody, ROOT};
 
 #[cfg(test)]
 use super::tree::ROOT_INO;
-use super::tree::{time_to_ms, Inode, Kind, Snapshot, Staged, Tree};
-use crate::core::{split_ops, Core};
+use super::tree::{lock, time_to_ms, Inode, Kind, Snapshot, Staged, Tree};
+use crate::core::{split_ops, Core, MAX_ENTRY_OPS_BYTES};
 use crate::daemon::Daemon;
+use crate::order;
 
 /// Quiet period before a burst is committed.
 pub const QUIET: Duration = Duration::from_millis(200);
 /// Longest a burst may run before it is committed anyway.
 pub const MAX_BURST: Duration = Duration::from_secs(2);
-
-fn lock(t: &Mutex<Tree>) -> std::sync::MutexGuard<'_, Tree> {
-    t.lock().unwrap_or_else(|e| e.into_inner())
-}
 
 /// A store that defers durability to one [`ObjectStore::sync`] of the
 /// real store after a whole burst is encoded: a blob writer syncs at the
@@ -75,17 +76,75 @@ impl ObjectStore for Unsynced<'_> {
 /// once; larger ones use the blob writer's own threads.
 const SMALL: u64 = 4 << 20;
 
+/// The convergence secrets a commit encodes with: the current epoch's,
+/// which new chunks are made under, and every epoch's this device holds,
+/// the current one first, which a file's earlier content may have been
+/// made under (`blobs.md#encryption`).
+pub(crate) struct Secrets {
+    current: ConvergenceSecret,
+    all: Vec<ConvergenceSecret>,
+}
+
+impl Secrets {
+    fn of(sp: &Space) -> anyhow::Result<Secrets> {
+        let ep = sp
+            .current_epoch()
+            .ok_or_else(|| anyhow::anyhow!("no current epoch"))?;
+        let key = sp
+            .keyring()
+            .get(&ep)
+            .ok_or_else(|| anyhow::anyhow!("no epoch key"))?;
+        let current = ConvergenceSecret::from_epoch_key(key.bytes());
+        let mut all = vec![current.clone()];
+        let earlier = sp.keyring().iter().filter(|k| k.id() != ep);
+        all.extend(earlier.map(|k| ConvergenceSecret::from_epoch_key(k.bytes())));
+        Ok(Secrets { current, all })
+    }
+}
+
+/// What a file's content was before this edit, where it was a blob: its
+/// unchanged chunks keep their references (`blobs.md#encryption`).
+fn was_blob(c: &Option<Content>) -> Option<cardinal_blob::BlobRef> {
+    match c {
+        Some(Content::Blob(r)) => Some(cardinal_blob::BlobRef {
+            id: r.id,
+            key: r.key,
+            size: r.size,
+            levels: r.levels,
+        }),
+        _ => None,
+    }
+}
+
 /// Encodes a staged file as content: inline under 1 KiB, else a blob.
 /// The blob's objects are not synced: the caller syncs the store before
 /// an entry names them.
-fn encode(staged: &Staged, secret: &ConvergenceSecret, store: &FsStore) -> anyhow::Result<Content> {
+///
+/// A chunk the content it replaces had keeps its reference, whichever
+/// epoch it was made in (`blobs.md#encryption`): after a rotation only
+/// what changed is new, and nothing unchanged is encrypted again. Only
+/// that content's indexes are read for this, as far as they are here.
+fn encode(
+    staged: &Staged,
+    secrets: &Secrets,
+    was: Option<cardinal_blob::BlobRef>,
+    store: &FsStore,
+) -> anyhow::Result<Content> {
     let len = staged.len()?;
     if len < INLINE_LIMIT as u64 {
         let mut b = vec![0u8; len as usize];
         staged.read_exact_at(&mut b, 0)?;
         return Ok(Content::Inline(b));
     }
-    let mut w = BlobWriter::new(secret, Unsynced(store));
+    let mut reuse = ReuseMap::new();
+    if let Some(was) = was {
+        // what could not be read is not reused
+        let _ = reuse.add_keys_of(Unsynced(store), &NoFetch, was);
+        for s in &secrets.all {
+            reuse.add_secret(s.clone());
+        }
+    }
+    let mut w = BlobWriter::new(&secrets.current, Unsynced(store)).with_reuse(&reuse);
     if len <= SMALL {
         w = w.with_threads(1);
     }
@@ -108,11 +167,15 @@ fn encode(staged: &Staged, secret: &ConvergenceSecret, store: &FsStore) -> anyho
     }))
 }
 
+/// A file a commit encodes: its inode, write generation, local content,
+/// and the content that replaces where it was a blob.
+type ToEncode = (u64, u64, Arc<Staged>, Option<cardinal_blob::BlobRef>);
+
 /// Encodes staged files, several at once, then makes every object they
 /// stored durable (one batch of `fsync`s) before returning.
 fn encode_all(
-    items: Vec<(u64, u64, Arc<Staged>)>,
-    secret: &ConvergenceSecret,
+    items: Vec<ToEncode>,
+    secrets: &Secrets,
     store: &FsStore,
 ) -> anyhow::Result<Vec<(u64, u64, Content)>> {
     let workers = std::thread::available_parallelism()
@@ -129,10 +192,10 @@ fn encode_all(
                     let mut out = Vec::new();
                     loop {
                         let k = next.fetch_add(1, Ordering::Relaxed);
-                        let Some((ino, gen, st)) = items.get(k) else {
+                        let Some((ino, gen, st, was)) = items.get(k) else {
                             break;
                         };
-                        let c = encode(st, secret, store);
+                        let c = encode(st, secrets, *was, store);
                         st.close();
                         match c {
                             Ok(c) => out.push((*ino, *gen, c)),
@@ -159,20 +222,51 @@ fn encode_all(
     Ok(encoded)
 }
 
-/// One commit at a time (the scheduler and `cardinal flush`).
+/// One commit at a time (the scheduler and `cardinal2 flush`).
 static COMMITTING: Mutex<()> = Mutex::new(());
 
 /// Runs `f` while no commit runs: a commit writes chunks before the entry
 /// that names them, so freeing old versions (`cleanup.rs`) must not see
 /// one half done.
 pub fn without_commits<R>(f: impl FnOnce() -> R) -> R {
-    let _one = COMMITTING.lock().unwrap_or_else(|e| e.into_inner());
+    let _one = order::take(&COMMITTING, order::Rank::Commits);
     f()
 }
 
 /// Commits everything pending. Returns the number of entries written.
+/// What was written and is still not in an entry after that, because one
+/// failed or was not accepted, is flushed: it may wait for long, and is no
+/// less the person's work for that.
 pub fn commit(d: &Arc<Daemon>, tree: &Mutex<Tree>, space: &SpaceId) -> anyhow::Result<usize> {
-    let _one = COMMITTING.lock().unwrap_or_else(|e| e.into_inner());
+    let done = commit_once(d, tree, space);
+    keep_waiting(tree, false);
+    done
+}
+
+/// Flushes the staging files whose content waits for an entry
+/// ([`Tree::waiting`]), as an application's own flush does.
+pub fn keep_waiting(tree: &Mutex<Tree>, all: bool) {
+    let waiting = lock(tree).waiting(all);
+    for (ino, gen, st) in waiting {
+        let flushed = st.sync_data().and_then(|()| {
+            let mut t = lock(tree);
+            let same = |i: &Inode| {
+                let its = i.staged.as_ref().is_some_and(|s| Arc::ptr_eq(s, &st));
+                its && i.write_gen == gen
+            };
+            match t.inodes.get(&ino).is_some_and(same) {
+                true => t.flushed(ino),
+                false => Ok(()),
+            }
+        });
+        if let Err(e) = flushed {
+            tracing::warn!("cannot flush a file that waits to be saved: {e}");
+        }
+    }
+}
+
+fn commit_once(d: &Arc<Daemon>, tree: &Mutex<Tree>, space: &SpaceId) -> anyhow::Result<usize> {
+    let _one = order::take(&COMMITTING, order::Rank::Commits);
     let start = Instant::now();
     if d.core().removed() {
         return Ok(0);
@@ -183,33 +277,20 @@ pub fn commit(d: &Arc<Daemon>, tree: &Mutex<Tree>, space: &SpaceId) -> anyhow::R
         d.push(space, vec![entry]);
     }
     // A: what needs encoding.
-    let to_encode: Vec<(u64, u64, Arc<Staged>)> = {
-        let t = lock(tree);
-        let wanted = t.inodes.values().filter(|i| wants_encoding(&t, i));
-        wanted
-            .filter_map(|i| Some((i.ino, i.write_gen, i.staged.clone()?)))
-            .collect()
-    };
+    let to_encode = to_encode(&lock(tree));
     // B: encode, without holding the tree.
     let mut encoded = Vec::new();
     if !to_encode.is_empty() {
-        let secret = {
+        let secrets = {
             let core = d.core();
             let sp = core
                 .spaces
                 .get(space)
                 .and_then(|h| h.space.as_ref())
                 .ok_or_else(|| anyhow::anyhow!("files space not open"))?;
-            let ep = sp
-                .current_epoch()
-                .ok_or_else(|| anyhow::anyhow!("no current epoch"))?;
-            let key = sp
-                .keyring()
-                .get(&ep)
-                .ok_or_else(|| anyhow::anyhow!("no epoch key"))?;
-            ConvergenceSecret::from_epoch_key(key.bytes())
+            Secrets::of(sp)?
         };
-        encoded = encode_all(to_encode, &secret, &d.store)?;
+        encoded = encode_all(to_encode, &secrets, &d.store)?;
     }
     let files = encoded.len();
     let encoding = start.elapsed();
@@ -233,6 +314,44 @@ pub fn commit(d: &Arc<Daemon>, tree: &Mutex<Tree>, space: &SpaceId) -> anyhow::R
     Ok(n)
 }
 
+/// Whether the file at `at` holds just `content`, as far as this device has
+/// that: nothing is fetched for it.
+pub fn same_content(store: &FsStore, content: &Content, at: &std::path::Path) -> bool {
+    let r = match content {
+        Content::Inline(b) => return std::fs::read(at).is_ok_and(|have| have == *b),
+        Content::Blob(r) => r,
+    };
+    let compare = || -> std::io::Result<bool> {
+        let mut file = std::fs::File::open(at)?;
+        let mut blob = BlobReader::new(store, &NoFetch, crate::fetch::blob_ref(r));
+        let (mut want, mut have) = (vec![0; 1 << 20], vec![0; 1 << 20]);
+        let mut off = 0;
+        loop {
+            let n = blob
+                .read_at(off, &mut want)
+                .map_err(std::io::Error::other)?;
+            if n == 0 {
+                return Ok(file.read(&mut have)? == 0);
+            }
+            file.read_exact(&mut have[..n])?;
+            if want[..n] != have[..n] {
+                return Ok(false);
+            }
+            off += n as u64;
+        }
+    };
+    compare().unwrap_or(false)
+}
+
+/// What a commit encodes now: each file that [`wants_encoding`], with the
+/// content it replaces where that was a blob.
+fn to_encode(t: &Tree) -> Vec<ToEncode> {
+    let wanted = t.inodes.values().filter(|i| wants_encoding(t, i));
+    wanted
+        .filter_map(|i| Some((i.ino, i.write_gen, i.staged.clone()?, was_blob(&i.content))))
+        .collect()
+}
+
 /// Whether a commit reads and stores a file's content now: it has content
 /// to write, its burst is over, and it does not wait behind an entry that
 /// was not accepted, which would have it read, encrypted and stored again
@@ -240,7 +359,7 @@ pub fn commit(d: &Arc<Daemon>, tree: &Mutex<Tree>, space: &SpaceId) -> anyhow::R
 fn wants_encoding(t: &Tree, i: &Inode) -> bool {
     i.parent != 0
         && !i.local
-        && i.kind == Kind::File
+        && i.kind.has_content()
         && (i.dirty.content || i.node.is_none())
         && !i.held_back(QUIET, MAX_BURST)
         && !t.is_held(i)
@@ -249,12 +368,26 @@ fn wants_encoding(t: &Tree, i: &Inode) -> bool {
 /// The current content versions of `node` that the local view has not
 /// seen (`seen` are the versions it was based on).
 fn unseen_versions(sp: &Space, node: &NodeId, seen: &[EntryId]) -> Vec<EntryId> {
-    Files::new(sp)
-        .content(node)
-        .into_iter()
+    let files = Files::new(sp);
+    let unseen = files.content(node).into_iter();
+    unseen
+        .filter(|v| !files.written_by(node, &v.id(), seen))
         .map(|v| v.entry)
-        .filter(|e| !seen.contains(e))
         .collect()
+}
+
+/// The ops of a save of what the inode `i` shows of the file `node`: they
+/// replace the version it was written over, where this device has seen that
+/// one, and leave every other
+/// (`profiles.md#mapping-to-a-disk-guidance`, D383).
+fn save(sp: &Space, node: &NodeId, i: &Inode) -> Vec<SpaceOp> {
+    let files = Files::new(sp);
+    let content = i.content.clone().unwrap_or(Content::Inline(Vec::new()));
+    if let Kind::Conflict(v) = i.kind {
+        return files.replace_copy(node, v, &content);
+    }
+    let over = i.version.filter(|v| files.written_by(node, v, &i.seen));
+    files.replace_version(node, over, &content)
 }
 
 /// Entries not seen by a delete made after `base` that touch `node` or a
@@ -264,13 +397,13 @@ fn unseen_touching(sp: &Space, base: &[EntryId], node: &NodeId) -> Vec<EntryId> 
         return Vec::new();
     }
     let dag = sp.dag();
-    let known = |x: &EntryId| base.iter().any(|b| dag.is_ancestor_or_self(x, b));
+    let known = dag.past(base);
     // the entries since base: walk back from the heads to what base knew
     let mut new: Vec<EntryId> = Vec::new();
     let mut seen: HashSet<EntryId> = HashSet::new();
     let mut todo: Vec<EntryId> = sp.heads();
     while let Some(x) = todo.pop() {
-        if !seen.insert(x) || known(&x) {
+        if !seen.insert(x) || known.contains(&x) {
             continue;
         }
         new.push(x);
@@ -321,12 +454,11 @@ fn beside(op: SpaceOp) -> SpaceOp {
 ///
 /// Every entry builds on everything the space holds. A local change of
 /// something whose change from elsewhere the tree has not shown (because
-/// the file had local changes, or the change had not been applied yet) is
-/// written **beside**, so that it stands in conflict with that change and
-/// replaces nothing (designer, 2026-11-22): a content edit is a `set`
-/// beside, and so is its mode or time where the change from elsewhere set
-/// that too, so both versions are kept as a conflict; a delete is a
-/// `delete` beside, which deletes nothing and flags a delete conflict.
+/// the file had local changes, or the change had not been applied yet)
+/// replaces nothing of that (designer, 2026-11-22): an edit replaces the
+/// version it was made over and no other (D383), and its mode or time is a
+/// `set` **beside** where the change from elsewhere set that too; a delete
+/// is a `delete` beside, which deletes nothing and flags a delete conflict.
 pub fn write_pending(
     core: &mut Core,
     t: &mut Tree,
@@ -409,6 +541,12 @@ pub fn write_pending(
         // `create` of the parent it names, where this round makes that.
         let mut made: HashMap<u64, usize> = HashMap::new();
         let mut under: HashMap<usize, usize> = HashMap::new();
+        // The places of ops that belong in one entry with the one before:
+        // the versions that stay at a save, and the new one. And the files
+        // saved in this round: another version of one is saved in the next,
+        // over what this one leaves.
+        let mut tied: HashSet<usize> = HashSet::new();
+        let mut saved: HashSet<NodeId> = HashSet::new();
         // What is new first, so that whatever is put in a new folder
         // finds its `create` earlier in the round; each in the order it
         // was made here, which has a folder before what was made in it.
@@ -421,7 +559,7 @@ pub fn write_pending(
             }
             let i = &t.inodes[&ino];
             // local items are never committed (`fs/local.rs`)
-            if i.parent == 0 || i.local || matches!(i.kind, Kind::Conflict(_)) {
+            if i.parent == 0 || i.local {
                 continue;
             }
             // Nor is a change to what is someone else's to change: one op
@@ -440,7 +578,7 @@ pub fn write_pending(
                 (None, Some(place)) => (ROOT, Some(*place)),
                 (None, None) => continue,
             };
-            let content_ready = i.kind != Kind::File
+            let content_ready = !i.kind.has_content()
                 || i.staged.is_none()
                 || ready.contains(&ino)
                 || !(i.dirty.content || i.node.is_none());
@@ -476,16 +614,28 @@ pub fn write_pending(
                         effects.push(Effect::Clean(ino, Flag::Pos));
                     }
                     let mut own: Vec<(SpaceOp, Effect)> = Vec::new();
-                    let edit = i.kind == Kind::File
+                    let edit = i.kind.has_content()
                         && i.dirty.content
                         && content_ready
-                        && !i.held_back(QUIET, MAX_BURST);
+                        && !i.held_back(QUIET, MAX_BURST)
+                        && saved.insert(node);
                     if edit {
-                        let c = i.content.clone().unwrap_or(Content::Inline(Vec::new()));
-                        own.push((
-                            files::set_content(node, &c),
-                            Effect::Clean(ino, Flag::Content),
-                        ));
+                        let new = i.content.as_ref().map_or_else(
+                            || Content::Inline(Vec::new()).to_value(),
+                            Content::to_value,
+                        );
+                        for (k, op) in save(sp, &node, i).into_iter().enumerate() {
+                            if k > 0 {
+                                tied.insert(ops.len());
+                            }
+                            let its = matches!(op.body(),
+                                SpaceOpBody::Set { value: Some(v), .. } if *v == new);
+                            effects.push(match its {
+                                true => Effect::Clean(ino, Flag::Content),
+                                false => Effect::Stays,
+                            });
+                            ops.push(op);
+                        }
                         // what was read is in this round's ops: once per commit
                         ready.remove(&ino);
                     }
@@ -501,9 +651,8 @@ pub fn write_pending(
                             Effect::Clean(ino, Flag::Mtime),
                         ));
                     }
-                    // A version from elsewhere this edit has not seen: the
-                    // edit goes beside it, so both are kept; and the mode
-                    // and time beside what that version set of them.
+                    // A version from elsewhere this edit has not seen: its
+                    // mode and time go beside what that version set of them.
                     let unseen = if edit {
                         unseen_versions(sp, &node, &i.seen)
                     } else {
@@ -514,21 +663,21 @@ pub fn write_pending(
                             SpaceOpBody::Set { key, .. } => *key,
                             _ => 0,
                         };
-                        let replaces_unseen = !unseen.is_empty()
-                            && (key == files::FILE_CONTENT || written_by(sp, &node, key, &unseen));
+                        let replaces_unseen =
+                            !unseen.is_empty() && written_by(sp, &node, key, &unseen);
                         ops.push(if replaces_unseen { beside(op) } else { op });
                         effects.push(eff);
                     }
                 }
             }
         }
-        // The deletes and the settled conflicts that wait. Each stays in
-        // the tree until an entry that carries it is written, so that one
-        // behind an entry that was not accepted, or in a commit that
-        // failed, is written by the next round or the next commit (S5).
+        // The deletes that wait. Each stays in the tree until an entry that
+        // carries it is written, so that one behind an entry that was not
+        // accepted, or in a commit that failed, is written by the next
+        // round or the next commit (S5).
         let me = core.me();
-        // not this person's to delete, or to settle: one op that is not
-        // allowed takes its whole entry with it
+        // not this person's to delete: one op that is not allowed takes its
+        // whole entry with it
         let theirs = |node: &NodeId| {
             let owner = sp.state().owner_of(node);
             owner.is_some() && owner != me
@@ -554,32 +703,13 @@ pub fn write_pending(
             });
             effects.push(Effect::Deleted(del.node));
         }
-        if !t.settle.is_empty() {
-            let f = Files::new(sp);
-            for (node, version) in t.settle.clone() {
-                let vs = f.content(&node);
-                let pick = match version {
-                    Some(v) => vs.iter().find(|x| x.entry == v),
-                    None => vs.last(),
-                };
-                let content = pick.and_then(|p| p.content.clone());
-                match content.filter(|_| vs.len() >= 2 && !theirs(&node)) {
-                    Some(c) => {
-                        ops.push(files::set_content(node, &c));
-                        effects.push(Effect::Settled(node));
-                    }
-                    // nothing to settle, or not this person's to
-                    None => drop(t.settle.remove(&node)),
-                }
-            }
-        }
         if ops.is_empty() {
             break;
         }
         // write, one entry per batch, mapping created ops to node ids
         let mut idx = 0;
         let mut nodes: HashMap<usize, NodeId> = HashMap::new();
-        for mut batch in split_ops(ops) {
+        for mut batch in split_tied(ops, &tied) {
             let n = batch.len();
             name_parents(&mut batch, idx, &under, &nodes);
             // If this fails, what was not written is all still in the
@@ -599,6 +729,11 @@ pub fn write_pending(
             idx += n;
         }
     }
+    match write_dropped(core, t, space, &mut written)? {
+        Some(true) => accepted = true,
+        Some(false) => refused = true,
+        None => {}
+    }
     if let Some(sp) = core.spaces.get(space).and_then(|h| h.space.as_ref()) {
         t.seen_heads = sp.heads();
     }
@@ -616,17 +751,114 @@ pub fn write_pending(
     }
     let here: HashSet<u64> = t.inodes.keys().copied().collect();
     t.refused.retain(|ino, _| here.contains(ino));
-    if let Err(e) = t.journal_committed() {
-        tracing::warn!("cannot update the journal of flushed files: {e}");
+    if let Err(e) = t.say_places() {
+        tracing::warn!("cannot note where files not saved yet belong: {e}");
     }
     if t.has_committable() {
         // what is left (files still being written) waits for its own quiet
-        t.first_change = Some(Instant::now());
+        t.waits_from_now();
     } else {
         t.first_change = None;
         t.last_change = None;
     }
     Ok(written)
+}
+
+/// Drops the versions of files in conflict that were deleted here
+/// ([`Tree::settle`]), and shows what is left of each. Each file's ops are an
+/// entry of their own, since one entry has to hold all of them
+/// ([`Files::without_versions`]). Says whether every entry written was
+/// accepted, if any was written. If this fails, what was not written is all
+/// still in the tree.
+fn write_dropped(
+    core: &mut Core,
+    t: &mut Tree,
+    space: &SpaceId,
+    written: &mut Vec<Vec<u8>>,
+) -> anyhow::Result<Option<bool>> {
+    let me = core.me();
+    let mut accepted = None;
+    let mut done = false;
+    for node in t.settle.keys().copied().collect::<Vec<_>>() {
+        // An edit of the file that waits goes first: with it saved, there
+        // is a version to be the main one.
+        let main = t.by_node.get(&node).and_then(|i| t.inodes.get(i));
+        if main.is_some_and(|i| i.dirty.content && !t.is_held(i)) {
+            continue;
+        }
+        let sp = core
+            .spaces
+            .get(space)
+            .and_then(|h| h.space.as_ref())
+            .ok_or_else(|| anyhow::anyhow!("files space not open"))?;
+        let dropped = &t.settle[&node];
+        let owner = sp.state().owner_of(&node);
+        let ops = match owner.is_some() && owner != me {
+            true => Vec::new(), // not this person's to say
+            false => {
+                let gone = |v: &VersionId| dropped.versions.contains(v);
+                Files::new(sp).without_versions(&node, gone, dropped.last)
+            }
+        };
+        done = true;
+        if ops.is_empty() {
+            t.settle.remove(&node);
+            continue;
+        }
+        if split_ops(ops.clone()).len() > 1 {
+            tracing::error!("a file has too many versions at once to delete one of them");
+            t.settle.remove(&node);
+            t.undone += 1;
+            continue;
+        }
+        let (eid, bytes) = core.write_entry(space, ops)?;
+        written.push(bytes);
+        let ok = finish_if_accepted(core, space, t, &eid, &[Effect::Settled(node)]);
+        accepted = Some(ok && accepted != Some(false));
+    }
+    if let Some(h) = core.spaces.get(space).filter(|_| done) {
+        if let Some(sp) = h.space.as_ref() {
+            let snap = Snapshot::take_as(sp, h.version, &core.device_names(), core.me());
+            let inval = t.apply(&snap);
+            t.pending_inval.extend(inval);
+        }
+    }
+    Ok(accepted)
+}
+
+/// [`split_ops`], keeping each op whose place is among `tied` in one entry
+/// with the one before it: a save writes the versions that stay again, and
+/// between two entries they would be gone. Only more of them than an entry
+/// can hold are split.
+fn split_tied(ops: Vec<SpaceOp>, tied: &HashSet<usize>) -> Vec<Vec<SpaceOp>> {
+    let size = |op: &SpaceOp| op.record().encode().len() + 8;
+    let mut groups: Vec<Vec<SpaceOp>> = Vec::new();
+    for (k, op) in ops.into_iter().enumerate() {
+        match groups.last_mut().filter(|_| tied.contains(&k)) {
+            Some(group) => group.push(op),
+            None => groups.push(vec![op]),
+        }
+    }
+    let mut out: Vec<Vec<SpaceOp>> = Vec::new();
+    let mut room = 0;
+    for group in groups {
+        let n: usize = group.iter().map(size).sum();
+        match out.last_mut().filter(|_| n <= room) {
+            Some(batch) => {
+                batch.extend(group);
+                room -= n;
+            }
+            None if n > MAX_ENTRY_OPS_BYTES => {
+                out.extend(split_ops(group));
+                room = 0;
+            }
+            None => {
+                out.push(group);
+                room = MAX_ENTRY_OPS_BYTES - n;
+            }
+        }
+    }
+    out
 }
 
 /// Gives the ops of one entry the parents their round made
@@ -688,6 +920,7 @@ fn finish_if_accepted(
                 t.settle.remove(node);
                 undone += 1;
             }
+            Effect::Stays => {}
         }
     }
     t.undone += undone;
@@ -705,6 +938,10 @@ fn finish_if_accepted(
 /// did to the tree.
 fn finish(t: &mut Tree, eid: &EntryId, effects: &[Effect]) {
     for (k, eff) in effects.iter().enumerate() {
+        let version = VersionId {
+            entry: *eid,
+            op: k as u32,
+        };
         match eff {
             Effect::Created(ino) => {
                 let node = files::created_node(eid, k);
@@ -712,6 +949,7 @@ fn finish(t: &mut Tree, eid: &EntryId, effects: &[Effect]) {
                     i.node = Some(node);
                     i.dirty = Default::default();
                     i.seen = vec![*eid];
+                    i.version = Some(version);
                     if i.kind == Kind::File {
                         i.content_committed();
                     }
@@ -726,6 +964,12 @@ fn finish(t: &mut Tree, eid: &EntryId, effects: &[Effect]) {
                         Flag::Content => {
                             i.content_committed();
                             i.seen = vec![*eid];
+                            i.version = Some(version);
+                            if let (Kind::Conflict(was), Some(node)) = (i.kind, i.node) {
+                                i.kind = Kind::Conflict(version);
+                                t.by_conflict.remove(&(node, was));
+                                t.by_conflict.insert((node, version), *ino);
+                            }
                         }
                         Flag::Mode => i.dirty.mode = false,
                         Flag::Mtime => i.dirty.mtime = false,
@@ -734,6 +978,7 @@ fn finish(t: &mut Tree, eid: &EntryId, effects: &[Effect]) {
             }
             Effect::Deleted(node) => drop_delete(t, node),
             Effect::Settled(node) => drop(t.settle.remove(node)),
+            Effect::Stays => {}
         }
     }
 }
@@ -760,11 +1005,17 @@ enum Effect {
     Clean(u64, Flag),
     /// A delete of the node waits no longer.
     Deleted(NodeId),
-    /// The node's conflict waits to be settled no longer.
+    /// The versions dropped of the node wait no longer.
     Settled(NodeId),
+    /// Another version of a file saved stays what it is.
+    Stays,
 }
 
-/// Commits after each quiet period until `stop` is set.
+/// The least time between two commits that write something.
+const BETWEEN: Duration = Duration::from_millis(20);
+
+/// Commits after each quiet period until `stop` is set and the tree's
+/// `told` is notified. It sleeps while there is nothing to commit.
 pub fn spawn_scheduler(
     d: Arc<Daemon>,
     tree: Arc<Mutex<Tree>>,
@@ -775,31 +1026,48 @@ pub fn spawn_scheduler(
         .name("cardinal-commit".into())
         .spawn(move || {
             let mut failures = 0u32;
-            while !stop.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(20));
-                let due = {
-                    let t = lock(&tree);
-                    match (t.first_change, t.last_change) {
-                        (Some(f), Some(l)) => l.elapsed() >= QUIET || f.elapsed() >= MAX_BURST,
-                        _ => false,
-                    }
-                };
-                if !due {
-                    continue;
-                }
-                match commit(&d, &tree, &space) {
-                    Ok(_) => {
+            let mut not_before = Instant::now();
+            while wait_until_due(&tree, &stop, not_before) {
+                let pause = match commit(&d, &tree, &space) {
+                    Ok(written) => {
                         failures = 0;
+                        // (what is still left waits for something else)
+                        match written {
+                            0 => QUIET,
+                            _ => BETWEEN,
+                        }
                     }
                     Err(e) => {
                         failures += 1;
                         tracing::error!("cannot save changes: {e:#}");
-                        std::thread::sleep(Duration::from_millis(500 * failures.min(20) as u64));
+                        Duration::from_millis(500 * failures.min(20) as u64)
                     }
-                }
+                };
+                not_before = Instant::now() + pause;
             }
         })
         .expect("spawn committer")
+}
+
+/// Sleeps until a commit is due, but not before `not_before`: the changes
+/// have been quiet for [`QUIET`], or the first was [`MAX_BURST`] ago. False if
+/// `stop` is set, which is looked at under the tree's lock, so that whoever
+/// sets it and then notifies under that lock is always heard.
+fn wait_until_due(tree: &Mutex<Tree>, stop: &AtomicBool, not_before: Instant) -> bool {
+    let mut t = lock(tree);
+    let told = t.told.clone();
+    while !stop.load(Ordering::Relaxed) {
+        let due = match (t.first_change, t.last_change) {
+            (Some(first), Some(last)) => Some((last + QUIET).min(first + MAX_BURST)),
+            _ => None,
+        };
+        let now = Instant::now();
+        match due.map(|at| at.max(not_before)) {
+            Some(at) if at <= now => return true,
+            due => t.wait(&told, due.map(|at| at - now)),
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -830,7 +1098,9 @@ mod tests {
     use crate::paths::Paths;
     use crate::setup;
     use cardinal_crypto::HybridKeyPair;
-    use cardinal_encoding::Value;
+    use cardinal_encoding::{Record, Value};
+    use cardinal_space::NodeKind;
+    use std::path::PathBuf;
 
     struct Fx {
         _dir: tempfile::TempDir,
@@ -871,14 +1141,10 @@ mod tests {
         fn new_identity_key(&mut self) {
             let keys = self.keys.clone();
             let ident = self.core.identity.as_mut().unwrap();
-            let current = ident
-                .enc
-                .first()
-                .map(|k| HybridKeyPair::from_secret_bytes(&k.secret_bytes()));
             let new = HybridKeyPair::generate();
             let e = ident
                 .log
-                .set_encryption_key(&keys.device.signing, &new, current.as_ref())
+                .set_encryption_key(&keys.device.signing, &new, &ident.enc)
                 .unwrap();
             ident.record_own(&e).unwrap();
             self.core.identity_updated();
@@ -1023,6 +1289,272 @@ mod tests {
         );
     }
 
+    /// The same, for an edit that waits for the content it changes to be
+    /// downloaded: what arrives in that time was not seen by it.
+    #[test]
+    fn remote_edit_during_the_download_before_a_change_is_kept_as_conflict() {
+        let mut fx = Fx::new();
+        let ino = fx.write("a.txt", b"v1");
+        fx.commit();
+        fx.refresh();
+        let node = fx.node(ino);
+        let remote = Content::Inline(b"remote".to_vec());
+        fx.t.fetch_begins(ino);
+        fx.remote(files::set_content(node, &remote));
+        fx.refresh();
+        assert_eq!(fx.shown("a.txt"), b"v1", "it is about to be changed");
+        fx.t.fetch_ends(ino);
+        fx.write("a.txt", b"v1 and more");
+        fx.commit();
+        assert_eq!(
+            sorted(fx.versions(&node)),
+            vec![b"remote".to_vec(), b"v1 and more".to_vec()]
+        );
+        // A change that came to nothing, its download having failed, leaves
+        // the file as the state has it.
+        let ino = fx.write("b.txt", b"v1");
+        fx.commit();
+        fx.refresh();
+        let node = fx.node(ino);
+        fx.t.fetch_begins(ino);
+        fx.remote(files::set_content(node, &remote));
+        fx.refresh();
+        fx.t.fetch_ends(ino);
+        assert_eq!(fx.t.applied_version, 0, "the next refresh applies it all");
+        fx.refresh();
+        assert_eq!(fx.shown("b.txt"), b"remote");
+        assert!(!fx.t.has_pending());
+    }
+
+    impl Fx {
+        /// Writes a file through its staging file, as the folder does.
+        fn stage(&mut self, name: &str, bytes: &[u8]) -> u64 {
+            let old = self.t.child(ROOT_INO, name);
+            let ino = old.unwrap_or_else(|| {
+                let i = self.t.alloc(Kind::File);
+                self.t.attach(i, ROOT_INO, name);
+                i
+            });
+            let st = match self.t.inodes[&ino].staged.clone() {
+                Some(st) => st,
+                None => self.t.new_staged().unwrap(),
+            };
+            st.set_len(0).unwrap();
+            st.write_all_at(bytes, 0).unwrap();
+            let i = self.t.inodes.get_mut(&ino).unwrap();
+            i.staged = Some(st);
+            i.size = bytes.len() as u64;
+            i.dirty.content = true;
+            i.wrote();
+            self.t.touch();
+            self.t.note_place(ino);
+            ino
+        }
+
+        /// The process dies, and a start takes up what it left; how many
+        /// files that was.
+        fn crash(&mut self) -> usize {
+            let paths = Paths::at(self._dir.path());
+            let t = Tree::new(paths.staging(), paths.local());
+            std::mem::forget(std::mem::replace(&mut self.t, t));
+            self.restart();
+            self.refresh();
+            let me = self.keys.key();
+            let sp = self.core.spaces[&self.space].space.as_ref().unwrap();
+            let own = |e: &EntryId| sp.entry(e).is_some_and(|x| sp.device_of(x) == me);
+            let shown = self.t.inodes.values().flat_map(|i| &i.seen);
+            let own: HashSet<EntryId> = shown.copied().filter(own).collect();
+            let store = FsStore::open(paths.blobs(), cardinal_blob::Fsync::Never).unwrap();
+            let same = |c: &Content, at: &std::path::Path| same_content(&store, c, at);
+            self.t.take_up(&own, same).unwrap()
+        }
+
+        /// Commits with the content of every staging file read as it is.
+        fn commit_staged(&mut self) {
+            let each = to_encode(&self.t);
+            let read = |(ino, gen, st, _): ToEncode| {
+                (ino, gen, Content::Inline(std::fs::read(st.path()).unwrap()))
+            };
+            let encoded = each.into_iter().map(read).collect();
+            write_pending(&mut self.core, &mut self.t, &self.space, encoded).unwrap();
+        }
+
+        fn staged(&self, name: &str) -> Vec<u8> {
+            let ino = self.t.child(ROOT_INO, name).expect(name);
+            let st = self.t.inodes[&ino].staged.as_ref().expect("staged");
+            std::fs::read(st.path()).unwrap()
+        }
+    }
+
+    /// Review of 2026-12-21, finding 4: a program writes and flushes, the
+    /// commit reads that, and the program writes and flushes again before
+    /// the entry is there. The second write was promised too.
+    #[test]
+    fn a_flush_during_a_commit_survives_a_crash_after_it() {
+        // with what was said after the commit, and with a crash before it
+        for said in [true, false] {
+            let mut fx = Fx::new();
+            let ino = fx.stage("mail.db", b"v0");
+            fx.commit_staged();
+            fx.refresh();
+            let node = fx.node(ino);
+            fx.stage("mail.db", b"transaction 1");
+            fx.t.flushed(ino).unwrap();
+            let gen = fx.t.inodes[&ino].write_gen;
+            fx.stage("mail.db", b"transaction 2");
+            fx.t.flushed(ino).unwrap();
+            // the burst has run its length: committed as it was read
+            fx.t.inodes.get_mut(&ino).unwrap().first_write = Instant::now().checked_sub(MAX_BURST);
+            let read = Content::Inline(b"transaction 1".to_vec());
+            match said {
+                true => drop(
+                    write_pending(&mut fx.core, &mut fx.t, &fx.space, vec![(ino, gen, read)])
+                        .unwrap(),
+                ),
+                false => drop(fx.remote(files::set_content(node, &read))),
+            }
+            assert_eq!(fx.versions(&node), vec![b"transaction 1".to_vec()]);
+            assert_eq!(fx.crash(), 1, "said {said}");
+            assert_eq!(fx.staged("mail.db"), b"transaction 2");
+            fx.commit_staged();
+            // written over what this device wrote before it: no conflict
+            assert_eq!(fx.versions(&node), vec![b"transaction 2".to_vec()]);
+            assert_eq!(fx.names(), ["mail.db"]);
+        }
+    }
+
+    /// Finding 3: what an entry that was not accepted carried is on this
+    /// device, whatever happens to the service.
+    #[test]
+    fn what_waits_after_a_refusal_survives_a_crash() {
+        let mut fx = Fx::new();
+        let ino = fx.stage("kept.txt", b"what the person wrote");
+        let w = fx.t.inodes[&ino].as_written();
+        fx.t.refused.insert(ino, w);
+        fx.commit_staged();
+        let tree = Mutex::new(std::mem::replace(
+            &mut fx.t,
+            Tree::new(PathBuf::new(), PathBuf::new()),
+        ));
+        keep_waiting(&tree, false);
+        fx.t = tree.into_inner().unwrap();
+        assert!(fx.t.inodes[&ino].staged.as_ref().unwrap().is_flushed());
+        assert!(fx.t.waiting(true).is_empty(), "flushed once");
+        assert_eq!(fx.crash(), 1);
+        assert_eq!(fx.staged("kept.txt"), b"what the person wrote");
+        fx.commit_staged();
+        assert_eq!(fx.crash(), 0, "saved: nothing is left");
+        assert_eq!(fx.shown("kept.txt"), b"what the person wrote");
+    }
+
+    /// The place of a staging file says the name the state has, which may
+    /// be one no disk can hold: what is set aside gets one it can.
+    #[test]
+    fn what_is_set_aside_has_a_name_a_disk_can_hold() {
+        let mut fx = Fx::new();
+        let text = Content::Inline(b"theirs".to_vec());
+        fx.remote(files::create_file(ROOT, "a/b.txt", &text, 0o644, None));
+        fx.refresh();
+        assert_eq!(fx.names(), ["a-b.txt"]);
+        fx.stage("a-b.txt", b"half an edit");
+        assert_eq!(fx.crash(), 1);
+        fx.commit_staged();
+        fx.refresh();
+        let mut names = fx.names();
+        names.sort();
+        assert_eq!(names, ["a-b (recovered).txt", "a-b.txt"]);
+        assert_eq!(fx.shown("a-b (recovered).txt"), b"half an edit");
+    }
+
+    /// An edit nobody flushed may have been cut short by the crash: it is
+    /// kept beside the file and changes nothing. One that is saved, in a
+    /// file still open, is nothing to take up.
+    #[test]
+    fn an_edit_that_was_not_flushed_is_set_aside_after_a_crash() {
+        let mut fx = Fx::new();
+        for (name, text) in [("a.txt", "a, whole"), ("b.txt", "b"), ("c.txt", "c")] {
+            let ino = fx.stage(name, text.as_bytes());
+            fx.t.inodes.get_mut(&ino).unwrap().writers = 1;
+        }
+        fx.commit_staged();
+        fx.refresh();
+        fx.stage("a.txt", b"a, cut sh");
+        fx.stage("b.txt", b"");
+        assert_eq!(fx.crash(), 1);
+        assert_eq!(fx.t.recovered, 1);
+        assert_eq!(fx.names(), ["a (recovered).txt", "a.txt", "b.txt", "c.txt"]);
+        assert_eq!(fx.shown("a.txt"), b"a, whole");
+        assert_eq!(fx.staged("a (recovered).txt"), b"a, cut sh");
+        let staging = Paths::at(fx._dir.path()).staging();
+        assert_eq!(std::fs::read_dir(staging).unwrap().count(), 2);
+        // it is a file like any other from here on, under that name
+        fx.commit_staged();
+        fx.refresh();
+        assert_eq!(fx.crash(), 0);
+        assert_eq!(fx.names(), ["a (recovered).txt", "a.txt", "b.txt", "c.txt"]);
+    }
+
+    /// What a folder's listing leaves out would be lost if the folder were
+    /// copied to another space and then deleted here.
+    #[test]
+    fn a_folder_with_something_unreadable_in_it_is_not_whole() {
+        let mut fx = Fx::new();
+        let mkdir = |fx: &mut Fx, under, name| {
+            files::created_node(&fx.remote(files::create_folder(under, name)), 0)
+        };
+        let whole = |fx: &Fx, node| crate::onefolder::whole(&Files::new(fx.sp()), node).is_ok();
+        let trip = mkdir(&mut fx, ROOT, "Trip");
+        let days = mkdir(&mut fx, trip, "Days");
+        let text = Content::Inline(b"x".to_vec());
+        fx.remote(files::create_file(days, "a.txt", &text, 0o644, None));
+        assert!(whole(&fx, trip));
+
+        let kind = NodeKind::Uint(99);
+        let later = fx.remote(SpaceOp::create(kind, days, "later", Record::new()));
+        assert!(!whole(&fx, trip) && !whole(&fx, days));
+        fx.remote(SpaceOp::delete(files::created_node(&later, 0)));
+        assert!(whole(&fx, trip));
+        // a file whose content is of a form this software does not read
+        let file = Record::new().with(files::FILE_CONTENT, 7u32);
+        let kind = NodeKind::Uint(files::FILE);
+        fx.remote(SpaceOp::create(kind, days, "b.txt", file));
+        assert!(!whole(&fx, trip));
+    }
+
+    /// Two folders moved into each other, one here and one elsewhere: the
+    /// tree never holds the loop, which walking up from either would
+    /// follow for ever, and nothing in them is lost.
+    #[test]
+    fn folders_moved_into_each_other_make_no_loop() {
+        let mut fx = Fx::new();
+        let a = fx.t.alloc(Kind::Dir);
+        fx.t.attach(a, ROOT_INO, "a");
+        let b = fx.t.alloc(Kind::Dir);
+        fx.t.attach(b, ROOT_INO, "b");
+        let f = fx.write("f", b"kept");
+        fx.t.detach(f);
+        fx.t.attach(f, a, "f");
+        fx.t.touch();
+        fx.commit();
+        fx.refresh();
+        let (na, nb) = (fx.node(a), fx.node(b));
+        fx.remote(SpaceOp::mv(nb, na, "b"));
+        // here a goes into b, before the other move was shown
+        fx.t.detach(a);
+        fx.t.attach(a, b, "a");
+        fx.t.inodes.get_mut(&a).unwrap().dirty.pos = true;
+        for _ in 0..2 {
+            fx.refresh();
+            assert_eq!(fx.names(), ["a"]);
+            assert_eq!(fx.t.path(b), "a/b");
+            assert_eq!(fx.t.path(f), "a/f");
+            fx.commit();
+        }
+        let st = fx.sp().state();
+        assert_eq!(st.node(&na).unwrap().parent, ROOT);
+        assert_eq!(st.node(&nb).unwrap().parent, na);
+    }
+
     /// The other order: an edit made after the remote one was shown
     /// replaces it, with no conflict.
     #[test]
@@ -1062,9 +1594,10 @@ mod tests {
         assert_eq!(fx.sp().heads().len(), 1);
     }
 
-    /// Editing the main file of a conflict that is shown settles it.
+    /// Editing the main file of a conflict leaves the other version where it
+    /// is, under its name (D383); deleting that one settles it.
     #[test]
-    fn editing_a_shown_conflict_settles_it() {
+    fn editing_the_main_file_leaves_the_copy() {
         let mut fx = Fx::new();
         let ino = fx.write("a.txt", b"v1");
         fx.commit();
@@ -1080,7 +1613,13 @@ mod tests {
         assert_eq!(fx.versions(&node).len(), 2);
         fx.write("a.txt", b"merged");
         fx.commit();
-        assert_eq!(fx.versions(&node), vec![b"merged".to_vec()]);
+        fx.refresh();
+        let both = vec![b"remote".to_vec(), b"merged".to_vec()];
+        assert_eq!(fx.versions(&node), both);
+        assert_eq!(fx.shown("a.txt"), b"merged");
+        let copy = fx.copies("a.txt").remove(0);
+        fx.delete(&copy);
+        fx.commit();
         fx.refresh();
         assert_eq!(fx.names(), vec!["a.txt".to_string()]);
     }
@@ -1156,19 +1695,75 @@ mod tests {
         std::fs::remove_file(gone.path()).unwrap();
         let kept = fx.t.new_staged().unwrap();
         kept.write_all_at(b"kept", 0).unwrap();
-        let secret = {
-            let sp = fx.sp();
-            let key = sp.keyring().get(&sp.current_epoch().unwrap()).unwrap();
-            ConvergenceSecret::from_epoch_key(key.bytes())
-        };
+        let secrets = Secrets::of(fx.sp()).unwrap();
         let store = FsStore::open(
             fx._dir.path().join("test-blobs"),
             cardinal_blob::Fsync::Never,
         )
         .unwrap();
-        let out = encode_all(vec![(1, 1, gone), (2, 1, kept)], &secret, &store).unwrap();
+        let both = vec![(1, 1, gone, None), (2, 1, kept, None)];
+        let out = encode_all(both, &secrets, &store).unwrap();
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].0, 2);
+    }
+
+    /// `blobs.md#encryption`: after a rotation, an edit of a large file
+    /// keeps the references of the chunks it did not change, so only what
+    /// changed is stored and sent, and so does the next edit, made in the
+    /// new epoch.
+    #[test]
+    fn an_edit_after_a_rotation_stores_only_what_changed() {
+        let mut fx = Fx::new();
+        let store = FsStore::open(
+            fx._dir.path().join("test-blobs"),
+            cardinal_blob::Fsync::Never,
+        )
+        .unwrap();
+        let mut data: Vec<u8> = (0..8u64 << 20)
+            .map(|i| (i.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 29) as u8)
+            .collect();
+        let f = fx.write("big.bin", b"");
+        // the commit's encoding, as `commit` does it, and the entry
+        let commits = |fx: &mut Fx, data: &[u8]| -> u64 {
+            let st = fx.t.new_staged().unwrap();
+            st.write_all_at(data, 0).unwrap();
+            let i = fx.t.inodes.get_mut(&f).unwrap();
+            i.staged = Some(st);
+            i.size = data.len() as u64;
+            i.dirty.content = true;
+            i.wrote();
+            let before = store.usage().bytes;
+            let secrets = Secrets::of(fx.sp()).unwrap();
+            let encoded = encode_all(to_encode(&fx.t), &secrets, &store).unwrap();
+            assert_eq!(encoded.len(), 1);
+            let n = write_pending(&mut fx.core, &mut fx.t, &fx.space, encoded).unwrap();
+            assert_eq!(n.len(), 1);
+            fx.t.inodes.get_mut(&f).unwrap().staged = None;
+            store.usage().bytes - before
+        };
+        let first = commits(&mut fx, &data);
+        let epoch = fx.sp().current_epoch();
+        fx.new_identity_key();
+        assert!(fx.core.rotate_if_due(&fx.space).unwrap().is_some());
+        assert_ne!(fx.sp().current_epoch(), epoch);
+        data[3 << 20] ^= 0xff;
+        let after_rotation = commits(&mut fx, &data);
+        data[5 << 20] ^= 0xff;
+        let next = commits(&mut fx, &data);
+        eprintln!("stored: first {first}, after a rotation {after_rotation}, next {next}");
+        assert!(first >= 8 << 20);
+        // a chunk or two, and the index
+        assert!(after_rotation < 1 << 20, "{after_rotation}");
+        assert!(next < 1 << 20, "{next}");
+        // and it reads back as written
+        let Some(Content::Blob(r)) = fx.t.inodes[&f].content.clone() else {
+            panic!("a blob");
+        };
+        let r = was_blob(&Some(Content::Blob(r))).unwrap();
+        let back = cardinal_blob::BlobReader::new(&store, &NoFetch, r)
+            .read_range(0, data.len())
+            .unwrap();
+        assert!(back == data);
     }
 
     /// The same with the edit applied to the tree before the delete: the
@@ -1981,6 +2576,316 @@ mod tests {
         assert!(!me.t.has_committable());
     }
 
+    impl Fx {
+        /// `a.txt` in as many versions as `texts`, the last one shown under
+        /// that name; its node.
+        fn in_conflict(&mut self, texts: &[&str]) -> NodeId {
+            let ino = self.write("a.txt", texts[0].as_bytes());
+            self.commit();
+            let node = self.node(ino);
+            for text in &texts[1..] {
+                let c = Content::Inline(text.as_bytes().to_vec());
+                self.remote(beside(files::set_content(node, &c)));
+            }
+            self.refresh();
+            assert_eq!(self.names().len(), texts.len());
+            assert_eq!(self.all_shown(), sorted_texts(texts));
+            node
+        }
+
+        /// The names of the conflict copies of `name`.
+        fn copies(&self, name: &str) -> Vec<String> {
+            let (stem, _) = name.rsplit_once('.').unwrap();
+            let copy = format!("{stem} (conflict, ");
+            let mut names = self.names();
+            names.retain(|n| n.starts_with(&copy));
+            names
+        }
+
+        fn delete(&mut self, name: &str) {
+            let ino = self.t.child(ROOT_INO, name).expect(name);
+            self.t.remove(ino);
+            self.t.touch();
+        }
+
+        fn all_shown(&self) -> Vec<String> {
+            let text = |n: &String| String::from_utf8(self.shown(n)).unwrap();
+            let mut all: Vec<String> = self.names().iter().map(text).collect();
+            all.sort();
+            all
+        }
+
+        fn is_deleted(&self, node: &NodeId) -> bool {
+            self.sp().state().node(node).unwrap().deleted
+        }
+    }
+
+    fn sorted_texts(texts: &[&str]) -> Vec<String> {
+        let mut all: Vec<String> = texts.iter().map(|t| t.to_string()).collect();
+        all.sort();
+        all
+    }
+
+    /// Review of 2026-12-21, finding 6: deleting `doc.txt` deleted the
+    /// other versions with it. Each name is one version, and deleting it
+    /// drops that one.
+    #[test]
+    fn deleting_a_version_of_a_file_in_conflict_drops_that_one_only() {
+        for texts in [&["one", "two"][..], &["one", "two", "three", "four"][..]] {
+            for gone in 0..texts.len() {
+                let mut fx = Fx::new();
+                let node = fx.in_conflict(texts);
+                let names = fx.names();
+                let name = names.iter().find(|n| fx.shown(n) == texts[gone].as_bytes());
+                let name = name.unwrap().clone();
+                assert_eq!(name == "a.txt", gone == texts.len() - 1);
+                fx.delete(&name);
+                let mut left: Vec<&str> = texts.to_vec();
+                left.remove(gone);
+                // what is left goes by the names it had until it is saved
+                fx.refresh();
+                assert!(!fx.names().contains(&name));
+                assert_eq!(fx.all_shown(), sorted_texts(&left));
+                assert_eq!(fx.commit(), 1, "one entry");
+                assert_eq!(fx.all_shown(), sorted_texts(&left));
+                assert_eq!(fx.versions(&node).len(), left.len());
+                assert!(!fx.is_deleted(&node) && !fx.t.has_pending());
+                // the last of them in log order has the name
+                assert_eq!(fx.shown("a.txt"), left.last().unwrap().as_bytes());
+                assert_eq!(fx.copies("a.txt").len(), left.len() - 1);
+                // and an edit of it leaves the rest where they are
+                let names = fx.names();
+                fx.write("a.txt", b"merged");
+                fx.commit();
+                fx.refresh();
+                left.pop();
+                left.push("merged");
+                assert_eq!(fx.shown("a.txt"), b"merged");
+                assert_eq!(fx.all_shown(), sorted_texts(&left));
+                assert_eq!(fx.names(), names);
+            }
+        }
+    }
+
+    /// D383. The file and a copy of it, both saved in one burst: each
+    /// replaces its own version, and the third stays. The names stay too,
+    /// and nothing is written twice.
+    #[test]
+    fn a_file_and_its_copy_saved_at_once_replace_their_own_versions() {
+        let mut fx = Fx::new();
+        let node = fx.in_conflict(&["one", "two", "three"]);
+        let names = fx.names();
+        let copy = names.iter().find(|n| fx.shown(n) == b"one").unwrap();
+        fx.write("a.txt", b"three, on");
+        fx.write(copy, b"one, on");
+        fx.commit();
+        for _ in 0..2 {
+            assert_eq!(fx.names(), names);
+            assert_eq!(fx.shown("a.txt"), b"three, on");
+            assert_eq!(fx.shown(copy), b"one, on");
+            assert_eq!(fx.versions(&node).len(), 3);
+            assert!(!fx.t.has_pending());
+            assert_eq!(fx.commit(), 0);
+            fx.refresh();
+        }
+    }
+
+    /// D383. A copy being changed here while its version is saved over, or
+    /// deleted, or the whole file is, on another device: what was written
+    /// is there, and so is what came.
+    #[test]
+    fn a_copy_changed_here_is_kept_whatever_happened_elsewhere() {
+        for what in ["saved", "deleted", "the file deleted"] {
+            let mut fx = Fx::new();
+            let node = fx.in_conflict(&["one", "two"]);
+            let copy = fx.copies("a.txt").remove(0);
+            fx.write(&copy, b"mine");
+            let gone = Files::new(fx.sp()).content(&node)[0].id();
+            let theirs = Content::Inline(b"theirs".to_vec());
+            let ops = {
+                let files = Files::new(fx.sp());
+                match what {
+                    "saved" => files.replace_copy(&node, gone, &theirs),
+                    "deleted" => files.without_versions(&node, |v| *v == gone, None),
+                    _ => vec![SpaceOp::delete(node)],
+                }
+            };
+            fx.core.write_entry(&fx.space, ops).unwrap();
+            fx.refresh();
+            assert!(fx.all_shown().contains(&"mine".to_owned()), "{what}");
+            fx.commit();
+            fx.refresh();
+            let want: &[&str] = match what {
+                "saved" => &["mine", "theirs", "two"],
+                "deleted" => &["mine", "two"],
+                _ => &["mine"],
+            };
+            assert_eq!(fx.all_shown(), sorted_texts(want), "{what}");
+            assert!(!fx.t.has_pending(), "{what}");
+            if what != "the file deleted" {
+                assert_eq!(fx.shown("a.txt"), b"two", "{what}");
+            }
+        }
+    }
+
+    /// D383. A copy saved elsewhere is the same file here still, with what
+    /// was saved: a program that has it open goes on with it.
+    #[test]
+    fn a_copy_saved_elsewhere_is_the_same_file_here() {
+        let mut fx = Fx::new();
+        let node = fx.in_conflict(&["one", "two"]);
+        let copy = fx.copies("a.txt").remove(0);
+        let ino = fx.t.child(ROOT_INO, &copy).unwrap();
+        let ops = {
+            let files = Files::new(fx.sp());
+            let was = files.content(&node)[0].id();
+            files.replace_copy(&node, was, &Content::Inline(b"theirs".to_vec()))
+        };
+        fx.core.write_entry(&fx.space, ops).unwrap();
+        fx.refresh();
+        assert_eq!(fx.t.child(ROOT_INO, &copy), Some(ino));
+        assert_eq!(fx.shown(&copy), b"theirs");
+        fx.write(&copy, b"theirs, on");
+        fx.commit();
+        fx.refresh();
+        assert_eq!(fx.t.child(ROOT_INO, &copy), Some(ino));
+        assert_eq!(fx.all_shown(), sorted_texts(&["theirs, on", "two"]));
+    }
+
+    /// D383. A copy saved and flushed, and then a crash: the save is one of
+    /// that copy after the next start, as it is for a file.
+    #[test]
+    fn a_copy_saved_before_a_crash_is_taken_up() {
+        for flushed in [true, false] {
+            let mut fx = Fx::new();
+            fx.in_conflict(&["one", "two"]);
+            let copy = fx.copies("a.txt").remove(0);
+            let ino = fx.stage(&copy, b"one, on");
+            if flushed {
+                fx.t.flushed(ino).unwrap();
+            }
+            assert_eq!(fx.crash(), 1);
+            let aside = files::name_with(&copy, "recovered");
+            let at = if flushed { &copy } else { &aside };
+            assert_eq!(fx.staged(at), b"one, on");
+            fx.commit_staged();
+            fx.refresh();
+            assert_eq!(fx.shown("a.txt"), b"two");
+            assert_eq!(fx.shown(at), b"one, on");
+            assert_eq!(fx.names().len(), if flushed { 2 } else { 3 });
+        }
+    }
+
+    /// Ops that belong in one entry are not split between two.
+    #[test]
+    fn a_save_is_one_entry_with_what_it_leaves() {
+        let node = [1; 16];
+        let body = Content::Inline(vec![7; 900]);
+        let ops: Vec<SpaceOp> = (0..400).map(|_| files::set_content(node, &body)).collect();
+        // three belong together, every seven
+        let tied: HashSet<usize> = (0..400).filter(|k| matches!(k % 7, 1 | 2)).collect();
+        let batches = split_tied(ops, &tied);
+        assert!(batches.len() > 3);
+        let mut at = 0;
+        for b in &batches {
+            assert!(!tied.contains(&at), "split at {at}");
+            let size: usize = b.iter().map(|o| o.record().encode().len() + 8).sum();
+            assert!(size <= MAX_ENTRY_OPS_BYTES);
+            at += b.len();
+        }
+        assert_eq!(at, 400);
+        // more than an entry holds is split all the same
+        let ops: Vec<SpaceOp> = (0..200).map(|_| files::set_content(node, &body)).collect();
+        let tied: HashSet<usize> = (1..200).collect();
+        let all: usize = split_tied(ops, &tied).iter().map(Vec::len).sum();
+        assert_eq!(all, 200);
+    }
+
+    /// `rm -r` deletes the names it listed, whatever each stands for: when
+    /// all of them are gone, so is the file, and its folder is empty.
+    #[test]
+    fn deleting_every_version_deletes_the_file() {
+        for backwards in [false, true] {
+            for each_saved in [false, true] {
+                let mut fx = Fx::new();
+                let node = fx.in_conflict(&["one", "two", "three"]);
+                for n in 0..3 {
+                    let mut names = fx.names();
+                    assert_eq!(names.len(), 3 - n);
+                    if backwards {
+                        names.reverse();
+                    }
+                    fx.delete(&names[0]);
+                    if each_saved {
+                        fx.commit();
+                    }
+                    fx.refresh();
+                }
+                fx.commit();
+                fx.refresh();
+                assert!(fx.is_deleted(&node));
+                assert!(fx.names().is_empty() && !fx.t.has_pending());
+            }
+        }
+    }
+
+    /// A copy moved onto the file takes its place: the version that was
+    /// there is dropped, and a third one stays.
+    #[test]
+    fn a_version_chosen_replaces_the_one_shown_and_no_other() {
+        let mut fx = Fx::new();
+        let node = fx.in_conflict(&["one", "two", "three"]);
+        let copies = fx.copies("a.txt");
+        let copy = copies.iter().find(|n| fx.shown(n) == b"one").unwrap();
+        let main = fx.t.child(ROOT_INO, "a.txt").unwrap();
+        let copy = fx.t.child(ROOT_INO, copy).unwrap();
+        fx.t.choose(main, copy);
+        fx.t.touch();
+        fx.refresh();
+        assert_eq!(fx.names().len(), 2);
+        fx.commit();
+        assert_eq!(fx.shown("a.txt"), b"one");
+        assert_eq!(fx.all_shown(), ["one", "two"]);
+        assert_eq!(fx.versions(&node), [b"two".to_vec(), b"one".to_vec()]);
+    }
+
+    /// Deleting a copy in the burst that changed the file itself takes
+    /// nothing from the change.
+    #[test]
+    fn a_change_and_the_delete_of_a_copy_in_one_burst_are_both_kept() {
+        let mut fx = Fx::new();
+        let node = fx.in_conflict(&["one", "two"]);
+        fx.write("a.txt", b"two, with the best of one");
+        let copy = fx.copies("a.txt").remove(0);
+        fx.delete(&copy);
+        fx.commit();
+        fx.refresh();
+        assert_eq!(fx.versions(&node), [b"two, with the best of one".to_vec()]);
+        assert_eq!(fx.names(), ["a.txt"]);
+        assert!(!fx.t.has_pending());
+    }
+
+    /// A version that arrives after the person looked is dropped by
+    /// nothing they did.
+    #[test]
+    fn a_version_nobody_saw_is_not_dropped() {
+        for main in [true, false] {
+            let mut fx = Fx::new();
+            let node = fx.in_conflict(&["one", "two"]);
+            let name = match main {
+                true => "a.txt".to_owned(),
+                false => fx.copies("a.txt").remove(0),
+            };
+            fx.delete(&name);
+            let new = Content::Inline(b"new".to_vec());
+            fx.remote(beside(files::set_content(node, &new)));
+            fx.commit();
+            fx.refresh();
+            let left = if main { "one" } else { "two" };
+            assert_eq!(fx.all_shown(), sorted_texts(&[left, "new"]));
+        }
+    }
+
     /// S5. A commit that cannot write its entry leaves a settled conflict
     /// to be written again, as it leaves a delete.
     #[test]
@@ -1999,8 +2904,8 @@ mod tests {
         fx.refresh();
         assert_eq!(fx.versions(&node).len(), 2);
         // The person removes the conflict copy: the version shown stays.
-        fx.t.settle.insert(node, None);
-        fx.t.touch();
+        let copy = fx.copies("a.txt").remove(0);
+        fx.delete(&copy);
         fx.core.break_log_for_test(&fx.space);
         let failed = write_pending(&mut fx.core, &mut fx.t, &fx.space, Vec::new());
         assert!(failed.is_err());
@@ -2030,7 +2935,9 @@ mod tests {
         assert_eq!(me.versions(&node).len(), 2);
         // What a rename of the copy onto the file would leave, had the
         // view not refused it, and a new file in the same burst.
-        me.t.settle.insert(node, None);
+        let (main, copy) = (hers, me.copies("hers.txt").remove(0));
+        let copy = me.t.child(ROOT_INO, &copy).unwrap();
+        me.t.choose(main, copy);
         let new = me.write("new.txt", b"new");
         let before = me.sp().dag().len();
         assert_eq!(me.commit(), 1);
@@ -2090,8 +2997,6 @@ mod tests {
     /// empty would delete what another application keeps there.
     #[test]
     fn a_folder_that_holds_what_is_not_shown_is_not_empty() {
-        use cardinal_encoding::Record;
-        use cardinal_space::NodeKind;
         let mut fx = Fx::new();
         let made = fx.remote(files::create_folder(ROOT, "F"));
         let f = files::created_node(&made, 0);

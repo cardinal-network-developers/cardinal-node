@@ -1,4 +1,4 @@
-//! `cardinal speedtest`: measures the encrypted link to one of the
+//! `cardinal2 speedtest`: measures the encrypted link to one of the
 //! person's own devices, with no disk involved: round trips, then about
 //! 10 s of receiving and 10 s of sending.
 //!
@@ -68,11 +68,11 @@ const WINDOW: Duration = Duration::from_secs(600);
 const GRACE: Duration = Duration::from_secs(15);
 
 /// How long each data phase lasts: 10 s, or
-/// `CARDINAL_TEST_SPEEDTEST_MS` (tests).
+/// `CARDINAL2_TEST_SPEEDTEST_MS` (tests).
 pub fn phase() -> Duration {
     static PHASE: OnceLock<Duration> = OnceLock::new();
     *PHASE.get_or_init(|| {
-        std::env::var("CARDINAL_TEST_SPEEDTEST_MS")
+        std::env::var("CARDINAL2_TEST_SPEEDTEST_MS")
             .ok()
             .and_then(|v| v.parse().ok())
             .filter(|ms| *ms > 0)
@@ -81,10 +81,10 @@ pub fn phase() -> Duration {
     })
 }
 
-/// Whether this device offers the service. `CARDINAL_TEST_NO_SPEEDTEST`
+/// Whether this device offers the service. `CARDINAL2_TEST_NO_SPEEDTEST`
 /// makes it answer like a device without it (tests).
 pub fn offered() -> bool {
-    std::env::var_os("CARDINAL_TEST_NO_SPEEDTEST").is_none()
+    std::env::var_os("CARDINAL2_TEST_NO_SPEEDTEST").is_none()
 }
 
 fn data_message() -> &'static [u8] {
@@ -335,7 +335,7 @@ impl Measured {
 /// Runs a speed test with the device whose session is `s` (named `name`
 /// in messages).
 pub async fn run(s: &Session, name: &str) -> anyhow::Result<Measured> {
-    let older = || anyhow::anyhow!("{name} runs an older version without speedtest");
+    let older = || anyhow::anyhow!("{name} speaks something this app doesn't: no speedtest");
     let mut st = s.open_stream(service(), Priority::Interactive)?;
     st.send_message(&msg(HELLO).with(1, 1u64).into()).await?;
     let reply = match tokio::time::timeout(Duration::from_secs(10), recv(&mut st)).await {

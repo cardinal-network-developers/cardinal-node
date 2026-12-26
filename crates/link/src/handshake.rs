@@ -16,7 +16,42 @@ use zeroize::Zeroizing;
 use crate::packet::{self, init, resp, INITIATION_LEN, RESPONSE_LEN};
 
 /// The protocol label hashed into the initial chaining key.
-pub const LABEL: &[u8] = b"cardinal 1 handshake";
+pub const LABEL: &[u8] = b"cardinal 2 handshake";
+
+/// What a line's handshake is written under: the label hashed into the
+/// initial chaining key, the context of its `derive("handshake", ...)`,
+/// and the label of its mac1 key. This line's are the specification's;
+/// Cardinal 0.1's, the line before the fresh start, differ only in naming
+/// `cardinal 1` and in ending where the proof of D336 now is, and are used
+/// only to tell a device of 0.1 apart ([`crate::line1`]).
+pub(crate) struct Line {
+    pub(crate) label: &'static [u8],
+    pub(crate) context: &'static str,
+    pub(crate) mac1: &'static [u8],
+    /// Whether an initiation ends with the encrypted empty payload that
+    /// proves who sent it (step 8, D336). 0.1's has mac1 in that place, and
+    /// 16 zero bytes after it.
+    pub(crate) proves: bool,
+}
+
+/// This line's.
+pub(crate) const LINE_2: Line = Line {
+    label: LABEL,
+    context: Purpose::Handshake.context(),
+    mac1: packet::MAC1_LABEL,
+    proves: true,
+};
+
+/// Cardinal 0.1's.
+pub(crate) const LINE_1: Line = Line {
+    label: b"cardinal 1 handshake",
+    context: "cardinal 1 handshake",
+    mac1: b"cardinal 1 mac1",
+    proves: false,
+};
+
+/// Where mac1 starts in an initiation of 0.1.
+pub(crate) const LINE_1_MAC1: usize = init::PROOF;
 
 /// Why a handshake message was rejected. Rejections are silent on the wire.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,15 +76,34 @@ pub(crate) struct SymmetricState {
     ck: Zeroizing<[u8; 32]>,
     h: [u8; 32],
     k: Option<Zeroizing<[u8; 32]>>,
+    context: &'static str,
 }
 
 impl SymmetricState {
     fn new() -> SymmetricState {
-        let ck = hash(LABEL);
+        SymmetricState::of(&LINE_2)
+    }
+
+    fn of(line: &Line) -> SymmetricState {
+        let ck = hash(line.label);
         SymmetricState {
             ck: Zeroizing::new(ck),
             h: ck,
             k: None,
+            context: line.context,
+        }
+    }
+
+    /// `derive("handshake", parts)` under this line's context.
+    fn derive(&self, parts: &[&[u8]], out: &mut [u8]) {
+        if self.context == Purpose::Handshake.context() {
+            derive_into_parts(Purpose::Handshake, parts, out);
+        } else {
+            let mut h = blake3::Hasher::new_derive_key(self.context);
+            for p in parts {
+                h.update(p);
+            }
+            h.finalize_xof().fill(out);
         }
     }
 
@@ -62,7 +116,7 @@ impl SymmetricState {
     /// `k = o[32..]`.
     fn mix_key(&mut self, x: &[u8]) {
         let mut o = Zeroizing::new([0u8; 64]);
-        derive_into_parts(Purpose::Handshake, &[&self.ck[..], x], &mut o[..]);
+        self.derive(&[&self.ck[..], x], &mut o[..]);
         self.ck.copy_from_slice(&o[..32]);
         let mut k = Zeroizing::new([0u8; 32]);
         k.copy_from_slice(&o[32..]);
@@ -104,7 +158,7 @@ impl SymmetricState {
 
     fn split(&self) -> Keys {
         let mut o = Zeroizing::new([0u8; 64]);
-        derive_into_parts(Purpose::Handshake, &[&self.ck[..], b"split"], &mut o[..]);
+        self.derive(&[&self.ck[..], b"split"], &mut o[..]);
         let mut i2r = Zeroizing::new([0u8; 32]);
         let mut r2i = Zeroizing::new([0u8; 32]);
         i2r.copy_from_slice(&o[..32]);
@@ -168,7 +222,7 @@ pub struct PendingInitiation {
 }
 
 impl PendingInitiation {
-    /// The initiation packet (mac2 is zero).
+    /// The initiation packet.
     pub fn packet(&self) -> &[u8; INITIATION_LEN] {
         &self.packet
     }
@@ -184,7 +238,7 @@ impl PendingInitiation {
     }
 }
 
-/// Builds an initiation (initiator steps 1–7).
+/// Builds an initiation (initiator steps 1–8).
 ///
 /// `ephemeral` is the ephemeral private key, `random_hint` the hint used
 /// when there is no secret, and `encaps` performs the ML-KEM encapsulation.
@@ -194,7 +248,18 @@ pub fn initiate(
     random_hint: [u8; 3],
     encaps: impl FnOnce(&KemPublicKey) -> Encapsulation,
 ) -> Result<PendingInitiation, HandshakeError> {
-    let mut s = SymmetricState::new();
+    initiate_on(&LINE_2, p, ephemeral, random_hint, encaps)
+}
+
+/// [`initiate`] as `line` has it.
+pub(crate) fn initiate_on(
+    line: &Line,
+    p: &InitiationParams<'_>,
+    ephemeral: &[u8; 32],
+    random_hint: [u8; 3],
+    encaps: impl FnOnce(&KemPublicKey) -> Encapsulation,
+) -> Result<PendingInitiation, HandshakeError> {
+    let mut s = SymmetricState::of(line);
     let counter = p.counter.to_le_bytes();
     // 1.
     s.mix_hash(&p.remote_x25519);
@@ -225,6 +290,8 @@ pub fn initiate(
     let enc_static = s.encrypt(&p.local.public_key().x25519()[..]);
     // 7.
     s.mix_dh(p.local.x25519(), &p.remote_x25519)?;
+    // 8.
+    let proof = line.proves.then(|| s.encrypt(&[]));
 
     let mut pkt = Box::new([0u8; INITIATION_LEN]);
     pkt[0] = packet::TYPE_INITIATION;
@@ -233,11 +300,18 @@ pub fn initiate(
     pkt[init::COUNTER..init::COUNTER + 8].copy_from_slice(&counter);
     pkt[init::EPHEMERAL..init::EPHEMERAL + 32].copy_from_slice(&e_pub);
     pkt[init::KEM_CT..init::STATIC].copy_from_slice(&ct);
-    pkt[init::STATIC..init::MAC1].copy_from_slice(&enc_static);
-    packet::seal_macs(
+    pkt[init::STATIC..init::PROOF].copy_from_slice(&enc_static);
+    let mac1_at = match proof {
+        Some(proof) => {
+            pkt[init::PROOF..init::MAC1].copy_from_slice(&proof);
+            init::MAC1
+        }
+        None => LINE_1_MAC1,
+    };
+    packet::seal_mac1(
         &mut pkt[..],
-        init::MAC1,
-        &packet::mac1_key(&p.remote_x25519),
+        mac1_at,
+        &packet::mac1_key_under(line.mac1, &p.remote_x25519),
     );
     Ok(PendingInitiation {
         state: s,
@@ -300,7 +374,8 @@ pub fn finish_initiation(
     })
 }
 
-/// A decrypted initiation, before the responder replies.
+/// A decrypted initiation whose sender proved to hold the static key it
+/// names, before the responder replies.
 pub struct ReceivedInitiation {
     state: SymmetricState,
     /// The initiator's X25519 static key.
@@ -309,7 +384,7 @@ pub struct ReceivedInitiation {
     pub initiator_ephemeral: [u8; 32],
     /// The initiator's index.
     pub sender_index: u32,
-    /// The counter (not yet trustworthy; see `link.md`).
+    /// The counter: the initiator's own, though it may be one used before.
     pub counter: u64,
     /// Which candidate secret matched, if any (an index into the slice
     /// passed to [`receive_initiation`]).
@@ -318,8 +393,10 @@ pub struct ReceivedInitiation {
     pub initiation_kem: bool,
 }
 
-/// Decrypts an initiation (responder side of initiator steps 1–7). mac1
-/// must already have been checked.
+/// Decrypts an initiation (responder side of initiator steps 1–8). mac1
+/// must already have been checked. Everything before step 8 can be made by
+/// whoever knows both public keys, so nothing may follow from an initiation
+/// this refuses: no answer, and nothing kept (`link.md#handshake`).
 ///
 /// `accept` says whether a static key is acceptable without a secret.
 /// `secrets` are the candidate secrets (invitations, tokens); only those
@@ -354,7 +431,7 @@ pub fn receive_initiation(
         s.mix_key(&ss[..]);
     }
     s.mix_dh(local.x25519(), &e)?;
-    let enc_static = &packet[init::STATIC..init::MAC1];
+    let enc_static = &packet[init::STATIC..init::PROOF];
 
     let mut found: Option<(SymmetricState, [u8; 32], Option<usize>)> = None;
     // Without a secret first.
@@ -389,6 +466,10 @@ pub fn receive_initiation(
     }
     let (mut t, initiator_static, secret) = found.ok_or(HandshakeError::Rejected)?;
     t.mix_dh(local.x25519(), &initiator_static)?;
+    let proof = t.decrypt(&packet[init::PROOF..init::MAC1])?;
+    if !proof.is_empty() {
+        return Err(HandshakeError::Malformed);
+    }
     Ok(ReceivedInitiation {
         state: t,
         initiator_static,
@@ -430,12 +511,94 @@ pub fn respond(
     pkt[resp::EPHEMERAL..resp::EPHEMERAL + 32].copy_from_slice(&f_pub);
     pkt[resp::KEM_CT..resp::EMPTY].copy_from_slice(&ct);
     pkt[resp::EMPTY..resp::MAC1].copy_from_slice(&empty);
-    packet::seal_macs(
+    packet::seal_mac1(
         &mut pkt[..],
         resp::MAC1,
         &packet::mac1_key(&r.initiator_static),
     );
     Ok((s.split(), pkt))
+}
+
+/// An initiation whose ephemeral key is the point 0, of small order: the
+/// Diffie-Hellman of step 4 gives zeros whatever the responder's key is, and
+/// everything after is made to fit that, so that only the check refuses it.
+/// For the test vectors.
+#[cfg(test)]
+pub(crate) fn with_a_zero_ephemeral(
+    p: &InitiationParams<'_>,
+    encaps: impl FnOnce(&KemPublicKey) -> Encapsulation,
+) -> Box<[u8; INITIATION_LEN]> {
+    let mut s = SymmetricState::new();
+    let counter = p.counter.to_le_bytes();
+    s.mix_hash(&p.remote_x25519);
+    s.mix_hash(&counter);
+    s.mix_hash(&[0; 32]);
+    let mut pkt = Box::new([0u8; INITIATION_LEN]);
+    if let Some(kem) = p.remote_kem {
+        let (ct, ss) = encaps(kem);
+        s.mix_hash(&ct);
+        s.mix_key(&ss[..]);
+        pkt[init::KEM_CT..init::STATIC].copy_from_slice(&ct);
+    }
+    s.mix_key(&[0; 32]);
+    let enc_static = s.encrypt(p.local.public_key().x25519());
+    s.mix_dh(p.local.x25519(), &p.remote_x25519)
+        .expect("a key of order");
+    let proof = s.encrypt(&[]);
+    pkt[0] = packet::TYPE_INITIATION;
+    pkt[init::SENDER..init::SENDER + 4].copy_from_slice(&p.sender_index.to_le_bytes());
+    pkt[init::COUNTER..init::COUNTER + 8].copy_from_slice(&counter);
+    pkt[init::STATIC..init::PROOF].copy_from_slice(&enc_static);
+    pkt[init::PROOF..init::MAC1].copy_from_slice(&proof);
+    packet::seal_mac1(
+        &mut pkt[..],
+        init::MAC1,
+        &packet::mac1_key(&p.remote_x25519),
+    );
+    pkt
+}
+
+/// An initiation that names `claimed` as its static key, made by `p.local`,
+/// who does not hold it: all a forger can do, for tests.
+#[doc(hidden)]
+pub fn forge(p: &InitiationParams<'_>, claimed: &[u8; 32]) -> Box<[u8; INITIATION_LEN]> {
+    let mut s = SymmetricState::new();
+    let counter = p.counter.to_le_bytes();
+    s.mix_hash(&p.remote_x25519);
+    s.mix_hash(&counter);
+    let e = X25519Secret::from_bytes(&cardinal_crypto::random_bytes());
+    let e_pub = e.public_key();
+    s.mix_hash(&e_pub);
+    let mut pkt = Box::new([0u8; INITIATION_LEN]);
+    if let Some(kem) = p.remote_kem {
+        let (ct, ss) = kem.encapsulate();
+        s.mix_hash(&ct);
+        s.mix_key(&ss[..]);
+        pkt[init::KEM_CT..init::STATIC].copy_from_slice(&ct);
+    }
+    s.mix_dh(&e, &p.remote_x25519).expect("a key of order");
+    if let Some(secret) = p.secret {
+        let hint = xor3(secret_hint(secret), s.hint_mask());
+        pkt[init::HINT..init::HINT + 3].copy_from_slice(&hint);
+        s.mix_key(secret);
+    }
+    let enc_static = s.encrypt(claimed);
+    // its own key, for want of the one it names
+    s.mix_dh(p.local.x25519(), &p.remote_x25519)
+        .expect("a key of order");
+    let proof = s.encrypt(&[]);
+    pkt[0] = packet::TYPE_INITIATION;
+    pkt[init::SENDER..init::SENDER + 4].copy_from_slice(&p.sender_index.to_le_bytes());
+    pkt[init::COUNTER..init::COUNTER + 8].copy_from_slice(&counter);
+    pkt[init::EPHEMERAL..init::EPHEMERAL + 32].copy_from_slice(&e_pub);
+    pkt[init::STATIC..init::PROOF].copy_from_slice(&enc_static);
+    pkt[init::PROOF..init::MAC1].copy_from_slice(&proof);
+    packet::seal_mac1(
+        &mut pkt[..],
+        init::MAC1,
+        &packet::mac1_key(&p.remote_x25519),
+    );
+    pkt
 }
 
 /// `(initiator-to-responder key, responder-to-initiator key, new ck)`.
@@ -444,6 +607,16 @@ pub type RekeyKeys = (
     Zeroizing<[u8; 32]>,
     Zeroizing<[u8; 32]>,
 );
+
+/// What a restore `prove` signs (`hosts.md#restore`, D350): `derive("restore",
+/// ck')`, `ck'` being the chaining key the mandatory rekey made. Two sessions
+/// joined by someone in the middle never share it, whoever broke their
+/// X25519: each has an ML-KEM exchange of its own.
+pub fn restore_binding(ck: &[u8; 32]) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    derive_into_parts(Purpose::Restore, &[ck], &mut out);
+    out
+}
 
 /// Transport keys and new chaining key after a post-quantum rekey:
 /// 64 bytes of `derive("rekey", ck || ss)` split as the handshake's, and
@@ -555,6 +728,35 @@ mod tests {
         let pending = initiate(&p, &[1u8; 32], [0; 3], |k| k.encapsulate()).unwrap();
         assert!(receive_initiation(&r, pending.packet(), |_| true, &[], false).is_err());
         assert!(receive_initiation(&r, pending.packet(), |_| true, &[], true).is_ok());
+    }
+
+    /// Whoever knows both public keys can make everything up to step 6, and
+    /// the tag of step 8 only with one of the private keys (D336).
+    #[test]
+    fn a_name_without_its_private_key_is_refused() {
+        let i = kp("initiator");
+        let r = kp("responder");
+        let forger = kp("forger");
+        let ipub = *i.public_key().x25519();
+        for secret in [None, Some(&b"a secret both know"[..])] {
+            let p = InitiationParams {
+                local: &forger,
+                remote_x25519: *r.public_key().x25519(),
+                remote_kem: Some(r.public_key().kem()),
+                secret,
+                counter: 1,
+                sender_index: 1,
+            };
+            let secrets: Vec<&[u8]> = secret.into_iter().collect();
+            let forged = forge(&p, &ipub);
+            assert_eq!(
+                receive_initiation(&r, &forged[..], |k| *k == ipub, &secrets, true).err(),
+                Some(HandshakeError::Decrypt)
+            );
+            let p = InitiationParams { local: &i, ..p };
+            let own = initiate(&p, &[1u8; 32], [0; 3], |k| k.encapsulate()).unwrap();
+            assert!(receive_initiation(&r, own.packet(), |k| *k == ipub, &secrets, true).is_ok());
+        }
     }
 
     #[test]

@@ -1,0 +1,144 @@
+```
+[cardinal: Patterns]
+[page: 1]
+[pattern]
+name: Boathouse Throw
+photo: 1
+about: A light blanket in four easy stitches, for the end of a wooden bench.
+craft: Knitting
+size: About 80 cm wide and 122 cm long.
+needles: 4 mm circular needle, 80 cm long
+gauge: 22 sts and 30 rows = 10 cm in Fern, blocked.
+[material]
+what: Any DK yarn
+amount: 7 balls of 50 g / 120 m, sea green
+[material]
+what: 10 stitch markers (optional)
+[stitch]
+short: ssk
+means: Slip 2 sts one at a time as if to knit, then knit them tog.
+[stitch]
+short: k
+means: insert the right needle through the front of the stitch from left to right, wrap the yarn round it and draw it through (not in the pattern)
+[stitch]
+short: p
+means: insert the right needle through the front of the stitch from right to left, wrap the yarn anticlockwise round it and draw it through (not in the pattern)
+[stitch]
+short: yo
+means: bring the yarn over the right needle to make an extra stitch (not in the pattern)
+[stitch]
+short: k2tog
+means: insert the right needle through the next two stitches as if to knit them together and knit them as one (not in the pattern)
+[stitch]
+short: sk2p
+means: slip 1 stitch knitwise, knit 2 stitches together, pass the slipped stitch over the knitted stitches (not in the pattern)
+[stitch pattern: Ribbed Edge]
+repeats: 2 rows
+[row]
+name: Row 1
+side: right side
+words: K1, *p1, k1; rep from * to end.
+[row]
+name: Row 2
+words: P1, *k1, p1; rep from * to end.
+[end stitch pattern]
+[stitch pattern: Fern]
+repeats: 8 rows
+[row]
+name: Row 1
+side: right side
+words: K1, [yo, ssk, k3] 5 (7) times, k1.
+[row]
+name: Row 2 and all WS rows
+side: wrong side
+words: Purl.
+[row]
+name: Row 3
+words: K1, [k1, yo, ssk, k2] 5 (7) times, k1.
+[row]
+name: Row 5
+words: K1, [k2, yo, ssk, k1] 5 (7) times, k1.
+[row]
+name: Row 7
+words: Rep Row 3.
+[row]
+name: Row 8
+words: Purl.
+[end stitch pattern]
+[stitch pattern: Rope Ladder]
+repeats: 4 rows
+[row]
+name: Row 1
+side: right side
+words: P1, k2, yo, sk2p, yo, k2, p1.
+[row]
+name: Rows 2 and 4
+words: K1, p7, k1.
+[row]
+name: Row 3
+words: P1, k7, p1.
+[end stitch pattern]
+[page: 2]
+[stitch pattern: Leaf Panel]
+repeats: 12 rows
+[row]
+name: Row 1
+side: right side
+words: P2, k5, k2tog, yo, k1, yo, ssk, k5, p2.
+[row]
+name: Row 2 and all WS rows
+side: wrong side
+words: K2, p15, k2.
+[row]
+name: Row 3
+words: P2, k4, k2tog, yo, k3, yo, ssk, k4, p2.
+[row]
+name: Row 5
+words: P2, k3, k2tog, yo, k5, yo, ssk, k3, p2.
+[row]
+name: Row 7
+words: P2, k2, k2tog, yo, k7, yo, ssk, k2, p2.
+[row]
+name: Row 9
+words: P2, k1, k2tog, yo, k9, yo, ssk, k1, p2.
+[row]
+name: Row 11
+words: P2, k15, p2.
+[end stitch pattern]
+[row]
+words: Cast on 175 sts.
+[part: First border]
+[repeat 8 times]
+[row]
+words: Work in Ribbed Edge.
+[end repeat]
+[part: Middle]
+[across]
+use: Ribbed Edge, 5 stitches
+use: Fern, 27 stitches, first number, called Side Fern
+use: Rope Ladder, 9 stitches
+use: Leaf Panel, 19 stitches
+use: Rope Ladder, 9 stitches
+use: Fern, 37 stitches, second number, called Middle Fern
+use: Rope Ladder, 9 stitches
+use: Leaf Panel, 19 stitches
+use: Rope Ladder, 9 stitches
+use: Fern, 27 stitches, first number, called Side Fern
+use: Ribbed Edge, 5 stitches
+until: it measures about 120 cm
+ending: Row 12 of Leaf Panel
+[end across]
+[part: Last border]
+[repeat 8 times]
+[row]
+words: Work in Ribbed Edge.
+[end repeat]
+[row]
+words: Bind off in pat.
+[part: Finishing]
+[row]
+words: Weave in ends.
+[row]
+words: Block to size.
+[end]
+```

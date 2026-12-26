@@ -1,6 +1,6 @@
 //! Generates and checks `vectors/encoding.json`.
 //!
-//! Run with `CARDINAL_WRITE_VECTORS=1` to rewrite the file after an
+//! Run with `CARDINAL2_WRITE_VECTORS=1` to rewrite the file after an
 //! intentional change; otherwise the test fails if the file differs from
 //! what this implementation produces.
 
@@ -18,12 +18,16 @@ fn vectors_path(name: &str) -> std::path::PathBuf {
 fn check_or_write(name: &str, value: serde_json::Value) {
     let text = serde_json::to_string_pretty(&value).unwrap() + "\n";
     let path = vectors_path(name);
-    if std::env::var_os("CARDINAL_WRITE_VECTORS").is_some() {
+    if std::env::var_os("CARDINAL2_WRITE_VECTORS").is_some() {
         std::fs::write(&path, text).unwrap();
         return;
     }
-    let existing = std::fs::read_to_string(&path)
-        .unwrap_or_else(|e| panic!("{}: {e}; run with CARDINAL_WRITE_VECTORS=1", path.display()));
+    let existing = std::fs::read_to_string(&path).unwrap_or_else(|e| {
+        panic!(
+            "{}: {e}; run with CARDINAL2_WRITE_VECTORS=1",
+            path.display()
+        )
+    });
     assert!(
         existing == text,
         "{} is out of date with the implementation",

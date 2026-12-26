@@ -6,7 +6,7 @@
 //! ```text
 //! # Cardinal release manifest; verify with manifest.sig.
 //! format = 1
-//! name = "cardinal"
+//! name = "cardinal2"
 //! version = "0.1.0"
 //! commit = "d01c8fc1a2b3"
 //! date = "2026-10-27"
@@ -22,8 +22,17 @@
 //! [`SIGNING_CONTEXT`] followed by the manifest's exact bytes. The context
 //! keeps a release signature from ever being valid for anything else.
 //! Signatures are checked before the manifest is parsed.
+//!
+//! `manifest.sig2` holds a second signature over the manifest's exact
+//! bytes, by a key of SLH-DSA-SHAKE-128s and Ed25519 together, as a
+//! person's root key is (`algorithms/root-1.md`), so that whoever can one
+//! day forge Ed25519 can still not make a release (D350). A binary that
+//! carries the second public key needs both signatures. One that carries
+//! none, as every release before the key was made, neither fetches
+//! `manifest.sig2` nor misses it.
 
 use anyhow::{anyhow, bail, Context};
+use cardinal_crypto::suite::{Algorithm, RootKey, ROOT_PUBLIC_LEN, ROOT_SIGNATURE_LEN};
 
 /// Domain separation prefix for manifest signatures.
 pub const SIGNING_CONTEXT: &[u8] = b"cardinal release manifest v1\n";
@@ -32,6 +41,14 @@ pub const SIGNING_CONTEXT: &[u8] = b"cardinal release manifest v1\n";
 pub const MAX_MANIFEST_LEN: u64 = 64 * 1024;
 /// The largest signature file we will read.
 pub const MAX_SIGNATURE_LEN: u64 = 1024;
+/// The context the second signature is made under.
+pub const SIGNING_CONTEXT_2: &[u8] = b"cardinal release manifest 2";
+/// The largest second signature file we will read: 15,840 hex digits, and
+/// room for white space.
+pub const MAX_SIGNATURE_2_LEN: u64 = 16 * 1024;
+
+/// A second release public key: SLH-DSA-SHAKE-128s, then Ed25519.
+pub type PublicKey2 = [u8; ROOT_PUBLIC_LEN];
 
 /// One downloadable binary.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,6 +107,32 @@ pub fn verify_and_parse(
     })?;
     let text = std::str::from_utf8(manifest).context("manifest is not UTF-8")?;
     Manifest::parse(text)
+}
+
+/// Signs a manifest with the second key: returns the contents of
+/// `manifest.sig2`.
+pub fn sign_2(key: &RootKey, manifest: &[u8]) -> anyhow::Result<String> {
+    let sig = key.sign(SIGNING_CONTEXT_2, manifest)?;
+    Ok(format!("{}\n", hex::encode(sig)))
+}
+
+/// Checks `sig_file` (the contents of `manifest.sig2`) over `manifest`
+/// against the second public key: both its halves.
+pub fn verify_2(public_key: &PublicKey2, manifest: &[u8], sig_file: &[u8]) -> anyhow::Result<()> {
+    let sig = std::str::from_utf8(sig_file)
+        .ok()
+        .and_then(|t| hex::decode(t.trim()).ok())
+        .filter(|s| s.len() == ROOT_SIGNATURE_LEN)
+        .ok_or_else(|| anyhow!("manifest.sig2 is not a {ROOT_SIGNATURE_LEN}-byte hex signature"))?;
+    Algorithm::Root1
+        .verify(public_key, SIGNING_CONTEXT_2, manifest, &sig)
+        .map_err(|_| {
+            anyhow!(
+                "the release manifest's second signature is not valid for this binary's second \
+                 release key ({}); refusing to use it",
+                crate::build_info::key_fingerprint(public_key)
+            )
+        })
 }
 
 fn signing_message(manifest: &[u8]) -> Vec<u8> {
@@ -190,8 +233,9 @@ impl Manifest {
                     },
                     "name" => {
                         let name = want_str(value)?;
-                        if name != "cardinal" {
-                            bail!("manifest is for {name:?}, not cardinal");
+                        // the line's own manifests, never 0.1.x's
+                        if name != crate::LINE {
+                            bail!("manifest is for {name:?}, not {}", crate::LINE);
                         }
                     }
                     "version" => version = Some(want_str(value)?),
@@ -240,7 +284,10 @@ impl Manifest {
 
     /// Renders a manifest in the canonical layout.
     pub fn render(&self) -> String {
-        let mut s = String::from("# Cardinal release manifest; verify with manifest.sig.\nformat = 1\nname = \"cardinal\"\n");
+        let mut s = format!(
+            "# Cardinal release manifest; verify with manifest.sig.\nformat = 1\nname = \"{}\"\n",
+            crate::LINE
+        );
         s += &format!("version = \"{}\"\n", self.version);
         if let Some(c) = &self.commit {
             s += &format!("commit = \"{c}\"\n");
@@ -403,7 +450,7 @@ mod tests {
             good.replace("format = 1", "format = 2"),
             good.replace("format = 1\n", ""),
             good.replace("version = \"0.2.0\"", "version = \"two\""),
-            good.replace("name = \"cardinal\"", "name = \"other\""),
+            good.replace("name = \"cardinal2\"", "name = \"other\""),
             good.replace(
                 "file = \"cardinal-0.2.0-x86_64-unknown-linux-musl\"",
                 "file = \"../../.bashrc\"",

@@ -211,12 +211,13 @@ fn contacts_hear_the_persons_name_and_keep_their_own() {
     assert_eq!(ana["name"], "Ana", "{ana}");
     assert_eq!(ana["suggested"], "Ana", "{ana}");
     assert_eq!(
-        ana["own"], true,
-        "a name accepted is the person's own: {ana}"
+        ana["own"], false,
+        "a name offered is not the person's own until they take it up: {ana}"
     );
     let cy_there = contact(&a1, &cy_id).unwrap();
     assert_eq!(cy_there["name"], "Cy", "{cy_there}");
     assert_eq!(cy_there["suggested"], "Cy", "{cy_there}");
+    assert_eq!(cy_there["own"], false, "{cy_there}");
 
     // Ana changes her name on her phone: the next invitation, made on the
     // laptop, carries it.
@@ -235,8 +236,8 @@ fn contacts_hear_the_persons_name_and_keep_their_own() {
     names.sort();
     assert_eq!(names, ["Ana", "Ana Lima"]);
 
-    // Dee meets Cy too, and introduces Cy to someone as Cy suggests, never
-    // by what Dee calls Cy.
+    // Dee meets Cy too, and introduces Cy to someone by the name Cy gives
+    // himself, as his (D143), never by what Dee calls Cy.
     meet(&cy, &dee);
     ask(
         &dee,
@@ -252,26 +253,34 @@ fn contacts_hear_the_persons_name_and_keep_their_own() {
         let v = ask(&fresh, json!({"cmd": "introductions"}));
         v["introductions"]
             .as_array()
-            .is_some_and(|a| a.iter().any(|i| i["name"] == "Cy"))
+            .is_some_and(|a| a.iter().any(|i| i["self_given"] == "Cy" && i["name"] == ""))
     });
     let v = ask(&fresh, json!({"cmd": "introductions"}));
     assert!(!v.to_string().contains("Cousin"), "{v}");
 
+    // Ana's card brings the name she has now (D371), to Cy as well, who met
+    // her before she changed it.
+    wait("Cy hears of Ana's new name", 60, || {
+        contact(&cy, &ana_id).is_some_and(|c| c["suggested"] == "Ana Lima")
+    });
     // Cy calls Ana something else, and then clears it: Ana's own name is
     // shown, as hers.
-    ask(&cy, json!({"cmd": "contact", "who": "Ana", "name": "Sis"}));
+    ask(
+        &cy,
+        json!({"cmd": "contact", "who": "Ana Lima", "name": "Sis"}),
+    );
     let sis = contact(&cy, &ana_id).unwrap();
     assert_eq!((&sis["name"], &sis["own"]), (&json!("Sis"), &json!(true)));
     let cleared = ask(&cy, json!({"cmd": "contact", "who": "Sis", "name": ""}));
     assert_eq!(cleared["own"], false, "{cleared}");
     let theirs = contact(&cy, &ana_id).unwrap();
-    assert_eq!(theirs["name"], "Ana", "{theirs}");
+    assert_eq!(theirs["name"], "Ana Lima", "{theirs}");
     assert_eq!(theirs["own"], false, "{theirs}");
-    assert_eq!(theirs["suggested"], "Ana", "{theirs}");
+    assert_eq!(theirs["suggested"], "Ana Lima", "{theirs}");
     let line = cy.cli(&["contacts"]);
-    assert!(line.contains("Ana (their name)"), "{line}");
+    assert!(line.contains("Ana Lima (their name)"), "{line}");
     wait("Cy's other device shows it too", 30, || {
-        contact(&cy2, &ana_id).is_some_and(|c| c["own"] == false && c["name"] == "Ana")
+        contact(&cy2, &ana_id).is_some_and(|c| c["own"] == false && c["name"] == "Ana Lima")
     });
     // The conversation is listed the same way.
     let convs = ask(&cy, json!({"cmd": "conversations"}));
@@ -284,24 +293,27 @@ fn contacts_hear_the_persons_name_and_keep_their_own() {
         .unwrap();
     assert_eq!(
         (&conv["name"], &conv["own"]),
-        (&json!("Ana"), &json!(false))
+        (&json!("Ana Lima"), &json!(false))
     );
 
     // A picture from the disk.
-    let png = |n: u8| {
-        let mut b = b"\x89PNG\r\n\x1a\n".to_vec();
-        b.extend(std::iter::repeat_n(n, 4000));
+    let png = include_bytes!("../../photo/tests/files/photo.png");
+    let jpg = include_bytes!("../../photo/tests/files/photo.jpg");
+    // what a camera wrote beside it is not kept
+    let kept = |file: &[u8]| {
+        let b = photo::bare(file).unwrap();
+        assert!(b.len() < file.len());
         b
     };
     let on_disk = root.path().join("ana.png");
-    std::fs::write(&on_disk, png(1)).unwrap();
+    std::fs::write(&on_disk, png).unwrap();
     let set = ask(
         &cy,
-        json!({"cmd": "contact", "who": "Ana", "picture": on_disk.display().to_string()}),
+        json!({"cmd": "contact", "who": "Ana Lima", "picture": on_disk.display().to_string()}),
     );
     let shown = set["picture"].as_str().unwrap().to_owned();
     assert!(shown.ends_with(".png"), "{shown}");
-    assert_eq!(std::fs::read(&shown).unwrap(), png(1));
+    assert_eq!(std::fs::read(&shown).unwrap(), kept(png));
     // The file can go: the picture is a copy.
     std::fs::remove_file(&on_disk).unwrap();
     let listed = contact(&cy, &ana_id).unwrap();
@@ -309,45 +321,48 @@ fn contacts_hear_the_persons_name_and_keep_their_own() {
     let line = cy.cli(&["contacts"]);
     assert!(line.contains("picture"), "{line}");
     // contact-status, which has no field for it, still answers.
-    let status = ask(&cy, json!({"cmd": "contact-status", "who": "Ana"}));
-    assert_eq!(status["name"], json!("Ana"), "{status}");
+    let status = ask(&cy, json!({"cmd": "contact-status", "who": "Ana Lima"}));
+    assert_eq!(status["name"], json!("Ana Lima"), "{status}");
     // It reaches Cy's other device, as a file there.
     wait("the picture on Cy's other device", 60, || {
         contact(&cy2, &ana_id)
             .and_then(|c| c["picture"].as_str().map(str::to_owned))
             .and_then(|p| std::fs::read(p).ok())
-            == Some(png(1))
+            == Some(kept(png))
     });
 
     // A picture Ana sent, from the folder Cy shares with her.
-    let sent = root.path().join("me.png");
-    std::fs::write(&sent, png(2)).unwrap();
+    let sent = root.path().join("me.jpg");
+    std::fs::write(&sent, jpg).unwrap();
     ask(
         &a1,
         json!({"cmd": "say", "who": "Cy", "text": "me", "attach": [sent.display().to_string()]}),
     );
     wait("the picture arrives", 60, || {
-        let v = reply(&cy, &json!({"cmd": "files", "path": "People/Ana"}));
-        v.to_string().contains("me.png")
+        let v = reply(&cy, &json!({"cmd": "files", "path": "People/Ana Lima"}));
+        v.to_string().contains("me.jpg")
     });
     let set = ask(
         &cy,
-        json!({"cmd": "contact", "who": "Ana", "picture": "People/Ana/me.png"}),
+        json!({"cmd": "contact", "who": "Ana Lima", "picture": "People/Ana Lima/me.jpg"}),
     );
     let p = set["picture"].as_str().unwrap().to_owned();
-    assert_eq!(std::fs::read(&p).unwrap(), png(2));
+    assert_eq!(std::fs::read(&p).unwrap(), kept(jpg));
     wait("the new picture on Cy's other device", 60, || {
         contact(&cy2, &ana_id)
             .and_then(|c| c["picture"].as_str().map(str::to_owned))
             .and_then(|p| std::fs::read(p).ok())
-            == Some(png(2))
+            == Some(kept(jpg))
     });
     // Ana's devices know nothing of it.
     let cy_there = contact(&a1, &cy_id).unwrap();
     assert!(cy_there["picture"].is_null(), "{cy_there}");
 
     // Cleared, on both.
-    ask(&cy2, json!({"cmd": "contact", "who": "Ana", "picture": ""}));
+    ask(
+        &cy2,
+        json!({"cmd": "contact", "who": "Ana Lima", "picture": ""}),
+    );
     wait("no picture on either", 30, || {
         [&cy, &cy2]
             .iter()

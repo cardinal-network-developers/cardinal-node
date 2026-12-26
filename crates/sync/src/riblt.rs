@@ -18,6 +18,8 @@
 //! The index sequence is the paper's reference mapping, in binary64
 //! arithmetic as `sync.md` spells it out, stopping below 2^60.
 
+use std::collections::VecDeque;
+
 use cardinal_encoding::{read_varint, write_varint};
 
 use crate::{Id, SetStore, SyncError};
@@ -41,6 +43,12 @@ impl Symbol {
         }
         self.check ^= check;
         self.count += dir;
+    }
+
+    /// Adds another symbol of the same index, or takes it away (`dir` −1).
+    #[inline]
+    fn add(&mut self, other: &Symbol, dir: i64) {
+        self.apply(&other.sum, other.check, dir * other.count);
     }
 
     /// Whether it holds nothing.
@@ -107,36 +115,58 @@ pub fn indices(check: u64, end: u64) -> Vec<u64> {
     out
 }
 
-/// Ids being coded, each with its mapping at the next index it goes to.
+/// Ids being coded into symbols, taken in order of index.
+///
+/// Coding steps through every id, however few symbols are wanted, so the
+/// symbols are coded ahead: each time they run out, at least as many as
+/// were taken before. Then `n` symbols take about `log2 n` passes over the
+/// ids however they are asked for, and a peer that asks for them, or sends
+/// its own, one at a time does not cost a pass each.
 #[derive(Clone, Default)]
 struct Window {
     ids: Vec<(Id, u64)>,
+    /// Each id's mapping, at its first index not coded yet.
     maps: Vec<Mapping>,
-    /// The index of the next symbol this window is applied to.
+    /// The index of the next symbol taken.
     next: u64,
+    /// Symbols taken so far.
+    taken: usize,
+    /// The symbols from `next` on that are coded already.
+    ahead: VecDeque<Symbol>,
 }
 
 impl Window {
-    /// Adds an id whose mapping is at its next index (at least `self.next`).
-    fn add_at(&mut self, id: Id, check: u64, map: Mapping) {
+    /// Adds an id whose mapping is at its next index (at least `self.next`),
+    /// to the symbols coded ahead too.
+    fn add_at(&mut self, id: Id, check: u64, mut map: Mapping) {
         debug_assert!(map.last >= self.next);
+        let end = self.next + self.ahead.len() as u64;
+        while map.last < end {
+            self.ahead[(map.last - self.next) as usize].apply(&id, check, 1);
+            map.next();
+        }
         self.ids.push((id, check));
         self.maps.push(map);
     }
 
-    /// Applies every id to the symbols `syms`, which are the next
-    /// `syms.len()` indices, `dir` times. One pass over the ids, however
-    /// many symbols: each id costs a step per index it goes to.
-    fn apply(&mut self, syms: &mut [Symbol], dir: i64) {
-        let start = self.next;
-        let end = start + syms.len() as u64;
-        for ((id, check), m) in self.ids.iter().zip(self.maps.iter_mut()) {
-            while m.last < end {
-                syms[(m.last - start) as usize].apply(id, *check, dir);
-                m.next();
+    /// The next `n` symbols.
+    fn take(&mut self, n: usize) -> impl Iterator<Item = Symbol> + '_ {
+        if self.ahead.len() < n {
+            let more = (n - self.ahead.len()).max(self.taken);
+            let start = self.next + self.ahead.len() as u64;
+            let end = start + more as u64;
+            let mut syms = vec![Symbol::default(); more];
+            for ((id, check), m) in self.ids.iter().zip(self.maps.iter_mut()) {
+                while m.last < end {
+                    syms[(m.last - start) as usize].apply(id, *check, 1);
+                    m.next();
+                }
             }
+            self.ahead.extend(syms);
         }
-        self.next = end;
+        self.next += n as u64;
+        self.taken += n;
+        self.ahead.drain(..n)
     }
 }
 
@@ -195,8 +225,7 @@ impl Kept {
 
     /// The first `len` symbols of `set`, coded once.
     pub fn of_set(key: &[u8; 32], set: &impl SetStore, len: usize) -> Kept {
-        let mut syms = vec![Symbol::default(); len];
-        Window::of_set_from(key, set, 0).apply(&mut syms, 1);
+        let syms = Window::of_set_from(key, set, 0).take(len).collect();
         Kept { key: *key, syms }
     }
 
@@ -326,9 +355,7 @@ impl Encoder {
             }
             let w = self.window.as_mut().expect("a window");
             debug_assert_eq!(w.next, self.next);
-            let mut more = vec![Symbol::default(); rest];
-            w.apply(&mut more, 1);
-            out.extend(more);
+            out.extend(w.take(rest));
             self.next += rest as u64;
         }
         out
@@ -337,12 +364,14 @@ impl Encoder {
 
 /// Decodes the difference between the remote side's set, whose symbols
 /// arrive in order, and this side's.
+///
+/// The symbols are the other side's word, and need not code any set. Each
+/// id is therefore checked where it is peeled, which also bounds the work:
+/// see [`decode`](Decoder::decode).
 pub struct Decoder {
     key: [u8; 32],
-    /// This side's kept symbols, subtracted from those that arrive while
-    /// they last; past them, this side's ids, coded as needed.
-    mine_kept: Vec<Symbol>,
-    mine: Option<Window>,
+    /// This side's symbols, taken from those that arrive.
+    mine: Encoder,
     /// Ids found only remotely, subtracted from later symbols.
     found_remote: Window,
     /// Ids found only here, added back to later symbols.
@@ -351,7 +380,8 @@ pub struct Decoder {
     cs: Vec<Symbol>,
     /// Whether each was non-empty before peeling, for the estimate.
     raw_nonempty: Vec<bool>,
-    queue: Vec<usize>,
+    /// How many of `cs` [`decode`](Decoder::decode) has looked at.
+    looked_at: usize,
     remote: Vec<Id>,
     local: Vec<Id>,
 }
@@ -359,32 +389,24 @@ pub struct Decoder {
 impl Decoder {
     /// A decoder against this side's ids, `set`.
     pub fn new(key: &[u8; 32], set: &impl SetStore) -> Decoder {
-        Decoder {
-            key: *key,
-            mine_kept: Vec::new(),
-            mine: Some(Window::of_set_from(key, set, 0)),
-            found_remote: Window::default(),
-            found_local: Window::default(),
-            cs: Vec::new(),
-            raw_nonempty: Vec::new(),
-            queue: Vec::new(),
-            remote: Vec::new(),
-            local: Vec::new(),
-        }
+        Decoder::against(Encoder::new(key, set))
     }
 
     /// A decoder against this side's kept symbols, which codes its set only
     /// for symbols past them ([`add_batch_with`](Decoder::add_batch_with)).
     pub fn with_kept(kept: &Kept) -> Decoder {
+        Decoder::against(Encoder::from_kept(kept))
+    }
+
+    fn against(mine: Encoder) -> Decoder {
         Decoder {
-            key: kept.key,
-            mine_kept: kept.syms.clone(),
-            mine: None,
+            key: mine.key,
+            mine,
             found_remote: Window::default(),
             found_local: Window::default(),
             cs: Vec::new(),
             raw_nonempty: Vec::new(),
-            queue: Vec::new(),
+            looked_at: 0,
             remote: Vec::new(),
             local: Vec::new(),
         }
@@ -393,7 +415,7 @@ impl Decoder {
     /// Whether `n` more symbols go past the kept ones, so that
     /// [`add_batch_with`](Decoder::add_batch_with) codes the set.
     pub fn needs_set_for(&self, n: usize) -> bool {
-        self.mine.is_none() && self.cs.len() + n > self.mine_kept.len()
+        self.mine.needs_set_for(n)
     }
 
     /// How many symbols have arrived.
@@ -422,45 +444,74 @@ impl Decoder {
     }
 
     fn add_inner<S: SetStore>(&mut self, mut syms: Vec<Symbol>, set: Option<&S>) {
-        let first = self.cs.len();
-        let kept = self.mine_kept.len().saturating_sub(first).min(syms.len());
-        let rest = self.mine_kept.get(first..).unwrap_or(&[]);
-        for (s, k) in syms[..kept].iter_mut().zip(rest) {
-            for (a, b) in s.sum.iter_mut().zip(&k.sum) {
-                *a ^= b;
-            }
-            s.check ^= k.check;
-            s.count -= k.count;
-        }
-        if kept < syms.len() {
-            if self.mine.is_none() {
-                let set = set.expect("the set, past the kept symbols");
-                self.mine = Some(Window::of_set_from(&self.key, set, (first + kept) as u64));
-            }
-            let w = self.mine.as_mut().expect("a window");
-            if w.next < (first + kept) as u64 {
-                // Symbols the kept ones covered: move the window past them.
-                let mut skip = vec![Symbol::default(); first + kept - w.next as usize];
-                w.apply(&mut skip, 0);
-            }
-            w.apply(&mut syms[kept..], -1);
+        let n = syms.len();
+        for (s, m) in syms.iter_mut().zip(self.mine.produce_inner(n, set)) {
+            s.add(&m, -1);
         }
         self.raw_nonempty.extend(syms.iter().map(|s| !s.is_empty()));
-        self.found_remote.apply(&mut syms, -1);
-        self.found_local.apply(&mut syms, 1);
-        for s in syms {
-            let i = self.cs.len();
-            self.cs.push(s);
-            if self.pure(&s) {
-                self.queue.push(i);
-            }
+        for (s, f) in syms.iter_mut().zip(self.found_remote.take(n)) {
+            s.add(&f, -1);
         }
+        for (s, f) in syms.iter_mut().zip(self.found_local.take(n)) {
+            s.add(&f, 1);
+        }
+        self.cs.extend(syms);
     }
 
-    /// Peels what it can.
-    pub fn decode(&mut self) {
-        while let Some(i) = self.queue.pop() {
+    /// Whether the symbol at `i` is pure. Where it is, the id it holds must
+    /// be one that goes into symbol `i`, and be on the side its count says:
+    /// held in `mine`, this side's set, if and only if that is −1. Otherwise
+    /// the symbols are false.
+    fn pure_at(&self, i: usize, mine: &impl SetStore) -> Result<bool, SyncError> {
+        let s = &self.cs[i];
+        if !self.pure(s) {
+            return Ok(false);
+        }
+        let mut map = Mapping::new(s.check);
+        while map.last < i as u64 {
+            map.next();
+        }
+        if map.last != i as u64 {
+            return Err(SyncError::Malformed(
+                "an id peeled from a symbol it does not go into",
+            ));
+        }
+        if mine.contains(&s.sum) != (s.count == -1) {
+            return Err(SyncError::Malformed("an id peeled on the wrong side"));
+        }
+        Ok(true)
+    }
+
+    /// Peels what it can, against `mine`, this side's set. An error shows
+    /// the symbols false, and the decoder is of no more use.
+    ///
+    /// **It ends, whatever the symbols.** Every difference symbol is checked
+    /// ([`pure_at`](Decoder::pure_at)) when it arrives and each time an id
+    /// is taken out of it, before anything else is peeled. Say X was peeled
+    /// at symbol `i`. X goes into `i`, by the check, so peeling it left `i`
+    /// empty: sum, check and count zero. The next id Y taken out of `i`, if
+    /// there is one, leaves it holding Y alone, with the count the other
+    /// way: a pure symbol, whose sign says the opposite of the side Y was
+    /// just checked to be on. That is an error, and ends the peeling. So an
+    /// id is never peeled at `i` again, and there are at most as many peels
+    /// as symbols received. (True symbols never come to that: nothing is
+    /// left in `i` to take out.) Checking only the symbol about to be peeled
+    /// would not do: `i` could be touched twice in between, and look
+    /// neither empty nor pure.
+    ///
+    /// Each peel costs a step for each index below the number received that
+    /// its id goes into, about `2 ln n` of them.
+    pub fn decode(&mut self, mine: &impl SetStore) -> Result<(), SyncError> {
+        let mut queue = Vec::new();
+        for i in self.looked_at..self.cs.len() {
+            if self.pure_at(i, mine)? {
+                queue.push(i);
+            }
+        }
+        self.looked_at = self.cs.len();
+        while let Some(i) = queue.pop() {
             let s = self.cs[i];
+            // Checked when it was queued, and at each change since.
             if !self.pure(&s) {
                 continue;
             }
@@ -471,15 +522,13 @@ impl Decoder {
             let mut at = 0u64;
             let n = self.cs.len() as u64;
             while at < n {
-                let c = &mut self.cs[at as usize];
-                c.apply(&id, check, -dir);
-                if self.pure(&self.cs[at as usize]) {
-                    self.queue.push(at as usize);
+                self.cs[at as usize].apply(&id, check, -dir);
+                if self.pure_at(at as usize, mine)? {
+                    queue.push(at as usize);
                 }
                 at = map.next();
             }
             // And out of every symbol still to come.
-            debug_assert_eq!(map.last, at);
             if dir == 1 {
                 self.remote.push(id);
                 self.found_remote.add_at(id, check, map);
@@ -487,7 +536,9 @@ impl Decoder {
                 self.local.push(id);
                 self.found_local.add_at(id, check, map);
             }
+            debug_assert!(self.remote.len() + self.local.len() <= self.cs.len());
         }
+        Ok(())
     }
 
     /// Whether the whole difference is known: symbol 0, which every id goes
@@ -590,6 +641,7 @@ pub fn in_stripe(id: &Id, index: u32, of: u32) -> bool {
 mod tests {
     use super::*;
     use crate::MemSet;
+    use proptest::prelude::*;
 
     fn id(n: u64) -> Id {
         *blake3::hash(&n.to_le_bytes()).as_bytes()
@@ -606,7 +658,7 @@ mod tests {
             for s in enc.produce_n(batch) {
                 dec.add(s);
             }
-            dec.decode();
+            dec.decode(b).unwrap();
             if dec.is_decoded() {
                 let mut r = dec.remote().to_vec();
                 let mut l = dec.local().to_vec();
@@ -694,7 +746,7 @@ mod tests {
         for s in enc.produce_n(200) {
             dec.add(s);
         }
-        dec.decode();
+        dec.decode(&b).unwrap();
         assert!(!dec.is_decoded());
         let est = dec.estimate();
         assert!(est >= 200.0, "estimate {est}");
@@ -703,7 +755,7 @@ mod tests {
             for s in enc.produce_n(100) {
                 dec.add(s);
             }
-            dec.decode();
+            dec.decode(&b).unwrap();
             assert!(dec.received() < 5000);
         }
         let mut r = dec.remote().to_vec();
@@ -763,7 +815,7 @@ mod tests {
             let mut dec = Decoder::with_kept(&kept);
             while !dec.is_decoded() {
                 dec.add_batch_with(enc.produce_n_with(100, &a), &b);
-                dec.decode();
+                dec.decode(&b).unwrap();
                 assert!(dec.received() < 5000);
             }
             let mut r = dec.remote().to_vec();
@@ -791,5 +843,118 @@ mod tests {
         // The check whose first step makes p 2^64 - 1: a × d is 0, j is 1.
         assert_eq!(&indices(8393710235039378019, 4)[..2], &[0, 1]);
         assert_eq!(indices(0, u64::MAX), vec![0, 6442450943]);
+    }
+
+    /// Symbols asked for one at a time are what they are asked for all at
+    /// once, with ids that join on the way in those after them, and cost few
+    /// passes over the ids.
+    #[test]
+    fn symbols_one_at_a_time_cost_few_passes() {
+        let set: MemSet = (0..500).map(id).collect();
+        let all = Encoder::new(&KEY, &set).produce_n(4096);
+        let mut w = Window::of_set_from(&KEY, &set, 0);
+        let mut passes = 0;
+        for s in &all {
+            passes += usize::from(w.ahead.is_empty());
+            assert_eq!(w.take(1).next().as_ref(), Some(s));
+        }
+        assert!(passes <= 13, "{passes} passes for 4096 symbols");
+
+        let more: MemSet = (0..501).map(id).collect();
+        let with = Encoder::new(&KEY, &more).produce_n(4096);
+        let mut w = Window::of_set_from(&KEY, &set, 0);
+        assert_eq!(w.take(700).collect::<Vec<_>>(), all[..700]);
+        assert_eq!(w.take(1).collect::<Vec<_>>(), all[700..701]);
+        let check = check_of(&KEY, &id(500));
+        let mut map = Mapping::new(check);
+        while map.last < 701 {
+            map.next();
+        }
+        w.add_at(id(500), check, map);
+        assert_eq!(w.take(3395).collect::<Vec<_>>(), with[701..]);
+    }
+
+    /// Two ids each put where only the other goes: peeling one would put
+    /// the other back, for ever.
+    #[test]
+    fn symbols_that_put_each_other_back_are_malformed() {
+        const N: u64 = 64;
+        let mut tried = 0;
+        for (x, y) in (0..40).flat_map(|x| (40..80).map(move |y| (id(x), id(y)))) {
+            let one = |i: Id| Symbol {
+                sum: i,
+                check: check_of(&KEY, &i),
+                count: 1,
+            };
+            let (x, y) = (one(x), one(y));
+            let only = |p: &Symbol, q: &Symbol| {
+                let not = indices(q.check, N);
+                indices(p.check, N).into_iter().find(|i| !not.contains(i))
+            };
+            let (Some(a), Some(b)) = (only(&y, &x), only(&x, &y)) else {
+                continue;
+            };
+            tried += 1;
+            let mut syms = vec![Symbol::default(); N as usize];
+            syms[a as usize] = x;
+            syms[b as usize] = y;
+            let mut dec = Decoder::new(&KEY, &MemSet::new());
+            dec.add_batch(syms);
+            let r = dec.decode(&MemSet::new());
+            assert!(
+                matches!(r, Err(SyncError::Malformed(w)) if w.contains("does not go into")),
+                "{r:?}"
+            );
+        }
+        assert!(tried > 1000, "only {tried} pairs");
+    }
+
+    /// Where a hostile sender puts an id or takes one away: a symbol's
+    /// index, an id of a small pool, and how often it counts.
+    fn hostile() -> impl Strategy<Value = Vec<(usize, u64, i64)>> {
+        proptest::collection::vec((0usize..48, 0u64..10, -2i64..=2), 0..60)
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(4000))]
+
+        /// Whatever the symbols, peeling ends, with no more ids than there
+        /// are symbols; and where it finds no fault, every id it found is
+        /// one, and on its side. Half the pool is held here. The symbols
+        /// begin as those of a set that holds `theirs` of the pool, so that
+        /// peeling gets some way, are changed by `lies`, and come in
+        /// messages of `batch`.
+        #[test]
+        fn peeling_ends_for_any_symbols(
+            theirs in 0u32..1024,
+            lies in hostile(),
+            batch in 1usize..49,
+        ) {
+            let mine: MemSet = (0..5).map(id).collect();
+            let set: MemSet = (0..10).filter(|n| theirs >> n & 1 == 1).map(id).collect();
+            let mut syms = Encoder::new(&KEY, &set).produce_n(48);
+            for (at, n, times) in lies {
+                let i = id(n);
+                for _ in 0..times.abs() {
+                    syms[at].apply(&i, check_of(&KEY, &i), times.signum());
+                }
+            }
+            let mut dec = Decoder::new(&KEY, &mine);
+            for some in syms.chunks(batch) {
+                dec.add_batch(some.to_vec());
+                let r = dec.decode(&mine);
+                prop_assert!(dec.remote().len() + dec.local().len() <= dec.received());
+                if r.is_err() {
+                    return Ok(());
+                }
+                let mut found: Vec<Id> = [dec.remote(), dec.local()].concat();
+                found.sort_unstable();
+                let n = found.len();
+                found.dedup();
+                prop_assert_eq!(found.len(), n, "an id peeled twice");
+                prop_assert!(dec.remote().iter().all(|i| !mine.contains(i)));
+                prop_assert!(dec.local().iter().all(|i| mine.contains(i)));
+            }
+        }
     }
 }

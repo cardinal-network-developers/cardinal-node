@@ -1,6 +1,6 @@
 [package]
 name = "cardinal-sync"
-description = "Rateless set reconciliation with push, object fetching, blob transfer messages, and bundles of the Cardinal protocol"
+description = "Rateless set reconciliation with push, object fetching, and blob transfer messages of the Cardinal protocol"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,7 +9,6 @@ authors.workspace = true
 
 [dependencies]
 cardinal-encoding.workspace = true
-cardinal-crypto.workspace = true
 blake3.workspace = true
 
 [dev-dependencies]

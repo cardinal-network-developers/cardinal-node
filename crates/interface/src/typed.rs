@@ -1806,7 +1806,7 @@ pub fn stream_record(msg: &[u8]) -> Result<(u64, Record), Unreadable> {
 
 /// A reply that did not do what was asked, as a client reads it: exactly
 /// what the reply said.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Failed {
     pub status: u64,
     /// Key 1, as it came: empty where the service said nothing more. A
@@ -1816,6 +1816,10 @@ pub struct Failed {
     /// Of error 4 to a paged request: which item was too large.
     pub at: Option<u64>,
     pub id: Option<Vec<u8>>,
+    /// Of a leaving that asks first: whom the person may choose to look
+    /// after it, and whom their devices have been passing messages between.
+    pub choose_admins: Option<Vec<crate::table::Someone>>,
+    pub relayed_for: Option<Vec<crate::table::RelayedFor>>,
 }
 
 impl Failed {
@@ -2024,6 +2028,8 @@ fn failed(status: u64, why: String, more: crate::table::ErrorMore) -> Failed {
         why,
         at: more.at,
         id: more.id.map(|b| b.to_vec()),
+        choose_admins: more.choose_admins,
+        relayed_for: more.relayed_for,
     }
 }
 
@@ -2080,6 +2086,7 @@ pub fn too_large_message(why: &str, at: u64, id: Option<&[u8]>) -> Vec<u8> {
     let more = crate::table::ErrorMore {
         at: Some(at),
         id: id.map(bytes::Bytes::copy_from_slice),
+        ..crate::table::ErrorMore::new()
     };
     error_message(status::TOO_LARGE, why, &more)
 }

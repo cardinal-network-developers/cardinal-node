@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::paths::write_private;
 
 /// Default TCP port of the link endpoint.
-pub const DEFAULT_PORT: u16 = 7171;
+pub const DEFAULT_PORT: u16 = 7172;
 
 /// Default budget for on-demand retention: 2 GiB.
 pub const DEFAULT_ON_DEMAND_BUDGET: u64 = 2 << 30;
@@ -96,9 +96,50 @@ pub struct Config {
     pub mdns_port: u16,
     /// This device is a host for its own identity (`host.rs`).
     pub host: bool,
+    /// As a host of its own person, how many megabytes a day this device
+    /// passes on for each contact who may reach them directly, both ways
+    /// together: a video call takes about 450 an hour. Groups, and contacts
+    /// reached through hosts only, have [`crate::hosting::RELAY_BYTES`].
+    /// Read when the first of the day is passed on; a restart begins the
+    /// day afresh.
+    pub relay_mb_a_day: u64,
+    /// What its person gave `cardinal2 host`, as they gave it: where a host
+    /// name is among it, the host's endpoints are written again from it
+    /// when what the name resolves to changes (`hosts.md#grants`, D142).
+    pub host_given: Vec<String>,
     /// Bluetooth Low Energy (`bluetooth.rs`): `off`, `open` (while a window
     /// is) or `always`.
     pub bluetooth: String,
+    /// How the secret files are kept (`secrets.rs`, D147): `platform`,
+    /// under a key the platform keeps where it can, or `files`, as
+    /// owner-only files. `CARDINAL2_SECRETS` overrides it.
+    pub secrets: String,
+    /// This device is set to start before anyone signs in: `cardinal
+    /// install` sets it when the service it installs starts at boot, and
+    /// the person sets or clears it with `cardinal2 starts-at-boot`. Such a
+    /// device keeps its secrets as owner-only files, not under `platform`'s
+    /// key (`secrets.rs`; D147, amended again 2026-12-09). A value that is
+    /// not `true` or `false` is refused, as every setting here is.
+    pub starts_at_boot: bool,
+    /// Setting that turned lingering on for this login (`stays.rs`, D376),
+    /// so clearing it turns it off again. Where it was on before, or
+    /// somebody turned it on themselves, it is not this service's.
+    pub turned_lingering_on: bool,
+    /// Its person cleared `starts_at_boot` while their login goes on
+    /// lingering, for something else: `cardinal2 install`, which an update
+    /// may run, then leaves it cleared (D376).
+    pub off_though_lingering: bool,
+    /// The journal is started again on its own (`profiles.md#journal`,
+    /// "Starting it again": when is the software's choice) once its log
+    /// holds more than this many times the entries a fresh copy would
+    /// write ...
+    pub journal_replace_factor: u64,
+    /// ... and at least this many entries ...
+    pub journal_replace_min_entries: u64,
+    /// ... at most once in this many days, by when the journal it replaces
+    /// was started, and only while this device is plugged in
+    /// (`conditions.rs`).
+    pub journal_replace_every_days: u64,
 }
 
 impl Default for Config {
@@ -108,7 +149,7 @@ impl Default for Config {
             listen: format!("0.0.0.0:{DEFAULT_PORT}"),
             tcp_only: false,
             this_run: ThisRun::default(),
-            mount: Some(crate::paths::home_dir().join("Cardinal")),
+            mount: Some(crate::paths::default_mount()),
             retention: "full".into(),
             on_demand_budget: DEFAULT_ON_DEMAND_BUDGET,
             keep_old: "30 days".into(),
@@ -119,7 +160,16 @@ impl Default for Config {
             port_mapping: true,
             mdns_port: 5353,
             host: false,
+            relay_mb_a_day: 5000,
+            host_given: Vec::new(),
             bluetooth: "off".into(),
+            secrets: "platform".into(),
+            starts_at_boot: false,
+            turned_lingering_on: false,
+            off_though_lingering: false,
+            journal_replace_factor: 4,
+            journal_replace_min_entries: 1000,
+            journal_replace_every_days: 30,
         }
     }
 }
@@ -203,13 +253,24 @@ impl Config {
     /// Loads the settings, or the defaults if there are none.
     pub fn load(path: &Path) -> anyhow::Result<Config> {
         let t = read_table(path)?;
-        match t.get("daemon") {
+        let c: Config = match t.get("daemon") {
             Some(v) => v
                 .clone()
                 .try_into()
-                .map_err(|e| anyhow::anyhow!("[daemon] in {} is not valid: {e}", path.display())),
-            None => Ok(Config::default()),
-        }
+                .map_err(|e| anyhow::anyhow!("[daemon] in {} is not valid: {e}", path.display()))?,
+            None => Config::default(),
+        };
+        // the device name travels (pairing, device nodes): one too long is
+        // refused here rather than sent, and never cut (D181)
+        let max = cardinal_encoding::MAX_NAME_BYTES;
+        anyhow::ensure!(
+            c.name.len() <= max,
+            "the device name in [daemon] of {} is {} bytes; a name that travels is at most {max} \
+             bytes of UTF-8. Shorten it there.",
+            path.display(),
+            c.name.len()
+        );
+        Ok(c)
     }
 
     /// Saves the settings into `[daemon]`, keeping the other tables and
@@ -314,5 +375,20 @@ mod tests {
         let saved = std::fs::read_to_string(&path).unwrap();
         assert!(!saved.contains("udp = false"), "{saved}");
         assert!(Config::load(&path).unwrap().uses_udp());
+    }
+
+    /// D181: a device name travels, so one of more than 256 bytes in the
+    /// settings is refused when they are read, with what to do, rather
+    /// than sent for the other side to refuse.
+    #[test]
+    fn a_device_name_too_long_to_travel_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let long = "é".repeat(129);
+        std::fs::write(&path, format!("[daemon]\nname = \"{long}\"\n")).unwrap();
+        let e = Config::load(&path).unwrap_err().to_string();
+        assert!(e.contains("258 bytes") && e.contains("256"), "{e}");
+        std::fs::write(&path, format!("[daemon]\nname = \"{}\"\n", "é".repeat(128))).unwrap();
+        assert!(Config::load(&path).is_ok());
     }
 }

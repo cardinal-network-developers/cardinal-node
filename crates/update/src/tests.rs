@@ -23,12 +23,18 @@ const TARGET: &str = "x86_64-unknown-linux-gnu";
 /// `cardinal` scripts) for real.
 struct FakeRunner {
     calls: RefCell<Vec<String>>,
-    /// The service reports `failed` while the installed binary contains
-    /// this marker.
+    /// What the installed binary contains says how the service does:
+    /// `BROKEN`, it is found failed; `FALLS`, it runs for a few looks and
+    /// then stops, before it has answered; `SILENT`, it runs and does not
+    /// answer.
     bin: PathBuf,
+    /// Looks at the service since it was last started.
+    looks: RefCell<u32>,
     /// Whether the service is running before any command.
     running: RefCell<bool>,
     systemd: bool,
+    /// What `loginctl show-user` says of `Linger`.
+    linger: RefCell<&'static str>,
 }
 
 impl FakeRunner {
@@ -36,8 +42,10 @@ impl FakeRunner {
         FakeRunner {
             calls: RefCell::new(Vec::new()),
             bin: paths.bin(),
+            looks: RefCell::new(0),
             running: RefCell::new(true),
             systemd: true,
+            linger: RefCell::new("no\n"),
         }
     }
 
@@ -82,13 +90,14 @@ impl Runner for FakeRunner {
                 assert_eq!(args[0], "--user", "systemctl must only be used with --user");
                 match args[1].as_str() {
                     "is-active" => {
-                        let broken = fs::read_to_string(&self.bin)
-                            .map(|s| s.contains("BROKEN"))
-                            .unwrap_or(false);
+                        let bin = fs::read_to_string(&self.bin).unwrap_or_default();
+                        *self.looks.borrow_mut() += 1;
                         let state = if !*self.running.borrow() {
                             "inactive"
-                        } else if broken {
+                        } else if bin.contains("BROKEN") {
                             "failed"
+                        } else if bin.contains("FALLS") && *self.looks.borrow() > 4 {
+                            "activating"
                         } else {
                             "active"
                         };
@@ -100,6 +109,7 @@ impl Runner for FakeRunner {
                     }
                     "start" | "restart" => {
                         *self.running.borrow_mut() = true;
+                        *self.looks.borrow_mut() = 0;
                         ok("")
                     }
                     "disable" if args.iter().any(|a| a == "--now") => {
@@ -109,10 +119,10 @@ impl Runner for FakeRunner {
                     _ => ok(""),
                 }
             }
-            Some("loginctl") => ok("no\n"),
-            Some("journalctl") => ok("Started cardinal.service.\n\
-                 cardinal: cannot listen on 0.0.0.0:7171: another program uses port 7171\n\
-                 cardinal.service: Main process exited, code=exited, status=1/FAILURE\n"),
+            Some("loginctl") => ok(*self.linger.borrow()),
+            Some("journalctl") => ok("Started cardinal2.service.\n\
+                 cardinal2: cannot listen on 0.0.0.0:7172: another program uses port 7171\n\
+                 cardinal2.service: Main process exited, code=exited, status=1/FAILURE\n"),
             _ => {
                 // Retry "text file busy": another test thread may briefly
                 // hold a write descriptor to a script across its fork.
@@ -144,9 +154,18 @@ impl Prompt for FakePrompt {
 }
 
 /// A fake `cardinal` binary: a script reporting `version`, plus `extra` so
-/// otherwise identical versions differ.
+/// otherwise identical versions differ. Asked for the service's status, it
+/// has it unless `extra` says the service does not answer.
 fn script(version: &str, extra: &str) -> String {
-    format!("#!/bin/sh\n# {extra}\nif [ \"$1\" = version ]; then echo \"cardinal {version}\"; exit 0; fi\nexit 1\n")
+    let answers = if ["FALLS", "SILENT"].contains(&extra) {
+        1
+    } else {
+        0
+    };
+    format!(
+        "#!/bin/sh\n# {extra}\nif [ \"$1\" = version ]; then echo \"cardinal2 {version}\"; exit 0; fi\n\
+         if [ \"$1\" = status ]; then exit {answers}; fi\nexit 1\n"
+    )
 }
 
 fn write_exe(path: &Path, contents: &str) {
@@ -177,7 +196,7 @@ impl Env {
 
     fn install_fake(&self, version: &str) {
         write_exe(&self.paths.bin(), &script(version, "installed"));
-        // Pretend `cardinal install` wrote the unit.
+        // Pretend `cardinal2 install` wrote the unit.
         fs::create_dir_all(&self.paths.unit_dir).unwrap();
         fs::write(self.paths.unit_file(), ops::unit_file_contents(&self.paths)).unwrap();
     }
@@ -220,6 +239,7 @@ impl Env {
             runner,
             prompt,
             release_key: Some(self.key.public_key()),
+            release_key_2: None,
             target: TARGET.into(),
             health_timeout: Duration::from_millis(300),
             health_poll: Duration::from_millis(20),
@@ -267,7 +287,7 @@ fn update_replaces_binary_and_restarts_service() {
     );
     assert_eq!(
         runner.systemctl_calls(),
-        vec!["systemctl --user restart cardinal.service"]
+        vec!["systemctl --user restart cardinal2.service"]
     );
     env.assert_clean();
 
@@ -330,6 +350,64 @@ fn rejects_bad_signature() {
     assert!(runner.systemctl_calls().is_empty());
 }
 
+/// D350: a build that carries the second release key takes a release only
+/// with both signatures, each good; one that carries none, as every build
+/// before the key was made, takes the same release on the first alone.
+#[test]
+fn a_build_with_the_second_key_needs_both_signatures() {
+    use cardinal_crypto::suite::RootKey;
+    let env = Env::new();
+    env.install_fake("0.1.0");
+    let second = RootKey::from_material(&[42; 80]);
+    let rel = env.release("rel", "0.2.0", &script("0.2.0", "new"), &env.key);
+    let runner = FakeRunner::new(&env.paths);
+    let prompt = FakePrompt(None);
+    let mut ctx = env.ctx(&runner, &prompt);
+    ctx.release_key_2 = Some(*second.public_key());
+    let refused = |ctx: &Ctx<'_>, why: &str| {
+        let e = ops::update(ctx, Some(s(&rel)), false).unwrap_err();
+        assert!(format!("{e:#}").contains(why), "{e:#}");
+        assert_eq!(env.installed(), script("0.1.0", "installed"));
+    };
+    let text = fs::read(rel.join("manifest")).unwrap();
+    let sig_2 = rel.join("manifest.sig2");
+    let good = manifest::sign_2(&second, &text).unwrap();
+
+    refused(&ctx, "needs a second signature");
+    // by another key, and over another manifest
+    let other = RootKey::from_material(&[7; 80]);
+    fs::write(&sig_2, manifest::sign_2(&other, &text).unwrap()).unwrap();
+    refused(&ctx, "second signature is not valid");
+    fs::write(&sig_2, manifest::sign_2(&second, b"another").unwrap()).unwrap();
+    refused(&ctx, "second signature is not valid");
+    // either half of it alone: SLH-DSA's, then Ed25519's
+    for at in [0, 2 * 7856] {
+        let mut half = good.clone().into_bytes();
+        half[at..at + 128].fill(b'0');
+        fs::write(&sig_2, half).unwrap();
+        refused(&ctx, "second signature is not valid");
+    }
+    fs::write(&sig_2, "00").unwrap();
+    refused(&ctx, "manifest.sig2 is not");
+    // the second alone does not do either
+    fs::write(&sig_2, &good).unwrap();
+    let sig = fs::read(rel.join("manifest.sig")).unwrap();
+    let impostor = SigningKey::from_seed(&[7; 32]);
+    fs::write(rel.join("manifest.sig"), manifest::sign(&impostor, &text)).unwrap();
+    refused(&ctx, "signature is not valid");
+    fs::write(rel.join("manifest.sig"), sig).unwrap();
+
+    // a build without the key takes the release, and never looks at sig2
+    fs::write(&sig_2, "nonsense").unwrap();
+    let plain = env.ctx(&runner, &prompt);
+    let out = ops::update(&plain, Some(s(&rel)), true).unwrap();
+    assert_eq!(out, UpdateOutcome::Available("0.2.0".into()));
+    // and both signatures good, it is installed
+    fs::write(&sig_2, &good).unwrap();
+    let out = ops::update(&ctx, Some(s(&rel)), false).unwrap();
+    assert_eq!(out, UpdateOutcome::Updated("0.2.0".into()));
+}
+
 #[test]
 fn rejects_hash_and_size_mismatch() {
     let env = Env::new();
@@ -389,16 +467,95 @@ fn rolls_back_when_service_fails() {
     let msg = format!("{e:#}");
     assert!(msg.contains("Rolled back to 0.1.0"), "{msg}");
     assert!(msg.contains("state: failed"), "{msg}");
+    // The 2 line's log, not 0.1.x's (`-u cardinal`).
+    assert!(msg.contains("`journalctl --user -u cardinal2`"), "{msg}");
     assert_eq!(env.installed(), script("0.1.0", "installed"));
     // Restarted onto the new binary, then back onto the old one.
     assert_eq!(
         runner.systemctl_calls(),
         vec![
-            "systemctl --user restart cardinal.service",
-            "systemctl --user restart cardinal.service"
+            "systemctl --user restart cardinal2.service",
+            "systemctl --user restart cardinal2.service"
         ]
     );
     assert_eq!(ctx.service_state(), "active");
+    env.assert_clean();
+}
+
+/// The service keeps the folder read-only while it shows nothing there; an
+/// older one put back could not mount on it, and once uninstalled nobody
+/// would make it writable again.
+#[test]
+fn the_folder_is_writable_again_where_the_service_that_closed_it_goes() {
+    let env = Env::new();
+    env.install_fake("0.1.0");
+    let folder = env.root.join("Your files");
+    let closed = || {
+        fs::create_dir_all(&folder).unwrap();
+        fs::create_dir_all(&env.paths.data_dir).unwrap();
+        fs::write(env.paths.data_dir.join("closed-folder"), s(&folder)).unwrap();
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o555)).unwrap();
+    };
+    let mode = || fs::metadata(&folder).unwrap().permissions().mode() & 0o777;
+    let runner = FakeRunner::new(&env.paths);
+    let prompt = FakePrompt(Some("y"));
+    let mut ctx = env.ctx(&runner, &prompt);
+
+    // an update that works leaves it
+    closed();
+    let rel = env.release("rel", "0.2.0", &script("0.2.0", "new"), &env.key);
+    ops::update(&ctx, Some(s(&rel)), false).unwrap();
+    assert_eq!(mode(), 0o555);
+    // one that fails
+    let rel = env.release("bad", "0.3.0", &script("0.3.0", "BROKEN"), &env.key);
+    ops::update(&ctx, Some(s(&rel)), false).unwrap_err();
+    assert_eq!(mode(), 0o755);
+    assert_eq!(ctx.service_state(), "active");
+    // an older one asked for
+    closed();
+    ctx.allow_downgrade = true;
+    let rel = env.release("old", "0.1.5", &script("0.1.5", "older"), &env.key);
+    ops::update(&ctx, Some(s(&rel)), false).unwrap();
+    assert_eq!(mode(), 0o755);
+    // and none
+    closed();
+    ops::uninstall(&ctx, ops::Data::Keep).unwrap();
+    assert_eq!(mode(), 0o755);
+    assert!(!env.paths.data_dir.join("closed-folder").exists());
+}
+
+/// A new version that runs for a while and then stops, as one that cannot
+/// read this person's data does, was kept, since the system called it
+/// active twice.
+#[test]
+fn rolls_back_when_the_service_stops_before_it_answers() {
+    let env = Env::new();
+    env.install_fake("0.1.0");
+    let rel = env.release("rel", "0.2.0", &script("0.2.0", "FALLS"), &env.key);
+    let runner = FakeRunner::new(&env.paths);
+    let prompt = FakePrompt(None);
+    let ctx = env.ctx(&runner, &prompt);
+    let e = ops::update(&ctx, Some(s(&rel)), false).unwrap_err();
+    let msg = format!("{e:#}");
+    assert!(msg.contains("Rolled back to 0.1.0"), "{msg}");
+    assert!(msg.contains("does not stay running"), "{msg}");
+    assert_eq!(env.installed(), script("0.1.0", "installed"));
+    env.assert_clean();
+}
+
+/// One that runs and waits, for the keyring to be unlocked say, has not
+/// failed: the version before would wait for the same.
+#[test]
+fn a_service_that_runs_and_does_not_answer_yet_is_kept() {
+    let env = Env::new();
+    env.install_fake("0.1.0");
+    let rel = env.release("rel", "0.2.0", &script("0.2.0", "SILENT"), &env.key);
+    let runner = FakeRunner::new(&env.paths);
+    let prompt = FakePrompt(None);
+    let ctx = env.ctx(&runner, &prompt);
+    ops::update(&ctx, Some(s(&rel)), false).unwrap();
+    assert_eq!(env.installed(), script("0.2.0", "SILENT"));
+    assert_eq!(ctx.wait_service_up(), Ok(crate::system::Up::NoAnswerYet));
     env.assert_clean();
 }
 
@@ -467,6 +624,10 @@ fn install_is_idempotent_and_asks_before_replacing() {
     let unit = fs::read_to_string(env.paths.unit_file()).unwrap();
     assert!(unit.contains(&format!("ExecStart=\"{}\" daemon", s(&env.paths.bin()))));
     assert!(unit.contains("Restart=on-failure"));
+    assert!(
+        unit.contains("Description=Cardinal Contact sync daemon (cardinal2)"),
+        "{unit}"
+    );
     assert!(env.paths.config_file().exists());
     assert_eq!(
         fs::metadata(&env.paths.data_dir)
@@ -480,8 +641,8 @@ fn install_is_idempotent_and_asks_before_replacing() {
         runner.systemctl_calls(),
         vec![
             "systemctl --user daemon-reload",
-            "systemctl --user enable cardinal.service",
-            "systemctl --user start cardinal.service"
+            "systemctl --user enable cardinal2.service",
+            "systemctl --user start cardinal2.service"
         ]
     );
 
@@ -497,7 +658,7 @@ fn install_is_idempotent_and_asks_before_replacing() {
         runner.systemctl_calls(),
         vec![
             "systemctl --user daemon-reload",
-            "systemctl --user enable cardinal.service"
+            "systemctl --user enable cardinal2.service"
         ]
     );
 
@@ -506,6 +667,10 @@ fn install_is_idempotent_and_asks_before_replacing() {
     write_exe(&other, &script("0.3.0", "other"));
     let e = ops::install(&ctx, &other, false).unwrap_err();
     assert!(format!("{e:#}").contains("--force"), "{e:#}");
+    assert!(
+        format!("{e:#}").starts_with("cardinal2 0.2.0 is already installed"),
+        "{e:#}"
+    );
     let yes = FakePrompt(Some("n"));
     let ctx_no = env.ctx(&runner, &yes);
     assert!(ops::install(&ctx_no, &other, false).is_err());
@@ -521,7 +686,7 @@ fn install_is_idempotent_and_asks_before_replacing() {
     // The running service is restarted onto the new binary.
     assert!(runner
         .systemctl_calls()
-        .contains(&"systemctl --user restart cardinal.service".to_string()));
+        .contains(&"systemctl --user restart cardinal2.service".to_string()));
     env.assert_clean();
 }
 
@@ -536,9 +701,130 @@ fn install_says_when_the_service_does_not_stay_running() {
     let ctx = env.ctx(&runner, &prompt);
     let e = format!("{:#}", ops::install(&ctx, &exe, false).unwrap_err());
     assert!(e.contains("does not stay running (state: failed)"), "{e}");
-    assert!(e.contains("cardinal: cannot listen on 0.0.0.0:7171"), "{e}");
+    assert!(
+        e.contains("cardinal2: cannot listen on 0.0.0.0:7172"),
+        "{e}"
+    );
+    // The 2 line's log, not 0.1.x's (`-u cardinal`).
+    assert!(e.ends_with("(logs: journalctl --user -u cardinal2)"), "{e}");
     // The binary is installed all the same.
     assert_eq!(env.installed(), script("0.2.0", "BROKEN"));
+}
+
+/// What install says to someone whose service stops at logout holds for
+/// anyone, one of a family who share a computer too, and is one command,
+/// without `sudo` (D376).
+#[test]
+fn the_hint_about_logging_out_is_for_anyone_and_is_one_command() {
+    let said = ops::LINGER_HINT;
+    assert!(!said.contains("server") && !said.contains("sudo"), "{said}");
+    assert!(said.ends_with("\n  cardinal2 starts-at-boot on"), "{said}");
+    assert!(!said.contains("loginctl"), "{said}");
+}
+
+/// D376: uninstalling turns lingering off where the service had turned it
+/// on, and leaves it where it had not: another program may need it.
+#[test]
+fn uninstall_leaves_lingering_that_is_not_its_own() {
+    let env = Env::new();
+    let exe = env.root.join("exe");
+    write_exe(&exe, &script("0.2.0", "exe"));
+    let runner = FakeRunner::new(&env.paths);
+    *runner.linger.borrow_mut() = "yes\n";
+    let prompt = FakePrompt(None);
+    let ctx = env.ctx(&runner, &prompt);
+    let cfg = env.paths.config_file();
+    let off = || {
+        let calls = runner.calls();
+        let of = |c: &&String| c.starts_with("loginctl ") && !c.contains("show-user");
+        calls.iter().filter(of).cloned().collect::<Vec<_>>()
+    };
+    ops::install(&ctx, &exe, false).unwrap();
+    let theirs = fs::read_to_string(&cfg).unwrap();
+    ops::uninstall(&ctx, ops::Data::Keep).unwrap();
+    assert_eq!(off(), Vec::<String>::new());
+    assert_eq!(fs::read_to_string(&cfg).unwrap(), theirs);
+
+    let ours = "# mine\n[daemon]\nstarts_at_boot = true\nturned_lingering_on = true\n";
+    fs::write(&cfg, ours).unwrap();
+    ops::install(&ctx, &exe, false).unwrap();
+    ops::uninstall(&ctx, ops::Data::Keep).unwrap();
+    assert_eq!(off(), ["loginctl --no-ask-password disable-linger"]);
+    assert_eq!(
+        fs::read_to_string(&cfg).unwrap(),
+        ours.replace("lingering_on = true", "lingering_on = false")
+    );
+}
+
+/// D147, amended again 2026-12-09: a user who lingers has the service
+/// started at boot, before they sign in, so install sets `starts_at_boot`
+/// before it starts it, keeping the rest of the configuration, and
+/// restarts one already running so that it moves its secrets out of the
+/// keyring; a user who does not is left as they are. A value the service
+/// would refuse is refused.
+#[test]
+fn install_for_a_user_who_lingers_sets_starts_at_boot() {
+    let env = Env::new();
+    let exe = env.root.join("exe");
+    write_exe(&exe, &script("0.2.0", "exe"));
+    let runner = FakeRunner::new(&env.paths);
+    let prompt = FakePrompt(None);
+    let ctx = env.ctx(&runner, &prompt);
+    ops::install(&ctx, &exe, false).unwrap();
+    let cfg = env.paths.config_file();
+    assert!(!fs::read_to_string(&cfg).unwrap().contains("starts_at_boot"));
+    assert!(
+        runner
+            .calls()
+            .iter()
+            .any(|c| c.starts_with("loginctl show-user ")
+                && c.ends_with(" --property=Linger --value"))
+    );
+
+    // The same binary, now lingering: set, and the service restarted.
+    *runner.linger.borrow_mut() = "yes\n";
+    let mine = "# mine\n[daemon]\nname = \"box\"\nstarts_at_boot = false\n\n[update]\nauto_check = false\n";
+    fs::write(&cfg, mine).unwrap();
+    runner.calls.borrow_mut().clear();
+    ops::install(&ctx, &exe, false).unwrap();
+    let text = fs::read_to_string(&cfg).unwrap();
+    assert_eq!(
+        text,
+        mine.replace("starts_at_boot = false", "starts_at_boot = true")
+    );
+    let restart = "systemctl --user restart cardinal2.service".to_string();
+    assert!(runner.systemctl_calls().contains(&restart));
+
+    // Set already: nothing written, nothing restarted.
+    runner.calls.borrow_mut().clear();
+    ops::install(&ctx, &exe, false).unwrap();
+    assert_eq!(fs::read_to_string(&cfg).unwrap(), text);
+    assert!(!runner.systemctl_calls().contains(&restart));
+
+    // Cleared by its person while they linger for something else (D376):
+    // an install, as an update runs it, leaves it so.
+    let cleared = "[daemon]\nstarts_at_boot = false\noff_though_lingering = true\n";
+    fs::write(&cfg, cleared).unwrap();
+    ops::install(&ctx, &exe, false).unwrap();
+    assert_eq!(fs::read_to_string(&cfg).unwrap(), cleared);
+    assert!(!runner.systemctl_calls().contains(&restart));
+
+    // No [daemon] at all: one is made.
+    fs::write(&cfg, "[update]\nauto_check = true\n").unwrap();
+    assert!(ops::set_starts_at_boot(&cfg).unwrap());
+    let text = fs::read_to_string(&cfg).unwrap();
+    let t: toml::Table = text.parse().unwrap();
+    assert_eq!(
+        t["daemon"]["starts_at_boot"].as_bool(),
+        Some(true),
+        "{text}"
+    );
+    assert_eq!(t["update"]["auto_check"].as_bool(), Some(true), "{text}");
+
+    // Strict: what the service would refuse, install refuses.
+    fs::write(&cfg, "[daemon]\nstarts_at_boot = \"yes\"\n").unwrap();
+    let e = format!("{:#}", ops::install(&ctx, &exe, false).unwrap_err());
+    assert!(e.contains("neither true nor false"), "{e}");
 }
 
 #[test]
@@ -601,7 +887,7 @@ fn uninstall_keeps_data_and_purge_needs_confirmation() {
     assert!(env.paths.data_dir.join("keys").exists());
     assert_eq!(
         runner.systemctl_calls()[0],
-        "systemctl --user disable --now cardinal.service"
+        "systemctl --user disable --now cardinal2.service"
     );
     ops::install(&ctx, &exe, false).unwrap();
 
@@ -614,7 +900,7 @@ fn uninstall_keeps_data_and_purge_needs_confirmation() {
     assert!(env.paths.config_file().exists());
     assert_eq!(
         runner.systemctl_calls()[0],
-        "systemctl --user disable --now cardinal.service"
+        "systemctl --user disable --now cardinal2.service"
     );
 
     // Purge with the word deletes everything.

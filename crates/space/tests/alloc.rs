@@ -68,13 +68,13 @@ fn many_deletes_of_one_large_folder_are_not_all_held_at_once() {
     let (mut space, _) = Space::create(
         Profile::FILES,
         &log,
-        &device.signing,
+        &device.space,
         &[encryption.public_key()],
         None,
     )
     .unwrap();
     let write = |space: &mut Space, ops: Vec<SpaceOp>| {
-        let (id, _) = space.write_entry(&log, &device.signing, ops, None).unwrap();
+        let (id, _) = space.write_entry(&log, &device.space, ops, None).unwrap();
         id
     };
     let mut ops = vec![files::create_folder(ROOT, "F")];
@@ -87,7 +87,7 @@ fn many_deletes_of_one_large_folder_are_not_all_held_at_once() {
     let b = write(&mut space, vec![SpaceOp::delete(f); deletes]);
     let beside = vec![files::create_folder(ROOT, "beside")];
     let (c, _) = space
-        .write_concurrent(&log, &device.signing, &[b], beside, None)
+        .write_concurrent(&log, &device.space, &[b], beside, None)
         .unwrap();
     for id in [a, b, c] {
         assert!(space.state().is_accepted(&id));
@@ -139,7 +139,7 @@ fn the_marks_in_a_long_chain_s_past_are_shared() {
     let (space, _) = Space::create(
         Profile::FILES,
         &log,
-        &device.signing,
+        &device.space,
         &[encryption.public_key()],
         None,
     )
@@ -201,7 +201,7 @@ fn files_space(seed: u8) -> (Space, IdentityLog, DeviceKeys) {
     let (space, _) = Space::create(
         Profile::FILES,
         &log,
-        &device.signing,
+        &device.space,
         &[encryption.public_key()],
         None,
     )
@@ -221,7 +221,7 @@ fn what_is_touched_on_a_deep_deleted_path_is_held_once() {
     let peak_for = |depth: u32| {
         let (mut space, log, device) = files_space(84);
         let write = |space: &mut Space, ops: Vec<SpaceOp>| {
-            let (id, _) = space.write_entry(&log, &device.signing, ops, None).unwrap();
+            let (id, _) = space.write_entry(&log, &device.space, ops, None).unwrap();
             id
         };
         let folder = NodeKind::Uint(files::FOLDER);
@@ -235,7 +235,7 @@ fn what_is_touched_on_a_deep_deleted_path_is_held_once() {
         );
         let beside = vec![files::create_folder(node(depth - 1), "late")];
         let (c, _) = space
-            .write_concurrent(&log, &device.signing, &[b], beside, None)
+            .write_concurrent(&log, &device.space, &[b], beside, None)
             .unwrap();
         for id in [a, b, c] {
             assert!(space.state().is_accepted(&id));
@@ -277,7 +277,7 @@ fn many_sets_of_one_field_ask_of_each_standing_value_once() {
         let (g, _) = space
             .write_entry(
                 &log,
-                &device.signing,
+                &device.space,
                 vec![files::create_folder(ROOT, "F")],
                 None,
             )
@@ -291,10 +291,10 @@ fn many_sets_of_one_field_ask_of_each_standing_value_once() {
             ops
         };
         let (a, _) = space
-            .write_entry(&log, &device.signing, ops(900, 901), None)
+            .write_entry(&log, &device.space, ops(900, 901), None)
             .unwrap();
         let (b, _) = space
-            .write_concurrent(&log, &device.signing, &[a], ops(901, 900), None)
+            .write_concurrent(&log, &device.space, &[a], ops(901, 900), None)
             .unwrap();
         for id in [a, b] {
             assert!(space.state().is_accepted(&id));

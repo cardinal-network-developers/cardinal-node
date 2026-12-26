@@ -25,7 +25,7 @@ fn content(len: usize, seed: u64) -> Vec<u8> {
     out
 }
 
-/// Version `n`'s line of `cardinal history`.
+/// Version `n`'s line of `cardinal2 history`.
 fn version_line(d: &Dev, path: &str, n: usize) -> String {
     let h = d.cli(&["history", &d.p(path).display().to_string()]);
     h.lines()
@@ -49,9 +49,9 @@ fn old_versions_are_kept_then_freed() {
     let mut b = Dev::new(root.path(), "beta", free_port());
     for d in [&mut a, &mut b] {
         d.env
-            .push(("CARDINAL_TEST_FREE_INTERVAL_MS".into(), "1000".into()));
+            .push(("CARDINAL2_TEST_FREE_INTERVAL_MS".into(), "1000".into()));
         d.env
-            .push(("CARDINAL_TEST_FREE_MIN_AGE_MS".into(), "0".into()));
+            .push(("CARDINAL2_TEST_FREE_MIN_AGE_MS".into(), "0".into()));
     }
     a.start();
     a.cli(&["init", "--yes", "--name", "alpha"]);
@@ -93,7 +93,7 @@ fn old_versions_are_kept_then_freed() {
     eprintln!("---- alpha keeps old versions ----\n{st}");
     assert!(st.contains("Old versions: "), "{st}");
     assert!(
-        st.contains("kept 30 days (`cardinal free-space` frees them now)"),
+        st.contains("kept 30 days (`cardinal2 free-space` frees them now)"),
         "{st}"
     );
 
@@ -158,6 +158,57 @@ fn old_versions_are_kept_then_freed() {
     );
 }
 
+/// A small computer without a battery for its clock notes a replaced file
+/// while its clock is years behind, and is then set right. The 30 days
+/// have not passed, whatever the clock says, and the old version is still
+/// there: it was deleted at the next pass.
+#[test]
+fn a_clock_set_right_does_not_make_everything_old() {
+    if !fuse_available() {
+        eprintln!("skipping: /dev/fuse or fusermount3 is not available");
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let mut a = Dev::new(root.path(), "alpha", free_port());
+    for (name, ms) in [("INTERVAL", "1000"), ("MIN_AGE", "0")] {
+        let name = format!("CARDINAL2_TEST_FREE_{name}_MS");
+        a.env.push((name, ms.into()));
+    }
+    a.start();
+    a.cli(&["init", "--yes", "--name", "alpha"]);
+    a.wait_mounted();
+    for seed in [21, 22] {
+        std::fs::write(a.p("a.bin"), content(600 << 10, seed)).unwrap();
+        a.cli(&["flush"]);
+    }
+    wait("alpha counts the old version", 20, || {
+        old_bytes(&a) > 500 << 10
+    });
+    a.stop();
+
+    // As it would be had the clock said 2006 all along.
+    let years = 20 * 365 * 24 * 60 * 60 * 1000u64;
+    let ledger = a.home.join("old-versions.json");
+    let mut noted: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&ledger).unwrap()).unwrap();
+    let mut then = 0;
+    for at in noted["since"].as_object_mut().unwrap().values_mut() {
+        then = at.as_u64().unwrap() - years;
+        *at = then.into();
+    }
+    assert!(then > 0, "nothing noted: {noted}");
+    std::fs::write(&ledger, noted.to_string()).unwrap();
+    let seen = serde_json::json!({"counted": then, "clock": then});
+    std::fs::write(a.home.join("elapsed.json"), seen.to_string()).unwrap();
+
+    a.start();
+    wait("a pass that keeps the old version", 20, || {
+        old_bytes(&a) > 500 << 10
+    });
+    a.wait_mounted();
+    assert!(!version_line(&a, "a.bin", 1).contains("not on this device"));
+}
+
 /// The files space's line of `space-usage`.
 fn files_usage(d: &Dev) -> serde_json::Value {
     let r = ask(d, &serde_json::json!({"cmd": "space-usage"}));
@@ -181,7 +232,7 @@ fn history_is_counted_and_emptied_at_once() {
     let root = tempfile::tempdir().unwrap();
     let mut a = Dev::new(root.path(), "alpha", free_port());
     a.env
-        .push(("CARDINAL_TEST_FREE_MIN_AGE_MS".into(), "0".into()));
+        .push(("CARDINAL2_TEST_FREE_MIN_AGE_MS".into(), "0".into()));
     a.start();
     a.cli(&["init", "--yes", "--name", "alpha"]);
     a.wait_mounted();

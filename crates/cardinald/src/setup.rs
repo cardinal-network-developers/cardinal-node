@@ -1,4 +1,4 @@
-//! Creating a new identity on the first device (`cardinal init`).
+//! Creating a new identity on the first device (`cardinal2 init`).
 //!
 //! The identity is created in memory first, so the person can write the
 //! recovery phrase down before anything is saved; [`install`] then writes
@@ -41,7 +41,7 @@ pub fn prepare(paths: &Paths) -> anyhow::Result<Prepared> {
         );
     }
     std::fs::create_dir_all(&paths.home)?;
-    let keys = Keys::load_or_create(&paths.device_key())?;
+    let keys = Keys::open(paths)?;
     Ok(Prepared {
         created: IdentityLog::create(&keys.device)?,
     })
@@ -73,7 +73,7 @@ pub fn install_entries(
     person: &str,
 ) -> anyhow::Result<()> {
     crate::format::check(paths)?;
-    let keys = Arc::new(Keys::load_or_create(&paths.device_key())?);
+    let keys = Arc::new(Keys::open(paths)?);
     let mut core = Core::load(paths, keys.clone())?;
     core.install_identity(entries)?;
     create_spaces(&mut core, &keys, config, person)
@@ -82,7 +82,8 @@ pub fn install_entries(
 /// Saves an identity log taken up again through guardians, with the sets
 /// they gave back (D80): the sealed account and the relationship spaces,
 /// by label. With no account among them, new account and files spaces are
-/// made. Returns whether the account came back.
+/// made. Returns whether the account came back, and the journals it named
+/// before the new one started in their place (D246).
 pub fn install_recovered(
     paths: &Paths,
     entries: &[Vec<u8>],
@@ -90,25 +91,34 @@ pub fn install_recovered(
     logs: &[([u8; 32], Vec<Vec<u8>>)],
     config: &Config,
     person: &str,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<(bool, Vec<cardinal_space::SpaceId>)> {
     crate::format::check(paths)?;
-    let keys = Arc::new(Keys::load_or_create(&paths.device_key())?);
+    let keys = Arc::new(Keys::open(paths)?);
     let mut core = Core::load(paths, keys.clone())?;
     core.install_identity(entries)?;
     core.identity_updated();
-    for (label, sealed) in copies {
+    // Every entry of what the guardians gave back is the removed devices'
+    // work, set aside until kept. The account comes back whole
+    // (`spaces.md#a-succession-by-a-device-that-is-later-removed`); the
+    // relationships are the person's to review, space by space, their
+    // geneses kept at once (D212, `recovering::tend_recovered`). The
+    // account first (`copies` come so): it lists the person's contacts. Then the guardians' own logs, only of those it
+    // lists as contacts, so their devices are known again. Then the rest,
+    // whose entries are checked against those logs as they come (D207: a
+    // device takes the identity entries before the space entries): an
+    // entry of a guardian's that came before their log would not be
+    // stored, nor what the person wrote on it, and so not kept.
+    let mut sets = copies.iter().peekable();
+    let mut account_in = false;
+    while let Some((label, sealed)) = sets.next_if(|_| !account_in) {
         if let Err(e) = core.ingest_space(*label, sealed) {
             tracing::warn!("a set a guardian gave back: {e:#}");
         }
+        account_in = core.spaces.get(label).and_then(|h| h.profile()) == Some(Profile::ACCOUNT);
     }
-    // Every entry of them is the removed devices' work, set aside until
-    // kept: the person's account and relationships, kept whole.
-    let labels: Vec<[u8; 32]> = copies.iter().map(|(l, _)| *l).collect();
-    if let Err(e) = core.keep_given_back(&labels) {
-        tracing::warn!("keeping what the guardians gave back: {e:#}");
+    if let Err(e) = core.keep_account_back() {
+        tracing::warn!("keeping the account the guardians gave back: {e:#}");
     }
-    // the guardians' own logs, so their devices are known again: only of
-    // those the account given back lists as contacts
     let contacts: Vec<[u8; 32]> = core.contacts().iter().map(|c| c.identity).collect();
     for (who, log) in logs.iter().filter(|(w, _)| contacts.contains(w)) {
         if let Err(e) = core.ingest_other(*who, log) {
@@ -118,14 +128,32 @@ pub fn install_recovered(
     if !logs.is_empty() {
         core.identity_updated();
     }
+    for (label, sealed) in sets {
+        if let Err(e) = core.ingest_space(*label, sealed) {
+            tracing::warn!("a set a guardian gave back: {e:#}");
+        }
+    }
     if core.account_id().is_some() {
-        return Ok(true);
+        // the journal: a new one at once, the old one taken in if a host
+        // gives it back (`profiles.md#journal`, D246)
+        let old = match core.journal_after_recovery() {
+            Ok((old, _)) => old,
+            Err(e) => {
+                tracing::warn!("starting the journal again: {e:#}");
+                Vec::new()
+            }
+        };
+        return Ok((true, old));
     }
     create_spaces(&mut core, &keys, config, person)?;
-    Ok(false)
+    Ok((false, Vec::new()))
 }
 
-/// Creates the account and files spaces of an identity just installed.
+/// What a person's account calls their files space.
+pub(crate) const FILES_NAMED: &str = "Cardinal";
+
+/// Creates the account, files and journal spaces of an identity just
+/// installed.
 pub(crate) fn create_spaces(
     core: &mut Core,
     keys: &Arc<Keys>,
@@ -141,20 +169,22 @@ pub(crate) fn create_spaces(
     let (account, acc_genesis) = Space::create(
         Profile::ACCOUNT,
         &ident.log,
-        &keys.device.signing,
+        &keys.device.space,
         &[&pk],
         Some(now_ms()),
     )?;
     let (files, files_genesis) = Space::create(
         Profile::FILES,
         &ident.log,
-        &keys.device.signing,
+        &keys.device.space,
         &[&pk],
         Some(now_ms()),
     )?;
     let (acc_id, files_id) = (account.id(), files.id());
     core.ingest_space(acc_id, &[acc_genesis.encode()])?;
     core.ingest_space(files_id, &[files_genesis.encode()])?;
+    // the journal, with the account (`profiles.md#journal`, D235)
+    let journal = core.create_journal_space()?;
 
     let secret: [u8; 32] = cardinal_crypto::random_bytes();
     let written = core.write(
@@ -162,8 +192,10 @@ pub(crate) fn create_spaces(
         vec![
             account::create_device(&keys.key(), &config.name, false, false),
             create_secret(DISCOVERY_PURPOSE, &secret),
-            account::create_space(&files_id, "Cardinal"),
+            account::create_space(&files_id, FILES_NAMED),
             account::create_self(person),
+            account::create_space(&journal, "Journal"),
+            account::create_journal(&journal),
         ],
     )?;
     let space_node = created_node(&written[0].0, 2);

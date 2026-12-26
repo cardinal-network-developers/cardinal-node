@@ -29,5 +29,22 @@
       "yb": "6056111da12f4b643ca2f49531a555616bf763a400c3e2351fa11c8477d1cd06"
     }
   ],
-  "description": "CPace over Ristretto255 with SHA-512, initiator-responder mode (transcript_ir), per draft-irtf-cfrg-cpace-21 (whose appendix B.3 vectors this implementation also passes). Scalars are little-endian. pairing_key_K is the first 32 bytes of ISK, the reading of contact.md's K recorded in DEVIATIONS.md."
+  "description": "CPace over Ristretto255 with SHA-512, initiator-responder mode (transcript_ir), per draft-irtf-cfrg-cpace-21 (whose appendix B.3 vectors this implementation also passes). Scalars are little-endian. pairing_key_K is the first 32 bytes of ISK, the reading of contact.md's K recorded in DEVIATIONS.md. A peer's share under 'refused' MUST end the run, on either side.",
+  "refused": [
+    {
+      "note": "the identity",
+      "share": "0000000000000000000000000000000000000000000000000000000000000000",
+      "valid": false
+    },
+    {
+      "note": "no canonical encoding: the field's prime, which is 0 again",
+      "share": "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+      "valid": false
+    },
+    {
+      "note": "no encoding: a negative field element",
+      "share": "0100000000000000000000000000000000000000000000000000000000000000",
+      "valid": false
+    }
+  ]
 }

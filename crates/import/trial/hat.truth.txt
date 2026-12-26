@@ -1,0 +1,89 @@
+[cardinal: Patterns]
+[page: 1]
+[pattern]
+name: Ferry Hat
+[part: Brim]
+[row]
+words: With 3.5 mm needle cast on 96 sts.
+[row]
+words: Join to work in the round, taking care not to twist, and place a marker for the start of the rnd.
+[row]
+name: Rnds 1-12
+words: *K2, p2; rep from * to end.
+[part: Body]
+[row]
+words: Change to 4 mm needle.
+[repeat until the hat measures 14 cm from the cast-on edge]
+[row]
+words: Knit.
+[end repeat]
+[page: 2]
+[part: Crown]
+[row]
+words: *K10, k2tog; rep from * to end.
+count: 88 sts
+[row]
+words: Knit 1 rnd.
+[row]
+name: Rnd 1
+words: *K9, k2tog; rep from * to end.
+count: 80 sts
+[row]
+name: Rnd 2
+words: Knit.
+[row]
+name: Rnd 3
+words: *K8, k2tog; rep from * to end.
+count: 72 sts
+[row]
+name: Rnd 4
+words: Knit.
+[row]
+name: Rnd 5
+words: *K7, k2tog; rep from * to end.
+count: 64 sts
+[row]
+name: Rnd 6
+words: Knit.
+[row]
+name: Rnd 7
+words: *K6, k2tog; rep from * to end.
+count: 56 sts
+[row]
+name: Rnd 8
+words: Knit.
+[row]
+name: Rnd 9
+words: *K5, k2tog; rep from * to end.
+count: 48 sts
+[row]
+name: Rnd 10
+words: Knit.
+[row]
+name: Rnd 11
+words: *K4, k2tog; rep from * to end.
+count: 40 sts
+[row]
+name: Rnd 12
+words: *K3, k2tog; rep from * to end.
+count: 32 sts
+[row]
+name: Rnd 13
+words: *K2, k2tog; rep from * to end.
+count: 24 sts
+[row]
+name: Rnd 14
+words: *K1, k2tog; rep from * to end.
+count: 16 sts
+[row]
+name: Rnd 15
+words: K2tog to end.
+count: 8 sts
+[part: Finishing]
+[row]
+words: Break yarn, thread through the remaining 8 sts and pull tight.
+[row]
+words: Weave in ends.
+[row]
+words: Wash, and dry flat over a plate.
+[end]

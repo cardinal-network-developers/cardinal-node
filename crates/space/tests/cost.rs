@@ -9,7 +9,7 @@
 use std::time::{Duration, Instant};
 
 use cardinal_crypto::{HybridKeyPair, RecoveryPhrase};
-use cardinal_identity::{Created, DeviceKeys, IdentityLog};
+use cardinal_identity::{Created, DeviceKeys, IdentityLog, Power};
 use cardinal_space::validity::by_rules;
 use cardinal_space::{relationship, NodeId, Profile, SealedEntry, Space, SpaceOp};
 
@@ -50,7 +50,7 @@ fn pair() -> Pair {
     let (mut a, genesis) = Space::create_with(
         Profile::RELATIONSHIP,
         &ana.log,
-        &ana.device.signing,
+        &ana.device.space,
         &[ana.enc.public_key(), bo.enc.public_key()],
         relationship::genesis_ops(ana.log.id(), bo.log.id()),
         None,
@@ -78,7 +78,7 @@ impl Pair {
         if n % 2 == 0 {
             let s = self
                 .a
-                .write(&self.ana.log, &self.ana.device.signing, ops, Some(n as u64))
+                .write(&self.ana.log, &self.ana.device.space, ops, Some(n as u64))
                 .unwrap();
             let start = Instant::now();
             self.b.receive(s, &[&self.bo.enc]).unwrap();
@@ -86,12 +86,71 @@ impl Pair {
         } else {
             let s = self
                 .b
-                .write(&self.bo.log, &self.bo.device.signing, ops, Some(n as u64))
+                .write(&self.bo.log, &self.bo.device.space, ops, Some(n as u64))
                 .unwrap();
             let start = Instant::now();
             self.a.receive(s, &[&self.ana.enc]).unwrap();
             start.elapsed()
         }
+    }
+
+    /// Ana writes `ops` while Bo writes a message, and each then takes the
+    /// other's. Returns how long Bo's device took to take hers, and hers
+    /// his.
+    fn crossing(&mut self, ops: Vec<SpaceOp>, n: usize) -> (Duration, Duration) {
+        let sa = self
+            .a
+            .write(&self.ana.log, &self.ana.device.space, ops, Some(n as u64))
+            .unwrap();
+        let sb = self
+            .b
+            .write(
+                &self.bo.log,
+                &self.bo.device.space,
+                self.message(n),
+                Some(n as u64),
+            )
+            .unwrap();
+        let start = Instant::now();
+        self.b.receive(sa, &[&self.bo.enc]).unwrap();
+        let theirs = start.elapsed();
+        let start = Instant::now();
+        self.a.receive(sb, &[&self.ana.enc]).unwrap();
+        (theirs, start.elapsed())
+    }
+
+    /// Bo adds a device, which writes; Ana's device has it before his log
+    /// says the device is his, and does not store it (D207); it is taken
+    /// when it comes again with the log. Returns how long taking the log
+    /// and the entry took.
+    fn late_device(&mut self, n: usize) -> Duration {
+        let d = DeviceKeys::generate();
+        let request = d.request(&self.bo.log.id(), Power::Device).unwrap();
+        self.bo
+            .log
+            .add_key(&self.bo.device.signing, &request, Some(&self.bo.enc))
+            .unwrap();
+        self.bo.log.list_space_key(&d).unwrap();
+        self.b.set_identity(self.bo.log.state());
+        let s = self
+            .b
+            .write(&self.bo.log, &d.space, self.message(n), Some(n as u64))
+            .unwrap();
+        assert!(matches!(
+            self.a.receive(s.clone(), &[&self.ana.enc]),
+            Err(cardinal_space::Error::KeyNotListed(_))
+        ));
+        let start = Instant::now();
+        self.a.set_identity(self.bo.log.state());
+        self.a.receive(s, &[&self.ana.enc]).unwrap();
+        start.elapsed()
+    }
+
+    /// Ana's messages.
+    fn hers(&self) -> Vec<NodeId> {
+        let all = relationship::messages(&self.a).into_iter();
+        let mine = all.filter(|m| m.author == self.ana.log.id());
+        mine.map(|m| m.id).collect()
     }
 
     /// Both write at once, and each then takes the other's: an entry that
@@ -101,7 +160,7 @@ impl Pair {
             .a
             .write(
                 &self.ana.log,
-                &self.ana.device.signing,
+                &self.ana.device.space,
                 self.message(n),
                 Some(n as u64),
             )
@@ -110,7 +169,7 @@ impl Pair {
             .b
             .write(
                 &self.bo.log,
-                &self.bo.device.signing,
+                &self.bo.device.space,
                 self.message(n + 1),
                 Some(n as u64),
             )
@@ -130,8 +189,12 @@ fn median(mut v: Vec<Duration>) -> Duration {
 
 /// A stranger's entry: it opens, since whoever wrote it had the key, and
 /// counts for nothing. Nobody builds on it, so it stays a head for good.
-fn stranger_writes(p: &Pair) -> SealedEntry {
+fn stranger_writes(p: &mut Pair) -> SealedEntry {
     let eve = person(63);
+    // whose log the devices hold, so that what she writes can be checked
+    // and stored, and is judged (D207)
+    p.a.set_identity(eve.log.state());
+    p.b.set_identity(eve.log.state());
     let mut copy = Space::open_genesis(
         p.a.sealed(&p.a.id()).unwrap(),
         &[&p.ana.enc],
@@ -140,7 +203,7 @@ fn stranger_writes(p: &Pair) -> SealedEntry {
     .unwrap();
     copy.write(
         &eve.log,
-        &eve.device.signing,
+        &eve.device.space,
         vec![relationship::create_message(p.c, "let me in")],
         None,
     )
@@ -153,7 +216,7 @@ fn stranger_writes(p: &Pair) -> SealedEntry {
 fn a_long_conversation_applies_each_entry_once() {
     let mut p = pair();
     // someone who is not in it writes into it, early on
-    let junk = stranger_writes(&p);
+    let junk = stranger_writes(&mut p);
     p.a.receive(junk.clone(), &[&p.ana.enc]).unwrap();
     p.b.receive(junk, &[&p.bo.enc]).unwrap();
     let n = 600;
@@ -172,12 +235,98 @@ fn a_long_conversation_applies_each_entry_once() {
     }
 }
 
+/// `state.md#cost`: a message written at the same moment as another is
+/// taken in touching only what it touches. The state is not worked out
+/// again, and comes out the same on both devices.
+#[test]
+fn messages_written_at_once_do_not_work_the_state_out_again() {
+    let mut p = pair();
+    for i in 0..50 {
+        p.exchange(i);
+    }
+    for i in 0..20 {
+        p.at_once(100 + 2 * i);
+    }
+    for space in [&p.a, &p.b] {
+        let stats = space.stats();
+        assert_eq!(stats.recomputed, 0, "{stats:?}");
+        assert_eq!(stats.inserted, 20, "{stats:?}");
+    }
+    assert_eq!(p.a.state().root_hash(), p.b.state().root_hash());
+}
+
+/// `state.md#cost`: a move, a delete or a restore written at the same
+/// moment as a message, the message beside it, and an entry that becomes
+/// valid when its author's log comes, are each taken in touching only what
+/// they touch. Nothing is worked out again, and both devices agree.
+#[test]
+fn moves_deletes_restores_and_late_entries_do_not_work_the_state_out_again() {
+    let mut p = pair();
+    for i in 0..50 {
+        p.exchange(i);
+    }
+    let hers = p.hers();
+    for (k, m) in hers.iter().take(5).enumerate() {
+        let c = p.c;
+        p.crossing(vec![SpaceOp::mv(*m, c, "moved")], 200 + 10 * k);
+        p.crossing(vec![SpaceOp::delete(*m)], 201 + 10 * k);
+        p.crossing(vec![SpaceOp::restore(*m)], 202 + 10 * k);
+    }
+    p.late_device(300);
+    for space in [&p.a, &p.b] {
+        let stats = space.stats();
+        assert_eq!(stats.recomputed, 0, "{stats:?}");
+    }
+    assert_eq!(p.a.state().root_hash(), p.b.state().root_hash());
+    assert_eq!(relationship::messages(&p.a).len(), 50 + 15 + 1);
+}
+
+/// What taking a move, a delete, a restore, a message beside a delete, and
+/// an entry that becomes valid late costs, in a conversation of ten
+/// thousand and of a hundred thousand messages: the median of twenty-one.
+#[test]
+#[ignore]
+fn cost_of_concurrent_moves_deletes_restores_and_late_entries() {
+    let mut p = pair();
+    let marks = [10_000usize, 100_000];
+    for n in 1..=*marks.last().unwrap() {
+        p.exchange(n);
+        if !marks.contains(&n) {
+            continue;
+        }
+        let nodes = p.b.state().len();
+        let hers = p.hers();
+        let (mut moves, mut deletes, mut beside, mut restores, mut late) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for (k, m) in hers.iter().skip(100).take(21).enumerate() {
+            let c = p.c;
+            let at = n * 10 + 10 * k;
+            moves.push(p.crossing(vec![SpaceOp::mv(*m, c, "moved")], at).0);
+            let (taken, by) = p.crossing(vec![SpaceOp::delete(*m)], at + 1);
+            deletes.push(taken);
+            beside.push(by);
+            restores.push(p.crossing(vec![SpaceOp::restore(*m)], at + 2).0);
+            late.push(p.late_device(at + 3));
+        }
+        eprintln!(
+            "MEASURE {nodes} nodes: a move {:?}, a delete {:?}, a message beside a delete {:?}, \
+             a restore {:?}, an entry valid late {:?}",
+            median(moves),
+            median(deletes),
+            median(beside),
+            median(restores),
+            median(late)
+        );
+        eprintln!("MEASURE a {:?}, b {:?}", p.a.stats(), p.b.stats());
+    }
+}
+
 /// What is found one entry at a time is what the rules find in all of it,
 /// with the stranger's entry there too.
 #[test]
 fn a_conversation_judged_as_it_goes_is_what_the_rules_find() {
     let mut p = pair();
-    let junk = stranger_writes(&p);
+    let junk = stranger_writes(&mut p);
     p.a.receive(junk, &[&p.ana.enc]).unwrap();
     for i in 0..40 {
         p.exchange(i);
@@ -223,6 +372,29 @@ fn cost_of_an_entry_in_a_long_conversation() {
     eprintln!("MEASURE {stats:?}");
 }
 
+/// What taking an entry written at the same time as another costs, in a
+/// conversation of ten thousand and of a hundred thousand messages, each a
+/// node: the median of twenty-one, each way (`state.md#cost`).
+#[test]
+#[ignore]
+fn cost_of_a_concurrent_entry_at_ten_and_a_hundred_thousand_nodes() {
+    let mut p = pair();
+    let marks = [10_000usize, 100_000];
+    for n in 1..=*marks.last().unwrap() {
+        p.exchange(n);
+        if marks.contains(&n) {
+            let nodes = p.b.state().len();
+            let appended = median((0..21).map(|i| p.exchange(n + 1 + i)).collect());
+            let together = median((0..21).map(|i| p.at_once(n * 10 + 2 * i)).collect());
+            eprintln!(
+                "MEASURE {nodes} nodes: {appended:?} to take one that builds on everything, \
+                 {together:?} to take one written at the same time as another"
+            );
+            eprintln!("MEASURE {:?}", p.b.stats());
+        }
+    }
+}
+
 /// The same, in a space that holds one entry that is not valid: nobody
 /// builds on it, so it is a head for good, and no later entry descends from
 /// every head.
@@ -230,7 +402,7 @@ fn cost_of_an_entry_in_a_long_conversation() {
 #[ignore]
 fn cost_of_an_entry_beside_one_that_does_not_count() {
     let mut p = pair();
-    let junk = stranger_writes(&p);
+    let junk = stranger_writes(&mut p);
     p.a.receive(junk.clone(), &[&p.ana.enc]).unwrap();
     p.b.receive(junk, &[&p.bo.enc]).unwrap();
     let mut window: Vec<Duration> = Vec::new();
@@ -261,7 +433,7 @@ fn long_space(
     let (mut sp, _) = Space::create_with(
         profile,
         &people[0].log,
-        &people[0].device.signing,
+        &people[0].device.space,
         &keys,
         genesis,
         None,
@@ -273,17 +445,12 @@ fn long_space(
         let (who, ops) = ops(&sp, i);
         let p = &people[who];
         let apart: &[_] = if i % 97 == 0 { &last } else { &[] };
-        let wrote = sp.write_concurrent(
-            &p.log,
-            &p.device.signing,
-            apart,
-            ops.clone(),
-            Some(i as u64),
-        );
+        let wrote =
+            sp.write_concurrent(&p.log, &p.device.space, apart, ops.clone(), Some(i as u64));
         last = vec![match wrote {
             Ok((id, _)) => id,
             Err(_) => {
-                sp.write_entry(&p.log, &p.device.signing, ops, None)
+                sp.write_entry(&p.log, &p.device.space, ops, None)
                     .unwrap()
                     .0
             }
@@ -326,11 +493,11 @@ fn measure(what: &str, sp: &Space, people: &[Person]) {
     for i in 0..21u64 {
         let p = &people[0];
         let (id, _) = again
-            .write_entry(&p.log, &p.device.signing, Vec::new(), Some(i))
+            .write_entry(&p.log, &p.device.space, Vec::new(), Some(i))
             .unwrap();
         let start = Instant::now();
         again
-            .write_concurrent(&p.log, &p.device.signing, &[id], Vec::new(), Some(i + 1000))
+            .write_concurrent(&p.log, &p.device.space, &[id], Vec::new(), Some(i + 1000))
             .unwrap();
         full.push(start.elapsed());
     }

@@ -430,6 +430,9 @@ impl Tree {
         if let Some(p) = paths.get(&ino) {
             self.prune(p);
         }
+        for x in paths.into_keys() {
+            self.note_place(x);
+        }
         self.touch();
         Ok(())
     }

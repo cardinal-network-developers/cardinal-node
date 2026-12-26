@@ -30,8 +30,15 @@ fn udp_where_it_works_and_tcp_where_it_does_not() {
     a.wait_mounted();
     b.start();
     pair(&a, &b);
+    // over what the new device's endpoint says (D360)
+    let over = |c: &str| {
+        a.log()
+            .contains(&format!("reached the new device over {c}"))
+    };
+    assert!(over("Udp") && !over("Tcp"));
     c.start_with(&["--no-udp"]);
     pair(&a, &c);
+    assert!(over("Tcp"));
     b.wait_mounted();
     c.wait_mounted();
 

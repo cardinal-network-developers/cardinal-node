@@ -75,7 +75,7 @@ fn copy_all(from: &std::path::Path, to: &std::path::Path) {
     }
 }
 
-/// Two services on copies of one device, set up as `cardinal init` leaves
+/// Two services on copies of one device, set up as `cardinal2 init` leaves
 /// it: one to be asked by name, one typed. What either is asked, the other
 /// is asked too, so they hold the same; only what each makes since (a
 /// group's id, a message's) differs, which [`Twins::same`] is told.
@@ -153,6 +153,28 @@ impl Twins {
     /// answered with the same bytes: the reply typed.
     async fn same(&self, req: Json) -> Vec<u8> {
         self.same_as(req.clone(), req).await
+    }
+
+    /// As [`Twins::same`], for `group-rejoin`, whose same-name warning
+    /// (D283) names the groups each twin made apart: told alike, their
+    /// ids still sort apart, so the warning is compared in one order.
+    async fn same_rejoin(&self, req: Json) -> Vec<u8> {
+        let (_, msg) = encode_request(&req).unwrap();
+        let by_name = self.swapped(crate::control::by_name(&self.old, &msg).await);
+        let typed = crate::control::typed::reply(&self.new, &msg)
+            .await
+            .expect("a typed request");
+        let sorted = |b: &[u8]| match read_reply::<GroupRejoinArgs>(b) {
+            Ok(Ok(mut r)) => {
+                if let Some(w) = r.same_name.as_mut() {
+                    w.sort_by_key(|x| format!("{x:?}"));
+                }
+                format!("{r:?}")
+            }
+            _ => format!("{b:?}"),
+        };
+        assert_eq!(sorted(&by_name), sorted(&typed), "{req}");
+        typed
     }
 
     /// As [`Twins::same`], each its own request: `old` names what the old
@@ -448,6 +470,11 @@ fn a_full_call_is_what_its_tree_was() {
         reach: None,
         reaches_you: None,
         through: None,
+        same_name: None,
+        untrusted: None,
+        public_name: None,
+        contested: None,
+        frozen: None,
     };
     let call = Call {
         frames: Some(CallFrames { r#in: 9, new: 3 }),
@@ -586,6 +613,12 @@ fn an_item_too_large_alone_is_named_the_same_way() {
         read_by: None,
         reply_to: None,
         time: None,
+        carried: None,
+        unconfirmed: None,
+        not_theirs: None,
+        author: None,
+        taken_down: None,
+        copy: None,
     };
     let as_tree = |m: &Message| {
         json!({"id": hex::encode(m.id), "mine": m.mine, "text": m.text, "state": m.state,
@@ -615,6 +648,7 @@ fn an_item_too_large_alone_is_named_the_same_way() {
             name: None,
             more: false,
             next: None,
+            parts: None,
         };
         let spec = MessagesArgs::REQUEST;
         let old = match page(spec, &json!({}), tree) {
@@ -635,6 +669,7 @@ fn an_item_too_large_alone_is_named_the_same_way() {
         time: None,
         who: None,
         group: None,
+        carried: None,
     };
     for names in [
         vec!["a".to_owned(), big.clone()],
@@ -786,6 +821,7 @@ fn frames_events_and_errors_are_the_bytes_they_were() {
             let more = ErrorMore {
                 at,
                 id: id.map(bytes::Bytes::copy_from_slice),
+                ..ErrorMore::new()
             };
             assert_eq!(old, error_reply_with(st, why, &more));
             if more == ErrorMore::new() {
@@ -914,6 +950,7 @@ async fn pairing_and_the_clipboard_are_answered_the_same() {
         PairState::Idle,
         PairState::Showing {
             code: "ab12-cd34".into(),
+            addrs: vec!["192.0.2.7:4100".into(), "127.0.0.1:4100".into()],
         },
         PairState::Failed("the code timed out".into()),
     ];
@@ -922,7 +959,7 @@ async fn pairing_and_the_clipboard_are_answered_the_same() {
             identity: [1; 32],
             admin_static: [2; 32],
             admin_name: "Desk".into(),
-            admin_key: [3; 32],
+            admin_key: Some([3; 32]),
             admin_addr: None,
             power,
         });
@@ -1269,6 +1306,7 @@ fn a_uint_too_large_is_the_error_it_was() {
         versions: None,
         who: None,
         group: None,
+        carried: None,
     };
     for sizes in [vec![too], vec![1, too + 5], vec![u64::MAX, 2]] {
         let reply = FilesReply {
@@ -1450,8 +1488,8 @@ async fn networks_hosts_and_peers_are_answered_the_same() {
         json!({"cmd": "host", "addresses": ["203.0.113.5:7171", "nowhere"]}),
         json!({"cmd": "host-off"}),
         json!({"cmd": "host", "addresses": ["127.0.0.1:7171"]}),
-        json!({"cmd": "host", "addresses": ["203.0.113.5:7171", "host.example.org:7171"]}),
-        json!({"cmd": "host", "addresses": ["host.example.org:7171"]}),
+        json!({"cmd": "host", "addresses": ["203.0.113.5:7171", "host.invalid:7171"]}),
+        json!({"cmd": "host", "addresses": ["host.invalid:7171"]}),
         json!({"cmd": "host-off"}),
         json!({"cmd": "host-off"}),
     ] {
@@ -1711,11 +1749,22 @@ async fn invitations_are_made_and_taken_up_the_same() {
                    "hosts_only": hosts_only, "no_introductions": hosts_only})
         };
         let (a, b) = (&inviters[0], &inviters[1]);
-        let msg = t
-            .same_as(req(code(a, "Inviter")), req(code(b, "Inviter")))
-            .await;
+        // each twin's inviters are told alike: the second case's
+        // same-name warning names the first's, who also calls themselves
+        // "Inviter" (D141). The third's is called otherwise, since more
+        // than one match goes in the order of their ids, made apart.
+        let id = |x: &Daemon| x.core().identity.as_ref().unwrap().id();
+        t.alike(&id(a)[..8], &id(b)[..8]);
+        let theirs = if i == 2 { "Other" } else { "Inviter" };
+        let msg = t.same_as(req(code(a, theirs)), req(code(b, theirs))).await;
         let r = typed_of::<AcceptArgs>(&msg);
-        assert_eq!(r.name, name.unwrap_or("Inviter"));
+        // a name of spaces is none: shown by theirs, as `contacts` shows
+        // them (`contact.md#accepting`, step 6)
+        let given = name.map(str::trim).filter(|n| !n.is_empty());
+        assert_eq!(r.name, given.unwrap_or(theirs));
+        assert_eq!(r.own, Some(given.is_some()));
+        assert_eq!(r.suggested.as_deref(), Some(theirs));
+        assert_eq!(r.same_name.is_some(), i == 1, "{:?}", r.same_name);
         assert_eq!(r.recovery_of, None);
         // taken up already: the same person again
         t.same_as(req(code(a, "Again")), req(code(b, "Again")))
@@ -2004,8 +2053,10 @@ async fn groups_are_changed_the_same() {
     }
     t.same_here(json!({"cmd": "group-members", "group": exact(&club[1])}))
         .await;
+    // asked of the new one both ways: its same-name warnings name groups
+    // each twin made apart, ordered by their ids
     let r = typed_of::<GroupMembersArgs>(
-        &t.same(json!({"cmd": "group-members", "group": "Theirs"}))
+        &t.same_here(json!({"cmd": "group-members", "group": "Theirs"}))
             .await,
     );
     assert!(r.members.iter().any(|m| m.taken_out == Some(true)), "{r:?}");
@@ -2048,7 +2099,11 @@ async fn groups_are_changed_the_same() {
         json!({"cmd": "group-rejoin", "group": "Lone"}),
         json!({"cmd": "group-rejoin", "group": exact(&[6; 32])}),
     ] {
-        t.same(req).await;
+        if req["cmd"] == "group-rejoin" {
+            t.same_rejoin(req).await;
+        } else {
+            t.same(req).await;
+        }
     }
     t.same_as(
         json!({"cmd": "group-rejoin", "group": exact(&club[0])}),
@@ -2062,7 +2117,7 @@ async fn groups_are_changed_the_same() {
     );
     assert_eq!(r.admins, ["Bea"]);
     let r = typed_of::<GroupRejoinArgs>(
-        &t.same(json!({"cmd": "group-rejoin", "group": "Mine"}))
+        &t.same_rejoin(json!({"cmd": "group-rejoin", "group": "Mine"}))
             .await,
     );
     assert_eq!(r.name, "Mine");
@@ -2470,7 +2525,7 @@ async fn listings_are_the_bytes_they_were() {
         .unwrap();
     {
         let mut c = d.config();
-        c.peers = vec!["192.0.2.1:7171".into(), "host.example.org:7171".into()];
+        c.peers = vec!["192.0.2.1:7171".into(), "host.invalid:7171".into()];
     }
     d.book
         .lock()
@@ -2481,7 +2536,12 @@ async fn listings_are_the_bytes_they_were() {
     std::fs::write(&local, b"one").unwrap();
     let local = local.to_str().unwrap();
     crate::onefolder::mkdir(&d, "Docs").unwrap();
-    for name in ["a.txt", "b.txt", ".lock", "a.txt", "a.txt"] {
+    for (k, name) in ["a.txt", "b.txt", ".lock", "a.txt", "a.txt"]
+        .into_iter()
+        .enumerate()
+    {
+        // (a save that changes nothing is no new version, D383)
+        std::fs::write(local, format!("one {k}")).unwrap();
         crate::onefolder::write(&d, local, &format!("Docs/{name}"))
             .await
             .unwrap();
@@ -2588,7 +2648,7 @@ async fn status_and_reaching_are_the_bytes_they_were() {
     }
     {
         let mut c = t.new.config();
-        c.peers = vec!["192.0.2.1:7171".into(), "host.example.org:7171".into()];
+        c.peers = vec!["192.0.2.1:7171".into(), "host.invalid:7171".into()];
         c.this_run.left_behind = vec!["Docs/x.txt".into()];
     }
     crate::groups::create(&t.new, "Kin", &[], false).unwrap();
@@ -2751,6 +2811,8 @@ async fn the_rest_are_answered_the_same() {
         json!({"cmd": "introduce", "who": exact(&[5; 32]), "to": "Bea"}),
         json!({"cmd": "introduce", "who": "Bea", "to": "Cy", "note": "you two"}),
         json!({"cmd": "introduce", "who": "Cy", "to": "Bea"}),
+        json!({"cmd": "introduce", "who": "Cy", "to": "Bea", "name": "Cy from work"}),
+        json!({"cmd": "introduce", "who": "Bea", "to": "Cy", "name": " "}),
     ] {
         t.same(req).await;
     }
@@ -2784,7 +2846,8 @@ async fn the_rest_are_answered_the_same() {
             let op = cardinal_space::relationship::create_introduction(
                 &id(x),
                 &[n; 32],
-                name,
+                Some(name),
+                Some(name),
                 Some("a friend"),
                 None,
                 None,
@@ -3073,7 +3136,6 @@ async fn guardians_are_answered_the_same() {
 async fn recovery_is_answered_the_same() {
     let dir = tempfile::tempdir().unwrap();
     let (t, words) = Twins::start_words(dir.path()).await;
-    let device = t.old.config().name.clone();
     t.same_here(json!({"cmd": "recovery-sheet"})).await;
     for req in [
         json!({"cmd": "recover"}),
@@ -3085,18 +3147,10 @@ async fn recovery_is_answered_the_same() {
         json!({"cmd": "recover-invite"}),
         json!({"cmd": "recover-cancel"}),
         json!({"cmd": "recover-finish"}),
-        json!({"cmd": "recover-finish", "without_account": true, "lost_at": 5}),
-        json!({"cmd": "recover-lost-at"}),
-        json!({"cmd": "recover-lost-at", "lost_at": 5}),
-        json!({"cmd": "keep-work"}),
-        json!({"cmd": "keep-work", "name": "Nobody"}),
-        json!({"cmd": "keep-work", "name": device}),
-        json!({"cmd": "keep-work", "name": device, "up_to": "soon"}),
-        json!({"cmd": "keep-work", "name": device, "up_to": "all"}),
-        json!({"cmd": "keep-work", "name": device, "up_to": "17"}),
+        json!({"cmd": "recover-finish", "without_account": true}),
         json!({"cmd": "restore-from-host"}),
         json!({"cmd": "restore-from-host", "words": words, "at": "nowhere"}),
-        json!({"cmd": "restore-from-host", "words": words, "at": "nowhere", "key": hex::encode([1; 32])}),
+        json!({"cmd": "restore-from-host", "words": words, "at": "nowhere", "key": crate::host::sheet_key(&[1; 32])}),
         json!({"cmd": "recover-undo"}),
         json!({"cmd": "recover-undo", "to": hex::encode([2; 32])}),
         json!({"cmd": "recover-kept-seen"}),
@@ -3145,11 +3199,10 @@ async fn recovery_is_answered_the_same() {
         json!({"cmd": "recover-invite", "at": "192.0.2.1:7171"}),
         json!({"cmd": "recover-cancel"}),
         json!({"cmd": "recover-finish"}),
-        json!({"cmd": "recover-lost-at", "lost_at": 5}),
-        json!({"cmd": "restore-from-host", "words": "not the words", "at": "x", "key": hex::encode([1; 32])}),
-        json!({"cmd": "restore-from-host", "words": words, "at": "nowhere", "key": hex::encode([1; 31])}),
-        json!({"cmd": "restore-from-host", "words": words, "at": "nowhere", "key": hex::encode([1; 32])}),
-        json!({"cmd": "restore-from-host", "words": words, "key": hex::encode([1; 32])}),
+        json!({"cmd": "restore-from-host", "words": "not the words", "at": "x", "key": crate::host::sheet_key(&[1; 32])}),
+        json!({"cmd": "restore-from-host", "words": words, "at": "nowhere", "key": "zz"}),
+        json!({"cmd": "restore-from-host", "words": words, "at": "nowhere", "key": crate::host::sheet_key(&[1; 32])}),
+        json!({"cmd": "restore-from-host", "words": words, "key": crate::host::sheet_key(&[1; 32])}),
         json!({"cmd": "recover-undo", "to": hex::encode([2; 32])}),
         json!({"cmd": "recover-stop-waiting", "all": true}),
     ] {
@@ -3497,7 +3550,7 @@ fn a_device(t: &Twins, power: cardinal_identity::Power) -> [u8; 32] {
             let ident = core.identity.as_mut().unwrap();
             let enc = ident.enc.first().unwrap();
             let enc = cardinal_crypto::HybridKeyPair::from_secret_bytes(&enc.secret_bytes());
-            let req = k.request(&ident.id(), power);
+            let req = k.request(&ident.id(), power).unwrap();
             let e = ident
                 .log
                 .add_key(&d.keys.device.signing, &req, Some(&enc))
@@ -3517,6 +3570,7 @@ async fn a_device_is_removed_the_same() {
     let one = a_device(&t, cardinal_identity::Power::Device);
     let two = a_device(&t, cardinal_identity::Power::Device);
     let admin = a_device(&t, cardinal_identity::Power::Admin);
+    let three = a_device(&t, cardinal_identity::Power::Device);
     let short = |k: &[u8; 32]| hex::encode(&k[..8]);
     let reqs = vec![
         json!({"cmd": "remove-device"}),
@@ -3533,11 +3587,22 @@ async fn a_device_is_removed_the_same() {
         json!({"cmd": "remove-device", "who": exact(&two[..8])}),
         json!({"cmd": "remove-device", "who": exact(&two)}),
         json!({"cmd": "remove-device", "who": short(&admin), "words": words, "lost": false}),
+        // a preview (D305): refused as the removal is, and what it shows
+        json!({"cmd": "remove-device", "who": short(&me), "preview": true}),
+        json!({"cmd": "remove-device", "who": short(&three), "preview": true}),
+        json!({"cmd": "remove-device", "who": short(&three), "preview": true, "lost": true}),
     ];
     let done = done_of(&t, reqs).await;
-    // the three removals, and nothing else
-    assert_eq!(done.iter().filter(|x| **x).count(), 3, "{done:?}");
+    // the three removals and two previews, and nothing else
+    assert_eq!(done.iter().filter(|x| **x).count(), 5, "{done:?}");
     assert!(done[10] && done[11] && done[13], "{done:?}");
+    assert!(!done[14] && done[15] && done[16], "{done:?}");
+    // the previews removed nothing
+    for d in [&t.old, &t.new] {
+        let core = d.core();
+        let st = core.identity.as_ref().unwrap().state();
+        assert!(st.keys.contains_key(&three));
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -3548,7 +3613,8 @@ async fn a_contact_is_changed_the_same() {
     a_contact(&t, "Bea", 9);
     // a picture on the disk, and one too large for a picture
     let png = dir.path().join("ann.png");
-    std::fs::write(&png, b"\x89PNG\r\n\x1a\n a picture").unwrap();
+    let whole = include_bytes!("../../../photo/tests/files/photo.png");
+    std::fs::write(&png, whole).unwrap();
     let big = dir.path().join("big.png");
     std::fs::File::create(&big)
         .unwrap()
@@ -3583,6 +3649,10 @@ async fn a_contact_is_changed_the_same() {
         json!({"cmd": "contact", "who": "Ann", "name": ""}),
         json!({"cmd": "contact", "who": exact(&ann), "name": "Ann"}),
         json!({"cmd": "contact", "who": "Ann", "picture": " ", "category": "Work"}),
+        json!({"cmd": "contact", "who": "Ann", "public_name": "Ann from work"}),
+        json!({"cmd": "contact", "who": "Ann", "public_name": "two\nlines"}),
+        json!({"cmd": "contact", "who": "Ann", "public_name": " ", "category": "Work"}),
+        json!({"cmd": "contact", "who": "Ann", "public_name": "Ann again"}),
         json!({"cmd": "contact", "who": "Ann", "setting": "bogus"}),
         json!({"cmd": "contact", "setting": "trust"}),
         json!({"cmd": "contact", "who": "Ann", "setting": "trust"}),
@@ -3600,8 +3670,9 @@ async fn a_contact_is_changed_the_same() {
         json!({"cmd": "contact", "who": exact(&ann[..8]), "setting": "unrefuse"}),
     ];
     let done = done_of(&t, reqs).await;
+    // a public name (D143): set, not two lines, cleared, set again
     let yes = [
-        7, 8, 9, 13, 14, 17, 18, 19, 20, 23, 24, 25, 26, 27, 29, 32, 35,
+        7, 8, 9, 13, 14, 17, 18, 19, 20, 21, 23, 24, 27, 28, 29, 30, 31, 33, 36, 39,
     ];
     let said: Vec<usize> = (0..done.len()).filter(|i| done[*i]).collect();
     assert_eq!(said, yes);
@@ -3705,19 +3776,40 @@ async fn what_programs_ask_is_answered_the_same() {
         }
     }
     // questions waiting, alike on both
+    let wanted = |root, title: &str, spaces| crate::apps::Wanted {
+        root,
+        title: title.into(),
+        sentence: "A sentence.".into(),
+        spaces,
+    };
     let mut waiting = Vec::new();
+    let copied = |node: Option<[u8; 16]>| crate::sent_copies::Asked {
+        space: [6; 32],
+        node,
+        called: "Supper".into(),
+        holds: node.is_none().then(|| "3 events".into()),
+        files: 2,
+        size: 7000,
+        targets: vec![
+            ([1; 32], "Bo".into(), false),
+            ([3; 32], "Choir".into(), true),
+        ],
+    };
     for d in [&t.old, &t.new] {
         use crate::apps::Asks;
         waiting.push(crate::apps::ask_for_test(
             d,
             "/usr/bin/cal",
             "Calendar",
-            Asks::Space {
-                root: [5; 32],
+            Asks::Applications {
+                asked: vec![wanted(
+                    [5; 32],
+                    "Calendar",
+                    vec![([8; 32], "Family".into(), false)],
+                )],
                 change: true,
-                spaces: vec![([8; 32], "Family".into())],
             },
-            "see and change your calendars",
+            "keep your things: Calendar",
         ));
         waiting.push(crate::apps::ask_for_test(
             d,
@@ -3726,6 +3818,7 @@ async fn what_programs_ask_is_answered_the_same() {
             Asks::Share {
                 space: [6; 32],
                 role: cardinal_space::group::WRITER,
+                copy: Some(Box::new(copied(None))),
             },
             "share Family",
         ));
@@ -3733,11 +3826,11 @@ async fn what_programs_ask_is_answered_the_same() {
             d,
             "/usr/bin/notes",
             "Notes",
-            Asks::NewSpace {
-                root: [7; 32],
-                name: "Notes".into(),
+            Asks::Applications {
+                asked: vec![wanted([7; 32], "Notes", vec![])],
+                change: true,
             },
-            "start a space",
+            "keep your things: Notes",
         ));
     }
     for cmd in ["app-questions"] {
@@ -3786,6 +3879,13 @@ async fn what_programs_ask_is_answered_the_same() {
     let answered = done_of(&t, reqs).await;
     let said: Vec<usize> = (0..answered.len()).filter(|i| answered[*i]).collect();
     assert_eq!(said, [5, 6]);
+    // the yes to the calendars is an approval more on each
+    let (on3, nn3) = (nodes(&t.old), nodes(&t.new));
+    assert_eq!((on3.len(), nn3.len()), (3, 3));
+    let new_one = |all: &[[u8; 16]], had: &[[u8; 16]]| {
+        *all.iter().find(|n| !had.contains(n)).expect("one more")
+    };
+    t.alike(&new_one(&on3, &on), &new_one(&nn3, &nn));
     // the share question again, answered with whom and as what, by name
     // and by bytes; what each program was told
     for d in [&t.old, &t.new] {
@@ -3797,23 +3897,61 @@ async fn what_programs_ask_is_answered_the_same() {
             Asks::Share {
                 space: [6; 32],
                 role: cardinal_space::group::READER,
+                copy: None,
             },
             "share Work",
         ));
+        // one to leave a space not here: said as claiming nothing (D367)
+        waiting.push(crate::apps::ask_for_test(
+            d,
+            "/usr/bin/cal",
+            "Calendar",
+            Asks::Leave { space: [6; 32] },
+            "",
+        ));
+        // and one to send a copy of one thing (D368)
+        waiting.push(crate::apps::ask_for_test(
+            d,
+            "/usr/bin/cal",
+            "Calendar",
+            Asks::SendCopy(Box::new(copied(Some([4; 16])))),
+            "send a copy of Supper",
+        ));
     }
+    t.same(json!({"cmd": "app-questions"})).await;
+    t.same(json!({"cmd": "app-answer", "id": 5, "yes": true,
+        "admins": ["Ann"], "anyway": true}))
+        .await;
+    t.same(json!({"cmd": "app-answer", "id": 5, "yes": false}))
+        .await;
+    // no copy to send of the share; of the copy, nowhere said, somewhere
+    // not listed, and one that cannot be made
+    for more in [
+        json!({"id": 4, "copy": true, "space": hex::encode([1; 32])}),
+        json!({"id": 6}),
+        json!({"id": 6, "space": hex::encode([2; 32])}),
+        json!({"id": 6, "space": hex::encode([1; 32])}),
+    ] {
+        let mut req = json!({"cmd": "app-answer", "yes": true});
+        let all = more.as_object().unwrap().clone();
+        req.as_object_mut().unwrap().extend(all);
+        t.same(req).await;
+    }
+    t.same(json!({"cmd": "app-answer", "id": 6, "yes": false}))
+        .await;
     let answered = t
         .same(json!({"cmd": "app-answer", "id": 4, "yes": true,
             "people": ["Ann", exact(&[3; 8])], "role": "reader"}))
         .await;
     assert!(done(&answered));
-    // asked of the old one, then the new one: three, then one more
+    // asked of the old one, then the new one: three, then three more
     let said: Vec<String> = waiting
         .into_iter()
         .map(|mut w| format!("{:?}", w.try_recv().ok()))
         .collect();
     assert_eq!(said[0..3], said[3..6]);
-    assert_eq!(said[6], said[7]);
-    assert!(said[7].contains("0303030303030303"), "{said:?}");
+    assert_eq!(said[6..9], said[9..12]);
+    assert!(said[9].contains("0303030303030303"), "{said:?}");
     // revoked by the start of its id, typed and as bytes
     t.same_as(
         json!({"cmd": "approval-revoke", "id": hex::encode(&on[0][..5]).to_uppercase()}),
@@ -3829,7 +3967,7 @@ async fn what_programs_ask_is_answered_the_same() {
     assert!(done(&revoked));
     assert!(crate::apps::list_approvals(&t.new)
         .iter()
-        .all(|a| a.revoked));
+        .all(|a| a.revoked || a.all == Some(true)));
     for req in pages("approvals") {
         t.same_here(req).await;
     }

@@ -1,0 +1,13 @@
+{"name":"Chores","members":["Ana","Ben","Lucy","Sam"],
+ "kinds":{"chore":{"name":"Chore","fields":{"what":"text","who":"member","day":"text","done":"boolean","note":"text"}}},
+ "nodes":[
+ {"kind":"chore","by":"Ana","what":"Feed the hens","who":"Lucy","day":"Today","done":1},
+ {"kind":"chore","by":"Ana","what":"Empty the dishwasher","who":"Sam","day":"Today","done":0},
+ {"kind":"chore","by":"Ben","what":"Bins to the road","who":"Ben","day":"Today","done":0,"note":"Recycling this week"},
+ {"kind":"chore","by":"Ana","what":"Practise piano","who":"Lucy","day":"Today","done":0,"note":"Twenty minutes, the slow piece first"},
+ {"kind":"chore","by":"Ben","what":"Walk the dog","who":"Sam","day":"Today","done":1},
+ {"kind":"chore","by":"Ana","what":"Water the tomatoes","who":"Ana","day":"Today","done":1},
+ {"kind":"chore","by":"Ana","what":"Change the beds","who":"Ana","day":"Saturday","done":0},
+ {"kind":"chore","by":"Ben","what":"Clean out the hen house","who":"Lucy","day":"Saturday","done":0},
+ {"kind":"chore","by":"Ben","what":"Mow the lawn","who":"Sam","day":"Saturday","done":0,"note":"Not before nine"},
+ {"kind":"chore","by":"Ben","what":"Fix the gate","who":"Ben","day":"Saturday","done":0}]}

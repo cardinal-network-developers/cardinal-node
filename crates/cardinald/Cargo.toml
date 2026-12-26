@@ -18,6 +18,9 @@ cardinal-link.workspace = true
 cardinal-contact.workspace = true
 cardinal-update.workspace = true
 cardinal-interface = { workspace = true, features = ["tracing"] }
+# Whether a look is one (D372): the same reading the windows draw by.
+cardinal-look.workspace = true
+cardinal-photo.workspace = true
 toml.workspace = true
 toml_edit = "0.25"
 blake3.workspace = true
@@ -35,6 +38,10 @@ libc = "0.2"
 fuser = { version = "0.15", default-features = false, features = ["abi-7-19"], optional = true }
 # gitignore syntax for `.cardinalignore` (fs/local.rs).
 ignore = "0.4"
+# The same-name check (`core/names.rs`): names compared in Unicode NFC and
+# default case folded, both unicode-rs.
+unicode-normalization = "0.1"
+caseless = "0.2"
 
 # The local interface's SOCK_SEQPACKET socket (transport.rs).
 [target.'cfg(unix)'.dependencies]
@@ -57,6 +64,9 @@ windows-sys = { version = "0.61", features = [
     "Win32_Security",
     # Who may open the pipes: this user alone (transport.rs).
     "Win32_Security_Authorization",
+    # The device's key, wrapped by DPAPI (secrets.rs).
+    "Win32_Security_Cryptography",
+    # ... and how much room its disk has (spread.rs).
     "Win32_Storage_FileSystem",
     "Win32_System_IO",
     "Win32_System_Pipes",
@@ -73,6 +83,9 @@ by-name = []
 
 [dev-dependencies]
 tempfile.workspace = true
+# Seals with fixed randomness, for the base's test vectors
+# (`tests/base_vectors.rs`).
+cardinal-crypto = { workspace = true, features = ["test-rng"] }
 
 # What the local interface costs (`benches/interface.rs`): outside the test
 # tiers, run by hand with `cargo bench -p cardinald --bench interface`.

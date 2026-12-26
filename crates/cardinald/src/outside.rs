@@ -17,7 +17,7 @@
 //! It writes only for an address it does not name already: a renewal, or an
 //! address that comes back, writes nothing, and nothing is written only to
 //! reorder. It takes itself out when the person turns port mapping off
-//! (`cardinal router off`), or when none of the addresses it names has been
+//! (`cardinal2 router off`), or when none of the addresses it names has been
 //! its own for a month. An address the router does not give it now is
 //! taken out sooner, once it is shown to have stopped working: on the
 //! network where it was last its own, the devices outside that network in
@@ -26,7 +26,7 @@
 //! ([`shown_dead`]). One device's word is not enough, and nothing is said
 //! of an address while the device is anywhere else: a laptop away from
 //! home keeps its home address named, as before. An explicit host
-//! (`cardinal host`) keeps the endpoints its person gave, and none of this
+//! (`cardinal2 host`) keeps the endpoints its person gave, and none of this
 //! applies to it.
 
 use std::net::{IpAddr, SocketAddr};
@@ -51,9 +51,9 @@ pub const HOLD: u64 = 10 * 60;
 /// After the first, at most one new address is named in this time.
 pub const DAY: u64 = 24 * 60 * 60;
 
-/// [`HOLD`], or `CARDINAL_TEST_HOLD_SECS` in tests.
+/// [`HOLD`], or `CARDINAL2_TEST_HOLD_SECS` in tests.
 pub fn hold() -> u64 {
-    std::env::var("CARDINAL_TEST_HOLD_SECS")
+    std::env::var("CARDINAL2_TEST_HOLD_SECS")
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(HOLD)
@@ -415,23 +415,8 @@ fn write_grant(d: &Arc<Daemon>, named: &[Named]) -> anyhow::Result<()> {
             .ok_or_else(|| anyhow::anyhow!("the account space is not open yet"))?
             .state();
         let me = d.keys.key();
-        let mut ops = Vec::new();
-        // what 0.1.29 wrote, a grant to itself, goes: the device node says
-        // it now (D107)
-        for h in account::hosts(st) {
-            if Grant::open(&h.grant).is_some_and(|(_, signer)| signer == me) {
-                ops.push(SpaceOp::delete(h.node));
-            }
-        }
         let on = !named.is_empty();
-        ops.extend(account::own_host_ops(
-            st,
-            &me,
-            on,
-            on,
-            &endpoints(named),
-            false,
-        ));
+        let ops = account::own_host_ops(st, &me, on, on, &endpoints(named), false);
         (acc.id, ops)
     };
     if !ops.is_empty() {

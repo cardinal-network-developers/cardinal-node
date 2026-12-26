@@ -1,0 +1,59 @@
+{
+  "name": "Patterns",
+  "sentence": "Knitting and crochet patterns, ticked off row by row.",
+  "words": "A pattern has under it its rows, what it is made with, the stitches it explains, and pictures of the pages it was taken from.\nPattern, name: what it is called. Photo: a picture of the finished thing. About: a sentence or two, with anything to know before starting. Craft: Knitting or Crochet. Size: the one size it is written out for here, with its measurements. Needles: the needles or hook, with their sizes. Gauge: how many stitches and rows to a measure. From: who designed it.\nRow, words: what to do in one row or round, or in one step that is not a row, such as casting on, sewing up or fastening off. Where steps are told in several sentences, each sentence is a row. It is as the pattern says it, and what repeats within the row stays in the words. Name: what the pattern calls it, with its number and nothing more, such as Row 5, Rnd 12 or Setup row 1. A step that is no row has none. Part: the piece or section it belongs to, such as Brim or Left mitten; no two parts of a pattern have the same name. Side: right side or wrong side, where the pattern says which. Count: how many stitches there are at the end of it, such as 42 stitches, where the pattern says. Note: what else is to be done in this row, such as another colour, or what the pattern has done at the same time.\nMaterial, what: yarn, a button, a stitch marker, anything needed but needles. Amount: how much, in the pattern's own words.\nStitch, short: an abbreviation or the name of a stitch the pattern explains. Means: how it is worked, in the pattern's own words. A stitch the pattern uses and explains nowhere is given too, with its usual meaning and after it: (not in the pattern).\nPage, name: such as Page 2. Picture: the page as it was handed over, to check a row against.\nRepeat: which time round a row is, where rows are repeated, in words that are shown as they are. Loop: a number that rows have in common which go round until something is reached: all of them done, they begin again. Until: what is to be reached, such as it measures 30 cm. Lap: how often a row that goes round was done, which is its tick; the one done most often says which time round it is. Laps: about how many times there will be, by the gauge. Over: what was to be reached is, and they go round no more.\nSection, words: a part of one row, where several stitch patterns are worked beside each other, in the order they are come to. At: which of its own rows its stitch pattern is on. The row is done when its last section is. In a row that goes round, lap says how often the section was done, and is its tick.\nMine: a note of one's own.\nWhole: whoever makes it ticks whole rows, and not section by section.\nDone, finished: ticked when it is. The ticks are the pattern's own, so whoever makes it again unticks them, or has a copy.\nOrder: where a thing stands among the others, as text of the digits 0 to 9 and a to f, compared letter by letter. Without one, it stands where it was made, by its time in milliseconds as twelve such digits.\n",
+  "kinds": [
+    {"kind": 1, "name": "pattern", "within": [0], "fields": [
+      {"key": 1, "name": "name", "type": "text"},
+      {"key": 2, "name": "photo", "type": "file"},
+      {"key": 3, "name": "about", "type": "text"},
+      {"key": 4, "name": "craft", "type": "text"},
+      {"key": 5, "name": "size", "type": "text"},
+      {"key": 6, "name": "needles", "type": "text"},
+      {"key": 7, "name": "gauge", "type": "text"},
+      {"key": 8, "name": "from", "type": "text"},
+      {"key": 9, "name": "finished", "type": "boolean"},
+      {"key": 10, "name": "order", "type": "text"},
+      {"key": 11, "name": "whole", "type": "boolean"}]},
+    {"kind": 2, "name": "row", "within": [1], "fields": [
+      {"key": 1, "name": "words", "type": "text"},
+      {"key": 2, "name": "name", "type": "text"},
+      {"key": 3, "name": "part", "type": "text"},
+      {"key": 4, "name": "side", "type": "text"},
+      {"key": 5, "name": "count", "type": "text"},
+      {"key": 6, "name": "note", "type": "text"},
+      {"key": 7, "name": "repeat", "type": "text"},
+      {"key": 8, "name": "until", "type": "text"},
+      {"key": 9, "name": "loop", "type": "integer"},
+      {"key": 10, "name": "page", "type": "file"},
+      {"key": 11, "name": "done", "type": "boolean"},
+      {"key": 12, "name": "order", "type": "text"},
+      {"key": 13, "name": "lap", "type": "integer"},
+      {"key": 14, "name": "laps", "type": "integer"},
+      {"key": 16, "name": "mine", "type": "text"},
+      {"key": 17, "name": "over", "type": "boolean"}]},
+    {"kind": 3, "name": "material", "within": [1], "fields": [
+      {"key": 1, "name": "what", "type": "text"},
+      {"key": 2, "name": "amount", "type": "text"},
+      {"key": 3, "name": "order", "type": "text"}]},
+    {"kind": 4, "name": "stitch", "within": [1], "fields": [
+      {"key": 1, "name": "short", "type": "text"},
+      {"key": 2, "name": "means", "type": "text"},
+      {"key": 3, "name": "order", "type": "text"}]},
+    {"kind": 5, "name": "page", "within": [1], "fields": [
+      {"key": 1, "name": "name", "type": "text"},
+      {"key": 2, "name": "picture", "type": "file"},
+      {"key": 3, "name": "order", "type": "text"}]},
+    {"kind": 6, "name": "section", "within": [2], "fields": [
+      {"key": 1, "name": "words", "type": "text"},
+      {"key": 2, "name": "name", "type": "text"},
+      {"key": 3, "name": "count", "type": "text"},
+      {"key": 4, "name": "note", "type": "text"},
+      {"key": 5, "name": "page", "type": "file"},
+      {"key": 6, "name": "done", "type": "boolean"},
+      {"key": 7, "name": "order", "type": "text"},
+      {"key": 8, "name": "at", "type": "text"},
+      {"key": 9, "name": "mine", "type": "text"},
+      {"key": 10, "name": "lap", "type": "integer"}]}
+  ]
+}

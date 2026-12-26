@@ -1,0 +1,66 @@
+```
+[cardinal: Patterns]
+[page: 1]
+[pattern]
+name: Harbour Scarf
+photo: 1
+about: An easy reversible scarf for a first winter of knitting. The scarf in the picture is in “Slate”.
+craft: Knitting
+size: About 20 cm (8") wide and 150 cm (59") long, without the fringe.
+needles: 5 mm (US 8) needles.
+gauge: 18 stitches and 24 rows to 10 cm (4") over the pattern. It does not matter much.
+[part: Scarf]
+[row]
+words: Cast on 38 sts.
+count: 38 sts
+[repeat until it measures 148 cm (58"), ending with a Row 4]
+[row]
+words: Sl1 wyif, *k2, p2; rep from * to last st, k1.
+name: Row 1
+side: RS
+[row]
+words: Sl1 wyif, *k2, p2; rep from * to last st, k1.
+name: Row 2
+[row]
+words: Sl1 wyif, knit to end.
+name: Row 3
+[row]
+words: Sl1 wyif, purl to last st, k1.
+name: Row 4
+[end repeat]
+[row]
+words: Sl1 wyif, *k2, p2; rep from * to last st, k1.
+name: Next row
+[row]
+words: Cast off loosely in pattern.
+[page: 2]
+[part: Finishing]
+[row]
+words: Weave in the ends.
+[row]
+words: Cut 40 pieces of yarn 24 cm (9½") long and knot them in pairs along both short edges.
+[page: 1]
+[material]
+what: Aran weight wool
+amount: 200 g (about 360 m)
+[material]
+what: A crochet hook for the fringe
+[material]
+what: A tapestry needle
+[stitch]
+short: k
+means: knit
+[stitch]
+short: p
+means: purl
+[stitch]
+short: st(s)
+means: stitch(es)
+[stitch]
+short: sl1 wyif
+means: slip one stitch purlwise with the yarn in front
+[stitch]
+short: RS
+means: right side
+[end]
+```

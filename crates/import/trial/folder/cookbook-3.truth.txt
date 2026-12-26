@@ -1,0 +1,23 @@
+[cardinal: Recipes]
+[page: 1]
+[recipe]
+name: Plum Compote
+[ingredient]
+what: plums
+amount: 500 g
+[ingredient]
+what: sugar
+amount: 80 g
+[ingredient]
+what: water
+amount: ½ dl
+[ingredient]
+what: cinnamon
+amount: 1 stick
+[step]
+words: Halve the plums, and take out the stones.
+[step]
+words: Bring the sugar, the water and the cinnamon to the boil. Add the plums, and simmer for 12 minutes.
+[step]
+words: Take out the cinnamon. It keeps for 10 days in the cold.
+[end]

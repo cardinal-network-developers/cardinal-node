@@ -88,6 +88,9 @@ pub const STALE_AFTER: u32 = 2;
 /// Consecutive failures (errors, a closed stream or session, a bad reply;
 /// never lateness) before a device is left out (until it reconnects).
 pub const MAX_FAILURES: u32 = 3;
+/// How long a device whose session a newer one replaced is waited for: it is
+/// there, and the newer session is about to be known here.
+pub const RETURNS_WITHIN: Duration = Duration::from_secs(2);
 /// Throughput samples cover at least this much busy time (or one typical
 /// latency): replies come in bursts.
 const RATE_SPAN: Duration = Duration::from_millis(250);
@@ -222,6 +225,9 @@ struct PeerState {
     expected: f64,
     failures: u32,
     live: bool,
+    /// Not live, but its session was replaced by a newer one, over which it
+    /// is expected until then ([`RETURNS_WITHIN`]).
+    returns: Option<Instant>,
     /// Throughput is measured over time with requests outstanding: the
     /// last time that was accounted, and the busy time and bytes since
     /// the last rate sample.
@@ -241,6 +247,7 @@ impl PeerState {
             expected: 0.0,
             failures: 0,
             live: true,
+            returns: None,
             busy_mark: None,
             busy: 0.0,
             busy_bytes: 0,
@@ -252,6 +259,11 @@ impl PeerState {
         self.lacks
             .get(id)
             .is_some_and(|t| now.saturating_duration_since(*t) < LACK_MEMORY)
+    }
+
+    /// Whether it can be asked now or is about to be.
+    fn here(&self, now: Instant) -> bool {
+        self.live || self.returns.is_some_and(|t| now < t)
     }
 
     /// Accounts busy time up to `now`; call before `outstanding` changes.
@@ -447,7 +459,9 @@ impl Scheduler {
     }
 
     fn any_live_without_lack(&self, id: &Id, now: Instant) -> bool {
-        self.peers.values().any(|p| p.live && !p.lacks(id, now))
+        self.peers
+            .values()
+            .any(|p| p.here(now) && !p.lacks(id, now))
     }
 
     fn issue(&mut self, peer: Peer, ids: Vec<Id>, now: Instant, hedge: bool) -> Request {
@@ -621,7 +635,7 @@ impl Scheduler {
         // Ids every live device is known to lack (fresh ones found so
         // while making batches), or no device at all.
         self.drop_unreachable(now);
-        if !self.peers.values().any(|p| p.live) {
+        if !self.peers.values().any(|p| p.here(now)) {
             while let Some((_, id)) = self.fresh.pop_first() {
                 self.give_up(id);
             }
@@ -808,6 +822,30 @@ impl Scheduler {
         ReplyOutcome { accepted }
     }
 
+    /// The session a request was asked over was replaced by a newer one with
+    /// the same device: no failure of its, and what was asked is asked again
+    /// once the newer one is known ([`set_peers`](Self::set_peers)).
+    pub fn replaced(&mut self, rid: u64, now: Instant) {
+        let Some(r) = self.finish(rid, now) else {
+            return;
+        };
+        if let Some(p) = self.peers.get_mut(&r.peer) {
+            p.live = false;
+            p.returns = Some(now + RETURNS_WITHIN);
+        }
+        self.ask_again(&r.ids);
+    }
+
+    /// Puts back the ids of a request that brought nothing, but those a
+    /// request still out asks for too.
+    fn ask_again(&mut self, ids: &[Id]) {
+        for id in ids.iter().rev() {
+            if self.wanted.get(id) == Some(&0) {
+                self.retry.push_front(*id);
+            }
+        }
+    }
+
     /// A request failed (the stream or session closed, a bad reply): never
     /// for being late, which [`poll`](Self::poll) deals with.
     pub fn failed(&mut self, rid: u64, now: Instant) {
@@ -821,11 +859,7 @@ impl Scheduler {
                 p.live = false;
             }
         }
-        for id in r.ids.iter().rev() {
-            if self.wanted.get(id) == Some(&0) {
-                self.retry.push_front(*id);
-            }
-        }
+        self.ask_again(&r.ids);
     }
 }
 
@@ -1068,6 +1102,43 @@ mod tests {
         }
         assert!(s.poll(now).is_empty());
         assert_eq!(s.take_unavailable(), vec![id(1)]);
+    }
+
+    /// Every request on a session that a newer one replaces ends at once:
+    /// the device is asked again over the newer one, and what it was asked
+    /// for is given up only if that does not come.
+    #[test]
+    fn a_device_whose_session_was_replaced_is_waited_for() {
+        let now = Instant::now();
+        let a = [(A, measured(50e6, 0.05))];
+        let mut s = Scheduler::new();
+        s.set_peers(&a);
+        for n in 0..200 {
+            s.push(id(n));
+        }
+        let r = s.poll(now);
+        assert!(r.len() as u32 >= 2, "several at once");
+        for r in &r {
+            s.replaced(r.id, now);
+        }
+        // not known yet: nobody to ask, and nothing given up
+        s.set_peers(&[]);
+        assert!(s.poll(now).is_empty() && s.take_unavailable().is_empty());
+        assert_eq!(s.wanted(), 200);
+        // here again
+        s.set_peers(&a);
+        let again = s.poll(now);
+        let asked: Vec<Id> = r.iter().flat_map(|r| r.ids.clone()).collect();
+        assert!(!again.is_empty() && again[0].ids.iter().all(|i| asked.contains(i)));
+        assert_eq!(s.peers[&A].failures, 0);
+        // replaced once more, and gone
+        for r in &again {
+            s.replaced(r.id, now);
+        }
+        s.set_peers(&[]);
+        assert!(s.poll(now + RETURNS_WITHIN).is_empty());
+        assert_eq!(s.take_unavailable().len(), 200);
+        assert!(s.is_idle());
     }
 
     #[test]

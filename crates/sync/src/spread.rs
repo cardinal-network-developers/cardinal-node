@@ -222,13 +222,30 @@ impl<P: Copy + Eq + Hash> Spread<P> {
         self.sets.get(label).map_or(0, |s| s.ids.len())
     }
 
-    /// Whether `peer` holds an id of `label` that another peer is being
-    /// asked for: an answer that may yet free it for `peer` to take.
-    pub fn waits_on_others(&self, label: &Label, peer: P) -> bool {
+    /// A reconciliation with `peer` stops before the answers for `ids` came:
+    /// they are asked of nobody now, and any holder may be asked, `peer` too,
+    /// by another reconciliation with it.
+    pub fn give_back(&mut self, label: &Label, peer: P, ids: &[Id]) {
+        let Some(set) = self.sets.get_mut(label) else {
+            return;
+        };
+        for id in ids {
+            if let Some(w) = set.ids.get_mut(id).filter(|w| w.asked == Some(peer)) {
+                w.asked = None;
+                set.release(id);
+            }
+        }
+    }
+
+    /// Whether an id of `label` that `peer` holds is still being fetched,
+    /// from another peer, or from `peer` by another reconciliation with it.
+    /// One that has nothing of its own under way has not finished until this
+    /// is false: what it learned is not here yet, and may be its to ask for.
+    pub fn being_fetched(&self, label: &Label, peer: P) -> bool {
         self.sets.get(label).is_some_and(|set| {
             set.ids
                 .values()
-                .any(|w| w.asked.is_some_and(|a| a != peer) && w.holders.contains(&peer))
+                .any(|w| w.asked.is_some() && w.holders.contains(&peer))
         })
     }
 }
@@ -252,7 +269,7 @@ mod tests {
         assert_eq!(a.len(), 4);
         assert_eq!(b.len(), 4);
         assert!(a.iter().all(|i| !b.contains(i)));
-        assert!(s.waits_on_others(&l, 'a'));
+        assert!(s.being_fetched(&l, 'a'));
         // Alpha gives all but one; that one goes to beta.
         let missing = a[0];
         s.settle(&l, 'a', &a, |i| *i != missing);
@@ -314,5 +331,44 @@ mod tests {
         s.settle(&l, 'a', &first, |_| true);
         s.leave(&l, 'a');
         assert_eq!(s.len(&l), 0);
+    }
+
+    /// Two reconciliations with one peer learned the same: the one that asks
+    /// for nothing has not finished until what the other asked for is here.
+    #[test]
+    fn what_one_reconciliation_asked_for_the_other_waits_for() {
+        let mut s = Spread::new();
+        let l = [0; 32];
+        s.join(l, 'a');
+        s.join(l, 'a');
+        s.learn(l, 'a', [id(1), id(2)]);
+        let first = s.take(&l, 'a', 10);
+        s.learn(l, 'a', [id(1), id(2)]);
+        assert!(s.take(&l, 'a', 10).is_empty());
+        assert!(s.being_fetched(&l, 'a'));
+        s.settle(&l, 'a', &first[..1], |_| true);
+        assert!(s.being_fetched(&l, 'a'), "one is still on its way");
+        s.settle(&l, 'a', &first[1..], |_| true);
+        assert!(!s.being_fetched(&l, 'a'));
+    }
+
+    /// One that fails gives back what it asked for: the other takes it, and
+    /// waits for nobody.
+    #[test]
+    fn what_a_failed_reconciliation_asked_for_the_other_takes() {
+        let mut s = Spread::new();
+        let l = [0; 32];
+        s.join(l, 'a');
+        s.join(l, 'a');
+        s.learn(l, 'a', [id(1), id(2)]);
+        let first = s.take(&l, 'a', 10);
+        s.settle(&l, 'a', &first[..1], |_| true);
+        s.give_back(&l, 'a', &first);
+        s.leave(&l, 'a');
+        assert!(!s.being_fetched(&l, 'a'));
+        assert_eq!(s.take(&l, 'a', 10), vec![id(2)]);
+        // what the other asks for now is not this one's to give back
+        s.give_back(&l, 'b', &[id(2)]);
+        assert!(s.being_fetched(&l, 'a'));
     }
 }

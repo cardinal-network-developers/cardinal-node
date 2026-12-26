@@ -112,16 +112,24 @@ const OP_ADDRESSES: u64 = 4;
 const OP_ANSWER: u64 = 5;
 const OP_RELAY: u64 = 1;
 const OP_RELAYED: u64 = 2;
+// Error codes (`hosts.md#service-messages`): 1 not permitted, 2 full,
+// 3 unknown, 4 malformed, and no others. A device that is not there, or
+// that did not agree, is one unknown here (`hosts.md#relay`); a host that
+// carries nothing more now, or has been asked too often, is full.
 const NOT_PERMITTED: u64 = 1;
+const FULL: u64 = 2;
 const UNKNOWN: u64 = 3;
-const NOT_PRESENT: u64 = 4;
-const BUSY: u64 = 5;
+const MALFORMED: u64 = 4;
 
 /// An endpoint's carrier: `hosts.md#grants`.
 const UDP: u64 = 1;
 const TCP: u64 = 2;
 /// The field of a device's local addresses, in what is said of it.
 const LOCAL: u64 = 4;
+/// The field of `answer` that says the device agrees to be relayed to
+/// through the host and no more: the host gives neither its address nor
+/// the holder's (D327; proposed for `hosts.md#rendezvous`).
+const ANSWER_THROUGH: u64 = 3;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -130,8 +138,9 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// A static key: who a session is with.
 type Static = [u8; 32];
 
-/// What a device answered a token holder: itself, and yes or no.
-type Answer = (Static, bool);
+/// What a device answered a token holder: itself, yes or no, and whether
+/// only through the host (D327).
+type Answer = (Static, bool, bool);
 
 /// The asks waiting for answers, each with its number.
 type Waiting = Vec<(u64, mpsc::UnboundedSender<Answer>)>;
@@ -162,11 +171,19 @@ pub struct Rendezvous {
     /// someone else with the same token cannot keep the holder waiting; a
     /// token holds only so many sessions at once.
     token_asked: Mutex<HashMap<(Token, Static), Instant>>,
+    /// As this person's own host: what is left today of each token's relay
+    /// bytes (`hosts.md#relay`), by token and day.
+    token_relay: Mutex<HashMap<(Token, u64), Arc<std::sync::atomic::AtomicU64>>>,
     /// Sessions with contacts' hosts that relays to them run through, by
     /// host, and whose host each is.
     paths: Mutex<HashMap<Static, (Static, Session)>>,
+    /// The hosts of others' that this device has a session with to be
+    /// passed on by, until it is or cannot be ([`AtHost`]).
+    asked_at: Mutex<HashSet<Static>>,
     /// When each contact was last looked for.
     looked: Mutex<HashMap<[u8; 32], Instant>>,
+    /// What the last look for a contact went without ([`look_again`]).
+    lacked: Mutex<HashMap<[u8; 32], Lacked>>,
     /// The contacts being looked for right now.
     looking: Mutex<HashSet<[u8; 32]>>,
     /// When this person last turned to each contact, and when that was last
@@ -266,7 +283,7 @@ fn unix_ms() -> u64 {
 }
 
 fn in_use_for() -> Duration {
-    std::env::var("CARDINAL_TEST_IN_USE_SECS")
+    std::env::var("CARDINAL2_TEST_IN_USE_SECS")
         .ok()
         .and_then(|s| s.parse().ok())
         .map_or(IN_USE_FOR, Duration::from_secs)
@@ -526,12 +543,57 @@ impl Rendezvous {
             .is_some_and(|(t, _)| t.elapsed() < in_use_for())
     }
 
+    /// Whether a session with this host is in use to be passed on by.
+    pub(crate) fn asks_at(&self, host: &[u8; 32]) -> bool {
+        lock(&self.asked_at).contains(host)
+    }
+
     /// Whether a relay to a contact runs through a session with this host,
-    /// which a second session would end.
+    /// or is about to, which a second session would end.
     pub fn holds(&self, host: &[u8; 32]) -> bool {
+        if self.asks_at(host) {
+            return true;
+        }
         lock(&self.paths)
             .get(host)
             .is_some_and(|(_, s)| !s.is_closed())
+    }
+
+    /// Whether a relay to a contact runs through `host`, or ran through a
+    /// session `host` took the place of: then it goes on over this one.
+    pub(crate) fn relays_over(&self, host: &Session) -> bool {
+        let mut paths = lock(&self.paths);
+        let Some((_, s)) = paths.get_mut(&host.peer_static()) else {
+            return false;
+        };
+        if s.is_closed() {
+            *s = host.clone();
+        }
+        true
+    }
+}
+
+/// A session with a contact's host, opened to be passed on by. Another
+/// one there would end it, so while this lasts nothing opens one: trying the
+/// ways past two routers takes seconds, and a message to leave there, which
+/// comes at the same time, ended the relay before it began.
+pub(crate) struct AtHost<'a> {
+    d: &'a Daemon,
+    host: Static,
+}
+
+impl Drop for AtHost<'_> {
+    fn drop(&mut self) {
+        lock(&self.d.rendezvous.asked_at).remove(&self.host);
+    }
+}
+
+/// Waits a while for a session with `host` to have done its passing on
+/// ([`AtHost`]).
+pub(crate) async fn until_asked(d: &Daemon, host: &[u8; 32]) {
+    let since = Instant::now();
+    while d.rendezvous.asks_at(host) && since.elapsed() < HOST_IN_USE_FOR {
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
 
@@ -692,6 +754,7 @@ pub async fn session_opened(d: Arc<Daemon>, s: Session) {
     if !s.is_relayed() {
         present(&d, &s).await;
         ask(&d, &s).await;
+        look_again(&d);
     }
 }
 
@@ -792,27 +855,37 @@ pub async fn ask_helpers(d: Arc<Daemon>) {
     }
 }
 
+/// Asks `s` after each of this person's devices this one has no direct
+/// session with, once for each (D151): the helper says where that one is,
+/// if it is there, and tells it of this one.
 async fn ask(d: &Arc<Daemon>, s: &Session) {
     let wanted = wanted(d);
-    if wanted.is_empty() {
+    let peer = s.peer_static();
+    let devices: Vec<KeyId> = wanted
+        .iter()
+        .filter(|(x, _)| **x != peer)
+        .map(|(_, (k, _))| *k)
+        .collect();
+    if devices.is_empty() {
         return;
     }
-    let ask = Record::new().with(0, OP_CONNECT).with(2, d.keys.key());
-    let reply = match call(s, Service::RENDEZVOUS, ask).await {
-        Ok(r) => r,
-        Err(e) => {
-            tracing::debug!("asking {}: {e:#}", short(&s.peer_static()));
-            return;
-        }
-    };
-    for r in reply.record_list(1).unwrap_or_default() {
-        let Some(found) = read_found(r) else {
-            continue;
+    for reply in call_each(s, connect_asks(&devices, None)).await {
+        let reply = match reply {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::debug!("asking {}: {e:#}", short(&peer));
+                continue;
+            }
         };
-        if let Some((device, link)) = wanted.get(&found.device) {
-            let addresses = found.addresses();
-            let (d, device, link) = (d.clone(), *device, link.clone());
-            tokio::spawn(async move { meet(d, device, link, addresses).await });
+        for r in reply.record_list(1).unwrap_or_default() {
+            let Some(found) = read_found(r) else {
+                continue;
+            };
+            if let Some((device, link)) = wanted.get(&found.device) {
+                let addresses = found.addresses();
+                let (d, device, link) = (d.clone(), *device, link.clone());
+                tokio::spawn(async move { meet(d, device, link, addresses).await });
+            }
         }
     }
 }
@@ -848,6 +921,11 @@ async fn meet(d: Arc<Daemon>, device: KeyId, link: HybridPublicKey, addresses: V
 /// Sends to every address at once. The other device is doing the same, so
 /// that each one's packets open its own NAT to the other's.
 async fn punch(d: &Arc<Daemon>, link: &HybridPublicKey, addresses: Vec<SocketAddr>) {
+    // A session through a relay takes a direct path beside it, and keeps
+    // what runs on it (`hosts.md#relay`, `link.md#paths-and-roaming`).
+    if let Some(s) = d.session(link.x25519()).filter(Session::is_relayed) {
+        return move_off_relay(&s, d, link, &addresses).await;
+    }
     let (done, give_up) = watch::channel(false);
     let mut tries = JoinSet::new();
     for addr in addresses {
@@ -868,6 +946,32 @@ async fn punch(d: &Arc<Daemon>, link: &HybridPublicKey, addresses: Vec<SocketAdd
             Ok(Err(LinkError::Closed(_))) | Err(_) => {}
             Ok(Err(e)) => tracing::debug!("punching to {}: {e}", short(link.x25519())),
         }
+    }
+}
+
+/// Tries each address as a direct path for `s`, a session through a
+/// relay, and waits a moment for it to move to one. The other device is
+/// doing the same, which opens each one's NAT to the other.
+async fn move_off_relay(s: &Session, d: &Daemon, link: &HybridPublicKey, addresses: &[SocketAddr]) {
+    let tried = addresses
+        .iter()
+        .filter(|a| d.endpoint.add_path(s, **a, None).unwrap_or(false))
+        .count();
+    if tried == 0 {
+        return;
+    }
+    let moved = tokio::time::timeout(PUNCH_WITHIN, async {
+        while s.is_relayed() && !s.is_closed() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    if moved.is_ok() && !s.is_closed() {
+        tracing::info!(
+            "reached {} directly at {:?}, leaving the relay",
+            short(link.x25519()),
+            s.remote_addr()
+        );
     }
 }
 
@@ -956,16 +1060,24 @@ pub async fn serve(d: &Arc<Daemon>, s: &Session, mut st: Stream) -> anyhow::Resu
             Some(token) if rendezvous && op == Some(OP_CONNECT) => {
                 Some(connect_holder(d, s, token).await)
             }
-            Some(_) if !rendezvous && op == Some(OP_RELAY) => {
+            Some(token) if !rendezvous && op == Some(OP_RELAY) => {
                 // Only a device that helps others now: plugged in, and not
                 // on a metered network (`hosts.md#relay`).
                 if !d.conditions.helps() {
-                    Some(error(BUSY))
+                    Some(error(FULL))
                 } else {
-                    Some(relay_holder(d, s, r))
+                    Some(relay_holder(d, s, r, token_relay(d, &token)))
                 }
             }
-            Some(_) => Some(error(UNKNOWN)),
+            // an op the service has, but not one for a token holder: not
+            // permitted; one it does not have: unknown (D163)
+            Some(_) => {
+                let known = match rendezvous {
+                    true => (OP_PRESENT..=OP_ANSWER).contains(&op.unwrap_or(0)),
+                    false => matches!(op, Some(OP_RELAY | OP_RELAYED)),
+                };
+                Some(error(if known { NOT_PERMITTED } else { UNKNOWN }))
+            }
         }
     } else if st.service() == Service::RENDEZVOUS {
         match op {
@@ -991,16 +1103,20 @@ pub async fn serve(d: &Arc<Daemon>, s: &Session, mut st: Stream) -> anyhow::Resu
                 lock(&d.rendezvous.present).insert(s.peer_static(), presence);
                 Some(Record::new().with(0, OP_PRESENT))
             }
-            Some(OP_CONNECT) => Some(match identity_field(r.get(3)) {
-                Some(who) => connect_contact(s, d, &who),
-                None => connect(s, d),
+            Some(OP_CONNECT) => Some(match (device_field(r), r.get(3)) {
+                (None, _) => error(MALFORMED),
+                (Some(device), None) => connect(s, d, &device),
+                (Some(device), Some(who)) => match identity_field(Some(who)) {
+                    Some(who) => connect_contact(s, d, &who, &device),
+                    None => error(MALFORMED),
+                },
             }),
             _ => Some(error(UNKNOWN)),
         }
     } else {
         match op {
             Some(OP_RELAYED) => None,
-            Some(OP_RELAY) if !d.conditions.helps() => Some(error(BUSY)),
+            Some(OP_RELAY) if !d.conditions.helps() => Some(error(FULL)),
             Some(OP_RELAY) => Some(open_relay(d, s, r)),
             _ => Some(error(UNKNOWN)),
         }
@@ -1016,8 +1132,9 @@ fn error(code: u64) -> Record {
     Record::new().with(0, OP_ERROR).with(1, code)
 }
 
-/// Tells every device present of `s`, and `s` of them.
-fn connect(s: &Session, d: &Daemon) -> Record {
+/// Tells the device `s` names, if it is present, of `s`, and `s` of it
+/// (D151).
+fn connect(s: &Session, d: &Daemon, device: &KeyId) -> Record {
     let present: Vec<([u8; 32], Session, Vec<SocketAddr>)> = {
         let mut present = lock(&d.rendezvous.present);
         present.retain(|_, p| !p.session.is_closed());
@@ -1026,16 +1143,31 @@ fn connect(s: &Session, d: &Daemon) -> Record {
             .map(|(k, p)| (*k, p.session.clone(), p.local.clone()))
             .collect()
     };
-    connect_among(s, present)
+    connect_among(s, present, device)
+}
+
+/// Whether a requester and an owner device are behind the same router:
+/// their observed IP addresses are the same, the port aside, as two
+/// devices behind one router never share a port (`hosts.md#rendezvous`,
+/// D163). Only then are the owner device's local addresses passed on.
+fn same_router(requester: Option<SocketAddr>, owner: Option<SocketAddr>) -> bool {
+    requester.zip(owner).is_some_and(|(a, b)| a.ip() == b.ip())
 }
 
 /// [`connect`], among the devices `present`: this person's, or those of a
-/// contact this device hosts, where one of theirs asks (D87).
+/// contact this device hosts, where one of theirs asks (D87). Only the one
+/// `device` names is told, and named in the reply (D151).
 pub(crate) fn connect_among(
     s: &Session,
     present: Vec<([u8; 32], Session, Vec<SocketAddr>)>,
+    device: &KeyId,
 ) -> Record {
     let me = s.peer_static();
+    let keys = present.iter().map(|(x, o, _)| {
+        let key = o.peer_identity().map(|p| p.signing_key);
+        (*x, key.filter(|_| !o.is_closed()))
+    });
+    let named = named_devices(keys.collect::<Vec<_>>(), &me, device);
     let asker = Found {
         device: me,
         observed: observed(s),
@@ -1047,7 +1179,7 @@ pub(crate) fn connect_among(
     };
     let tell = found_record(&asker).with(0, OP_INCOMING);
     let mut found = Vec::new();
-    for (device, session, local) in present.iter().filter(|(k, ..)| *k != me) {
+    for (device, session, local) in present.iter().filter(|(k, ..)| named.contains(k)) {
         found.push(Value::Record(found_record(&Found {
             device: *device,
             observed: observed(session),
@@ -1071,7 +1203,7 @@ pub(crate) fn relay_to(
 ) -> Record {
     match other {
         Some(other) => open_channel_within(d, s, &other, budget),
-        None => error(NOT_PRESENT),
+        None => error(UNKNOWN),
     }
 }
 
@@ -1112,12 +1244,70 @@ fn heard_addresses(d: &Daemon, r: &Record) {
 /// go through a device: help goes one hop.
 fn open_relay(d: &Daemon, s: &Session, r: &Record) -> Record {
     let Some(device) = r.get(2).and_then(Value::as_bytes) else {
-        return error(UNKNOWN);
+        return error(MALFORMED);
     };
     match present_device(d, device).or_else(|| contact_session(d, device)) {
         Some(other) => open_channel(d, s, &other),
-        None => error(NOT_PRESENT),
+        None => error(UNKNOWN),
     }
+}
+
+/// The `connect` requests that look for `devices` (D151,
+/// `hosts.md#rendezvous`): one for each, field 2 the signing key of the
+/// device to reach, as in `relay`, with field 3 `who` where they are a
+/// contact's. The session's device proof already says who asks.
+fn connect_asks(devices: &[KeyId], who: Option<&[u8; 32]>) -> Vec<Record> {
+    let ask = |k: &KeyId| {
+        let ask = Record::new().with(0, OP_CONNECT).with(2, *k);
+        match who {
+            Some(who) => ask.with(3, *who),
+            None => ask,
+        }
+    };
+    devices.iter().map(ask).collect()
+}
+
+/// Of the devices `present`, each by its static key with the signing key
+/// its device proof names, the one a `connect` without a token names in
+/// field 2 (D151): the request is about that device alone, and never about
+/// the asker. Empty where it is not there.
+fn named_devices(
+    present: impl IntoIterator<Item = ([u8; 32], Option<KeyId>)>,
+    asker: &[u8; 32],
+    device: &[u8],
+) -> Vec<[u8; 32]> {
+    let named = |(x, k): &([u8; 32], Option<KeyId>)| {
+        x != asker && k.is_some_and(|k| k.as_slice() == device)
+    };
+    present
+        .into_iter()
+        .filter(named)
+        .map(|(x, _)| x)
+        .take(1)
+        .collect()
+}
+
+/// The device a `connect` without a token names, field 2, where it is a
+/// signing key.
+fn device_field(r: &Record) -> Option<KeyId> {
+    r.get(2)?.as_bytes()?.try_into().ok()
+}
+
+/// Asks `s` with each of `asks` at once: the replies, in the same order.
+async fn call_each(s: &Session, asks: Vec<Record>) -> Vec<anyhow::Result<Record>> {
+    let mut set = JoinSet::new();
+    for (i, ask) in asks.into_iter().enumerate() {
+        let s = s.clone();
+        set.spawn(async move { (i, call(&s, Service::RENDEZVOUS, ask).await) });
+    }
+    let mut out: Vec<(usize, anyhow::Result<Record>)> = Vec::new();
+    while let Some(r) = set.join_next().await {
+        if let Ok(r) = r {
+            out.push(r);
+        }
+    }
+    out.sort_by_key(|(i, _)| *i);
+    out.into_iter().map(|(_, r)| r).collect()
 }
 
 fn identity_field(v: Option<&Value>) -> Option<[u8; 32]> {
@@ -1147,14 +1337,17 @@ fn contact_session(d: &Daemon, device: &[u8]) -> Option<Session> {
     })
 }
 
-/// One of this person's devices looks for a contact's: each of theirs in
-/// touch here is told where that one is, and that one where they are. Only
-/// devices with a direct session here: help goes one hop.
-fn connect_contact(s: &Session, d: &Daemon, who: &[u8; 32]) -> Record {
+/// One of this person's devices looks for a contact's, `device`: where it is
+/// one of theirs in touch here, it is told where the asker is, and the
+/// asker where it is (D151). Only a device with a direct session here: help
+/// goes one hop.
+fn connect_contact(s: &Session, d: &Daemon, who: &[u8; 32], device: &KeyId) -> Record {
     let asker = observed(s);
     let mut found = Vec::new();
     let theirs = d.contacts_in_touch().into_iter();
-    for (_, o) in theirs.filter(|(i, o)| i == who && !o.is_relayed()) {
+    let named = |o: &Session| o.peer_identity().is_some_and(|p| p.signing_key == *device);
+    let theirs = theirs.filter(|(i, o)| i == who && !o.is_relayed() && named(o));
+    for (_, o) in theirs.take(1) {
         found.push(Value::Record(found_record(&Found {
             device: o.peer_static(),
             observed: observed(&o),
@@ -1207,7 +1400,8 @@ fn contact_incoming(d: &Arc<Daemon>, who: &[u8; 32], r: &Record) {
     // A session that was heard from a moment ago is alive, whatever they
     // think: a second would only end it, and a call on it. One that has gone
     // quiet may be left on a network theirs has left.
-    if let Some(s) = d.session(link.x25519()) {
+    // One through a relay is tried directly beside it: that ends nothing.
+    if let Some(s) = d.session(link.x25519()).filter(|s| !s.is_relayed()) {
         if s.last_heard().elapsed() < HEARD_LATELY {
             return;
         }
@@ -1254,7 +1448,14 @@ fn open_channel_within(
     budget: Option<Arc<std::sync::atomic::AtomicU64>>,
 ) -> Record {
     if s.is_closed() || s.is_relayed() || other.is_relayed() {
-        return error(NOT_PRESENT);
+        return error(UNKNOWN);
+    }
+    // Nothing left of the quota today: full, rather than a channel that
+    // carries nothing.
+    let spent = |b: &Budget| b.load(std::sync::atomic::Ordering::Relaxed) == 0;
+    if budget.as_ref().is_some_and(spent) {
+        tracing::info!("no relay bytes left today for {}", short(&s.peer_static()));
+        return error(FULL);
     }
     let (mine, theirs) = (s.peer_static(), other.peer_static());
     let channel = {
@@ -1282,11 +1483,14 @@ fn open_channel_within(
 }
 
 /// The token a request names, if whoever asks may use it here: on a session
-/// opened with that token, or a trusted contact's, and only while it is active.
+/// opened with that token, or with another this person gave out, as the one
+/// session two devices keep is when it links two members for more than one
+/// space (round 1220f, [`crate::members`]), or a trusted contact's, and
+/// only while it is active.
 fn holder_token(d: &Daemon, kind: &PeerKind, r: &Record) -> Option<Token> {
     let token = Token::try_from(r.get(1)?.as_bytes()?).ok()?;
     let allowed = match kind {
-        PeerKind::Token(t) => *t == token,
+        PeerKind::Token(t, _) => *t == token || d.mailbox.is_active(t),
         PeerKind::Contact(..) => true,
         _ => false,
     };
@@ -1306,7 +1510,38 @@ async fn connect_holder(d: &Arc<Daemon>, s: &Session, token: Token) -> Record {
             .map(|(k, p)| (*k, p.session.clone(), p.local.clone()))
             .collect()
     };
-    connect_holder_among(d, s, token, present).await
+    // This device is its person's as well as their host: a member's device
+    // in session with it already, linked for another space they share, is
+    // agreed to by this one itself, and the session carries this token's
+    // space too (round 1220f, [`crate::members`]).
+    let here = *d.keys.link.public_key().x25519();
+    let itself = matches!(d.classify(s), PeerKind::Token(_, Some(_)))
+        && d.core()
+            .relayed_member(&token, &here, &s.peer_static())
+            .is_some();
+    let reply = connect_holder_among(d, s, token, present).await;
+    if !itself || reply.get(0).and_then(Value::as_uint) != Some(OP_CONNECT) {
+        return reply;
+    }
+    d.mailbox.carry(s, token);
+    tracing::info!(
+        "linked with {} for one more space, on the session it has with this host",
+        short(&s.peer_static())
+    );
+    let mut found: Vec<Value> = reply
+        .record_list(1)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|r| Value::Record(r.clone()))
+        .collect();
+    found.push(Value::Record(found_record(&Found {
+        device: here,
+        observed: None,
+        local: Vec::new(),
+    })));
+    Record::new()
+        .with(0, OP_CONNECT)
+        .with(1, Value::list(found))
 }
 
 /// [`connect_holder`], among the devices `present`: this person's, or a
@@ -1322,7 +1557,7 @@ pub(crate) async fn connect_holder_among(
         let mut asked = lock(&d.rendezvous.token_asked);
         let when = asked.get(&(token, holder));
         if when.is_some_and(|t| t.elapsed() < TOKEN_ASK_GAP) {
-            return error(BUSY);
+            return error(FULL);
         }
         asked.retain(|_, t| t.elapsed() < TOKEN_ASK_GAP);
         asked.insert((token, holder), Instant::now());
@@ -1346,15 +1581,22 @@ pub(crate) async fn connect_holder_among(
         tell_device(session.clone(), Service::RENDEZVOUS, ask.clone());
     }
     let (mut heard, mut agreed) = (HashSet::new(), HashSet::new());
+    // the devices that agreed to be relayed to and no more: a member who is
+    // not their person's contact is told of no address of theirs, nor they
+    // of the holder's (D327)
+    let mut relayed_only = HashSet::new();
     let deadline = tokio::time::sleep(ANSWER_WITHIN);
     tokio::pin!(deadline);
     while heard.len() < present.len() {
         tokio::select! {
             got = rx.recv() => match got {
-                Some((device, yes)) => {
+                Some((device, yes, through)) => {
                     heard.insert(device);
                     if yes {
                         agreed.insert(device);
+                    }
+                    if yes && through {
+                        relayed_only.insert(device);
                     }
                 }
                 None => break,
@@ -1385,9 +1627,16 @@ pub(crate) async fn connect_holder_among(
             agreed.retain(|_, t| t.elapsed() < AGREED_FOR);
             agreed.insert((holder, *device), Instant::now());
         }
+        if relayed_only.contains(device) {
+            found.push(Value::Record(found_record(&Found {
+                device: *device,
+                observed: None,
+                local: Vec::new(),
+            })));
+            continue;
+        }
         let seen = observed(session);
-        // Behind the same router, they share a network already.
-        let together = theirs.zip(seen).is_some_and(|(a, b)| a.ip() == b.ip());
+        let together = same_router(theirs, seen);
         found.push(Value::Record(found_record(&Found {
             device: *device,
             observed: seen,
@@ -1414,20 +1663,97 @@ pub(crate) fn answered(d: &Daemon, s: &Session, r: &Record) {
         return;
     };
     let yes = r.get(2).and_then(Value::as_bool) == Some(true);
+    let through = r.get(ANSWER_THROUGH).and_then(Value::as_bool) == Some(true);
     if let Some(waiting) = lock(&d.rendezvous.answers).get(&who) {
         for (_, tx) in waiting {
-            let _ = tx.send((s.peer_static(), yes));
+            let _ = tx.send((s.peer_static(), yes, through));
         }
     }
 }
 
 /// Opens a channel between a token holder and a device of this person's that
-/// agreed to them lately. To the holder, any other is simply not present.
-fn relay_holder(d: &Daemon, s: &Session, r: &Record) -> Record {
-    let Some(device) = r.get(2).and_then(Value::as_bytes) else {
-        return error(UNKNOWN);
+/// agreed to them lately, within the token's `budget`. To the holder, any
+/// other is simply not present.
+fn relay_holder(d: &Daemon, s: &Session, r: &Record, budget: Budget) -> Record {
+    let other = match RelayTo::of(r) {
+        Some(RelayTo::Device(key)) => present_device(d, &key),
+        Some(RelayTo::Static(x)) => {
+            let present = lock(&d.rendezvous.present);
+            let it = present.get(&x).map(|p| p.session.clone());
+            it.filter(|s| !s.is_closed())
+        }
+        None => return error(MALFORMED),
     };
-    relay_holder_to(d, s, present_device(d, device), None)
+    relay_holder_to(d, s, other, Some(budget))
+}
+
+/// The device a token holder asks to be relayed to (`hosts.md#relay`): by
+/// its device key, or, where the holder has no log to know that by, by the
+/// static key the host named it by in its reply to `connect` (D344).
+pub(crate) enum RelayTo {
+    Device(KeyId),
+    Static([u8; 32]),
+}
+
+impl RelayTo {
+    /// Exactly one of the two, or it is malformed.
+    pub(crate) fn of(r: &Record) -> Option<RelayTo> {
+        let whole = |v: &Value| <[u8; 32]>::try_from(v.as_bytes()?).ok();
+        match (r.get(2), r.get(3)) {
+            (Some(k), None) => whole(k).map(RelayTo::Device),
+            (None, Some(x)) => whole(x).map(RelayTo::Static),
+            _ => None,
+        }
+    }
+}
+
+/// Relay bytes left.
+type Budget = Arc<std::sync::atomic::AtomicU64>;
+
+/// Relay bytes a day for `token`, as this person's own host: the quota it
+/// sets itself (`hosts.md#a-persons-own-host`). For a contact who may reach
+/// this person directly, what the settings say, enough for calls; for any
+/// other, as much as a contact's host gives a whole person by default.
+pub(crate) fn token_relay_bytes(d: &Daemon, token: &Token) -> u64 {
+    match given_to_a_contact(d, token) {
+        true => d.config().relay_mb_a_day.saturating_mul(1_000_000),
+        false => crate::hosting::RELAY_BYTES,
+    }
+}
+
+/// Whether this person gave `token` to a contact who may reach them
+/// directly, in the relationship the two share.
+fn given_to_a_contact(d: &Daemon, token: &Token) -> bool {
+    let core = d.core();
+    let Some(me) = core.identity.as_ref().map(|i| i.id()) else {
+        return false;
+    };
+    let contacts = core.contacts();
+    let mut direct = contacts.iter().filter(|c| c.connects());
+    direct.any(|c| {
+        core.reach_of(&c.space, &me)
+            .iter()
+            .any(|r| r.token == *token)
+    })
+}
+
+/// What is left of `token`'s relay bytes today, shared by every channel
+/// opened under it.
+fn token_relay(d: &Daemon, token: &Token) -> Budget {
+    let day = unix_now() / (24 * 60 * 60);
+    let kept = |all: &mut HashMap<(Token, u64), Budget>| {
+        all.retain(|(_, at), _| *at == day);
+        all.get(&(*token, day)).cloned()
+    };
+    if let Some(left) = kept(&mut lock(&d.rendezvous.token_relay)) {
+        return left;
+    }
+    // asked with nothing else locked: it reads the person's contacts
+    let new = Arc::new(std::sync::atomic::AtomicU64::new(token_relay_bytes(
+        d, token,
+    )));
+    let mut all = lock(&d.rendezvous.token_relay);
+    all.entry((*token, day)).or_insert(new).clone()
 }
 
 /// Opens a channel between a token holder and `other`, if that device agreed
@@ -1445,7 +1771,7 @@ pub(crate) fn relay_holder_to(
     });
     match other {
         Some(other) => open_channel_within(d, s, &other, budget),
-        None => error(NOT_PRESENT),
+        None => error(UNKNOWN),
     }
 }
 
@@ -1458,12 +1784,36 @@ fn holder_incoming(d: &Arc<Daemon>, s: &Session, r: &Record, token: &Token) {
         return;
     };
     let theirs = trusted_holder(d, token, &s.peer_static(), &who);
+    // A member who is not this person's contact is relayed through the
+    // host, and told of no address of this device's (D327).
+    let member = match theirs {
+        Some(_) => None,
+        None => d.core().relayed_member(token, &s.peer_static(), &who),
+    };
     match r.get(2).and_then(read_address) {
         None => {
-            let answer = Record::new()
+            // someone with a code shown here to help a contact come back,
+            // who has proved nothing yet (D343)
+            let helped = crate::helped::shows_through(d, token, &s.peer_static());
+            let mut answer = Record::new()
                 .with(0, OP_ANSWER)
                 .with(1, who)
-                .with(2, theirs.is_some());
+                .with(2, theirs.is_some() || member.is_some() || helped);
+            if helped {
+                tracing::info!("agreeing to someone with the code shown here, through the host");
+                answer = answer.with(ANSWER_THROUGH, true);
+            }
+            if let Some((identity, _, link)) = member {
+                crate::members::admit_relayed(d, token, &link);
+                crate::members::carry_on_session(d, &who, &identity, token);
+                tracing::info!(
+                    "agreeing to {} through the host at {} alone, as a member of a space with \
+                     this person",
+                    short(&identity),
+                    short(&s.peer_static())
+                );
+                answer = answer.with(ANSWER_THROUGH, true);
+            }
             tell_device(s.clone(), Service::RENDEZVOUS, answer);
         }
         Some(at) => {
@@ -1562,7 +1912,7 @@ pub async fn reach_contacts(d: Arc<Daemon>) {
         unused
     };
     for host in unused {
-        host.close("no longer relaying");
+        crate::members::let_go(&d, host, "no longer relaying");
     }
     for (who, space) in wanted {
         let due = lock(&d.rendezvous.looked)
@@ -1576,7 +1926,8 @@ pub async fn reach_contacts(d: Arc<Daemon>) {
 }
 
 /// Looks for a contact now, unless that was done a moment ago, and says
-/// whether there is a session with them after.
+/// whether there is a session with them after. A look under way already is
+/// waited for, as long from its beginning as one that begins here.
 pub async fn reach_now(d: &Arc<Daemon>, who: [u8; 32], space: SpaceId) -> bool {
     let recent = lock(&d.rendezvous.looked)
         .get(&who)
@@ -1590,7 +1941,76 @@ pub async fn reach_now(d: &Arc<Daemon>, who: [u8; 32], space: SpaceId) -> bool {
         });
         let _ = tokio::time::timeout(REACH_WITHIN, looking).await;
     }
+    // One may have begun just before: turning to someone looks for them too.
+    let under_way = || {
+        let begun = lock(&d.rendezvous.looked).get(&who).copied();
+        lock(&d.rendezvous.looking).contains(&who)
+            && begun.is_some_and(|t| t.elapsed() < REACH_WITHIN)
+    };
+    while under_way() {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     !d.sessions_of(&who).is_empty()
+}
+
+/// What a look for a contact went without.
+#[derive(Clone, Copy)]
+struct Lacked {
+    /// None of this person's other devices was in session here, to be asked.
+    helpers: bool,
+    /// Their space was not here, or it named no host of theirs.
+    hosts: bool,
+}
+
+/// Looks once more for each contact in use whose last look went without
+/// someone to ask who is there now. A device that does not help looks for a
+/// contact new to it once, and never on a timer (D86). One just added learns
+/// of its person's contacts between two sessions with the device that added
+/// it, and before their spaces have come: that one look had nobody to ask
+/// and nowhere to go, and the device stayed out of touch until its person
+/// turned to them. Nothing is sent to find that out, and a look that had
+/// both is not made again here.
+pub(crate) fn look_again(d: &Arc<Daemon>) {
+    let lacked = lock(&d.rendezvous.lacked).clone();
+    if lacked.is_empty() {
+        return;
+    }
+    let helped = !helpers(d).is_empty();
+    let mut again = Vec::new();
+    let mut over = Vec::new();
+    {
+        let core = d.core();
+        let contacts = core.contacts();
+        for (who, l) in lacked {
+            let c = contacts.iter().find(|c| c.identity == who && c.connects());
+            let c = c.filter(|_| d.rendezvous.in_use(&who) && d.sessions_of(&who).is_empty());
+            let Some(c) = c else {
+                over.push(who);
+                continue;
+            };
+            let named = || !core.reach_of(&c.space, &who).is_empty();
+            if (l.helpers && helped) || (l.hosts && named()) {
+                again.push((who, c.space));
+            }
+        }
+    }
+    let mut lacked = lock(&d.rendezvous.lacked);
+    for who in over {
+        lacked.remove(&who);
+    }
+    for (who, space) in again {
+        // one under way may have passed that by: asked about next time
+        if lock(&d.rendezvous.looking).contains(&who) {
+            continue;
+        }
+        lacked.remove(&who);
+        tracing::debug!(
+            "looking for {} again: there is more to ask now",
+            short(&who)
+        );
+        let d = d.clone();
+        tokio::spawn(async move { reach(&d, who, space).await });
+    }
 }
 
 /// A contact being looked for, until this goes.
@@ -1612,11 +2032,30 @@ async fn reach(d: &Arc<Daemon>, who: [u8; 32], space: SpaceId) {
     let _looking = Looking { d, who };
     lock(&d.rendezvous.looked).insert(who, Instant::now());
     let reach = d.core().reach_of(&space, &who);
-    let usable = crate::mailbox::addresses(&reach);
+    let lacked = Lacked {
+        helpers: helpers(d).is_empty(),
+        hosts: reach.is_empty(),
+    };
+    {
+        let mut all = lock(&d.rendezvous.lacked);
+        match lacked.helpers || lacked.hosts {
+            true => all.insert(who, lacked),
+            false => all.remove(&who),
+        };
+    }
+    let usable = crate::mailbox::addresses(d, &reach, false).await;
+    let names = reach
+        .iter()
+        .flat_map(|r| &r.endpoints)
+        .filter(|e| e.is_name());
+    let names = match names.count() {
+        0 => String::new(),
+        n => format!(", then {} to look up", plural(n, "name")),
+    };
     d.rendezvous.look_begins(
         &who,
         format!(
-            "looking for them: {} named in your space, {} address{} to try",
+            "looking for them: {} named in your space, {} address{} to try{names}",
             plural(reach.len(), "host"),
             usable.len(),
             if usable.len() == 1 { "" } else { "es" }
@@ -1631,35 +2070,45 @@ async fn reach(d: &Arc<Daemon>, who: [u8; 32], space: SpaceId) {
         tokio::spawn(async move { crate::known::try_paths(&d, &who).await })
     });
     tracing::debug!("looking for {} at {} hosts", short(&who), reach.len());
-    for (r, addr) in usable {
-        if all_reached(d, &who) {
+    // The addresses first, and the names only when none answered (D142).
+    for names in [false, true] {
+        if names && all_reached(d, &who) {
             break;
         }
-        // A host that is a device of theirs, as one that named itself
-        // (D72), is theirs to reach directly, as a trusted contact's.
-        if let Some((_, link)) = contact_device(d, &who, &r.host) {
-            if !reached(d, link.x25519()) {
-                match d.dial(|c| Target::new(addr, c, &link)).await {
-                    Ok(s) => {
-                        d.on_session(s);
-                        d.rendezvous.step(
+        let addrs = match names {
+            false => usable.clone(),
+            true => crate::mailbox::addresses(d, &reach, true).await,
+        };
+        for (r, addr) in addrs {
+            if all_reached(d, &who) {
+                break;
+            }
+            // A host that is a device of theirs, as one that named itself
+            // (D72), is theirs to reach directly, as a trusted contact's.
+            if let Some((_, link)) = contact_device(d, &who, &r.host) {
+                if !reached(d, link.x25519()) {
+                    match d.dial(|c| Target::new(addr, c, &link)).await {
+                        Ok(s) => {
+                            d.on_session(s);
+                            d.rendezvous.step(
+                                &who,
+                                Some(true),
+                                format!("their device at {addr}, named as their host: reached"),
+                            );
+                        }
+                        Err(e) => d.rendezvous.step(
                             &who,
-                            Some(true),
-                            format!("their device at {addr}, named as their host: reached"),
-                        );
+                            Some(false),
+                            format!("their device at {addr}, named as their host: {e}"),
+                        ),
                     }
-                    Err(e) => d.rendezvous.step(
-                        &who,
-                        Some(false),
-                        format!("their device at {addr}, named as their host: {e}"),
-                    ),
                 }
             }
-        }
-        if let Err(e) = through_host(d, &who, r, addr).await {
-            d.rendezvous
-                .step(&who, Some(false), format!("their host at {addr}: {e:#}"));
-            tracing::debug!("looking for {} at {addr}: {e:#}", short(&who));
+            if let Err(e) = through_host(d, &who, r, addr).await {
+                d.rendezvous
+                    .step(&who, Some(false), format!("their host at {addr}: {e:#}"));
+                tracing::debug!("looking for {} at {addr}: {e:#}", short(&who));
+            }
         }
     }
     if let Some(p) = paths {
@@ -1733,23 +2182,27 @@ fn addr_list(a: &[SocketAddr]) -> String {
 /// Asks this person's own devices for a contact's devices they are in touch
 /// with, tries each directly, and relays through the helper to any that cannot
 /// be reached that way. Without a host, this is how such a contact is found.
+/// Each helper is asked once for each of their devices not reached
+/// (D151).
 async fn through_helpers(d: &Arc<Daemon>, who: &[u8; 32]) {
     // Every device of theirs reached already: nothing to ask, and asking
     // would have theirs try this one again.
-    let missing = {
+    let missing: Vec<KeyId> = {
         let core = d.core();
         let theirs = core.others.get(who).map(|o| o.log.state());
-        let links: Vec<[u8; 32]> = theirs
+        let devices: Vec<(KeyId, [u8; 32])> = theirs
             .iter()
             .flat_map(|st| {
                 st.keys
                     .values()
-                    .filter_map(|k| Some(*k.link_key.as_ref()?.x25519()))
+                    .filter_map(|k| Some((k.key, *k.link_key.as_ref()?.x25519())))
             })
             .collect();
-        links
+        drop(core);
+        let unreached = devices.into_iter().filter(|(_, x)| !reached(d, x));
+        unreached.map(|(k, _)| k).collect()
     };
-    if missing.iter().all(|x| reached(d, x)) {
+    if missing.is_empty() {
         d.rendezvous.step(
             who,
             Some(true),
@@ -1762,39 +2215,39 @@ async fn through_helpers(d: &Arc<Daemon>, who: &[u8; 32]) {
         d.rendezvous.step(
             who,
             None,
-            "no other device of yours to ask: none has a direct session here".into(),
+            "no other device of yours to ask: none is connected directly here".into(),
         );
     }
     for helper in helpers {
         let name = own_label(d, &helper);
-        let ask = Record::new()
-            .with(0, OP_CONNECT)
-            .with(2, d.keys.key())
-            .with(3, *who);
-        let found: Vec<Found> = match call(&helper, Service::RENDEZVOUS, ask).await {
-            Ok(r) if r.get(0).and_then(Value::as_uint) == Some(OP_CONNECT) => {
-                let list = r.record_list(1).unwrap_or_default();
-                list.into_iter()
-                    .take(MAX_FOUND)
-                    .filter_map(read_found)
-                    .collect()
+        let mut found: Vec<Found> = Vec::new();
+        let mut answered = false;
+        let mut why = None;
+        for reply in call_each(&helper, connect_asks(&missing, Some(who))).await {
+            match reply {
+                Ok(r) if r.get(0).and_then(Value::as_uint) == Some(OP_CONNECT) => {
+                    answered = true;
+                    let list = r.record_list(1).unwrap_or_default();
+                    let room = MAX_FOUND.saturating_sub(found.len());
+                    found.extend(list.into_iter().take(room).filter_map(read_found));
+                }
+                Ok(_) => why = Some("it refused".to_owned()),
+                Err(e) => {
+                    tracing::debug!(
+                        "asking {} for {}: {e:#}",
+                        short(&helper.peer_static()),
+                        short(who)
+                    );
+                    why = Some(format!("{e:#}"));
+                }
             }
-            Ok(_) => {
-                d.rendezvous
-                    .step(who, Some(false), format!("asked your {name}: it refused"));
-                continue;
-            }
-            Err(e) => {
-                d.rendezvous
-                    .step(who, Some(false), format!("asked your {name}: {e:#}"));
-                tracing::debug!(
-                    "asking {} for {}: {e:#}",
-                    short(&helper.peer_static()),
-                    short(who)
-                );
-                continue;
-            }
-        };
+        }
+        if !answered {
+            let why = why.unwrap_or_else(|| "no answer".to_owned());
+            d.rendezvous
+                .step(who, Some(false), format!("asked your {name}: {why}"));
+            continue;
+        }
         d.rendezvous.step(
             who,
             Some(!found.is_empty()),
@@ -1882,15 +2335,15 @@ pub async fn try_at(d: &Arc<Daemon>, who: [u8; 32], addr: SocketAddr) {
             .filter_map(|k| Some((k.key, k.link_key.clone()?)))
             .collect()
     };
-    // One look at a time, as for any other.
-    if !lock(&d.rendezvous.looking).insert(who) {
-        return;
+    // Beside a look under way, not instead of it: what a person asks for is
+    // tried, and said.
+    let first = lock(&d.rendezvous.looking).insert(who);
+    let _looking = first.then(|| Looking { d, who });
+    let text = format!("trying their devices at {addr}, as you asked");
+    match first {
+        true => d.rendezvous.look_begins(&who, text),
+        false => d.rendezvous.step(&who, None, text),
     }
-    let _looking = Looking { d, who };
-    d.rendezvous.look_begins(
-        &who,
-        format!("trying their devices at {addr}, as you asked"),
-    );
     for (device, link) in theirs {
         if reached(d, link.x25519()) {
             continue;
@@ -2152,15 +2605,15 @@ async fn through_host(
     r: &Reach,
     addr: SocketAddr,
 ) -> anyhow::Result<()> {
-    let (mut host, mut opened) = host_session(d, r, addr, false).await?;
+    let (mut host, mut asks) = host_session(d, r, addr, false).await?;
     let ask = Record::new().with(0, OP_CONNECT).with(1, r.token);
     let mut reply = call(&host, Service::RENDEZVOUS, ask.clone()).await;
-    if reply.is_err() && !opened {
+    if reply.is_err() && asks.is_none() {
         // The session it found may have been one the host was ending, as
         // a direct one from someone it does not take for a trusted
         // contact ("prove first"), and another such may be open by now:
         // once more, on a session of its own with the token.
-        (host, opened) = host_session(d, r, addr, true).await?;
+        (host, asks) = host_session(d, r, addr, true).await?;
         reply = call(&host, Service::RENDEZVOUS, ask).await;
     }
     let found = match reply {
@@ -2173,8 +2626,8 @@ async fn through_host(
         }
         Ok(_) => Vec::new(),
         Err(e) => {
-            if opened {
-                host.close("no answer");
+            if asks.is_some() {
+                crate::members::let_go(d, host, "no answer");
             }
             return Err(e);
         }
@@ -2203,54 +2656,179 @@ async fn through_host(
         try_found(d, who, &device, &link, &f, &host, &name, Some(r.token)).await;
     }
     let relayed = d.sessions_of(who).iter().any(Session::is_relayed);
-    if opened {
+    if asks.is_some() {
         if relayed {
             lock(&d.rendezvous.paths).insert(r.host, (*who, host));
         } else {
-            host.close("done");
+            crate::members::let_go(d, host, "done");
+        }
+    } else if d.session(&r.host).is_none() {
+        // one kept for another relay, which must not end with that
+        for s in d.sessions_of(who).iter().filter(|s| s.is_relayed()) {
+            crate::members::keep_relay(d, host.clone(), s.peer_static());
         }
     }
     Ok(())
 }
 
 /// A session with a contact's host: one already open, or a new one opened
-/// with the token, which says nothing of who is asking. Says whether it is
-/// new. With `fresh`, always a new one.
-async fn host_session(
-    d: &Arc<Daemon>,
+/// with the token, which says nothing of who is asking. A new one comes with
+/// what keeps it the only one there. With `fresh`, always a new one.
+async fn host_session<'a>(
+    d: &'a Arc<Daemon>,
     r: &Reach,
     addr: SocketAddr,
     fresh: bool,
-) -> anyhow::Result<(Session, bool)> {
+) -> anyhow::Result<(Session, Option<AtHost<'a>>)> {
+    let there = |fresh| match fresh {
+        true => None,
+        false => d.session(&r.host).or_else(|| held(d, &r.host)),
+    };
+    session_at(d, r.host, &r.token, addr, || there(fresh)).await
+}
+
+/// The session a relay to someone runs through at `host`, open still.
+pub(crate) fn held(d: &Daemon, host: &[u8; 32]) -> Option<Session> {
+    let path = lock(&d.rendezvous.paths).get(host).map(|(_, s)| s.clone());
+    let path = path.filter(|s| !s.is_closed());
+    path.or_else(|| crate::members::kept(d, host))
+}
+
+/// A session with someone else's host: the one `there` gives, or else a new
+/// one opened with `token` at `addr`, which says nothing of who is asking,
+/// with what keeps it the only one there while it is asked on.
+pub(crate) async fn session_at<'a>(
+    d: &'a Arc<Daemon>,
+    host: [u8; 32],
+    token: &Token,
+    addr: SocketAddr,
+    there: impl Fn() -> Option<Session>,
+) -> anyhow::Result<(Session, Option<AtHost<'a>>)> {
     anyhow::ensure!(
-        r.host != *d.keys.link.public_key().x25519(),
+        host != *d.keys.link.public_key().x25519(),
         "that host is this device"
     );
     // Another errand there, a mailbox's say, is quick: this waits for it
     // rather than give up on a call.
     let asked = Instant::now();
     loop {
-        if let Some(s) = d.session(&r.host).filter(|_| !fresh) {
-            return Ok((s, false));
+        if let Some(s) = there() {
+            return Ok((s, None));
         }
-        let held = lock(&d.rendezvous.paths).get(&r.host).cloned();
-        if let Some((_, s)) = held.filter(|(_, s)| !s.is_closed() && !fresh) {
-            return Ok((s, false));
-        }
-        if let Some(_going) = crate::mailbox::going_to(d, r.host) {
-            let secret = derive(Purpose::Token, &r.token);
-            let target = |c| Target::invitation(addr, c, r.host, &secret[..]).anonymous();
-            return Ok((d.dial(target).await?, true));
+        // in this order: it is said to be asked at before its turn is over
+        let going = crate::mailbox::going_to(d, host);
+        if let Some(_going) = going.filter(|_| !d.rendezvous.asks_at(&host)) {
+            let secret = derive(Purpose::Token, token);
+            let target = |c| Target::invitation(addr, c, host, &secret[..]).anonymous();
+            let s = d.dial(target).await?;
+            // said while nothing else can go there
+            lock(&d.rendezvous.asked_at).insert(host);
+            let asks = AtHost { d, host };
+            return Ok((s, Some(asks)));
         }
         anyhow::ensure!(asked.elapsed() < HOST_IN_USE_FOR, "that host is in use");
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
 
-/// A session with this device ended: what went through it is over.
-pub fn session_closed(d: &Daemon, peer_static: &[u8; 32]) {
+/// Asks a host, on `host`, for the devices of whoever gave out `token`
+/// that agree to this one, with `connect` (`hosts.md#rendezvous`): each
+/// by its static key, and where it is said to be. A member who is not
+/// their contact is told of no address (D327), and none is tried here.
+pub(crate) async fn found_with_token(
+    host: &Session,
+    token: Token,
+) -> anyhow::Result<Vec<[u8; 32]>> {
+    let ask = Record::new().with(0, OP_CONNECT).with(1, token);
+    let reply = call(host, Service::RENDEZVOUS, ask).await?;
+    anyhow::ensure!(
+        reply.get(0).and_then(Value::as_uint) == Some(OP_CONNECT),
+        "refused"
+    );
+    let list = reply.record_list(1).unwrap_or_default();
+    Ok(list
+        .into_iter()
+        .take(MAX_FOUND)
+        .filter_map(read_found)
+        .map(|f| f.device)
+        .collect())
+}
+
+/// Asks a host, on `host`, for a channel to `device` with `token`
+/// (`hosts.md#relay`): the channel's number.
+pub(crate) async fn channel_with_token(
+    host: &Session,
+    token: Token,
+    device: &KeyId,
+) -> anyhow::Result<u32> {
+    let ask = Record::new()
+        .with(0, OP_RELAY)
+        .with(1, token)
+        .with(2, *device);
+    let reply = call(host, Service::RELAY, ask).await?;
+    anyhow::ensure!(
+        reply.get(0).and_then(Value::as_uint) == Some(OP_RELAY),
+        "refused"
+    );
+    reply
+        .get(1)
+        .and_then(Value::as_uint)
+        .and_then(|c| u32::try_from(c).ok())
+        .ok_or_else(|| anyhow::anyhow!("no channel"))
+}
+
+/// [`channel_with_token`], to a device known only by the static key `x`
+/// the host just named it by (D344).
+pub(crate) async fn channel_to_static(
+    host: &Session,
+    token: Token,
+    x: &[u8; 32],
+) -> anyhow::Result<u32> {
+    let ask = Record::new().with(0, OP_RELAY).with(1, token).with(3, *x);
+    let reply = call(host, Service::RELAY, ask).await?;
+    let code = reply.get(1).and_then(Value::as_uint);
+    match reply.get(0).and_then(Value::as_uint) {
+        Some(OP_RELAY) => code
+            .and_then(|c| u32::try_from(c).ok())
+            .ok_or_else(|| anyhow::anyhow!("no channel")),
+        Some(OP_ERROR) if code == Some(FULL) => {
+            anyhow::bail!("the host is too busy to pass this on now; try again later")
+        }
+        _ => anyhow::bail!("the host does not pass this on"),
+    }
+}
+
+/// How long the channels of a device whose session was replaced wait for
+/// the newer one to be served here. It is there already, or a round trip
+/// away: past this, no newer one came.
+const NEWER_WITHIN: Duration = Duration::from_secs(10);
+
+/// A session with this device ended, and what went through it is over. Not
+/// so where a newer one with the same device took its place: a channel is
+/// between two devices, and the link moves it to the newer session
+/// (`hosts.md#relay`).
+pub fn session_closed(d: &Arc<Daemon>, peer_static: &[u8; 32], replaced: bool) {
     lock(&d.rendezvous.present).remove(peer_static);
     lock(&d.rendezvous.presented).remove(peer_static);
+    if !replaced {
+        close_channels(d, peer_static);
+        return;
+    }
+    let relays_for = |v: &[[u8; 32]; 2]| v.contains(peer_static);
+    if !lock(&d.rendezvous.channels).values().any(relays_for) {
+        return;
+    }
+    let (d2, peer) = (d.clone(), *peer_static);
+    d.rt.spawn(async move {
+        tokio::time::sleep(NEWER_WITHIN).await;
+        if !d2.is_online(&peer) {
+            close_channels(&d2, &peer);
+        }
+    });
+}
+
+/// Stops forwarding for a device.
+fn close_channels(d: &Daemon, peer_static: &[u8; 32]) {
     lock(&d.rendezvous.channels).retain(|channel, devices| {
         let keep = !devices.contains(peer_static);
         if !keep {
@@ -2263,6 +2841,16 @@ pub fn session_closed(d: &Daemon, peer_static: &[u8; 32]) {
 #[cfg(test)]
 mod nearby_tests {
     use super::*;
+
+    /// D163: local addresses pass to a requester whose observed IP
+    /// address, the port aside, is the owner device's.
+    #[test]
+    fn behind_one_router_is_the_same_ip_whatever_the_port() {
+        let at = |s: &str| Some(s.parse::<SocketAddr>().unwrap());
+        assert!(same_router(at("203.0.113.5:40001"), at("203.0.113.5:7171")));
+        assert!(!same_router(at("203.0.113.5:7171"), at("203.0.113.6:7171")));
+        assert!(!same_router(None, at("203.0.113.5:7171")));
+    }
 
     #[test]
     fn tags_replayed_over_bluetooth_leave_the_lan_its_tries() {
@@ -2287,6 +2875,130 @@ mod nearby_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A device on battery looks for a contact new to it once. Where that
+    /// look had nobody to ask and no host to go to, as on a device just
+    /// added, it is made again once there is one, and not before, nor after.
+    #[tokio::test]
+    async fn a_look_that_went_without_is_made_again_once_there_is_more() {
+        let mut t = crate::hosting::tests::Two::new().await;
+        let (d, bo, rel) = (t.d.clone(), t.bo_id, t.rel);
+        d.rendezvous.knows([bo]);
+        let looks = || d.rendezvous.trail(&bo).looks;
+        reach(&d, bo, rel).await;
+        assert_eq!(looks(), 1);
+        for _ in 0..3 {
+            look_again(&d);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(looks(), 1, "nothing new to ask");
+
+        let host = Reach {
+            endpoints: vec![cardinal_space::grant::Endpoint::parse("127.0.0.1:9").unwrap()],
+            host: [9; 32],
+            token: [9; 16],
+            extra: Record::new(),
+        };
+        t.bo_writes(vec![cardinal_space::relationship::set_reach(&bo, &[host])]);
+        look_again(&d);
+        let made = async {
+            while looks() < 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let made = tokio::time::timeout(Duration::from_secs(10), made).await;
+        assert!(made.is_ok(), "a host to go to now");
+        for _ in 0..3 {
+            look_again(&d);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(looks(), 2, "and that is all");
+    }
+
+    /// Turning to someone looks for them in the background, and a call looks
+    /// for them itself. Whichever begins first, the call waits until it is
+    /// over: it once said at once that they cannot be reached.
+    #[tokio::test]
+    async fn a_call_waits_for_a_look_that_began_before_it() {
+        let t = crate::hosting::tests::Two::new().await;
+        let (d, bo, rel) = (t.d.clone(), t.bo_id, t.rel);
+        for since in [Duration::ZERO, REACH_GAP] {
+            lock(&d.rendezvous.looking).insert(bo);
+            let at = Instant::now().checked_sub(since).unwrap();
+            lock(&d.rendezvous.looked).insert(bo, at);
+            let under_way = Looking { d: &d, who: bo };
+            let d2 = d.clone();
+            let call = tokio::spawn(async move { reach_now(&d2, bo, rel).await });
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert!(!call.is_finished(), "it did not wait");
+            drop(under_way);
+            let over = tokio::time::timeout(Duration::from_secs(5), call).await;
+            assert!(!over.expect("waits on").unwrap(), "nobody was found");
+        }
+        // one that takes as long as a call waits is not waited for afresh
+        {
+            let asked = Instant::now();
+            lock(&d.rendezvous.looking).insert(bo);
+            let _under_way = Looking { d: &d, who: bo };
+            let at = asked.checked_sub(REACH_WITHIN).unwrap();
+            lock(&d.rendezvous.looked).insert(bo, at);
+            assert!(!reach_now(&d, bo, rel).await);
+            assert!(asked.elapsed() < Duration::from_secs(1));
+        }
+        // one just over is not made again at once, nor waited for
+        let asked = Instant::now();
+        lock(&d.rendezvous.looked).insert(bo, asked);
+        assert!(!reach_now(&d, bo, rel).await);
+        assert!(asked.elapsed() < Duration::from_secs(1));
+    }
+
+    /// D151 (`hosts.md#rendezvous`): field 2 of `connect` is the signing
+    /// key of the device to reach, as in `relay`, never the asker's own: a
+    /// device looking for several asks once for each, with field 3 where
+    /// they are a contact's. The device asked is about that one alone: it
+    /// tells it and names it, or nothing where it is not there, and never
+    /// the asker.
+    #[test]
+    fn connect_names_the_one_device_to_reach() {
+        let (a, b) = ([1u8; 32], [2u8; 32]);
+        let asks = connect_asks(&[a, b], None);
+        assert_eq!(asks.len(), 2);
+        for (r, k) in asks.iter().zip([a, b]) {
+            assert_eq!(r.get(0).and_then(Value::as_uint), Some(OP_CONNECT));
+            assert_eq!(r.get(2).and_then(Value::as_bytes), Some(&k[..]));
+            assert!(r.get(1).is_none() && r.get(3).is_none());
+        }
+        let who = [9u8; 32];
+        let asks = connect_asks(&[b], Some(&who));
+        assert_eq!(asks.len(), 1);
+        assert_eq!(asks[0].get(2).and_then(Value::as_bytes), Some(&b[..]));
+        assert_eq!(asks[0].get(3).and_then(Value::as_bytes), Some(&who[..]));
+
+        let asker = [10u8; 32];
+        let present = [(asker, Some(a)), ([11; 32], Some(b)), ([12; 32], None)];
+        assert_eq!(named_devices(present, &asker, &b), [[11; 32]]);
+        assert!(named_devices(present, &asker, &a).is_empty(), "the asker");
+        assert!(named_devices(present, &asker, &[7; 32]).is_empty());
+        assert!(named_devices(present, &asker, &[7; 5]).is_empty());
+    }
+
+    /// D344: `relay` names the device by its key or by the static key
+    /// `connect` gave, never both, and neither is no request.
+    #[test]
+    fn relay_names_a_device_one_way() {
+        let ask = Record::new().with(0, OP_RELAY).with(1, [7u8; 16]);
+        let by = |r: &Record| match RelayTo::of(r) {
+            Some(RelayTo::Device(k)) => Some((2, k)),
+            Some(RelayTo::Static(x)) => Some((3, x)),
+            None => None,
+        };
+        for f in [2u64, 3] {
+            assert_eq!(by(&ask.clone().with(f, [5u8; 32])), Some((f, [5; 32])));
+            assert_eq!(by(&ask.clone().with(f, [5u8; 31])), None);
+        }
+        assert_eq!(by(&ask), None);
+        assert_eq!(by(&ask.with(2, [5u8; 32]).with(3, [5u8; 32])), None);
+    }
 
     #[test]
     fn an_address_reads_back() {

@@ -207,10 +207,10 @@ pub fn natpmp_mapped(b: &[u8], port: u16) -> Option<Result<(u16, u32), u16>> {
     Some(Ok((external, lifetime)))
 }
 
-/// The default gateway: `CARDINAL_TEST_GATEWAY` (an address and port, or
+/// The default gateway: `CARDINAL2_TEST_GATEWAY` (an address and port, or
 /// `none`, for tests), or on Linux the default route's.
 pub fn gateway() -> Option<SocketAddr> {
-    match std::env::var("CARDINAL_TEST_GATEWAY").ok().as_deref() {
+    match std::env::var("CARDINAL2_TEST_GATEWAY").ok().as_deref() {
         // as on a system that does not say which is the gateway
         Some("none") => return None,
         Some(at) => return at.parse().ok(),
@@ -222,12 +222,16 @@ pub fn gateway() -> Option<SocketAddr> {
 /// Whether a test named a gateway it did not mean: then no router is asked,
 /// rather than the real one by way of UPnP.
 fn test_gateway_mistyped() -> bool {
-    std::env::var("CARDINAL_TEST_GATEWAY")
+    std::env::var("CARDINAL2_TEST_GATEWAY")
         .is_ok_and(|g| g != "none" && g.parse::<SocketAddr>().is_err())
 }
 
-/// The default route's gateway.
+/// The default route's gateway. The unit tests have none: one that ends a
+/// mapping would end that of the service running on the same machine.
 fn system_gateway() -> Option<SocketAddr> {
+    if cfg!(test) {
+        return None;
+    }
     crate::networks::gateway_ip().map(|ip| SocketAddr::new(IpAddr::V4(ip), PORT))
 }
 
@@ -342,7 +346,7 @@ async fn upnp(
     held: Option<u16>,
 ) -> Result<Mapping, String> {
     const NONE: &str = "the router does not give ports (no answer to PCP, NAT-PMP or UPnP)";
-    let described = std::env::var("CARDINAL_TEST_UPNP").ok();
+    let described = std::env::var("CARDINAL2_TEST_UPNP").ok();
     if gateway.ip().is_loopback() && described.is_none() {
         return Err(NONE.into());
     }
@@ -381,7 +385,7 @@ async fn upnp_only(
         .await
         .map_err(|e| e.to_string())?;
     let client = probe.local_addr().map_err(|e| e.to_string())?.ip();
-    let g = crate::upnp::find(None, std::env::var("CARDINAL_TEST_UPNP").ok())
+    let g = crate::upnp::find(None, std::env::var("CARDINAL2_TEST_UPNP").ok())
         .await
         .map_err(|e| {
             if e.starts_with("no UPnP router") {
@@ -411,7 +415,7 @@ pub fn external(d: &Daemon) -> Option<SocketAddr> {
 }
 
 /// Everything `status` says of the router: whether this device asks it
-/// (`cardinal router on|off`), what it gave or why it gave nothing, and the
+/// (`cardinal2 router on|off`), what it gave or why it gave nothing, and the
 /// outside addresses this device names itself at (D72).
 ///
 /// `on` is whether this device asks routers at all: its own switch
@@ -503,7 +507,11 @@ fn reached_there(d: &Daemon, at: SocketAddr) -> Option<String> {
             .collect()
     };
     let found = others.into_iter().find(|k| {
-        let granted = d.core().host_addresses(k).contains(&at);
+        let granted = d
+            .core()
+            .host_endpoints(k)
+            .iter()
+            .any(|e| d.names.known(e).contains(&at));
         granted || d.known_addrs(k).contains(&at)
     })?;
     Some(d.device_name(&found))
@@ -563,7 +571,7 @@ async fn release(m: &Mapping, nonce: [u8; 12]) {
             }
         }
         (Protocol::Upnp, gw) => {
-            let described = std::env::var("CARDINAL_TEST_UPNP").ok();
+            let described = std::env::var("CARDINAL2_TEST_UPNP").ok();
             if let Ok(g) = crate::upnp::find(gw.map(|g| g.ip()), described).await {
                 crate::upnp::unmap(&g, m.external.port()).await;
             }

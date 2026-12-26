@@ -67,6 +67,7 @@ fn random_ops(rng: &mut Rng, st: &State, me: &[u8; 32]) -> Vec<SpaceOp> {
             }
             16..=17 if !nodes.is_empty() => SpaceOp::delete(nodes[rng.below(nodes.len())]),
             18 if !nodes.is_empty() => SpaceOp::restore(nodes[rng.below(nodes.len())]),
+            19 if !nodes.is_empty() => SpaceOp::delete_beside(nodes[rng.below(nodes.len())]),
             // what no table gives a meaning: a kind nobody knows, and
             // nodes put in and moved into files and into those
             23 => SpaceOp::create(NodeKind::Uint(77), folder, name, Default::default()),
@@ -130,7 +131,24 @@ fn random_ops(rng: &mut Rng, st: &State, me: &[u8; 32]) -> Vec<SpaceOp> {
     ops
 }
 
-fn deliver(rng: &mut Rng, from: &Space, to: &mut Space, keys: &HybridKeyPair) {
+/// Whether the state as kept is, field for field and in the order entries
+/// were applied, what computing it from scratch gives.
+fn check_against_scratch(sp: &Space) {
+    let valid = &sp.validity().valid;
+    let full = State::compute(Profile::FILES, sp.dag(), valid);
+    let kept = sp.state();
+    assert_eq!(kept.canonical(), full.canonical(), "kept differs");
+    assert_eq!(kept.applied(), full.applied(), "applied differs");
+    let set = |i: &mut dyn Iterator<Item = &cardinal_identity::EntryId>| {
+        let mut v: Vec<_> = i.copied().collect();
+        v.sort();
+        v
+    };
+    assert_eq!(set(&mut kept.accepted()), set(&mut full.accepted()));
+    assert_eq!(set(&mut kept.rejected()), set(&mut full.rejected()));
+}
+
+fn deliver(rng: &mut Rng, from: &Space, to: &mut Space, keys: &HybridKeyPair, each: bool) {
     let mut missing: Vec<_> = from
         .dag()
         .log_order()
@@ -140,13 +158,67 @@ fn deliver(rng: &mut Rng, from: &Space, to: &mut Space, keys: &HybridKeyPair) {
         .collect();
     rng.shuffle(&mut missing);
     for id in missing {
+        let was = to.stats().inserted;
         to.receive(from.sealed(&id).unwrap().clone(), &[keys])
             .unwrap();
+        if each {
+            check_against_scratch(to);
+            if to.stats().inserted > was {
+                note_taken(to, &id);
+            }
+        }
     }
 }
 
-/// Returns (field conflicts, delete conflicts, deleted nodes, appended, recomputed).
-fn run(seed: u64, replicas: usize, steps: usize) -> [u64; 5] {
+std::thread_local! {
+    /// Entries taken in without working the state out again, by what they
+    /// do: creates and sets only, beside a concurrent delete, a move, a
+    /// delete, a restore; and entries that became valid late.
+    static TAKEN: std::cell::Cell<[u64; 6]> = const { std::cell::Cell::new([0; 6]) };
+}
+
+fn taken(i: usize, by: u64) {
+    TAKEN.with(|t| {
+        let mut v = t.get();
+        v[i] += by;
+        t.set(v);
+    });
+}
+
+fn note_taken(sp: &Space, id: &cardinal_identity::EntryId) {
+    use cardinal_space::entry::SpaceOpBody;
+    let e = sp.entry(id).unwrap();
+    let has = |f: &dyn Fn(&SpaceOpBody) -> bool| e.ops().iter().any(|op| f(op.body()));
+    let kind =
+        if has(&|b| matches!(b, SpaceOpBody::Move { .. })) {
+            2
+        } else if has(&|b| matches!(b, SpaceOpBody::Delete { beside: false, .. })) {
+            3
+        } else if has(&|b| matches!(b, SpaceOpBody::Restore { .. })) {
+            4
+        } else {
+            // beside a concurrent delete, or not
+            let dag = sp.dag();
+            let beside =
+                dag.log_order().iter().any(|y| {
+                    y != id
+                        && !dag.is_ancestor(y, id)
+                        && sp.state().is_accepted(y)
+                        && sp.entry(y).unwrap().ops().iter().any(|op| {
+                            matches!(op.body(), SpaceOpBody::Delete { beside: false, .. })
+                        })
+                });
+            usize::from(beside)
+        };
+    taken(kind, 1);
+}
+
+/// Returns (field conflicts, delete conflicts, deleted nodes, appended,
+/// recomputed, inserted). With `each`, the state is checked against
+/// computing it from scratch after every entry taken. Of `seldom` steps one,
+/// on average, brings a replica what another has: the more, the longer they
+/// write apart.
+fn run(seed: u64, replicas: usize, steps: usize, each: bool, seldom: usize) -> [u64; 6] {
     let mut rng = Rng(seed | 1);
     let d0 = DeviceKeys::generate();
     let Created {
@@ -159,21 +231,24 @@ fn run(seed: u64, replicas: usize, steps: usize) -> [u64; 5] {
         HybridKeyPair::generate(),
     )
     .unwrap();
+    // the log as it was before the other devices were added
+    let early = log.state();
     let mut devices = vec![d0];
     for _ in 1..replicas {
         let d = DeviceKeys::generate();
         log.add_key(
             &devices[0].signing,
-            &d.request(&log.id(), Power::Device),
+            &d.request(&log.id(), Power::Device).unwrap(),
             Some(&encryption),
         )
         .unwrap();
+        log.list_space_key(&d).unwrap();
         devices.push(d);
     }
     let (first, genesis) = Space::create(
         Profile::FILES,
         &log,
-        &devices[0].signing,
+        &devices[0].space,
         &[encryption.public_key()],
         None,
     )
@@ -184,7 +259,7 @@ fn run(seed: u64, replicas: usize, steps: usize) -> [u64; 5] {
     }
     for _ in 0..steps {
         let r = rng.below(replicas);
-        if rng.below(3) == 0 {
+        if rng.below(seldom) == 0 {
             let s = rng.below(replicas);
             if s != r {
                 let (a, b) = if s < r {
@@ -194,13 +269,11 @@ fn run(seed: u64, replicas: usize, steps: usize) -> [u64; 5] {
                     let (x, y) = spaces.split_at_mut(s);
                     (&y[0], &mut x[r])
                 };
-                deliver(&mut rng, a, b, &encryption);
+                deliver(&mut rng, a, b, &encryption, each);
             }
         } else {
             let ops = random_ops(&mut rng, spaces[r].state(), &log.id());
-            spaces[r]
-                .write(&log, &devices[r].signing, ops, None)
-                .unwrap();
+            spaces[r].write(&log, &devices[r].space, ops, None).unwrap();
         }
     }
     // everyone gets everything, in random orders
@@ -211,16 +284,72 @@ fn run(seed: u64, replicas: usize, steps: usize) -> [u64; 5] {
                     &mut spaces[s],
                     Space::open_genesis(&genesis, &[&encryption], Some(log.state())).unwrap(),
                 );
-                deliver(&mut rng, &from, &mut spaces[r], &encryption);
+                deliver(&mut rng, &from, &mut spaces[r], &encryption, each);
                 spaces[s] = from;
             }
         }
     }
+    // A replica that holds the log as it was at first: what the other
+    // devices wrote is not stored, since their keys are not listed yet
+    // (`spaces.md#authors`, D207), and is taken when it comes again once
+    // the log comes, part way.
+    if each {
+        let mut late = Space::open_genesis(&genesis, &[&encryption], Some(early)).unwrap();
+        let mut all: Vec<_> = spaces[0].dag().log_order()[1..].to_vec();
+        rng.shuffle(&mut all);
+        let half = all.len() / 2;
+        let mut refused = Vec::new();
+        for (k, id) in all.iter().enumerate() {
+            let s = spaces[0].sealed(id).unwrap().clone();
+            match late.receive(s.clone(), &[&encryption]) {
+                Ok(_) => {}
+                Err(cardinal_space::Error::KeyNotListed(_)) => {
+                    assert!(!late.dag().contains(id), "not stored");
+                    refused.push(s);
+                }
+                Err(e) => panic!("{e}"),
+            }
+            if k + 1 == half {
+                let was = late.stats().inserted;
+                late.set_identity(log.state());
+                for s in refused.drain(..) {
+                    late.receive(s, &[&encryption]).unwrap();
+                }
+                taken(5, late.stats().inserted - was);
+            }
+            check_against_scratch(&late);
+        }
+        assert!(refused.is_empty());
+        assert_eq!(late.state().canonical(), spaces[0].state().canonical());
+    }
     // a fresh replica receiving everything at once, shuffled
     let mut fresh = Space::open_genesis(&genesis, &[&encryption], Some(log.state())).unwrap();
-    deliver(&mut rng, &spaces[0], &mut fresh, &encryption);
+    deliver(&mut rng, &spaces[0], &mut fresh, &encryption, each);
+    // and one that adds them all with no log at hand, and judges them once
+    // at the end, as a holder reads what it has stored
+    let mut whole = Space::open_genesis(&genesis, &[&encryption], None).unwrap();
+    for (_, s) in spaces[0].sealed_entries() {
+        whole
+            .receive_against(s.clone(), &[&encryption], &[log.state()])
+            .unwrap();
+    }
+    whole.set_identities([log.state()]);
+    // and one that takes them in lots of any size, in any order
+    let mut lots = Space::open_genesis(&genesis, &[&encryption], Some(log.state())).unwrap();
+    let mut all: Vec<_> = spaces[0].sealed_entries().map(|(_, s)| s.clone()).collect();
+    all.sort_by_key(|s| s.sealed_id());
+    rng.shuffle(&mut all);
+    while !all.is_empty() {
+        let most = 1 << rng.below(8);
+        let n = 1 + rng.below(all.len().min(most));
+        let was = lots.stats().recomputed;
+        let took = lots.receive_together(all.split_off(all.len() - n), &[&encryption]);
+        assert!(took.iter().all(|(_, r)| r.is_ok()));
+        assert!(lots.stats().recomputed <= was + 1, "once at most");
+        check_against_scratch(&lots);
+    }
     let want = spaces[0].state().canonical();
-    for s in spaces.iter().chain(std::iter::once(&fresh)) {
+    for s in spaces.iter().chain([&fresh, &whole, &lots]) {
         assert_eq!(s.dag().len(), spaces[0].dag().len());
         assert_eq!(
             s.state().canonical(),
@@ -247,6 +376,7 @@ fn run(seed: u64, replicas: usize, steps: usize) -> [u64; 5] {
         st.nodes().filter(|n| n.deleted).count() as u64,
         stats.iter().map(|s| s.appended).sum(),
         stats.iter().map(|s| s.recomputed).sum(),
+        stats.iter().map(|s| s.inserted).sum(),
     ]
 }
 
@@ -257,7 +387,7 @@ fn converges_fixed_seeds() {
     // every case has come up.
     let mut total = [0u64; 5];
     for seed in 1..=64 {
-        let r = run(seed, 3, 50);
+        let r = run(seed, 3, 50, false, 3);
         for i in 0..5 {
             total[i] += r[i];
         }
@@ -274,6 +404,56 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(24))]
     #[test]
     fn converges(seed in any::<u64>(), replicas in 2usize..5, steps in 10usize..60) {
-        run(seed, replicas, steps);
+        run(seed, replicas, steps, false, 3);
     }
+
+    /// `state.md#cost`: an entry taken in touching only the nodes it
+    /// touches leaves the state that computing it again gives, after every
+    /// entry of random histories.
+    #[test]
+    fn each_entry_leaves_what_computing_again_gives(
+        seed in any::<u64>(),
+        replicas in 2usize..5,
+        steps in 10usize..60,
+    ) {
+        run(seed, replicas, steps, true, 3);
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(8))]
+    /// The same, where each has written much that the others have not seen.
+    #[test]
+    fn written_apart_each_entry_leaves_what_computing_again_gives(
+        seed in any::<u64>(),
+        replicas in 2usize..4,
+        steps in 60usize..110,
+    ) {
+        run(seed, replicas, steps, true, 60);
+    }
+}
+
+/// The same, over fixed seeds, until entries have been taken in each way.
+#[test]
+fn each_entry_leaves_what_computing_again_gives_fixed_seeds() {
+    let (mut inserted, mut recomputed) = (0, 0);
+    TAKEN.with(|t| t.set([0; 6]));
+    for seed in 1..=64 {
+        let r = run(seed, 3, 50, true, 3);
+        inserted += r[5];
+        recomputed += r[4];
+        let by_kind = TAKEN.with(|t| t.get());
+        if seed >= 8 && by_kind.iter().all(|n| *n > 0) && recomputed > 0 {
+            break;
+        }
+    }
+    let by_kind = TAKEN.with(|t| t.get());
+    eprintln!(
+        "inserted {inserted}, recomputed {recomputed}; taken in: creates and sets {}, \
+         beside a concurrent delete {}, moves {}, deletes {}, restores {}, valid late {}",
+        by_kind[0], by_kind[1], by_kind[2], by_kind[3], by_kind[4], by_kind[5]
+    );
+    // every way in has been taken, and checked after every entry
+    assert!(by_kind.iter().all(|n| *n > 0), "{by_kind:?}");
+    assert!(recomputed > 0);
 }

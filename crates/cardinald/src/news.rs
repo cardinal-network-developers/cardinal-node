@@ -23,12 +23,12 @@ const PEERS: usize = 8;
 
 /// Tests: how long what a device sends unasked, and what it asks for after
 /// a reconcile, waits before it goes, as on a device too busy to send it at
-/// once (`CARDINAL_TEST_LATE_MS`).
+/// once (`CARDINAL2_TEST_LATE_MS`).
 pub(crate) fn late() -> Option<Duration> {
     if !cfg!(debug_assertions) {
         return None;
     }
-    let ms = std::env::var("CARDINAL_TEST_LATE_MS").ok()?;
+    let ms = std::env::var("CARDINAL2_TEST_LATE_MS").ok()?;
     ms.parse().ok().map(Duration::from_millis)
 }
 
@@ -69,10 +69,18 @@ pub type Waiting = HashMap<Label, News>;
 impl Daemon {
     /// Peers to tell, leaving out `not`: all of them, or a random few.
     fn notice_peers(&self, label: &Label, not: &HashSet<[u8; 32]>) -> Vec<Session> {
+        // and members' devices linked for the space through a token; for
+        // this person's own log, every one of them (round 1220d)
+        let mut linked = self.member_sessions(label);
+        if self.core().identity_label() == Some(*label) {
+            linked = self.all_member_sessions();
+        }
+        let members = linked.into_iter().map(|(_, s)| s);
         let mut peers: Vec<Session> = self
             .own_sessions()
             .into_iter()
             .chain(self.contact_sessions(label))
+            .chain(members)
             .filter(|s| !not.contains(&s.peer_static()))
             .collect();
         if peers.len() > PEERS {

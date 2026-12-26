@@ -1,0 +1,11 @@
+[package]
+name = "cardinal-photo"
+description = "A picture file with nothing beside the picture: not where and when it was taken, nor on what. It is not drawn again."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lib]
+name = "photo"

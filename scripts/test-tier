@@ -13,16 +13,19 @@ tests/tiers.txt names it (cardinal/guardians). Which binaries run:
             word every binary. Outside the release tier the slow tests of
             tests/tiers.txt are left out, unless --slow.
   release   every binary, every test, and the checks around them: fmt,
-            clippy, a build without a folder, a build for Android, the
-            doc-tests and the API tables. A test that cannot run here (no FUSE, no multicast, no
-            specification checkout, CARDINAL_OLD_BIN not set) fails rather
-            than skipping: CARDINAL_TEST_STRICT=1. With words, only those
+            clippy, the release binaries built as scripts/release.sh
+            builds them (--build-only: musl and glibc, no test features,
+            nothing signed), a build without a folder and one for
+            Android in the release profile, the doc-tests and the API
+            tables. A test that cannot run here (no FUSE, no multicast, no
+            specification checkout, CARDINAL2_OLD_BIN not set) fails rather
+            than skipping: CARDINAL2_TEST_STRICT=1. With words, only those
             binaries run, strictly, without the checks around them: for a
             rerun.
 
 The workspace is built once (`cargo test --no-run`), then the chosen
 binaries run --jobs at a time (4 by default), longest first, each with a
-block of ports of its own (CARDINAL_TEST_PORTS) and a log of its own. It
+block of ports of its own (CARDINAL2_TEST_PORTS) and a log of its own. It
 fails when a test binary has no line in tests/tiers.txt, or a line names
 none: a new test file cannot drop out of every tier.
 
@@ -33,26 +36,31 @@ Options:
   --timeout SECS   most a binary may take (default 1200)
   --list           print what would run, without building or running
   --old-bin PATH   the release before, for the versions tests (release
-                   needs it here or in CARDINAL_OLD_BIN)
+                   needs it here or in CARDINAL2_OLD_BIN)
+  --beside-bin PATH
+                   the last build that connects to this one, for the days
+                   at home with two builds side by side (at_home; release
+                   needs it here or in CARDINAL2_BIN_BESIDE). That is the
+                   release before again once there is one. Until 0.2.5 is
+                   out it is 0.2.5-trial.3: D336 changed the handshake, so
+                   0.2.4 and this build never connect, and those days would
+                   fail at the first pairing. --old-bin stays 0.2.4, whose
+                   store this build has to open
   --bin-0-1-27 PATH
                    the 0.1.27 binary, for the one versions test that needs
                    a release from before call groups (release needs it here
-                   or in CARDINAL_BIN_0_1_27)
-  --bin-0-1-29 PATH
-                   the 0.1.29 binary, for the two versions tests about the
-                   last release before D113 (release needs it here or in
-                   CARDINAL_BIN_0_1_29)
+                   or in CARDINAL2_BIN_0_1_27)
   --android-ndk PATH
                    the Android NDK, for the build for Android (release
                    needs it here or in ANDROID_NDK_HOME)
   --port-base N    the first port of the blocks (default 20000, or
-                   CARDINAL_TEST_PORT_BASE): two runs on one machine at
+                   CARDINAL2_TEST_PORT_BASE): two runs on one machine at
                    once each need blocks of their own, --jobs x 1500 ports
                    from N, all below 32768
   --self-test      check this script's own arithmetic, and run nothing
 
 Cargo's own environment holds (CARGO_TARGET_DIR, RUSTFLAGS). The tests'
-own settings pass through (CARDINAL_CORE).
+own settings pass through (CARDINAL2_CORE).
 """
 
 import argparse
@@ -77,6 +85,8 @@ AREAS = {"all", "basics", "files", "groups", "recovery", "contacts", "reach",
 # another binary nor a daemon's outgoing socket takes a test's port between
 # its check and its bind.
 PORT_BASE, PORT_BLOCK, MAX_JOBS = 20000, 1500, 8
+# What a release is built for, each of which must build in the release tier.
+RELEASE_TARGETS = "x86_64-unknown-linux-musl x86_64-unknown-linux-gnu"
 # The build for Android: the phones' target, at the API level the app's
 # service is built for.
 ANDROID_TARGET, ANDROID_API = "aarch64-linux-android", 29
@@ -257,7 +267,7 @@ def run_binary(line, exe, block, args, env, logs, timeout, keep_slow=False):
     r = Run(line)
     log = logs / (line.key.replace("/", "__") + ".log")
     first, last = block
-    env = dict(env, CARDINAL_TEST_PORTS=f"{first}-{last}")
+    env = dict(env, CARDINAL2_TEST_PORTS=f"{first}-{last}")
     cmd = [exe] + args
     if not (args_strict(env) or keep_slow):
         for t in line.slow:
@@ -266,7 +276,7 @@ def run_binary(line, exe, block, args, env, logs, timeout, keep_slow=False):
             cmd.append("--exact")
     start = time.monotonic()
     with open(log, "w") as out:
-        out.write(f"# {' '.join(cmd)}\n# CARDINAL_TEST_PORTS={env['CARDINAL_TEST_PORTS']}\n")
+        out.write(f"# {' '.join(cmd)}\n# CARDINAL2_TEST_PORTS={env['CARDINAL2_TEST_PORTS']}\n")
         out.flush()
         # The binary's own directory, as cargo runs it: some tests read
         # files beside their crate.
@@ -302,7 +312,7 @@ def run_binary(line, exe, block, args, env, logs, timeout, keep_slow=False):
 
 
 def args_strict(env):
-    return env.get("CARDINAL_TEST_STRICT") == "1"
+    return env.get("CARDINAL2_TEST_STRICT") == "1"
 
 
 def crate_dir(key):
@@ -331,8 +341,8 @@ def main():
     ap.add_argument("--timeout", type=int, default=1200)
     ap.add_argument("--list", action="store_true")
     ap.add_argument("--old-bin")
+    ap.add_argument("--beside-bin")
     ap.add_argument("--bin-0-1-27", dest="bin_0_1_27")
-    ap.add_argument("--bin-0-1-29", dest="bin_0_1_29")
     ap.add_argument("--android-ndk", dest="android_ndk")
     ap.add_argument("--port-base", type=int)
     ap.add_argument("--self-test", action="store_true")
@@ -350,9 +360,9 @@ def main():
         fail(f"--jobs is 1 to {MAX_JOBS}: each binary has a block of ports")
     base = a.port_base
     if base is None:
-        given = os.environ.get("CARDINAL_TEST_PORT_BASE")
+        given = os.environ.get("CARDINAL2_TEST_PORT_BASE")
         if given is not None and not given.isdigit():
-            fail(f"CARDINAL_TEST_PORT_BASE={given} is not a number")
+            fail(f"CARDINAL2_TEST_PORT_BASE={given} is not a number")
         base = int(given) if given else PORT_BASE
     blocks = port_blocks(base, a.jobs)
     if isinstance(blocks, str):
@@ -370,28 +380,29 @@ def main():
         return
 
     env = dict(os.environ)
-    env.pop("CARDINAL_TEST_STRICT", None)
-    env.pop("CARDINAL_TEST_PORTS", None)
+    env.pop("CARDINAL2_TEST_STRICT", None)
+    env.pop("CARDINAL2_TEST_PORTS", None)
     if release:
-        env["CARDINAL_TEST_STRICT"] = "1"
-        old = a.old_bin or env.get("CARDINAL_OLD_BIN")
+        env["CARDINAL2_TEST_STRICT"] = "1"
+        old = a.old_bin or env.get("CARDINAL2_OLD_BIN")
         if not old:
-            fail("release needs the release before: --old-bin or CARDINAL_OLD_BIN")
+            fail("release needs the release before: --old-bin or CARDINAL2_OLD_BIN")
         if not os.access(old, os.X_OK):
             fail(f"the old binary {old} cannot be run")
-        env["CARDINAL_OLD_BIN"] = str(Path(old).resolve())
-        pinned = a.bin_0_1_27 or env.get("CARDINAL_BIN_0_1_27")
+        env["CARDINAL2_OLD_BIN"] = str(Path(old).resolve())
+        beside = a.beside_bin or env.get("CARDINAL2_BIN_BESIDE")
+        if not beside:
+            fail("release needs a build that connects to this one: "
+                 "--beside-bin or CARDINAL2_BIN_BESIDE")
+        if not os.access(beside, os.X_OK):
+            fail(f"the build beside this one {beside} cannot be run")
+        env["CARDINAL2_BIN_BESIDE"] = str(Path(beside).resolve())
+        pinned = a.bin_0_1_27 or env.get("CARDINAL2_BIN_0_1_27")
         if not pinned:
-            fail("release needs the 0.1.27 binary: --bin-0-1-27 or CARDINAL_BIN_0_1_27")
+            fail("release needs the 0.1.27 binary: --bin-0-1-27 or CARDINAL2_BIN_0_1_27")
         if not os.access(pinned, os.X_OK):
             fail(f"the 0.1.27 binary {pinned} cannot be run")
-        env["CARDINAL_BIN_0_1_27"] = str(Path(pinned).resolve())
-        pinned = a.bin_0_1_29 or env.get("CARDINAL_BIN_0_1_29")
-        if not pinned:
-            fail("release needs the 0.1.29 binary: --bin-0-1-29 or CARDINAL_BIN_0_1_29")
-        if not os.access(pinned, os.X_OK):
-            fail(f"the 0.1.29 binary {pinned} cannot be run")
-        env["CARDINAL_BIN_0_1_29"] = str(Path(pinned).resolve())
+        env["CARDINAL2_BIN_0_1_27"] = str(Path(pinned).resolve())
     android_env = None
     if release and not a.words:
         ndk = a.android_ndk or env.get("ANDROID_NDK_HOME")
@@ -415,7 +426,7 @@ def main():
           f"{a.jobs} at a time, ports {blocks[0][0]}-{blocks[-1][1]}, logs in {logs}",
           flush=True)
     if release:
-        env["CARDINAL_API_TABLES"] = str(logs / "api-tables.md")
+        env["CARDINAL2_API_TABLES"] = str(logs / "api-tables.md")
 
     began = time.monotonic()
     built = build(logs / "build.log")
@@ -449,14 +460,28 @@ def main():
         checks_ok &= check("fmt", ["cargo", "fmt", "--all", "--check"], logs)
         checks_ok &= check("clippy", ["cargo", "clippy", "--workspace", "--all-targets",
                                       "--locked", "--", "-D", "warnings"], logs)
-        checks_ok &= check("no-folder", ["cargo", "check", "-p", "cardinald",
-                                         "--no-default-features", "--bin", "cardinald",
+        # The release binaries, by release.sh itself, so that the build
+        # checked is the build released: 7bb74e7 passed every test and
+        # did not build without the test features (error_reply_with was
+        # only in the way by name).
+        release_env = {k: v for k, v in os.environ.items()
+                       if not k.startswith("CARDINAL2_TEST_")}
+        release_env["CARDINAL2_RELEASE_TARGETS"] = RELEASE_TARGETS
+        checks_ok &= check("release-build", [str(ROOT / "scripts" / "release.sh"),
+                                             "--build-only", "--out",
+                                             str(logs / "release-build")],
+                           logs, release_env)
+        # The builds below are in the release profile too: code kept for
+        # tests and debug builds is not in them, as it is not in the
+        # clients' builds.
+        checks_ok &= check("no-folder", ["cargo", "check", "--release", "-p", "cardinald",
+                                         "--no-default-features", "--bin", "cardinald2",
                                          "--locked"], logs)
         # Main once stopped building for Android unseen (dba8ec2): a
         # dependency's call that only Linux has. The phone's service is
         # built as the app builds it.
-        checks_ok &= check("android", ["cargo", "check", "-p", "cardinald",
-                                       "--no-default-features", "--bin", "cardinald",
+        checks_ok &= check("android", ["cargo", "check", "--release", "-p", "cardinald",
+                                       "--no-default-features", "--bin", "cardinald2",
                                        "--target", ANDROID_TARGET, "--locked"],
                            logs, android_env)
         checks_ok &= check("doc-tests", ["cargo", "test", "--workspace", "--doc",

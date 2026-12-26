@@ -10,7 +10,7 @@ use crate::store::ObjectStore;
 use crate::{object_id, BlobError, BlobRef, Id};
 
 /// Fetches objects (chunks and indexes) by id from elsewhere: peers over
-/// the link `blob` service, a host, or a bundle.
+/// the link `blob` service, or a host.
 ///
 /// The reader verifies `BLAKE3(ciphertext) == id` for everything returned
 /// and stores it, so implementations need not.

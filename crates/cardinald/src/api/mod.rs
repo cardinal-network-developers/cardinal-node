@@ -17,6 +17,13 @@
 
 pub use cardinal_interface::*;
 
+/// An error reply that says more than why, typed. Every build has it: a
+/// release answers with it too (`control::failed`), not only the way by
+/// name.
+pub fn error_reply_with(status: u64, why: &str, more: &ErrorMore) -> Vec<u8> {
+    typed::error_message(status, why, more)
+}
+
 // What the way by name and the tests below take from here, as they did.
 #[cfg(any(test, debug_assertions, feature = "by-name"))]
 #[allow(unused_imports)]

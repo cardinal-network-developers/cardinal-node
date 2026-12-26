@@ -1,0 +1,4 @@
+{"mood":{"colour":"#b5532d"},
+ "home":{"arrange":"gallery","of":"recipe","picture":"photo","title":"name","small":[{"text":"minutes","unit":"minutes"},{"text":"from"}],"filter":["course",{"text":"minutes","unit":"minutes"},"from"]},
+ "open":{"recipe":{"arrange":"page","picture":"photo","title":"name","about":"about","facts":[{"text":"minutes","unit":"minutes"},{"text":"serves","before":"Serves "},{"text":"from","before":"From "}],
+  "list":{"say":"What you need","of":"ingredient","lead":"amount","text":"what"},"steps":{"say":"What to do","of":"step","text":"words"}}}}

@@ -19,10 +19,11 @@
 //! checks the state, the valid heads and the current epoch it keeps as it
 //! goes against ones worked out from nothing.
 
-use std::collections::HashSet;
-use std::sync::{Arc, OnceLock};
+use std::collections::{BTreeMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
-use cardinal_crypto::{HybridKeyPair, RecoveryPhrase, SigningKey};
+use cardinal_crypto::{DeviceKey, HybridKeyPair, RecoveryPhrase, RootKey, SigningKey};
 use cardinal_encoding::{ObjectSignature, Record, Value};
 use cardinal_identity::dag::{Dag, Inserted};
 use cardinal_identity::{
@@ -69,39 +70,51 @@ const EVE: usize = 4;
 /// key and two device keys. Each history starts from a copy.
 struct Seeds {
     logs: Vec<Vec<Vec<u8>>>,
-    keys: Vec<[[u8; 32]; 3]>,
+    keys: Vec<KeySeeds>,
 }
+
+/// For each key of a person: the seed of its ML-DSA-44 key, and of its
+/// space key.
+type KeySeeds = [([u8; 32], [u8; 32]); 3];
 
 fn seeds() -> &'static Seeds {
     static SEEDS: OnceLock<Seeds> = OnceLock::new();
     SEEDS.get_or_init(|| {
-        let mut logs = Vec::new();
-        let mut keys = Vec::new();
-        for n in 0..PEOPLE {
-            let d0 = DeviceKeys::generate();
-            let Created { mut log, .. } = IdentityLog::create_with(
-                RecoveryPhrase::from_entropy(&[n as u8 + 40; 32]),
-                &d0,
-                HybridKeyPair::generate(),
-            )
-            .unwrap();
-            let mut mine = [*d0.signing.seed(), [0; 32], [0; 32]];
-            for slot in mine.iter_mut().skip(1) {
-                let d = DeviceKeys::generate();
-                let request = d.request(&log.id(), Power::Device);
-                log.add_key(&d0.signing, &request, None).unwrap();
-                *slot = *d.signing.seed();
-            }
-            logs.push(log.entries().map(|e| e.encode()).collect());
-            keys.push(mine);
-        }
+        let made: Vec<_> = std::thread::scope(|s| {
+            let all: Vec<_> = (0..PEOPLE).map(|n| s.spawn(move || seed_of(n))).collect();
+            all.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        let (logs, keys) = made.into_iter().unzip();
         Seeds { logs, keys }
     })
 }
 
+/// Person `n`'s log and the seeds of its keys.
+fn seed_of(n: usize) -> (Vec<Vec<u8>>, KeySeeds) {
+    let d0 = DeviceKeys::generate();
+    let Created { mut log, .. } = IdentityLog::create_with(
+        RecoveryPhrase::from_entropy(&[n as u8 + 40; 32]),
+        &d0,
+        HybridKeyPair::generate(),
+    )
+    .unwrap();
+    let mut mine = [(*d0.signing.seed(), *d0.space.seed()); 3];
+    for slot in mine.iter_mut().skip(1) {
+        let d = DeviceKeys::generate();
+        let request = d.request(&log.id(), Power::Device).unwrap();
+        log.add_key(&d0.signing, &request, None).unwrap();
+        log.list_space_key(&d).unwrap();
+        *slot = (*d.signing.seed(), *d.space.seed());
+    }
+    (log.entries().map(|e| e.encode()).collect(), mine)
+}
+
 struct Person {
     log: IdentityLog,
+    /// Each key's space key of space suite 1, which signs in spaces.
     keys: Vec<SigningKey>,
+    /// The device and admin keys themselves, which sign in the log.
+    ids: Vec<DeviceKey>,
     /// The log as it was evaluated each time it changed, oldest first.
     was: Vec<Arc<IdentityState>>,
 }
@@ -119,7 +132,14 @@ fn people() -> Vec<Person> {
             }
             Person {
                 log,
-                keys: s.keys[n].iter().map(SigningKey::from_seed).collect(),
+                keys: s.keys[n]
+                    .iter()
+                    .map(|k| SigningKey::from_seed(&k.1))
+                    .collect(),
+                ids: s.keys[n]
+                    .iter()
+                    .map(|k| DeviceKey::from_seed(&k.0))
+                    .collect(),
                 was,
             }
         })
@@ -148,6 +168,17 @@ fn folder() -> SpaceOp {
 /// A `set` on the reach node of `who`: its own, if `who` writes it.
 fn reach(who: &[u8; 32]) -> SpaceOp {
     SpaceOp::set(reach_node_id(who), 1, Some(Value::from("there")))
+}
+
+/// A `succeed` naming one of two successors, and in two of five handing the
+/// space on, to someone or to nobody (field 5, D334).
+fn some_succeed(rng: &mut Rng) -> SpaceOp {
+    let to = [1 + rng.below(2) as u8; 32];
+    match rng.below(5) {
+        0 => SpaceOp::hand_on_naming(to, &[], [0; 32], Some([9; 32])),
+        1 => SpaceOp::hand_on_naming(to, &[], [0; 32], None),
+        _ => SpaceOp::succeed_naming(to, &[], [0; 32]),
+    }
 }
 
 fn history(seed: u64, steps: usize) -> History {
@@ -180,11 +211,16 @@ fn history(seed: u64, steps: usize) -> History {
         91 => vec![start, add(ben, WRITER)],
         92 => vec![start, add(ana, OWNER), add(ana, OWNER)],
         93 => vec![start.clone(), start, add(ana, OWNER)],
-        94 => vec![start, add(ana, OWNER), SpaceOp::succeed([7; 32])],
+        94 => vec![
+            start,
+            add(ana, OWNER),
+            SpaceOp::succeed_naming([7; 32], &[], [0; 32]),
+        ],
         95 => vec![start, add(ana, OWNER), add(ben, 7)],
         96 => vec![start, add(ana, READER), add(ben, READER), folder()],
         97 => vec![start, add(ana, WRITER), add(ben, WRITER), retired(6)],
-        98 => vec![add(ana, OWNER)],
+        // (a genesis with no `start` names no protocol record: malformed,
+        // never made; `entry.rs`'s tests)
         _ => vec![
             start,
             add(ana, OWNER),
@@ -193,11 +229,13 @@ fn history(seed: u64, steps: usize) -> History {
     };
     if rng.chance(8) {
         // a successor's genesis: kept, never witnessed
+        // fields 3, 4, 6 and 8 all, or none (D168)
         let from = cardinal_space::entry::Succession {
             succeeds: Some([9; 32]),
+            initial_state: Some(Record::new().with(1, vec![9u8; 32])),
             ..Default::default()
         };
-        ops[0] = SpaceOp::start_with(profile, None, &from);
+        ops[0] = SpaceOp::start_with(profile, cardinal_space::entry::draft_protocol(), &from);
     }
     if rng.chance(15) {
         ops.push(reach(&ana));
@@ -219,7 +257,27 @@ fn history(seed: u64, steps: usize) -> History {
     dag.insert(space, vec![], g.clone());
     let mut entries = vec![g];
     let mut removed = [[false; 3]; PEOPLE];
+    let mut forked = [false; PEOPLE];
     for step in 0..steps {
+        if rng.chance(3) {
+            // A phrase thief and the person each replace the root, neither
+            // knowing of the other: with no guardians, the identity is
+            // frozen, and an entry citing a head past either replacement
+            // is held (D146).
+            let p = rng.below(PEOPLE);
+            if !forked[p] {
+                let person = &mut people[p];
+                let order = person.log.dag().log_order();
+                let at = [*order.last().unwrap(), order[rng.below(order.len())]];
+                for (i, parent) in at.iter().enumerate() {
+                    fork_root(&mut person.log, p, 100 + 2 * p as u8 + i as u8, parent);
+                }
+                assert!(person.log.state().frozen);
+                person.was.push(person.log.state());
+                forked[p] = true;
+            }
+            continue;
+        }
         if rng.chance(9) {
             // a device is removed, at the heads of its log or from an old
             // point in it
@@ -227,15 +285,15 @@ fn history(seed: u64, steps: usize) -> History {
             let k = 1 + rng.below(2);
             if !removed[p][k] {
                 let person = &mut people[p];
-                let key = person.keys[k].public_key();
+                let key = person.ids[k].fingerprint();
                 if rng.chance(70) {
-                    person.log.remove_key(&person.keys[0], &key).unwrap();
+                    person.log.remove_key(&person.ids[0], &key).unwrap();
                 } else {
                     let order = person.log.dag().log_order();
                     let at = order[rng.below(order.len())];
                     let e = EntryBuilder::new(person.log.id(), &[at])
                         .op(IdentityOp::remove_key(key))
-                        .sign(&person.keys[0])
+                        .sign(&person.ids[0])
                         .unwrap();
                     person.log.insert(e).unwrap();
                 }
@@ -251,11 +309,20 @@ fn history(seed: u64, steps: usize) -> History {
             if let (Some(signer), true) = (signer, rng.chance(50)) {
                 // Its author signs an entry again: the same entry, with the
                 // same id, in another signed form.
-                let mut obj = e.signed().clone();
-                let salt = [rng.below(250) as u8; 32];
-                let signature = signer.sign_salted(&obj.signing_message(), &salt);
-                obj.add_signature(ObjectSignature::new(signer.public_key(), signature));
-                let again = SpaceEntry::from_signed(obj).unwrap();
+                // The salt drawn may be the one it was signed with already,
+                // where it was itself signed again here: the next one is
+                // taken then, so that the form is another.
+                let mut b = rng.below(250) as u8;
+                let again = loop {
+                    let mut obj = e.signed().clone();
+                    let signature = signer.sign_salted(&obj.signing_message(), &[b; 32]);
+                    obj.add_signature(ObjectSignature::new(signer.public_key(), signature));
+                    let again = SpaceEntry::from_signed(obj).unwrap();
+                    if again.encode() != e.encode() {
+                        break again;
+                    }
+                    b = b.wrapping_add(1);
+                };
                 assert_eq!(again.id(), e.id());
                 assert_ne!(again.encode(), e.encode());
                 entries.push(again);
@@ -329,7 +396,7 @@ fn history(seed: u64, steps: usize) -> History {
                 vec![SpaceOp::add_member(someone(&mut rng), role)]
             }
             58..=67 if step * 2 > steps || rng.chance(30) => {
-                vec![SpaceOp::succeed([1 + rng.below(2) as u8; 32])]
+                vec![some_succeed(&mut rng)]
             }
             58..=71 => vec![SpaceOp::leave()],
             72..=80 => {
@@ -344,7 +411,11 @@ fn history(seed: u64, steps: usize) -> History {
                     &all
                 };
                 let listed: Vec<EntryId> = (0..1 + rng.below(2)).map(|_| *rng.pick(from)).collect();
-                vec![SpaceOp::keep(p.keys[rng.below(3)].public_key(), &listed)]
+                let of = p.keys[rng.below(3)].public_key();
+                vec![match rng.chance(40) {
+                    true => SpaceOp::keep_alone(of, &listed),
+                    false => SpaceOp::keep(of, &listed),
+                }]
             }
             81..=83 => vec![SpaceOp::start(profile)],
             84..=86 => vec![retired(6)],
@@ -369,7 +440,7 @@ fn history(seed: u64, steps: usize) -> History {
             // another of their devices names a successor too, before
             // hearing of the first
             let other = SpaceEntryBuilder::new(space, &parents, p.log.id(), head, epoch.id())
-                .op(SpaceOp::succeed([1 + rng.below(2) as u8; 32]))
+                .op(some_succeed(&mut rng))
                 .sign(&people[who].keys[rng.below(3)])
                 .unwrap();
             if other.id() != e.id() {
@@ -425,8 +496,111 @@ fn same(a: &HashSet<EntryId>, b: &HashSet<EntryId>, what: &str) {
     );
 }
 
+/// What was made once and is used again. Making a root key, or signing
+/// with one, takes half a second or more, and the histories, which start
+/// from the same people, need the same ones over and over.
+struct Made<K, T>(Mutex<BTreeMap<K, Arc<OnceLock<T>>>>);
+
+impl<K: Ord, T: Clone> Made<K, T> {
+    const fn new() -> Self {
+        Made(Mutex::new(BTreeMap::new()))
+    }
+
+    fn get(&self, key: K, make: impl FnOnce() -> T) -> T {
+        let one = self.0.lock().unwrap().entry(key).or_default().clone();
+        one.get_or_init(make).clone()
+    }
+}
+
+/// The root key of a phrase of 32 times the byte `words`.
+fn root_of(words: u8) -> Arc<RootKey> {
+    static ROOTS: Made<u8, Arc<RootKey>> = Made::new();
+    ROOTS.get(words, || {
+        Arc::new(RecoveryPhrase::from_entropy(&[words; 32]).root_signing_key())
+    })
+}
+
+/// The op that gives the identity `id` the root key of the phrase `words`,
+/// with that key's own proof.
+fn new_root(id: [u8; 32], words: u8) -> IdentityOp {
+    static OPS: Made<([u8; 32], u8), IdentityOp> = Made::new();
+    OPS.get((id, words), || {
+        let key = root_of(words);
+        let proof = cardinal_identity::entry::add_key_proof(&*key, &id, Power::Root, None).unwrap();
+        let next = RecoveryPhrase::from_entropy(&[words; 32]);
+        IdentityOp::add_key(
+            key.public_key(),
+            cardinal_crypto::Algorithm::Root1,
+            Power::Root,
+            None,
+            Some(proof),
+            Some(next.recovery_key_pair().public_key()),
+        )
+    })
+}
+
+/// Goes through `histories`, each a seed and its steps, side by side, and
+/// gives what `one` says of each, in their order. A failure in one is the
+/// test's.
+fn side_by_side<T: Send>(
+    histories: &[(u64, usize)],
+    one: impl Fn(u64, usize) -> T + Sync,
+) -> Vec<T> {
+    let next = AtomicUsize::new(0);
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let mut done: Vec<(usize, T)> = std::thread::scope(|s| {
+        let work = || {
+            let mut mine = Vec::new();
+            loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                let Some((seed, steps)) = histories.get(i) else {
+                    return mine;
+                };
+                mine.push((i, one(*seed, *steps)));
+            }
+        };
+        let all: Vec<_> = (0..threads.min(histories.len()))
+            .map(|_| s.spawn(work))
+            .collect();
+        let ended = all.into_iter().map(|t| t.join());
+        ended
+            .flat_map(|t| t.unwrap_or_else(|why| std::panic::resume_unwind(why)))
+            .collect()
+    });
+    done.sort_by_key(|(i, _)| *i);
+    done.into_iter().map(|(_, t)| t).collect()
+}
+
+/// Histories that once failed, by chance, each a seed and its steps. In
+/// the last an entry signed again is signed again by its author with the
+/// salt it already has (round-1220a): another signed form must still come
+/// of it.
+const FAILED_ONCE: [(u64, usize); 4] = [
+    (17541459634599768894, 30),
+    (9386808316164300264, 28),
+    (12043217101726890706, 5),
+    (14862115766626637178, 25),
+];
+
+/// Writes into `log`, of person `n`, a replacement of its first root by
+/// the root of the words made from `words`, on `parent`.
+fn fork_root(log: &mut IdentityLog, n: usize, words: u8, parent: &EntryId) {
+    static ENTRIES: Made<(EntryId, u8), IdentityEntry> = Made::new();
+    let id = log.id();
+    let e = ENTRIES.get((*parent, words), || {
+        let root = root_of(n as u8 + 40);
+        EntryBuilder::new(id, &[*parent])
+            .op(new_root(id, words))
+            .op(IdentityOp::remove_key(root.fingerprint()))
+            .sign(&*root)
+            .unwrap()
+    });
+    log.insert(e).unwrap();
+}
+
 fn same_validity(a: &Validity, b: &Validity, what: &str) {
     same(&a.author_ok, &b.author_ok, &format!("author_ok, {what}"));
+    same(&a.held, &b.held, &format!("held, {what}"));
     same(&a.valid, &b.valid, &format!("valid, {what}"));
     same(
         &a.unwitnessed,
@@ -462,8 +636,10 @@ fn compare(judge: &Judge, dag: &Dag<SpaceEntry>, logs: &[&IdentityLog], what: &s
     );
     assert_eq!(judge.successor(dag), rules.successor, "successor, {what}");
     // what waits for a witness is what its key signed in good time and
-    // does not count
+    // does not count; nor does what is held past an author's cut
     assert!(found.unwitnessed.is_disjoint(&found.author_ok), "{what}");
+    assert!(found.held.is_disjoint(&found.author_ok), "{what}");
+    assert!(found.held.is_disjoint(&found.unwitnessed), "{what}");
 }
 
 fn arrive(judge: &mut Judge, dag: &mut Dag<SpaceEntry>, e: &SpaceEntry) {
@@ -478,7 +654,7 @@ fn arrive(judge: &mut Judge, dag: &mut Dag<SpaceEntry>, e: &SpaceEntry) {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct Tally {
     entries: usize,
     valid: usize,
@@ -490,9 +666,29 @@ struct Tally {
     ownerless: usize,
     members: usize,
     waiting: usize,
+    held: usize,
 }
 
-fn run(seed: u64, steps: usize, tally: &mut Tally) {
+impl std::iter::Sum for Tally {
+    fn sum<I: Iterator<Item = Tally>>(all: I) -> Tally {
+        all.fold(Tally::default(), |a, b| Tally {
+            entries: a.entries + b.entries,
+            valid: a.valid + b.valid,
+            counted: a.counted + b.counted,
+            closed: a.closed + b.closed,
+            succeeded: a.succeeded + b.succeeded,
+            rivals: a.rivals + b.rivals,
+            started: a.started + b.started,
+            ownerless: a.ownerless + b.ownerless,
+            members: a.members + b.members,
+            waiting: a.waiting + b.waiting,
+            held: a.held + b.held,
+        })
+    }
+}
+
+fn run(seed: u64, steps: usize) -> Tally {
+    let mut tally = Tally::default();
     let h = history(seed, steps);
     let logs = h.logs();
     let mut rng = Rng(seed.rotate_left(17) | 1);
@@ -518,6 +714,7 @@ fn run(seed: u64, steps: usize, tally: &mut Tally) {
     tally.ownerless += (!found.valid.is_empty() && judge.owner().is_none()) as usize;
     tally.members += found.members.len();
     tally.waiting += found.unwitnessed.len();
+    tally.held += found.held.len();
 
     // 2. In a random order, compared on the way.
     let mut dag = Dag::new();
@@ -559,23 +756,25 @@ fn run(seed: u64, steps: usize, tally: &mut Tally) {
         &found,
         &format!("late logs (seed {seed})"),
     );
+    tally
 }
 
 #[test]
 fn native_matches_rules_fixed_seeds() {
-    let mut t = Tally::default();
-    for seed in 1..=120 {
-        run(seed, 12 + (seed as usize * 7) % 30, &mut t);
-    }
+    let histories: Vec<(u64, usize)> = (1..=120)
+        .map(|seed| (seed, 12 + (seed as usize * 7) % 30))
+        .collect();
+    let t: Tally = side_by_side(&histories, run).into_iter().sum();
     eprintln!(
         "{} entries: {} valid, {} with a signature that counts, {} closed, {} waiting for a \
-         witness; {} spaces started, {} with no owner, {} succeeded, {} with a rival; {} \
-         members",
+         witness, {} held past a cut; {} spaces started, {} with no owner, {} succeeded, {} \
+         with a rival; {} members",
         t.entries,
         t.valid,
         t.counted,
         t.closed,
         t.waiting,
+        t.held,
         t.started,
         t.ownerless,
         t.succeeded,
@@ -588,14 +787,26 @@ fn native_matches_rules_fixed_seeds() {
     assert!(t.closed > 20 && t.succeeded > 10, "successions");
     assert!(t.rivals > 0, "two successors named, of which one stands");
     assert!(t.waiting > 10, "entries waiting for a witness");
+    assert!(t.held > 10, "entries held past a frozen author's cut");
     assert!(t.ownerless > 10 && t.started > 80, "kinds of space");
 }
 
+#[test]
+fn native_matches_rules_where_it_once_did_not() {
+    side_by_side(&FAILED_ONCE, run);
+}
+
+/// `n` histories of any seed.
+fn histories(n: usize, steps: std::ops::Range<usize>) -> impl Strategy<Value = Vec<(u64, usize)>> {
+    proptest::collection::vec((any::<u64>(), steps), n)
+}
+
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(48))]
+    // 48 histories, 24 at a time side by side
+    #![proptest_config(ProptestConfig::with_cases(2))]
     #[test]
-    fn native_matches_rules(seed in any::<u64>(), steps in 5usize..45) {
-        run(seed, steps, &mut Tally::default());
+    fn native_matches_rules(all in histories(24, 5..45)) {
+        side_by_side(&all, run);
     }
 }
 
@@ -653,14 +864,36 @@ fn run_space(seed: u64, steps: usize) -> (u64, u64) {
     for i in (1..order.len()).rev() {
         order.swap(i, rng.below(i + 1));
     }
+    // An entry whose key the logs held do not list yet is not stored, and
+    // is offered again once they change (D207).
+    let mut refused: Vec<SealedEntry> = Vec::new();
+    let again = |space: &mut Space, refused: &mut Vec<SealedEntry>| {
+        for s in std::mem::take(refused) {
+            match space.receive(s.clone(), &[h.enc]) {
+                Err(cardinal_space::Error::KeyNotListed(_)) => refused.push(s),
+                r => {
+                    r.unwrap();
+                }
+            }
+        }
+    };
     for s in order {
-        space.receive(s.clone(), &[h.enc]).unwrap();
+        match space.receive(s.clone(), &[h.enc]) {
+            Err(cardinal_space::Error::KeyNotListed(_)) => refused.push(s.clone()),
+            r => {
+                r.unwrap();
+            }
+        }
         match rng.below(100) {
             0..=9 => {
                 let p = rng.pick(&h.people);
                 space.set_identity(rng.pick(&p.was).clone());
+                again(&mut space, &mut refused);
             }
-            10..=14 => space.set_identities(h.states()),
+            10..=14 => {
+                space.set_identities(h.states());
+                again(&mut space, &mut refused);
+            }
             _ => {}
         }
         if rng.chance(6) {
@@ -677,17 +910,26 @@ fn run_space(seed: u64, steps: usize) -> (u64, u64) {
         }
     }
     space.set_identities(h.states());
+    again(&mut space, &mut refused);
     check_space(&space, &logs, &format!("space (seed {seed})"));
     // Every sealed form it was given is kept, so that sets reconcile, and
     // an entry signed twice by its author is one entry.
-    let forms: HashSet<[u8; 32]> = sealed.iter().map(|s| s.sealed_id()).collect();
+    // (what no log held lists at all is never stored)
+    let never: HashSet<[u8; 32]> = refused.iter().map(|s| s.sealed_id()).collect();
+    let forms: HashSet<[u8; 32]> = sealed
+        .iter()
+        .map(|s| s.sealed_id())
+        .filter(|s| !never.contains(s))
+        .collect();
     let kept: HashSet<[u8; 32]> = space.sealed_entries().map(|(_, s)| s.sealed_id()).collect();
     assert!(
         forms.is_subset(&kept),
         "a sealed form was dropped (seed {seed})"
     );
     let ids: HashSet<EntryId> = h.entries.iter().map(|e| e.id()).collect();
-    assert_eq!(space.dag().len() + space.dag().held().count(), ids.len());
+    if never.is_empty() {
+        assert_eq!(space.dag().len() + space.dag().held().count(), ids.len());
+    }
 
     // A device that writes here builds on what it holds valid, and what it
     // writes is judged like anything else.
@@ -710,9 +952,11 @@ fn run_space(seed: u64, steps: usize) -> (u64, u64) {
 
 #[test]
 fn a_space_keeps_what_it_holds_up_to_date() {
+    let histories: Vec<(u64, usize)> = (1..=60)
+        .map(|seed| (seed, 10 + (seed as usize * 5) % 30))
+        .collect();
     let (mut appended, mut recomputed) = (0, 0);
-    for seed in 1..=60 {
-        let (a, r) = run_space(seed, 10 + (seed as usize * 5) % 30);
+    for (a, r) in side_by_side(&histories, run_space) {
         appended += a;
         recomputed += r;
     }
@@ -720,11 +964,17 @@ fn a_space_keeps_what_it_holds_up_to_date() {
     assert!(appended > 0 && recomputed > 0);
 }
 
+#[test]
+fn a_space_keeps_up_where_it_once_did_not() {
+    side_by_side(&FAILED_ONCE, run_space);
+}
+
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(24))]
+    // 24 histories side by side
+    #![proptest_config(ProptestConfig::with_cases(1))]
     #[test]
-    fn a_space_keeps_up(seed in any::<u64>(), steps in 5usize..40) {
-        run_space(seed, steps);
+    fn a_space_keeps_up(all in histories(24, 5..40)) {
+        side_by_side(&all, run_space);
     }
 }
 
@@ -756,11 +1006,17 @@ impl Scene {
         succeeds: Option<[u8; 32]>,
     ) -> Scene {
         let people = people();
+        // fields 3, 4, 6 and 8 all, or none (D168)
         let from = cardinal_space::entry::Succession {
             succeeds,
+            initial_state: succeeds.map(|_| Record::new().with(1, vec![9u8; 32])),
             ..Default::default()
         };
-        let mut ops = vec![SpaceOp::start_with(group::GROUP, None, &from)];
+        let mut ops = vec![SpaceOp::start_with(
+            group::GROUP,
+            cardinal_space::entry::draft_protocol(),
+            &from,
+        )];
         ops.extend(
             members
                 .iter()
@@ -799,12 +1055,37 @@ impl Scene {
         ops: Vec<SpaceOp>,
         parents: Option<&[&str]>,
     ) {
+        let head = *self.people[who].log.dag().log_order().last().unwrap();
+        self.write_on(name, who, key, ops, parents, head);
+    }
+
+    /// Writes an entry on the heads of everything that cites `head` of
+    /// its author's log.
+    fn write_citing(
+        &mut self,
+        name: &'static str,
+        who: usize,
+        key: usize,
+        ops: Vec<SpaceOp>,
+        head: EntryId,
+    ) {
+        self.write_on(name, who, key, ops, None, head);
+    }
+
+    fn write_on(
+        &mut self,
+        name: &'static str,
+        who: usize,
+        key: usize,
+        ops: Vec<SpaceOp>,
+        parents: Option<&[&str]>,
+        head: EntryId,
+    ) {
         let parents: Vec<EntryId> = match parents {
             Some(names) => names.iter().map(|n| self.named[n]).collect(),
             None => self.dag.heads(),
         };
         let p = &self.people[who];
-        let head = *p.log.dag().log_order().last().unwrap();
         // the time tells apart two entries that say the same thing in the
         // same place: without it they would be one entry, signed twice
         let e = SpaceEntryBuilder::new(self.space, &parents, p.log.id(), head, [1; 16])
@@ -819,8 +1100,8 @@ impl Scene {
     /// Removes a person's phone from their identity.
     fn remove_phone(&mut self, who: usize) {
         let p = &mut self.people[who];
-        let key = p.keys[P].public_key();
-        p.log.remove_key(&p.keys[A], &key).unwrap();
+        let key = p.ids[P].fingerprint();
+        p.log.remove_key(&p.ids[A], &key).unwrap();
         self.judge.set_state(&self.dag, p.log.state());
     }
 
@@ -863,13 +1144,103 @@ fn app() -> Vec<SpaceOp> {
     vec![folder()]
 }
 
+/// A `succeed` that hands the space on to `to` (field 5, D334).
+fn hand_on(n: u8, to: [u8; 32]) -> Vec<SpaceOp> {
+    vec![SpaceOp::hand_on_naming([n; 32], &[], [0; 32], Some(to))]
+}
+
 fn succeed(n: u8) -> Vec<SpaceOp> {
-    vec![SpaceOp::succeed([n; 32])]
+    vec![SpaceOp::succeed_naming([n; 32], &[], [0; 32])]
 }
 
 fn keep(s: &Scene, who: usize, key: usize, listed: &[&str]) -> Vec<SpaceOp> {
     let listed: Vec<EntryId> = listed.iter().map(|n| s.named[n]).collect();
     vec![SpaceOp::keep(s.people[who].keys[key].public_key(), &listed)]
+}
+
+fn keep_alone(s: &Scene, who: usize, key: usize, listed: &[&str]) -> Vec<SpaceOp> {
+    let listed: Vec<EntryId> = listed.iter().map(|n| s.named[n]).collect();
+    vec![SpaceOp::keep_alone(
+        s.people[who].keys[key].public_key(),
+        &listed,
+    )]
+}
+
+/// D338, the model's scenario of the same name: her phone, which started
+/// the group, is lost, and what others rest on in it is kept alone. The
+/// group goes on for them, and what she said waits for her review.
+#[test]
+fn a_group_outlives_the_phone_that_started_it() {
+    const MAL: usize = 3;
+    let mut s = Scene::new(ANA, P, &[(ANA, OWNER)], None);
+    s.write("a1", ANA, P, app(), None);
+    s.write("addB", ANA, P, add(&s, BEN, ADMIN), None);
+    s.write("addC", ANA, P, add(&s, CY, WRITER), None);
+    s.write("b1", BEN, P, app(), None);
+    s.write("c1", CY, P, app(), None);
+    s.write("a2", ANA, P, app(), None);
+    let before = *s.people[ANA].log.dag().log_order().last().unwrap();
+    s.remove_phone(ANA);
+    assert!(s.none_valid(&["genesis", "a1", "addB", "addC", "b1", "c1", "a2"]));
+    let listed = keep_alone(&s, ANA, P, &["genesis", "addB", "addC"]);
+    s.write("k", ANA, A, listed, None);
+    assert!(s.all_valid(&["genesis", "addB", "addC", "b1", "c1", "k"]));
+    assert!(s.none_valid(&["a1", "a2"]));
+    assert!(s.is_member(BEN, ADMIN) && s.is_member(CY, WRITER));
+    // what she said is still there to be reviewed
+    let waits: Vec<EntryId> = s.judge.validity().unwitnessed.iter().copied().collect();
+    assert!(waits.contains(&s.named["a1"]) && waits.contains(&s.named["a2"]));
+    assert_eq!(waits.len(), 2);
+    // whoever has the phone adds someone now, with old parents: not
+    // listed, so it does not count, nor what they write
+    let mal = add(&s, MAL, ADMIN);
+    s.write_on("late", ANA, P, mal, Some(&["a1"]), before);
+    s.write("m1", MAL, P, app(), Some(&["late"]));
+    assert!(s.none_valid(&["late", "m1"]) && !s.is_member(MAL, ADMIN));
+    // her review keeps the rest
+    s.write("k2", ANA, A, keep(&s, ANA, P, &["a2"]), None);
+    assert!(s.all_valid(&["a1", "a2"]) && s.none_valid(&["late", "m1"]));
+}
+
+/// D338: the same addition, kept alone and kept as any `keep` does. Only
+/// the second vouches for what the phone wrote before it.
+#[test]
+fn keeping_an_addition_alone_keeps_nothing_before_it() {
+    for alone in [true, false] {
+        let mut s = Scene::new(ANA, A, &[(ANA, OWNER)], None);
+        s.write("thief", ANA, P, app(), None);
+        s.write("add", ANA, P, add(&s, BEN, WRITER), None);
+        let of = |s: &Scene| match alone {
+            true => keep_alone(s, ANA, P, &["add"]),
+            false => keep(s, ANA, P, &["add"]),
+        };
+        // its own `keep` keeps nothing, whichever it is
+        s.write("self", ANA, P, of(&s), None);
+        s.remove_phone(ANA);
+        assert!(s.none_valid(&["thief", "add", "self"]));
+        s.write("k", ANA, A, of(&s), None);
+        assert_eq!(s.valid(&["add", "thief"]), [true, !alone]);
+    }
+}
+
+/// D338: a `keep` of one entry alone, before the phone is removed, leaves
+/// what came before it still to be kept.
+#[test]
+fn a_keep_alone_covers_only_what_it_lists() {
+    let mut s = Scene::new(ANA, A, &[(ANA, OWNER)], None);
+    s.write("p1", ANA, P, app(), None);
+    s.write("p2", ANA, P, add(&s, BEN, WRITER), None);
+    let phone = s.people[ANA].ids[P].fingerprint();
+    let waits = |s: &Scene, n: &str| s.judge.not_yet_witnessed(&s.dag, &s.named[n]);
+    let alone = keep_alone(&s, ANA, P, &["p2"]);
+    s.write("k1", ANA, A, alone, Some(&["genesis"]));
+    assert!(waits(&s, "p1") && !waits(&s, "p2"));
+    assert!(s.judge.unwitnessed_work(&s.dag, &phone));
+    let first = keep_alone(&s, ANA, P, &["p1"]);
+    s.write("k2", ANA, A, first, Some(&["genesis"]));
+    assert!(!waits(&s, "p1") && !s.judge.unwitnessed_work(&s.dag, &phone));
+    s.remove_phone(ANA);
+    assert!(s.all_valid(&["p1", "p2"]));
 }
 
 #[test]
@@ -878,13 +1249,15 @@ fn witnessing_does_not_loop_through_members() {
     s.write("x", ANA, P, add(&s, BEN, WRITER), None);
     s.write("w", ANA, A, app(), None);
     s.write("ben", BEN, P, app(), None);
-    // her phone is removed from an old point in her log, which the witness
-    // does not cite
+    // her phone is removed by an entry the witness does not cite. (From
+    // her log's heads: a removal from before the phone listed its space
+    // key would void the listing, and every entry the phone signed with
+    // it, witnessed or not; see the report of round-1212d.)
     let ana = &mut s.people[ANA];
-    let (log, phone) = (ana.log.id(), ana.keys[P].public_key());
-    let lost = EntryBuilder::new(log, &[log])
+    let (log, phone) = (ana.log.id(), ana.ids[P].fingerprint());
+    let lost = EntryBuilder::new(log, &ana.log.heads())
         .op(IdentityOp::remove_key(phone))
-        .sign(&ana.keys[A])
+        .sign(&ana.ids[A])
         .unwrap();
     ana.log.insert(lost).unwrap();
     s.judge.set_state(&s.dag, s.people[ANA].log.state());
@@ -1054,8 +1427,8 @@ fn acceptance_is_taken_back_by_leaving() {
 #[test]
 fn not_yet_witnessed() {
     let mut s = Scene::new(ANA, A, &[(ANA, OWNER)], None);
-    let phone = s.people[ANA].keys[P].public_key();
-    let laptop = s.people[ANA].keys[A].public_key();
+    let phone = s.people[ANA].ids[P].fingerprint();
+    let laptop = s.people[ANA].ids[A].fingerprint();
     assert!(!s.judge.unwitnessed_work(&s.dag, &phone));
     s.write("p1", ANA, P, app(), None);
     s.write("p2", ANA, P, app(), None);
@@ -1136,9 +1509,6 @@ fn a_stolen_phone_s_succession_stands_or_falls_with_its_key() {
     s.write("b2", BEN, P, app(), Some(&["t", "b1"]));
     assert_eq!(s.valid(&["b1", "b2"]), [true, false]);
     assert_eq!(s.successor(), Some([7; 32]));
-    // her laptop builds on it, as it would after following. That witnesses
-    // nothing: what ends a space is kept on purpose, or not at all
-    s.write("a3", ANA, A, vec![reach(&s.id(ANA))], Some(&["t"]));
     // Ana removes the phone. The succeed is void, the space is open again,
     // and nothing honest was lost
     s.remove_phone(ANA);
@@ -1151,23 +1521,98 @@ fn a_stolen_phone_s_succession_stands_or_falls_with_its_key() {
     assert_eq!(s.successor(), Some([7; 32]));
 }
 
+/// D334, the model's `a_group_change_survives_the_phone_that_made_it`: her
+/// laptop wrote one empty entry on the phone's `succeed` and one in the
+/// successor, so the change, and what the members wrote since, stand once
+/// the phone is removed. Without them they wait, and a `keep` in each
+/// brings them back.
 #[test]
-fn a_successor_s_genesis_is_kept_never_witnessed() {
-    // a plain genesis by the phone is witnessed by the laptop building on it
+fn a_group_change_survives_the_phone_that_made_it() {
     let mut s = Scene::new(ANA, P, &[(ANA, OWNER)], None);
     s.write("w", ANA, A, add(&s, BEN, WRITER), None);
-    s.remove_phone(ANA);
-    assert!(s.all_valid(&["genesis", "w"]));
-    // a successor's genesis by the phone is not, however much is built on it
+    s.write("s", ANA, P, succeed(7), None);
+    let made = s.named["s"];
+    assert!(s.judge.not_yet_witnessed(&s.dag, &made));
+    // someone else, and the phone itself, vouch for nothing
+    s.write("b", BEN, P, app(), Some(&["s"]));
+    s.write("self", ANA, P, vec![], Some(&["s"]));
+    assert!(s.judge.not_yet_witnessed(&s.dag, &made));
+    s.write("ack", ANA, A, vec![], Some(&["s"]));
+    assert!(!s.judge.not_yet_witnessed(&s.dag, &made));
     let mut t = Scene::new(ANA, P, &[(ANA, OWNER), (BEN, WRITER)], Some([9; 32]));
-    t.write("tw", ANA, A, app(), None);
     t.write("tb", BEN, P, app(), None);
+    assert!(t.judge.not_yet_witnessed(&t.dag, &t.named["genesis"]));
+    t.write("tw", ANA, A, vec![], None);
+    assert!(!t.judge.not_yet_witnessed(&t.dag, &t.named["genesis"]));
+    s.remove_phone(ANA);
     t.remove_phone(ANA);
-    assert!(t.none_valid(&["genesis", "tw", "tb"]));
-    assert!(t.judge.validity().members.is_empty());
-    // kept, it stands with everything written in it
+    assert!(s.all_valid(&["genesis", "w", "s"]) && s.none_valid(&["ack"]));
+    assert_eq!(s.successor(), Some([7; 32]));
+    assert!(t.all_valid(&["genesis", "tb", "tw"]));
+    // nothing of hers built on them: they wait, and one keep in each does it
+    let mut s = Scene::new(ANA, A, &[(ANA, OWNER), (BEN, WRITER)], None);
+    s.write("s", ANA, P, succeed(7), None);
+    let mut t = Scene::new(ANA, P, &[(ANA, OWNER), (BEN, WRITER)], Some([9; 32]));
+    t.write("tb", BEN, P, app(), None);
+    s.remove_phone(ANA);
+    t.remove_phone(ANA);
+    assert_eq!(s.successor(), None);
+    assert!(t.none_valid(&["genesis", "tb"]) && t.judge.validity().members.is_empty());
+    s.write("k", ANA, A, keep(&s, ANA, P, &["s"]), Some(&["s"]));
     t.write("k", ANA, A, keep(&t, ANA, P, &["genesis"]), None);
-    assert!(t.all_valid(&["genesis", "tw", "tb", "k"]));
+    assert_eq!(s.successor(), Some([7; 32]));
+    assert!(t.all_valid(&["genesis", "tb", "k"]));
+}
+
+/// A witness written after its author's device had learned of the removal
+/// vouches for nothing (`spaces.md#authors`): the change still waits.
+#[test]
+fn a_witness_that_knows_of_the_removal_saves_no_succession() {
+    let mut s = Scene::new(ANA, A, &[(ANA, OWNER)], None);
+    s.write("s", ANA, P, succeed(7), None);
+    s.remove_phone(ANA);
+    s.write("late", ANA, A, vec![], Some(&["s"]));
+    assert!(s.none_valid(&["s"]));
+    assert_eq!(s.successor(), None);
+}
+
+/// D334, the model's `a_hand_on_is_kept_never_witnessed`: a `succeed` that
+/// names a new owner falls with the phone, whatever was built on it, and a
+/// `keep` for it, before the loss or after, makes it stand.
+#[test]
+fn a_hand_on_is_kept_never_witnessed() {
+    for before in [false, true] {
+        let members = [(ANA, OWNER), (BEN, WRITER), (2, WRITER)];
+        let mut s = Scene::new(ANA, A, &members, None);
+        let ben = s.id(BEN);
+        s.write("s", ANA, P, hand_on(7, ben), None);
+        s.write("on", ANA, A, vec![], Some(&["s"]));
+        let made = s.named["s"];
+        assert!(s.judge.is_hand_on(&made) && s.judge.not_yet_witnessed(&s.dag, &made));
+        if before {
+            s.write("k", ANA, A, keep(&s, ANA, P, &["s"]), Some(&["s"]));
+            assert!(!s.judge.not_yet_witnessed(&s.dag, &made));
+        }
+        s.remove_phone(ANA);
+        assert_eq!(s.successor(), before.then_some([7; 32]));
+        if !before {
+            s.write("k", ANA, A, keep(&s, ANA, P, &["s"]), Some(&["s"]));
+            assert_eq!(s.successor(), Some([7; 32]));
+        }
+    }
+}
+
+/// A `succeed` whose new owner is its own writer is malformed (D334): it
+/// ends nothing, and names nothing.
+#[test]
+fn a_hand_on_to_oneself_is_malformed() {
+    let mut s = Scene::new(ANA, A, &[(ANA, OWNER)], None);
+    let me = s.id(ANA);
+    s.write("s", ANA, P, hand_on(7, me), None);
+    assert!(s.none_valid(&["s"]));
+    assert_eq!(s.successor(), None);
+    s.write("w", ANA, A, app(), Some(&["genesis"]));
+    assert!(s.all_valid(&["w"]));
 }
 
 #[test]
@@ -1267,8 +1712,8 @@ fn what_a_keep_makes_count_vouches_in_turn_whenever_it_arrives() {
     s.write("w", ANA, A, keep(&s, ANA, L, &["z"]), Some(&["genesis"]));
     for device in [P, L] {
         let p = &mut s.people[ANA];
-        let key = p.keys[device].public_key();
-        p.log.remove_key(&p.keys[A], &key).unwrap();
+        let key = p.ids[device].fingerprint();
+        p.log.remove_key(&p.ids[A], &key).unwrap();
     }
     s.judge.set_state(&s.dag, s.people[ANA].log.state());
     let all = ["x1", "y", "z", "w"];
@@ -1400,38 +1845,26 @@ fn a_removed_device_s_additions_fall_with_it() {
 }
 
 #[test]
-fn a_frozen_member_is_judged_like_anyone() {
-    // freezing cuts an identity off by sessions and by keys, and the owner
-    // succeeds the space without it. No rule voids what its keys wrote
+fn a_frozen_member_keeps_what_it_wrote_before_the_cut() {
+    // D146: from its cut a frozen member is a non-member. What it wrote
+    // citing a head before the cut stands, whenever it arrives; what cites
+    // a head past it is held, kept but not applied, for good
     let mut s = Scene::new(ANA, A, &[(ANA, OWNER)], None);
     s.write("e1", ANA, A, add(&s, CY, WRITER), None);
     s.write("t1", CY, A, app(), None);
+    let before = *s.people[CY].log.dag().log_order().last().unwrap();
     // Cy's root replaces itself twice, each without knowing of the other
-    let phrase = |n: u8| RecoveryPhrase::from_entropy(&[n; 32]);
-    let root = phrase(CY as u8 + 40).root_signing_key();
-    let cy = s.id(CY);
     for n in [90, 91] {
-        let next = phrase(n);
-        let key = next.root_signing_key();
-        let proof = cardinal_identity::entry::add_key_proof(&key, &cy, Power::Root, None);
-        let e = EntryBuilder::new(cy, &[cy])
-            .op(IdentityOp::add_key(
-                key.public_key(),
-                Power::Root,
-                None,
-                Some(proof),
-                Some(next.recovery_key_pair().public_key()),
-            ))
-            .op(IdentityOp::remove_key(root.public_key()))
-            .sign(&root)
-            .unwrap();
-        s.people[CY].log.insert(e).unwrap();
+        fork_root(&mut s.people[CY].log, CY, n, &before);
     }
     let frozen = s.people[CY].log.state();
     assert!(frozen.frozen);
     s.judge.set_state(&s.dag, frozen);
     s.write("t2", CY, A, app(), None);
-    assert!(s.all_valid(&["t1", "t2"]));
+    s.write_citing("t3", CY, A, app(), before);
+    assert_eq!(s.valid(&["t1", "t2", "t3"]), [true, false, true]);
+    let held = &s.judge.validity().held;
+    assert!(held.contains(&s.named["t2"]) && held.len() == 1);
 }
 
 #[test]
@@ -1471,7 +1904,7 @@ fn an_id_says_who_signed() {
     assert_ne!(again.encode(), hers.encode());
     // a signature moved from one to another is no signature
     let mut moved = hers.signed().clone();
-    let theirs = forged.signed().signatures()[0].signature;
+    let theirs = forged.signed().signatures()[0].signature.clone();
     moved.add_signature(ObjectSignature::new(hers.signer(), theirs));
     assert!(SpaceEntry::from_signed(moved).is_err());
 
@@ -1505,8 +1938,8 @@ fn an_id_says_who_signed() {
         arrive(&mut judge, &mut dag, e);
     }
     let ana = &mut people[ANA];
-    let key = ana.keys[P].public_key();
-    ana.log.remove_key(&ana.keys[A], &key).unwrap();
+    let key = ana.ids[P].fingerprint();
+    ana.log.remove_key(&ana.ids[A], &key).unwrap();
     judge.set_state(&dag, ana.log.state());
     let valid = &judge.validity().valid;
     assert!(valid.contains(&hers.id()) && !valid.contains(&phone.id()));
@@ -1688,7 +2121,7 @@ fn there_are_no_extension_ops_in_a_space_either() {
 fn a_keep_for_its_own_key_keeps_nothing() {
     let mut s = Scene::new(ANA, A, &[(ANA, OWNER)], None);
     s.write("w", ANA, A, app(), None);
-    s.write("end", ANA, P, succeed(1), None);
+    s.write("end", ANA, P, hand_on(1, s.id(BEN)), None);
     s.write("self", ANA, P, keep(&s, ANA, P, &["end"]), Some(&["end"]));
     s.write("p", ANA, P, app(), Some(&["w"]));
     s.write("own", ANA, P, keep(&s, ANA, P, &["p"]), Some(&["p"]));

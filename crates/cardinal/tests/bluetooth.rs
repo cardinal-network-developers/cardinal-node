@@ -1,7 +1,7 @@
 //! Bluetooth Low Energy (`carriers/ble.md`, D74): two people with their
 //! phones and nothing else, on a mountaintop, find each other, sync and
 //! write. No radio is opened: the services run as they would, with radios
-//! that meet in a directory of the test's own (`CARDINAL_TEST_BLE_ETHER`),
+//! that meet in a directory of the test's own (`CARDINAL2_TEST_BLE_ETHER`),
 //! and channels that are Unix sockets there. No multicast, no host, and no
 //! address either knows of the other once they have met.
 
@@ -18,7 +18,7 @@ use std::process::Stdio;
 fn dev(root: &Path, name: &'static str, ether: &Path) -> Dev {
     let mut d = Dev::new(root, name, free_port());
     d.env.push((
-        "CARDINAL_TEST_BLE_ETHER".into(),
+        "CARDINAL2_TEST_BLE_ETHER".into(),
         ether.display().to_string(),
     ));
     d
@@ -232,7 +232,7 @@ fn pair_unmounted(a: &Dev, b: &Dev) {
         line.clear();
         assert!(out.read_line(&mut line).unwrap() > 0, "pair ended early");
         let l = line.trim();
-        if let Some(c) = l.strip_prefix("cardinal pair ") {
+        if let Some(c) = l.strip_prefix("cardinal2 pair ") {
             code = Some(c.to_owned());
         }
         if let Some(i) = l.find("--at ") {
@@ -519,7 +519,7 @@ fn a_radio_too_old_for_extended_advertisements_stays_off_and_says_so() {
     let ether = root.path().join("ether");
     let mut old = dev(root.path(), "old", &ether);
     old.env
-        .push(("CARDINAL_TEST_BLE_TOO_OLD".into(), "1".into()));
+        .push(("CARDINAL2_TEST_BLE_TOO_OLD".into(), "1".into()));
     start(&mut old);
     old.cli(&["init", "--yes", "--name", "Ana"]);
     old.cli(&["bluetooth", "always"]);
@@ -600,7 +600,7 @@ fn a_new_device_is_paired_over_bluetooth_at_the_power_the_admin_chose() {
     while code.is_none() {
         line.clear();
         assert!(out.read_line(&mut line).unwrap() > 0, "pair ended early");
-        if let Some(c) = line.trim().strip_prefix("cardinal pair ") {
+        if let Some(c) = line.trim().strip_prefix("cardinal2 pair ") {
             code = Some(c.to_owned());
         }
     }
@@ -657,7 +657,7 @@ fn a_new_device_whose_first_session_stalls_is_found_again_and_joins() {
     let mut a = dev(root.path(), "laptop", &ether);
     let mut b = dev(root.path(), "phone", &ether);
     b.env
-        .push(("CARDINAL_TEST_BLE_DROP_PAIRING_CHANNEL".into(), "1".into()));
+        .push(("CARDINAL2_TEST_BLE_DROP_PAIRING_CHANNEL".into(), "1".into()));
     start_alone(&mut a);
     start_alone(&mut b);
     a.cli(&["init", "--yes", "--name", "Ana"]);
@@ -676,7 +676,7 @@ fn a_new_device_whose_first_session_stalls_is_found_again_and_joins() {
     while code.is_none() {
         line.clear();
         assert!(out.read_line(&mut line).unwrap() > 0, "pair ended early");
-        if let Some(c) = line.trim().strip_prefix("cardinal pair ") {
+        if let Some(c) = line.trim().strip_prefix("cardinal2 pair ") {
             code = Some(c.to_owned());
         }
     }

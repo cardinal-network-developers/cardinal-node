@@ -3,15 +3,19 @@
 //!
 //! - A device keeps every blob of current state (every version of a file
 //!   in conflict too).
+//! - So it does what an entry set aside after a loss names, until its
+//!   author's review (D340): a review may bring it back.
 //! - A blob that stops being current, because its file was replaced or
 //!   deleted, is kept for a while so it can be restored: `keep_old` in
 //!   `config.toml`, 30 days by default, or `forever`. The time counts from
 //!   when this device first saw the blob was no longer current (kept in
-//!   `old-versions.json`), not from any device's clock.
+//!   `old-versions.json`), not from any device's clock, and only as much
+//!   as this device has seen pass (`elapsed.rs`).
 //! - Then its chunks and indexes are deleted, in a pass about every hour.
-//!   `cardinal free-space` deletes them all now.
-//! - Under on-demand retention, objects of current files that are not
-//!   pinned also go beyond the budget, least recently used first.
+//!   `cardinal2 free-space` deletes them all now.
+//! - Under on-demand retention, what current state references and is not
+//!   pinned also goes beyond the budget, once others prove they hold it
+//!   (`dropping.rs`).
 //!
 //! Objects stored or read in the last hour are never deleted: a commit
 //! writes its chunks before the entry that names them, and a reader may be
@@ -21,7 +25,7 @@
 //! finding what is current deletes nothing. It therefore never frees an
 //! object that nothing names at all: what a space this device no longer
 //! holds left behind, or a commit that never finished. A second pass, run
-//! on purpose (`cardinal free-space --unnamed`), finds those: it marks
+//! on purpose (`cardinal2 free-space --unnamed`), finds those: it marks
 //! every object reachable from a blob reference in any entry of any space
 //! held, and counts the rest. It deletes them only on the person's word,
 //! and only when it is sure: if a space cannot be read, or an index it has
@@ -41,9 +45,8 @@ use serde::{Deserialize, Serialize};
 #[cfg(any(test, debug_assertions, feature = "by-name"))]
 use serde_json::{json, Value};
 
-use crate::core::now_ms;
 use crate::daemon::Daemon;
-use crate::fetch::{blob_ref, current_blobs};
+use crate::fetch::blob_ref;
 use crate::paths::write_private;
 
 const DAY_MS: u64 = 86_400_000;
@@ -155,10 +158,13 @@ impl Ledger {
         kept.collect()
     }
 
-    /// Whether an old blob is still kept.
-    pub fn kept(&self, id: &Id, now: u64, keep: Keep) -> bool {
+    /// Whether an old blob is still kept: any is while the clock is not
+    /// `settled` ([`crate::elapsed::Elapsed::settled`]), but where none is
+    /// to be kept, which waits for no clock.
+    pub fn kept(&self, id: &Id, now: u64, keep: Keep, settled: bool) -> bool {
         match (keep.ms(), self.since.get(id)) {
             (None, _) => true,
+            (Some(ms), _) if ms > 0 && !settled => true,
             (Some(ms), Some(t)) => now.saturating_sub(*t) < ms,
             (Some(_), None) => true,
         }
@@ -230,6 +236,8 @@ pub struct Named {
     pub missing: u64,
     /// Indexes they name that are in the store and cannot be read.
     pub unreadable: u64,
+    /// Both of those.
+    pub unread: HashSet<Id>,
 }
 
 /// Marks every object reachable from `roots`, through indexes at every
@@ -249,11 +257,15 @@ pub fn named_objects(store: &dyn ObjectStore, roots: &[BlobRef]) -> io::Result<N
         }
         let Some(ct) = store.get(&id)? else {
             out.missing += 1;
+            out.unread.insert(id);
             continue;
         };
         match decrypt(&key, &ct).and_then(|p| Index::decode(&p)) {
             Ok(ix) => stack.extend(ix.entries.iter().map(|e| (e.id, e.key, ix.level > 0))),
-            Err(_) => out.unreadable += 1,
+            Err(_) => {
+                out.unreadable += 1;
+                out.unread.insert(id);
+            }
         }
     }
     Ok(out)
@@ -380,13 +392,6 @@ pub struct Plan {
     pub old_bytes: u64,
     /// Of those, the bytes the plan deletes.
     pub old_deleted: u64,
-    /// Under on-demand retention, the objects of current files that may be
-    /// dropped, least recently used first, and how many bytes over the
-    /// budget there are: each is dropped only once a device that keeps
-    /// everything produces it (`blobs.md#dropping-a-chunk`).
-    pub evict: Vec<(Id, u64)>,
-    /// Bytes to drop to get within the budget.
-    pub excess: u64,
 }
 
 /// What to keep and what may go, for [`plan`].
@@ -397,19 +402,11 @@ pub struct Wanted<'a> {
     pub old: &'a [BlobRef],
     /// Old blobs past it.
     pub expired: &'a [BlobRef],
-    /// Under on-demand retention: the blobs of pinned files, and the most
-    /// bytes to keep of other current files.
-    pub on_demand: Option<(&'a [BlobRef], u64)>,
-    /// Under on-demand retention, the current blobs whose objects may be
-    /// dropped beyond the budget: the files'. `None`: all of `live`.
-    pub evictable: Option<&'a [BlobRef]>,
 }
 
 /// Decides what to delete: the objects of expired blobs that no current
 /// or kept blob also names (chunks are shared between files with the same
-/// content); and, to evict, under on-demand retention the least recently
-/// used objects of current files that are not pinned, beyond the budget. An
-/// object no blob names is left alone: deleting only what is known to be
+/// content). An object no blob names is left alone: deleting only what is known to be
 /// old keeps a mistake in finding what is current from deleting it.
 /// Objects stored or read less than `min_age` before `now` stay.
 pub fn plan(
@@ -432,7 +429,6 @@ pub fn plan(
     }
     let young = |used: SystemTime| now.duration_since(used).unwrap_or_default() < min_age;
     let mut out = Plan::default();
-    let mut unpinned = Vec::new();
     for o in store.list()? {
         let old = !live.contains(&o.id) && (kept.contains(&o.id) || expired.contains(&o.id));
         if old {
@@ -444,28 +440,6 @@ pub fn plan(
         if old && !kept.contains(&o.id) {
             out.delete.push((o.id, o.size));
             out.old_deleted += o.size;
-        } else if wanted.on_demand.is_some() && live.contains(&o.id) {
-            unpinned.push(o);
-        }
-    }
-    if let Some((pins, budget)) = wanted.on_demand {
-        if let Some(ev) = wanted.evictable {
-            let mut may = HashSet::new();
-            for b in ev {
-                held_objects(store, b, &mut may)?;
-            }
-            unpinned.retain(|o| may.contains(&o.id));
-        }
-        let mut pinned = HashSet::new();
-        for b in pins {
-            held_objects(store, b, &mut pinned)?;
-        }
-        unpinned.retain(|o| !pinned.contains(&o.id));
-        let total: u64 = unpinned.iter().map(|o| o.size).sum();
-        if total > budget {
-            unpinned.sort_by_key(|o| o.used);
-            out.excess = total - budget;
-            out.evict = unpinned.into_iter().map(|o| (o.id, o.size)).collect();
         }
     }
     Ok(out)
@@ -506,7 +480,7 @@ pub fn known_blobs(sp: &Space) -> HashMap<Id, BlobRef> {
     out
 }
 
-/// What the last pass saw, for `cardinal status`.
+/// What the last pass saw, for `cardinal2 status`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Seen {
     /// Bytes held for deleted files and old versions.
@@ -514,9 +488,9 @@ pub struct Seen {
     /// When (ms since the epoch).
     pub at: u64,
     /// Under on-demand retention: files and bytes over the budget that could
-    /// not be dropped, because no device that keeps everything produced them.
+    /// not be dropped, because nobody asked proved they hold them.
     pub only_here: (u64, u64),
-    /// Over the budget, and no device that keeps everything could be asked.
+    /// Over the budget, and no other keeper could be asked.
     pub unasked: bool,
 }
 
@@ -547,10 +521,10 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Cleaner {
-    /// Loads the ledger from `path`. `CARDINAL_TEST_FREE_MIN_AGE_MS`
+    /// Loads the ledger from `path`. `CARDINAL2_TEST_FREE_MIN_AGE_MS`
     /// shortens the hour that new objects are safe (tests).
     pub fn load(path: PathBuf) -> Cleaner {
-        let min_age = std::env::var("CARDINAL_TEST_FREE_MIN_AGE_MS")
+        let min_age = std::env::var("CARDINAL2_TEST_FREE_MIN_AGE_MS")
             .ok()
             .and_then(|s| s.parse().ok())
             .map(Duration::from_millis)
@@ -562,6 +536,28 @@ impl Cleaner {
             running: Mutex::new(()),
             min_age,
         }
+    }
+
+    /// Runs `f` while no pass runs, and so while nothing is being dropped.
+    pub(crate) fn with_nothing_dropped<R>(&self, f: impl FnOnce() -> R) -> R {
+        let _one_at_a_time = lock(&self.running);
+        f()
+    }
+
+    /// Of the blobs this device's entries name, all but the old ones it
+    /// freed.
+    pub(crate) fn not_freed(
+        &self,
+        roots: Vec<BlobRef>,
+        live: &HashSet<Id>,
+        here: impl Fn(&Id) -> bool,
+    ) -> Vec<BlobRef> {
+        lock(&self.ledger).not_freed(roots, live, here)
+    }
+
+    /// How long what was stored or read stays, whatever else: an hour.
+    pub(crate) fn min_age(&self) -> Duration {
+        self.min_age
     }
 
     /// What the last pass saw.
@@ -584,124 +580,71 @@ pub fn pass(d: &Daemon, now_all: bool, dry_run: bool) -> anyhow::Result<Freed> {
 pub fn pass_emptying(d: &Daemon, empty: Empty, dry_run: bool) -> anyhow::Result<Freed> {
     let c = &d.cleanup;
     let _one_at_a_time = lock(&c.running);
+    // what this device wrote, or was told to keep, is marked before
+    // anything goes by the marks
+    crate::keeping::refresh(d)?;
     // From finding what is current to deleting, no commit runs.
-    let (mut freed, evict, excess, live) =
-        crate::fs::commit::without_commits(|| pass_now(d, empty, dry_run))?;
-    let (mut files, mut kept_bytes, mut unasked) = (0u64, 0u64, false);
-    if !evict.is_empty() {
-        let (objects, bytes, kept) = evict_checked(d, &evict, excess, dry_run);
-        freed.objects += objects;
-        freed.bytes += bytes;
-        unasked = kept.unasked;
-        if !kept.absent.is_empty() {
-            let store: &dyn ObjectStore = &*d.store;
-            for b in &live {
-                let mut o = HashSet::new();
-                if held_objects(store, b, &mut o).is_ok() && !o.is_disjoint(&kept.absent) {
-                    files += 1;
-                }
-            }
-            kept_bytes = evict
-                .iter()
-                .filter(|(id, _)| kept.absent.contains(id))
-                .map(|(_, s)| s)
-                .sum();
-            tracing::warn!(
-                "over its budget: {files} files ({kept_bytes} bytes) are not on a device \
-                 that keeps everything yet, so they stay"
-            );
-        } else if unasked {
-            tracing::info!("over its budget, and no device that keeps everything is reachable");
+    let mut freed = crate::fs::commit::without_commits(|| pass_now(d, empty, dry_run))?;
+    let on_demand = d.config().on_demand();
+    let made = match on_demand {
+        true => within_budget(d, dry_run)?,
+        false => Dropped::default(),
+    };
+    freed.objects += made.objects;
+    freed.bytes += made.bytes;
+    if !dry_run {
+        if let Err(e) = crate::keeping::tidy(d) {
+            tracing::warn!("cannot tidy what is kept: {e}");
         }
     }
     let mut g = lock(&c.seen);
     let s = g.get_or_insert_with(Seen::default);
-    s.only_here = (files, kept_bytes);
-    s.unasked = unasked;
+    s.only_here = made.only_here;
+    s.unasked = made.unasked;
     Ok(freed)
 }
 
-/// What dropping found it could not drop.
-struct Kept {
-    /// Objects no device that keeps everything produced.
-    absent: HashSet<Id>,
-    /// Whether no such device could be asked.
+/// What dropping came to.
+#[derive(Default)]
+struct Dropped {
+    objects: u64,
+    bytes: u64,
+    only_here: (u64, u64),
     unasked: bool,
 }
 
-/// Lock, Check, Delete (`blobs.md#dropping-a-chunk`), down the list until
-/// `excess` bytes are dropped: stops answering for a batch of objects, asks
-/// devices that keep everything for them, and deletes those one of them
-/// produced; what none produced is kept, and the next are tried. Returns the
-/// objects and bytes dropped (or that would be, in a dry run) and what was
-/// kept.
-fn evict_checked(d: &Daemon, evict: &[(Id, u64)], excess: u64, dry_run: bool) -> (u64, u64, Kept) {
-    const BATCH: usize = 16;
-    let holders = crate::copies::full_holder_sessions(d);
-    let (mut objects, mut bytes) = (0u64, 0u64);
-    let mut kept = Kept {
-        absent: HashSet::new(),
-        unasked: holders.is_empty(),
+/// Drops what goes beyond this device's budget, and what is still beyond it
+/// afterwards says why (`dropping.rs`).
+fn within_budget(d: &Daemon, dry_run: bool) -> anyhow::Result<Dropped> {
+    use crate::dropping::{drop_from, excess, held_here, Far};
+    let held = held_here(d, d.cleanup.min_age)?;
+    let over = excess(&held, d.config().on_demand_budget);
+    let made = drop_from(d, &held, over, Far::All, dry_run);
+    let mut out = Dropped {
+        objects: made.objects,
+        bytes: made.bytes,
+        ..Dropped::default()
     };
-    if holders.is_empty() {
-        return (0, 0, kept);
+    if made.bytes >= over {
+        return Ok(out);
     }
-    for batch in evict.chunks(BATCH) {
-        if bytes >= excess {
-            break;
-        }
-        let ids: Vec<Id> = batch.iter().map(|(id, _)| *id).collect();
-        if !dry_run {
-            lock(&d.leaving).extend(ids.iter().copied());
-        }
-        let mut produced: HashSet<Id> = HashSet::new();
-        for s in &holders {
-            let want: Vec<Id> = ids
-                .iter()
-                .filter(|i| !produced.contains(*i))
-                .copied()
-                .collect();
-            if want.is_empty() {
-                break;
-            }
-            let reply = d.rt.block_on(crate::net::blob_request(
-                s,
-                want,
-                cardinal_link::Priority::Background,
-            ));
-            // a holder that does not answer in time is not asked again for this
-            // batch; the next holder, or the next batch, is
-            let Ok(reply) = reply else { continue };
-            for item in reply.items {
-                if let cardinal_sync::BlobItem::Held { id, ciphertext } = item {
-                    if cardinal_blob::object_id(&ciphertext) == id {
-                        produced.insert(id);
-                    }
-                }
-            }
-        }
-        for (id, size) in batch {
-            if !produced.contains(id) {
-                kept.absent.insert(*id);
-            } else if dry_run || d.store.delete(id).unwrap_or(false) {
-                objects += 1;
-                bytes += size;
-            }
-        }
-        if !dry_run {
-            let mut l = lock(&d.leaving);
-            for id in &ids {
-                l.remove(id);
-            }
-        }
+    out.unasked = made.unasked;
+    let stay = held.items.iter().filter(|i| made.unproved.contains(&i.id));
+    let mut files = HashSet::new();
+    for i in stay {
+        files.insert(i.top);
+        out.only_here.1 += i.size;
     }
-    if bytes >= excess {
-        kept.absent.clear(); // within the budget: what stays is not a problem
+    out.only_here.0 = files.len() as u64;
+    match out.only_here {
+        (0, _) => tracing::info!("over its budget, and nobody who holds the same is reachable"),
+        (n, bytes) => tracing::warn!(
+            "over its budget: {n} files ({bytes} bytes) are held by nobody else who was asked, \
+             so they stay"
+        ),
     }
-    (objects, bytes, kept)
+    Ok(out)
 }
-
-type Passed = (Freed, Vec<(Id, u64)>, u64, Vec<BlobRef>);
 
 /// What a pass frees at once, whatever the keep period: nothing, every
 /// history-only chunk, or those of one space ("empty now").
@@ -719,7 +662,7 @@ pub enum Empty {
 pub struct SpaceBlobs {
     /// The space.
     pub space: SpaceId,
-    /// What its current state references.
+    /// What its current state references, and what waits.
     pub live: Vec<BlobRef>,
     /// Every blob its history names, current or not, by top id.
     pub known: HashMap<Id, BlobRef>,
@@ -730,10 +673,14 @@ pub struct SpaceBlobs {
 /// nodes have held, current or not. That needs no knowledge of a profile,
 /// as current state needs none (`blobs.md#retention`). A reference held
 /// anywhere else, such as a successor's initial state, is never an old
-/// version, and is never freed as one.
+/// version, and is never freed as one. An entry set aside after a loss is
+/// among them: while it waits for its author's review what it names is live
+/// ([`crate::core::Core::waiting_blobs`]), and what the review left out goes
+/// as an old version does.
 pub fn history_blobs(sp: &Space) -> HashMap<Id, BlobRef> {
     let mut refs = HashSet::new();
-    for id in sp.state().applied() {
+    let aside = sp.validity().unwitnessed.iter();
+    for id in sp.state().applied().iter().chain(aside) {
         let Some(e) = sp.entry(id) else { continue };
         for op in e.ops() {
             match op.body() {
@@ -757,9 +704,11 @@ pub fn space_blobs(core: &crate::core::Core) -> Vec<SpaceBlobs> {
     let mut out = Vec::new();
     for (id, h) in &core.spaces {
         let Some(sp) = h.space.as_ref() else { continue };
+        let mut live = crate::fetch::current_refs(sp);
+        live.extend(core.waiting_blobs(id).into_iter().map(|w| w.blob));
         out.push(SpaceBlobs {
             space: *id,
-            live: crate::fetch::current_refs(sp),
+            live,
             known: history_blobs(sp),
         });
     }
@@ -780,51 +729,18 @@ pub fn all_live(spaces: &[SpaceBlobs]) -> Vec<BlobRef> {
     out
 }
 
-fn pass_now(d: &Daemon, empty: Empty, dry_run: bool) -> anyhow::Result<Passed> {
+fn pass_now(d: &Daemon, empty: Empty, dry_run: bool) -> anyhow::Result<Freed> {
     let c = &d.cleanup;
-    let (cfg, on_demand, pins, budget) = {
-        let cfg = d.config();
-        (
-            cfg.clone(),
-            cfg.on_demand(),
-            cfg.pins.clone(),
-            cfg.on_demand_budget,
-        )
-    };
-    let (files_live, spaces, pinned) = {
-        let core = d.core();
-        let files = core
-            .files_id()
-            .and_then(|f| core.spaces.get(&f))
-            .and_then(|h| h.space.as_ref());
-        let (files_live, pinned) = match files {
-            Some(sp) => {
-                let current = current_blobs(sp);
-                let pinned: Vec<BlobRef> = current
-                    .iter()
-                    .filter(|(p, _)| {
-                        pins.iter()
-                            .any(|pin| p == pin || p.starts_with(&format!("{pin}/")))
-                    })
-                    .map(|(_, b)| *b)
-                    .collect();
-                // What the folder does not show is current state all the
-                // same: a file of a kind this build does not know, or one
-                // that was moved into a file. Its content is never freed as
-                // an old version.
-                (crate::fetch::current_refs(sp), pinned)
-            }
-            None => (Vec::new(), Vec::new()),
-        };
-        (files_live, space_blobs(&core), pinned)
-    };
+    let cfg = d.config().clone();
+    let spaces = space_blobs(&d.core());
     if spaces.is_empty() {
-        return Ok((Freed::default(), Vec::new(), 0, Vec::new()));
+        return Ok(Freed::default());
     }
     // A chunk only history references in one space, and that current
     // state references in another, is current: it stays.
     let live = all_live(&spaces);
-    let now = now_ms();
+    let now = d.elapsed.now_ms();
+    let settled = d.elapsed.settled();
     let live_ids: HashSet<Id> = live.iter().map(|b| b.id).collect();
     let mut known: HashMap<Id, BlobRef> = HashMap::new();
     // how long each space keeps its old versions: a blob the history of
@@ -860,15 +776,13 @@ fn pass_now(d: &Daemon, empty: Empty, dry_run: bool) -> anyhow::Result<Passed> {
                         .get(&b.id)
                         .into_iter()
                         .flatten()
-                        .any(|k| l.kept(&b.id, now, *k))
+                        .any(|k| l.kept(&b.id, now, *k, settled))
             })
     };
     let wanted = Wanted {
         live: &live,
         old: &old,
         expired: &expired,
-        on_demand: on_demand.then_some((&pinned[..], budget)),
-        evictable: Some(&files_live),
     };
     let store: &dyn ObjectStore = &*d.store;
     let p = plan(store, &wanted, SystemTime::now(), c.min_age)?;
@@ -916,7 +830,7 @@ fn pass_now(d: &Daemon, empty: Empty, dry_run: bool) -> anyhow::Result<Passed> {
             unasked,
         });
     }
-    Ok((freed, p.evict, p.excess, files_live))
+    Ok(freed)
 }
 
 /// What one space costs on this device (`blobs.md#what-history-costs`):
@@ -976,9 +890,17 @@ pub fn usage_of(d: &Daemon) -> anyhow::Result<crate::api::SpaceUsageReply> {
         let mut logs = HashMap::new();
         let mut names = HashMap::new();
         for (id, h) in &core.spaces {
+            // a deleted one is listed with what was deleted, and nowhere
+            // else (D369)
+            if core.is_deleted(id) {
+                continue;
+            }
             logs.insert(*id, crate::inspect::sealed_total(h).1 as u64);
             let label = crate::inspect::label_of(&core, id, h.space.as_ref());
-            names.insert(*id, label.unwrap_or_default());
+            names.insert(
+                *id,
+                (label.unwrap_or_default(), crate::control::space_kind(h)),
+            );
         }
         (spaces, logs, names)
     };
@@ -994,6 +916,7 @@ pub fn usage_of(d: &Daemon) -> anyhow::Result<crate::api::SpaceUsageReply> {
             }),
         }
     }
+    used.retain(|u| names.contains_key(&u.space));
     used.sort_by_key(|u| std::cmp::Reverse(u.live + u.history + u.log));
     let cfg = d.config();
     let full = !cfg.on_demand();
@@ -1012,9 +935,11 @@ pub fn usage_of(d: &Daemon) -> anyhow::Result<crate::api::SpaceUsageReply> {
                 history_days: days,
                 live_bytes: u.live,
                 log_bytes: u.log,
-                name: names.get(&u.space).cloned().unwrap_or_default(),
+                name: names.get(&u.space).map(|n| n.0.clone()).unwrap_or_default(),
                 retention: retention.into(),
                 space: u.space,
+                // as `status`' *space* gives it (D291)
+                kind: names.get(&u.space).map(|n| n.1.into()),
             }
         })
         .collect();
@@ -1026,10 +951,10 @@ pub fn usage_of(d: &Daemon) -> anyhow::Result<crate::api::SpaceUsageReply> {
     })
 }
 
-/// Starts the hourly pass (`CARDINAL_TEST_FREE_INTERVAL_MS` for tests),
+/// Starts the hourly pass (`CARDINAL2_TEST_FREE_INTERVAL_MS` for tests),
 /// the first a minute after start.
 pub fn start(d: std::sync::Arc<Daemon>) {
-    let interval = std::env::var("CARDINAL_TEST_FREE_INTERVAL_MS")
+    let interval = std::env::var("CARDINAL2_TEST_FREE_INTERVAL_MS")
         .ok()
         .and_then(|s| s.parse().ok())
         .map(Duration::from_millis)
@@ -1057,7 +982,7 @@ pub fn start(d: std::sync::Arc<Daemon>) {
     });
 }
 
-/// The `old` object of `cardinal status`: bytes held for deleted files and
+/// The `old` object of `cardinal2 status`: bytes held for deleted files and
 /// old versions, as of the last pass, and how long they are kept.
 pub fn shown(d: &Daemon) -> crate::api::OldVersions {
     let keep = Keep::parse(&d.config().keep_old).unwrap_or(Keep::Days(30));
@@ -1066,12 +991,12 @@ pub fn shown(d: &Daemon) -> crate::api::OldVersions {
             bytes: Some(s.old_bytes),
             at: Some(s.at),
             keep: keep.to_string(),
-            // over the budget, and on no device that keeps everything yet
+            // over the budget, and proved by nobody else
             only_here: Some(crate::api::OnlyHere {
                 files: s.only_here.0,
                 bytes: s.only_here.1,
             }),
-            // over the budget, and no device that keeps everything reachable
+            // over the budget, and no other keeper reachable
             unchecked: Some(s.unasked),
         },
         None => crate::api::OldVersions {
@@ -1093,9 +1018,9 @@ pub fn status(d: &Daemon) -> Value {
             "bytes": s.old_bytes,
             "at": s.at,
             "keep": keep.to_string(),
-            // over the budget, and on no device that keeps everything yet
+            // over the budget, and proved by nobody else
             "only_here": {"files": s.only_here.0, "bytes": s.only_here.1},
-            // over the budget, and no device that keeps everything reachable
+            // over the budget, and no other keeper reachable
             "unchecked": s.unasked,
         }),
         None => json!({"bytes": null, "keep": keep.to_string()}),
@@ -1140,16 +1065,18 @@ mod tests {
         assert!(l.update(&[a, b].into(), &known, 1000));
         assert!(!l.update(&[a, b].into(), &known, 2000), "nothing new");
         let keep = Keep::Days(30);
-        assert!(l.kept(&c, 1000 + 30 * DAY_MS - 1, keep));
-        assert!(!l.kept(&c, 1000 + 30 * DAY_MS, keep));
-        assert!(l.kept(&c, u64::MAX, Keep::Forever));
+        assert!(l.kept(&c, 1000 + 30 * DAY_MS - 1, keep, true));
+        assert!(!l.kept(&c, 1000 + 30 * DAY_MS, keep, true));
+        assert!(l.kept(&c, 1000 + 30 * DAY_MS, keep, false));
+        assert!(!l.kept(&c, 1000, Keep::Days(0), false));
+        assert!(l.kept(&c, u64::MAX, Keep::Forever, true));
         // b replaced later: its own clock
         l.update(&[a].into(), &known, 5 * DAY_MS);
-        assert!(l.kept(&b, 34 * DAY_MS, keep));
+        assert!(l.kept(&b, 34 * DAY_MS, keep, true));
         // c restored (current again), then replaced again: a new clock
         l.update(&[a, c].into(), &known, 40 * DAY_MS);
         l.update(&[a].into(), &known, 41 * DAY_MS);
-        assert!(l.kept(&c, 70 * DAY_MS, keep));
+        assert!(l.kept(&c, 70 * DAY_MS, keep, true));
     }
 
     /// The second pass: everything reachable from a blob reference is
@@ -1251,8 +1178,6 @@ mod tests {
             live: &[cur],
             old: &[recent],
             expired: &[expired, shared],
-            on_demand: None,
-            evictable: None,
         };
         let p = plan(&store, &wanted, later, Duration::from_secs(3600)).unwrap();
         let held = |b: &BlobRef| {
@@ -1367,47 +1292,6 @@ mod tests {
         assert!(some.contains(&top.entries[1].id));
         assert!(some.len() < all.len() && some.len() > 1);
     }
-
-    #[test]
-    fn on_demand_keeps_pins_and_the_most_recent_within_the_budget() {
-        let store = MemStore::new();
-        let secret = ConvergenceSecret::from_epoch_key(&[7u8; 32]);
-        let pinned = encode_bytes(&data(1 << 20, 5), &secret, &store).unwrap();
-        let other = encode_bytes(&data(2 << 20, 6), &secret, &store).unwrap();
-        let later = SystemTime::now() + Duration::from_secs(7200);
-        let wanted = Wanted {
-            live: &[pinned, other],
-            old: &[],
-            expired: &[],
-            on_demand: Some((&[pinned], 512 << 10)),
-            evictable: None,
-        };
-        let p = plan(&store, &wanted, later, Duration::from_secs(3600)).unwrap();
-        let mut pin_o = HashSet::new();
-        held_objects(&store, &pinned, &mut pin_o).unwrap();
-        // dropped in this order, until the excess is gone
-        let mut deleted: HashSet<Id> = HashSet::new();
-        let mut dropped = 0;
-        for (id, size) in &p.evict {
-            if dropped >= p.excess {
-                break;
-            }
-            deleted.insert(*id);
-            dropped += size;
-        }
-        assert!(p.delete.is_empty(), "nothing old to delete");
-        assert!(deleted.is_disjoint(&pin_o));
-        let mut other_o = HashSet::new();
-        held_objects(&store, &other, &mut other_o).unwrap();
-        let kept: u64 = store
-            .list()
-            .unwrap()
-            .iter()
-            .filter(|o| other_o.contains(&o.id) && !deleted.contains(&o.id))
-            .map(|o| o.size)
-            .sum();
-        assert!(kept <= 512 << 10 && kept > 0, "{kept}");
-    }
 }
 
 /// `usage_of` as main had it, by name.
@@ -1420,9 +1304,15 @@ pub fn usage_of_by_name(d: &Daemon) -> anyhow::Result<Value> {
         let mut logs = HashMap::new();
         let mut names = HashMap::new();
         for (id, h) in &core.spaces {
+            if core.is_deleted(id) {
+                continue;
+            }
             logs.insert(*id, crate::inspect::sealed_total(h).1 as u64);
             let label = crate::inspect::label_of(&core, id, h.space.as_ref());
-            names.insert(*id, label.unwrap_or_default());
+            names.insert(
+                *id,
+                (label.unwrap_or_default(), crate::control::space_kind(h)),
+            );
         }
         (spaces, logs, names)
     };
@@ -1438,6 +1328,7 @@ pub fn usage_of_by_name(d: &Daemon) -> anyhow::Result<Value> {
             }),
         }
     }
+    used.retain(|u| names.contains_key(&u.space));
     used.sort_by_key(|u| std::cmp::Reverse(u.live + u.history + u.log));
     let cfg = d.config();
     let full = !cfg.on_demand();
@@ -1452,7 +1343,8 @@ pub fn usage_of_by_name(d: &Daemon) -> anyhow::Result<Value> {
             };
             json!({
                 "space": hex::encode(u.space),
-                "name": names.get(&u.space).cloned().unwrap_or_default(),
+                "name": names.get(&u.space).map(|n| n.0.clone()).unwrap_or_default(),
+                "kind": names.get(&u.space).map(|n| n.1),
                 "live_bytes": u.live,
                 "history_bytes": u.history,
                 "log_bytes": u.log,

@@ -11,13 +11,13 @@ use cardinal_contact::discovery::{
 };
 use cardinal_contact::mdns::{open_socket, MdnsConfig};
 use cardinal_contact::pairing::{
-    is_pairing_message, pair_typer_on, proof_message, read_message, POWER_ADMIN, POWER_DEVICE,
+    is_pairing_message, pair_typer_on, read_message, POWER_ADMIN, POWER_DEVICE,
 };
 use cardinal_contact::{
-    pair_typer, ContactError, DeviceEnroller, EndpointAddr, LocalDevice, NewDevice, PairRole,
+    device_message, pair_typer, ContactError, ContactMessage, EndpointAddr, LocalDevice, PairRole,
     PairingCode, Shower,
 };
-use cardinal_crypto::{verify, HybridKeyPair, SigningKey};
+use cardinal_crypto::{DeviceKey, HybridKeyPair};
 use cardinal_link::{
     Bind, CarrierKind, Endpoint, EndpointConfig, LocalIdentity, MemoryDirectory, Priority, Service,
 };
@@ -25,18 +25,18 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 struct Dev {
     key: Arc<HybridKeyPair>,
-    signing: Arc<SigningKey>,
+    signing: Arc<DeviceKey>,
     identity: Option<[u8; 32]>,
     endpoint: Endpoint,
 }
 
 async fn dev(n: u8, identity: Option<[u8; 32]>) -> Dev {
     let key = Arc::new(HybridKeyPair::from_seed(&[n; 32]));
-    let signing = Arc::new(SigningKey::from_seed(&[n; 32]));
+    let signing = Arc::new(DeviceKey::from_seed(&[n; 32]));
     let mut c = EndpointConfig::new(key.clone(), MemoryDirectory::new());
     c.identity = identity.map(|identity| LocalIdentity {
         identity,
-        signing_key: signing.clone(),
+        signing_key: signing.fingerprint(),
     });
     c.connect_timeout = Duration::from_secs(3);
     let endpoint = Endpoint::bind(
@@ -65,17 +65,8 @@ impl Dev {
             link_endpoint: EndpointAddr::new(CarrierKind::Tcp, self.endpoint.tcp_addr().unwrap()),
             name: name.into(),
             adds_at: self.identity.map(|_| POWER_DEVICE),
+            removed_key: None,
         }
-    }
-}
-
-#[derive(Default)]
-struct RecordingEnroller(Mutex<Vec<NewDevice>>);
-
-impl DeviceEnroller for RecordingEnroller {
-    fn enroll(&self, device: &NewDevice) -> Result<(), String> {
-        self.0.lock().unwrap().push(device.clone());
-        Ok(())
     }
 }
 
@@ -109,25 +100,13 @@ async fn add_own_device_by_pairing() {
     assert_eq!(s.peer.identity, Some([0xaa; 32]));
     assert_eq!(t.peer.identity, None);
 
-    // What the identity layer needs to append add_key.
-    let nd = t.new_device.clone().expect("new device");
-    assert!(nd.verify());
-    assert_eq!(nd.identity, [0xaa; 32]);
-    assert_eq!(nd.signing_key, fresh.signing.public_key());
-    assert_eq!(nd.link_key, *fresh.key.public_key());
-    assert_eq!(nd.power, POWER_DEVICE);
-    verify(
-        &nd.signing_key,
-        &proof_message(&nd.identity, &nd.signing_key, nd.power, &nd.link_key),
-        &nd.proof,
-    )
-    .unwrap();
-    let op = nd.add_key_op();
-    assert_eq!(op.uint(0).unwrap(), 1);
-    assert_eq!(op.uint(2).unwrap(), POWER_DEVICE);
-    let enroller = RecordingEnroller::default();
-    enroller.enroll(&nd).unwrap();
-    assert_eq!(enroller.0.lock().unwrap().len(), 1);
+    // What the identity layer needs to append add_key, once the new
+    // device sends its key in the session (D201).
+    let adds = t.adds.clone().expect("a device to add");
+    assert_eq!(adds.identity, [0xaa; 32]);
+    assert_eq!(adds.link_key, *fresh.key.public_key());
+    assert_eq!(adds.power, POWER_DEVICE);
+    assert!(s.peer.identity.is_some() && t.peer.identity.is_none());
 
     // The link session the pairing authorizes: the typer initiates with
     // derive("invite", K); the new device has no identity yet.
@@ -143,9 +122,31 @@ async fn add_own_device_by_pairing() {
     );
     let pi = ss.peer_identity().unwrap();
     assert_eq!(pi.identity, [0xaa; 32]);
-    assert_eq!(pi.signing_key, admin.signing.public_key());
+    assert_eq!(pi.signing_key, admin.signing.fingerprint());
     assert!(!pi.verified_by_log, "provisional until the log arrives");
     assert!(st.stats().rekeys >= 1);
+
+    // The new device sends first, on the contact service, its whole key
+    // and its proof; the admin checks them against step 5 (D201).
+    let m = device_message(&fresh.local("new laptop"), &[0xaa; 32], POWER_DEVICE).unwrap();
+    let mut sent = ss
+        .open_stream(Service::CONTACT, Priority::Interactive)
+        .unwrap();
+    sent.send_message(&cardinal_encoding::Value::Record(m.to_record()))
+        .await
+        .unwrap();
+    sent.shutdown().await.unwrap();
+    let mut got = st.accept_stream().await.unwrap();
+    assert_eq!(got.service(), Service::CONTACT);
+    let v = got.recv_message_max(8192).await.unwrap().unwrap();
+    let Ok(ContactMessage::Device { key, proof }) =
+        ContactMessage::from_record(v.as_record().unwrap())
+    else {
+        panic!("a device message");
+    };
+    let nd = adds.device(&key, &proof).unwrap();
+    assert_eq!(nd.key(), fresh.signing.fingerprint());
+    assert!(nd.verify());
 
     let mut stream = st.open_stream(Service::SYNC, Priority::Background).unwrap();
     stream.write_all(b"identity log").await.unwrap();
@@ -207,8 +208,7 @@ async fn meeting_a_person_exchanges_no_proofs() {
         pair_typer(&me, &code, addr, Duration::from_secs(5))
     );
     let (s, t) = (s.unwrap(), t.unwrap());
-    assert!(t.new_device.is_none());
-    assert!(s.peer.proof.is_none() && t.peer.proof.is_none());
+    assert!(t.adds.is_none() && s.adds.is_none());
     ben.endpoint.add_secret(s.secret_entry());
     let (a, b) = tokio::join!(
         ana.endpoint.connect(t.link_target().unwrap()),
@@ -219,10 +219,10 @@ async fn meeting_a_person_exchanges_no_proofs() {
 }
 
 /// Says why a test cannot run here, before it returns: a skip, said; or,
-/// in the release tier (`CARDINAL_TEST_STRICT=1`, set by
+/// in the release tier (`CARDINAL2_TEST_STRICT=1`, set by
 /// `scripts/test-tier release`), a failure.
 fn skipping(why: &str) {
-    let strict = std::env::var_os("CARDINAL_TEST_STRICT").is_some_and(|v| v == "1");
+    let strict = std::env::var_os("CARDINAL2_TEST_STRICT").is_some_and(|v| v == "1");
     assert!(!strict, "cannot run in the release tier: {why}");
     eprintln!("skipping: {why}");
 }
@@ -230,13 +230,13 @@ fn skipping(why: &str) {
 /// Multicast on loopback, on a private port (and the next one); `None` if
 /// unavailable here. Run side by side with other binaries, the port is the
 /// first of the block `scripts/test-tier` gave this one
-/// (`CARDINAL_TEST_PORTS`), which no other binary uses.
+/// (`CARDINAL2_TEST_PORTS`), which no other binary uses.
 async fn loopback_mdns() -> Option<MdnsConfig> {
-    let port = match std::env::var("CARDINAL_TEST_PORTS") {
+    let port = match std::env::var("CARDINAL2_TEST_PORTS") {
         Ok(v) => v
             .split_once('-')
             .and_then(|(a, _)| a.parse::<u16>().ok())
-            .unwrap_or_else(|| panic!("CARDINAL_TEST_PORTS={v} is not first-last")),
+            .unwrap_or_else(|| panic!("CARDINAL2_TEST_PORTS={v} is not first-last")),
         Err(_) => 20000 + (std::process::id() % 20000) as u16,
     };
     let cfg = MdnsConfig {
@@ -315,7 +315,7 @@ async fn pairing_found_by_mdns() {
         pair_typer(&admin.local("desktop"), &code, addr, Duration::from_secs(5)).await
     };
     let (s, t) = tokio::join!(shower.run(), typer);
-    assert!(s.is_ok() && t.unwrap().new_device.is_some());
+    assert!(s.is_ok() && t.unwrap().adds.is_some());
 }
 
 #[tokio::test]
@@ -335,15 +335,20 @@ async fn the_admin_names_the_power_and_the_new_device_signs_exactly_that() {
     );
     let (s, t) = (s.unwrap(), t.unwrap());
     assert_eq!(s.joins_at, Some(POWER_ADMIN));
-    let nd = t.new_device.unwrap();
-    assert_eq!(nd.power, POWER_ADMIN);
-    assert!(nd.verify());
-    // The same proof does not stand for another power.
-    let other = cardinal_contact::NewDevice {
-        power: POWER_DEVICE,
-        ..nd
+    let adds = t.adds.unwrap();
+    assert_eq!(adds.power, POWER_ADMIN);
+    let device = |power| match device_message(&fresh.local("server"), &[0xdd; 32], power) {
+        Ok(ContactMessage::Device { key, proof }) => (key, proof),
+        _ => panic!("a device message"),
     };
-    assert!(!other.verify());
+    let (key, proof) = device(POWER_ADMIN);
+    assert!(adds.device(&key, &proof).unwrap().verify());
+    // A proof for another power does not stand.
+    let (key, proof) = device(POWER_DEVICE);
+    assert!(matches!(
+        adds.device(&key, &proof),
+        Err(ContactError::BadProof)
+    ));
 }
 
 #[tokio::test]
@@ -366,6 +371,31 @@ async fn a_typer_that_names_no_power_ends_the_pairing() {
         "{s:?}"
     );
     assert!(t.is_err());
+}
+
+/// D270 (`contact.md#pairing`, step 5, field 6): a device pairing again
+/// names its removed key; the admin device that types the code has it,
+/// with the device to add.
+#[tokio::test]
+async fn a_device_pairing_again_names_its_removed_key() {
+    let admin = dev(13, Some([0xdf; 32])).await;
+    let again = dev(14, None).await;
+    let mut local = again.local("nuc");
+    local.removed_key = Some([0x42; 32]);
+    let shower = Shower::bind(local, "127.0.0.1:0".parse().unwrap(), None)
+        .await
+        .unwrap();
+    let code = shower.code().clone();
+    let addr = shower.local_addr().unwrap();
+    let me = admin.local("desktop");
+    let (s, t) = tokio::join!(
+        shower.run(),
+        pair_typer(&me, &code, addr, Duration::from_secs(5))
+    );
+    let (s, t) = (s.unwrap(), t.unwrap());
+    assert_eq!(s.peer.removed_key, None, "the typer sends none");
+    assert_eq!(t.peer.removed_key, Some([0x42; 32]));
+    assert_eq!(t.adds.unwrap().replaces, Some([0x42; 32]));
 }
 
 /// A shower over Bluetooth: channels opened to `radio`'s PSM whose first
@@ -416,7 +446,7 @@ async fn pairing_over_bluetooth_and_the_link_session_on_the_same_channel() {
     .unwrap();
     let mut s = run.await.unwrap().unwrap();
     assert_eq!(s.joins_at, Some(POWER_DEVICE));
-    assert!(t.new_device.as_ref().unwrap().verify());
+    assert!(t.adds.is_some());
     // The link session runs over the same channel.
     fresh.endpoint.add_secret(s.secret_entry());
     let on_s = fresh
@@ -525,6 +555,65 @@ async fn a_right_code_over_bluetooth_after_two_wrong_ones_pairs() {
         Duration::from_secs(5),
     )
     .await;
-    assert!(t.unwrap().new_device.is_some());
+    assert!(t.unwrap().adds.is_some());
     assert!(run.await.unwrap().is_ok());
+}
+
+/// D169 (`contact.md#pairing`, step 5): every pairing datagram fits a link
+/// packet's 1232 bytes, in both directions, with the largest information
+/// a side sends (an identity, a proof and a power), the link key coming
+/// in two messages and put together whole on each side.
+#[tokio::test]
+async fn every_pairing_datagram_is_at_most_1232_bytes() {
+    let admin = dev(1, Some([0xaa; 32])).await;
+    let fresh = dev(2, None).await;
+    let shower = Shower::bind(
+        fresh.local("Grandmother's new kitchen tablet"),
+        "127.0.0.1:0".parse().unwrap(),
+        None,
+    )
+    .await
+    .unwrap();
+    let code = shower.code().clone();
+    let shower_at = shower.local_addr().unwrap();
+    // A relay between the two that notes the size of every datagram.
+    let relay = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let relay_at = relay.local_addr().unwrap();
+    let sizes = Arc::new(Mutex::new(Vec::new()));
+    let noted = sizes.clone();
+    let carrying = tokio::spawn(async move {
+        let mut typer_at = None;
+        let mut b = vec![0u8; 65536];
+        loop {
+            let (n, from) = relay.recv_from(&mut b).await.unwrap();
+            noted.lock().unwrap().push(n);
+            let to = if from == shower_at {
+                match typer_at {
+                    Some(t) => t,
+                    None => continue,
+                }
+            } else {
+                typer_at = Some(from);
+                shower_at
+            };
+            relay.send_to(&b[..n], to).await.unwrap();
+        }
+    });
+    let me = admin.local("Daniel's desktop in the study");
+    let (s, t) = tokio::join!(
+        shower.run(),
+        pair_typer(&me, &code, relay_at, Duration::from_secs(10))
+    );
+    carrying.abort();
+    let (s, t) = (s.unwrap(), t.unwrap());
+    assert_eq!(s.peer.link_key, *admin.key.public_key());
+    assert_eq!(t.peer.link_key, *fresh.key.public_key());
+    assert!(t.adds.is_some());
+    let sizes = sizes.lock().unwrap().clone();
+    assert!(!sizes.is_empty());
+    let most = sizes.iter().max().copied().unwrap();
+    assert!(
+        most <= 1232,
+        "a pairing datagram of {most} bytes: {sizes:?}"
+    );
 }

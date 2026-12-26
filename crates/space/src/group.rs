@@ -5,10 +5,11 @@
 
 use cardinal_encoding::{Record, Value};
 
-use crate::entry::{IdentityId, NodeId, NodeKind, Profile, SpaceId, SpaceOp};
+use crate::entry::{IdentityId, NodeId, NodeKind, Profile, SpaceId, SpaceOp, SpaceOpBody};
 use crate::relationship::{the_conversation as conversation, CONVERSATION};
 use crate::space::Space;
 use crate::state::{Node, State, ROOT};
+use cardinal_identity::EntryId;
 
 /// The group profile.
 pub const GROUP: Profile = Profile::Core(4);
@@ -16,6 +17,9 @@ pub const GROUP: Profile = Profile::Core(4);
 pub const OFFER: u64 = 10;
 /// Member kind.
 pub const MEMBER: u64 = 11;
+/// Field 4 of a member node: the owner asks them to take the group on
+/// (bool), as the round of 2026-12-17 reads D293 (proposed).
+pub const TAKE_ON: u64 = 4;
 pub use crate::entry::{ADMIN, OWNER, READER, WRITER};
 
 /// What a group's genesis holds besides `start`: whoever makes it as its
@@ -82,6 +86,22 @@ pub fn create_member(who: &IdentityId, name: &str, introduce: bool) -> SpaceOp {
     SpaceOp::create(NodeKind::Uint(MEMBER), ROOT, "member", fields)
 }
 
+/// The owner asks a member to take the group on (D293): field 4 of their
+/// member node set, or with `on` false, cleared: the ask withdrawn.
+pub fn set_take_on(member: NodeId, on: bool) -> SpaceOp {
+    SpaceOp::set(member, TAKE_ON, on.then(|| Value::from(true)))
+}
+
+/// `create` of a member node that asks them to take the group on, where
+/// they have none yet: the name the others see, and field 4.
+pub fn create_member_asked(who: &IdentityId, name: &str) -> SpaceOp {
+    let fields = Record::new()
+        .with(1, *who)
+        .with(2, name)
+        .with(TAKE_ON, true);
+    SpaceOp::create(NodeKind::Uint(MEMBER), ROOT, "member", fields)
+}
+
 /// Changes the name the others see for a member.
 pub fn set_member_name(member: NodeId, name: &str) -> SpaceOp {
     SpaceOp::set(member, 2, Some(Value::from(name)))
@@ -138,13 +158,15 @@ pub struct Offer {
     pub name: String,
     /// Who made it.
     pub from: IdentityId,
+    /// When, by the clock of the device it was made on.
+    pub made: Option<u64>,
 }
 
 /// The offers in a relationship space.
 pub fn offers(state: &State) -> Vec<Offer> {
     let nodes = state.children(&ROOT).into_iter();
     nodes
-        .filter(|n| n.kind == NodeKind::Uint(OFFER) && !n.deleted)
+        .filter(|n| n.kind == NodeKind::Uint(OFFER) && !n.gone())
         .filter_map(|n| {
             let space: SpaceId = last(n, 1)?.as_bytes()?.try_into().ok()?;
             let name = last(n, 2).and_then(Value::as_text).unwrap_or("").to_owned();
@@ -153,6 +175,7 @@ pub fn offers(state: &State) -> Vec<Offer> {
                 space,
                 name,
                 from: n.creator,
+                made: n.created,
             })
         })
         .collect()
@@ -188,7 +211,7 @@ fn admins_value<'a>(space: &'a Space, n: &'a Node, key: u64) -> Option<&'a Value
 /// which that is.
 fn member_nodes(state: &State) -> Vec<&Node> {
     let all = state.of_kind(&NodeKind::Uint(MEMBER));
-    let mut out: Vec<&Node> = all.filter(|n| !n.deleted).collect();
+    let mut out: Vec<&Node> = all.filter(|n| !n.gone()).collect();
     out.sort_by_key(|n| n.id);
     out
 }
@@ -252,6 +275,9 @@ pub struct Member {
     pub introduce: bool,
     /// Their member node, to change.
     pub node: Option<NodeId>,
+    /// The owner asks them to take the group on (D293): the entry that
+    /// set field 4 of their member node, by the owner, where that stands.
+    pub asked_to_take_on: Option<EntryId>,
 }
 
 /// The members of a group, with the names and settings admins gave them.
@@ -269,14 +295,27 @@ pub fn members(space: &Space) -> Vec<Member> {
                 .and_then(Value::as_bytes)
                 .is_some_and(|b| b == m.identity.as_slice())
         });
+        // a name an admin gives travels: more than 256 bytes is malformed,
+        // read as none (D181)
         let name = node
             .and_then(|n| admins_value(space, n, 2))
             .and_then(Value::as_text)
+            .filter(|t| cardinal_encoding::name_fits(t))
             .map(str::to_owned);
         let introduce = node
             .and_then(|n| admins_value(space, n, 3))
             .and_then(Value::as_bool)
             .unwrap_or(true);
+        // the owner's word alone: only the owner hands a group on
+        let asked_to_take_on = node.and_then(|n| {
+            let v = n
+                .values(TAKE_ON)
+                .iter()
+                .rev()
+                .find(|v| space.dag().contains(&v.entry))?;
+            let by_owner = space.entry(&v.entry).map(|e| e.author()) == space.owner();
+            (by_owner && v.value.as_ref().and_then(Value::as_bool) == Some(true)).then_some(v.entry)
+        });
         out.push(Member {
             identity: m.identity,
             role: m.role,
@@ -284,6 +323,7 @@ pub fn members(space: &Space) -> Vec<Member> {
             name,
             introduce,
             node: node.map(|n| n.id),
+            asked_to_take_on,
         });
     }
     out
@@ -315,6 +355,7 @@ pub fn taken_out(space: &Space) -> Vec<Member> {
                 .map(str::to_owned),
             introduce: false,
             node: Some(n.id),
+            asked_to_take_on: None,
         });
     }
     out
@@ -333,6 +374,41 @@ pub fn name(space: &Space) -> String {
         .and_then(Value::as_text)
         .unwrap_or("")
         .to_owned()
+}
+
+/// The name a group's genesis gave it, whether or not that entry counts:
+/// what to call one whose founder lost the device that made it, until they
+/// keep it (`contact.md#reaching-a-contact-again`, D341). Empty if none.
+pub fn founding_name(space: &Space) -> String {
+    let made = space.entry(&space.id()).into_iter().flat_map(|g| g.ops());
+    let kind = NodeKind::Uint(CONVERSATION);
+    named_in_op(made, |k, _| *k == kind, 1)
+}
+
+/// The name the space `of` was offered by in the relationship `space`, by
+/// an entry that counts there or one that does not (yet). Empty if none.
+pub fn name_once_offered(space: &Space, of: &SpaceId) -> String {
+    let dag = space.dag();
+    let entries = dag.log_order().iter().filter_map(|x| dag.get(x));
+    let is = |k: &NodeKind, f: &Record| {
+        *k == NodeKind::Uint(OFFER) && f.get(1).and_then(Value::as_bytes) == Some(&of[..])
+    };
+    named_in_op(entries.flat_map(|e| e.ops()), is, 2)
+}
+
+/// Field `key` of the first node among `ops` that `is` picks, as a name.
+fn named_in_op<'a>(
+    ops: impl Iterator<Item = &'a SpaceOp>,
+    is: impl Fn(&NodeKind, &Record) -> bool,
+    key: u64,
+) -> String {
+    let mut names = ops.filter_map(|o| match o.body() {
+        SpaceOpBody::Create { kind, fields, .. } if is(kind, fields) => {
+            fields.get(key).and_then(Value::as_text)
+        }
+        _ => None,
+    });
+    names.next().unwrap_or("").to_owned()
 }
 
 /// Whether members are introduced through the group.

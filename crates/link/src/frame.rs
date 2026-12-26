@@ -40,7 +40,7 @@ pub mod types {
     /// close
     pub const CLOSE: u64 = 13;
     /// device proof
-    pub const DEVICE_PROOF: u64 = 14;
+    pub const DEVICE_CLAIM: u64 = 14;
 }
 
 /// The service a stream speaks, named by its first frame.
@@ -109,8 +109,11 @@ impl Priority {
     }
 }
 
-/// An ack range `{1: gap, 2: length}`: counting down from the largest
-/// counter, `gap` unacknowledged counters, then `length` acknowledged ones.
+/// An ack range: counting down from the largest counter, `gap`
+/// unacknowledged counters, then `length` acknowledged ones. These are
+/// counts; on the wire (`{1: gap, 2: length}`) each is written as in QUIC,
+/// one less than the count, and the first range, which starts at the
+/// largest counter, has gap 0 (`link.md#frames`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AckRange {
     /// Unacknowledged counters skipped before this range.
@@ -119,21 +122,18 @@ pub struct AckRange {
     pub length: u64,
 }
 
-/// A `device proof` frame body. `None` in [`Frame::DeviceProof`] is the
-/// empty proof `{0: 14}`, sent by a device without an identity (see
-/// DEVIATIONS.md).
+/// A `device claim` frame body, `{1: identity id, 2: the device key's
+/// fingerprint}`, with no signature (`link.md#identity-binding`, D191): the
+/// handshake already showed the peer holds its whole link key, and the
+/// log binds the link key to the device. `None` in [`Frame::DeviceClaim`]
+/// is the empty claim `{0: 14}`, sent by a side that makes none.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct DeviceProof {
+pub struct DeviceClaim {
     /// Identity id.
     pub identity: [u8; 32],
-    /// Device signing key.
-    pub signing_key: [u8; 32],
-    /// Ed25519 signature over `"cardinal device proof" || h`.
-    pub signature: [u8; 64],
+    /// The fingerprint of the device's key.
+    pub key: [u8; 32],
 }
-
-/// The prefix signed in a device proof.
-pub const DEVICE_PROOF_DOMAIN: &[u8] = b"cardinal device proof";
 
 /// A stream frame.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -208,7 +208,7 @@ pub enum Frame {
     /// 13: close.
     Close(String),
     /// 14: device proof (`None`: the sender has no identity).
-    DeviceProof(Option<DeviceProof>),
+    DeviceClaim(Option<DeviceClaim>),
     /// A frame of a type this implementation does not know. It is
     /// acknowledged and otherwise ignored.
     Unknown(u64),
@@ -240,7 +240,7 @@ impl Frame {
     pub fn allowed_before_proofs(&self) -> bool {
         matches!(
             self,
-            Frame::DeviceProof(_)
+            Frame::DeviceClaim(_)
                 | Frame::Rekey(_)
                 | Frame::RekeyReply(_)
                 | Frame::Ack { .. }
@@ -265,11 +265,16 @@ impl Frame {
                 .with(2, *delay_us)
                 .with(
                     3,
-                    Value::list(
-                        ranges
-                            .iter()
-                            .map(|g| Value::from(Record::new().with(1, g.gap).with(2, g.length))),
-                    ),
+                    Value::list(ranges.iter().enumerate().map(|(i, g)| {
+                        // As in QUIC: a gap after the first range and
+                        // every length are written minus one.
+                        let gap = if i == 0 { 0 } else { g.gap.saturating_sub(1) };
+                        Value::from(
+                            Record::new()
+                                .with(1, gap)
+                                .with(2, g.length.saturating_sub(1)),
+                        )
+                    })),
                 ),
             Frame::Stream(s) => r
                 .with(0, types::STREAM)
@@ -307,12 +312,11 @@ impl Frame {
             Frame::Rekey(k) => r.with(0, types::REKEY).with(1, k.clone()),
             Frame::RekeyReply(c) => r.with(0, types::REKEY_REPLY).with(1, c.clone()),
             Frame::Close(reason) => r.with(0, types::CLOSE).with(1, reason.as_str()),
-            Frame::DeviceProof(None) => r.with(0, types::DEVICE_PROOF),
-            Frame::DeviceProof(Some(p)) => r
-                .with(0, types::DEVICE_PROOF)
+            Frame::DeviceClaim(None) => r.with(0, types::DEVICE_CLAIM),
+            Frame::DeviceClaim(Some(p)) => r
+                .with(0, types::DEVICE_CLAIM)
                 .with(1, p.identity)
-                .with(2, p.signing_key)
-                .with(3, p.signature),
+                .with(2, p.key),
             Frame::Unknown(t) => r.with(0, *t),
         }
     }
@@ -352,11 +356,24 @@ impl Frame {
             types::PING => Frame::Ping,
             types::ACK => {
                 let mut ranges = Vec::new();
-                for v in r.opt_list(3).map_err(bad("ack ranges"))?.unwrap_or(&[]) {
+                for (i, v) in r
+                    .opt_list(3)
+                    .map_err(bad("ack ranges"))?
+                    .unwrap_or(&[])
+                    .iter()
+                    .enumerate()
+                {
                     let g = v.as_record().ok_or(FrameError("ack range"))?;
+                    let gap = g.opt_uint(1).map_err(bad("ack gap"))?.unwrap_or(0);
+                    let length = g.opt_uint(2).map_err(bad("ack length"))?.unwrap_or(0);
+                    // The first range starts at the largest counter: QUIC
+                    // has no gap there, so only 0 is meaningful.
+                    if i == 0 && gap != 0 {
+                        return Err(FrameError("ack first gap"));
+                    }
                     ranges.push(AckRange {
-                        gap: g.opt_uint(1).map_err(bad("ack gap"))?.unwrap_or(0),
-                        length: g.opt_uint(2).map_err(bad("ack length"))?.unwrap_or(0),
+                        gap: if i == 0 { 0 } else { gap + 1 },
+                        length: length + 1,
                     });
                 }
                 Frame::Ack {
@@ -426,14 +443,13 @@ impl Frame {
                     .unwrap_or_default()
                     .to_string(),
             ),
-            types::DEVICE_PROOF => {
-                if r.get(1).is_none() && r.get(2).is_none() && r.get(3).is_none() {
-                    Frame::DeviceProof(None)
+            types::DEVICE_CLAIM => {
+                if r.get(1).is_none() && r.get(2).is_none() {
+                    Frame::DeviceClaim(None)
                 } else {
-                    Frame::DeviceProof(Some(DeviceProof {
-                        identity: r.bytes_n::<32>(1).map_err(bad("proof identity"))?,
-                        signing_key: r.bytes_n::<32>(2).map_err(bad("proof key"))?,
-                        signature: r.bytes_n::<64>(3).map_err(bad("proof signature"))?,
+                    Frame::DeviceClaim(Some(DeviceClaim {
+                        identity: r.bytes_n::<32>(1).map_err(bad("claim identity"))?,
+                        key: r.bytes_n::<32>(2).map_err(bad("claim key"))?,
                     }))
                 }
             }
@@ -685,11 +701,10 @@ mod tests {
             Frame::Rekey(vec![4; 1184]),
             Frame::RekeyReply(vec![5; 1088]),
             Frame::Close("bye".into()),
-            Frame::DeviceProof(None),
-            Frame::DeviceProof(Some(DeviceProof {
+            Frame::DeviceClaim(None),
+            Frame::DeviceClaim(Some(DeviceClaim {
                 identity: [1; 32],
-                signing_key: [2; 32],
-                signature: [3; 64],
+                key: [2; 32],
             })),
         ]
     }
@@ -707,13 +722,60 @@ mod tests {
         assert_eq!(decode_frames(&bytes).unwrap(), frames);
     }
 
+    /// Ack ranges are written as in QUIC (`link.md#frames`): every length
+    /// and every gap after the first is one less than the count. Counters
+    /// 1000 down to 991 and 987 received: the first range is ten long
+    /// (written 9), then three missing (written 2), then one (written 0).
+    #[test]
+    fn ack_ranges_are_written_as_in_quic() {
+        let f = Frame::Ack {
+            largest: 1000,
+            delay_us: 25,
+            ranges: vec![
+                AckRange { gap: 0, length: 10 },
+                AckRange { gap: 3, length: 1 },
+            ],
+        };
+        let want = [
+            0x25, // record of 4 fields
+            0x00, 0x18, // 0: type 3
+            0x01, 0xc0, 0x3e, // 1: largest 1000
+            0x02, 0xc8, 0x01, // 2: delay 25
+            0x03, 0x14, // 3: a list of 2
+            0x15, 0x01, 0x00, 0x02, 0x48, // {1: 0, 2: 9}
+            0x15, 0x01, 0x10, 0x02, 0x00, // {1: 2, 2: 0}
+        ];
+        let mut bytes = Vec::new();
+        f.encode_into(&mut bytes);
+        assert_eq!(bytes, want);
+        assert_eq!(decode_frames(&want).unwrap(), vec![f]);
+        // A single counter acknowledged alone: length written 0.
+        let one = Frame::Ack {
+            largest: 5,
+            delay_us: 0,
+            ranges: vec![AckRange { gap: 0, length: 1 }],
+        };
+        let r = one.to_record();
+        let first = r.opt_list(3).unwrap().unwrap()[0]
+            .as_record()
+            .unwrap()
+            .clone();
+        assert_eq!(first.uint(1).unwrap(), 0);
+        assert_eq!(first.uint(2).unwrap(), 0);
+        // The first range has no gap in QUIC: anything but 0 is malformed.
+        let bad = Record::new().with(0, types::ACK).with(1, 5u64).with(
+            3,
+            Value::list([Value::from(Record::new().with(1, 1u64).with(2, 0u64))]),
+        );
+        assert!(decode_frames(&bad.encode()).is_err());
+    }
+
     #[test]
     fn rekey_frame_size() {
-        // An ML-KEM-768 public key in a rekey frame: 1190 bytes, more than
-        // fits in a 1200-byte data packet (1168 bytes of plaintext).
+        // An ML-KEM-768 public key in a rekey frame: 1190 bytes, which fits
+        // the 1192 bytes of plaintext of a 1224-byte data packet (D135).
         assert_eq!(Frame::Rekey(vec![0; 1184]).encoded_len(), 1190);
-        const { assert!(1190 > crate::packet::MAX_PLAINTEXT) };
-        const { assert!(1190 + 32 <= crate::packet::DATA_MAX_LEN_REKEY) };
+        const { assert!(1190 <= crate::packet::MAX_PLAINTEXT) };
     }
 
     #[test]
@@ -740,5 +802,36 @@ mod tests {
             .with(1, 3u64)
             .with(2, 0u64);
         assert!(decode_frames(&short.encode()).is_err());
+    }
+
+    /// A frame of a type a device does not know is ignored
+    /// (`evolution.md#changing-the-wire`, the line owed to `link.md#frames`):
+    /// read past, with whatever fields it carries, and the frames beside it
+    /// read as they would be without it.
+    #[test]
+    fn a_frame_of_an_unknown_type_is_read_past() {
+        use cardinal_encoding::Value;
+        let around = [
+            Frame::Ping,
+            Frame::Window {
+                id: 0,
+                max: 1 << 20,
+            },
+        ];
+        for t in [0u64, 15, 16, 99, 1 << 40] {
+            let unknown = Record::new()
+                .with(0, t)
+                .with(1, "a field it does not know")
+                .with(2, Value::list([Value::from(7u32)]))
+                .with(9, Record::new().with(1, [3u8; 16]));
+            let mut bytes = around[0].to_record().encode();
+            bytes.extend(unknown.encode());
+            bytes.extend(around[1].to_record().encode());
+            let frames = decode_frames(&bytes).unwrap();
+            assert_eq!(frames.len(), 3, "type {t}");
+            assert_eq!(frames[0], around[0]);
+            assert!(matches!(frames[1], Frame::Unknown(x) if x == t), "type {t}");
+            assert_eq!(frames[2], around[1]);
+        }
     }
 }

@@ -1,0 +1,242 @@
+```
+[cardinal: Patterns]
+[page: 1]
+[pattern]
+name: Tram Stop Mittens
+photo: 1
+about: Plain mittens with a thumb gusset.
+craft: Knitting
+size: Woman's medium: 20 cm round the hand, 26 cm long.
+needles: 3.5 mm dpns
+gauge: 20 sts and 30 rnds to 10 cm
+[material]
+what: Yarn DK
+amount: 100 g
+[material]
+what: waste yarn
+[material]
+what: stitch marker
+amount: 1
+[stitch]
+short: m1L
+means: lift the bar before the next st from front to back, knit it through the back.
+[stitch]
+short: m1R
+means: lift the bar from back to front, knit it through the front.
+[stitch]
+short: ssk
+means: slip 2 sts knitwise one at a time, knit them together through the back.
+[stitch]
+short: k2tog
+means: knit 2 together.
+[stitch]
+short: co
+means: cast on.
+[part: Right mitten cuff]
+[row]
+words: Cast on 40 sts, join in the round.
+count: 40 sts
+[repeat 16 times]
+[row]
+words: Work k1, p1 rib.
+[end repeat]
+[part: Right mitten hand and thumb gusset]
+[row]
+name: Rnd 1
+words: Knit.
+[row]
+name: Rnd 2
+words: K1, m1L, k1, m1R, k to end.
+count: 42 sts
+[row]
+name: Rnds 3 and 4
+words: Knit.
+[row]
+name: Rnd 5
+words: K1, m1L, k3, m1R, k to end.
+count: 44 sts
+[row]
+name: Rnds 6 and 7
+words: Knit.
+[row]
+name: Rnd 8
+words: K1, m1L, k5, m1R, k to end.
+count: 46 sts
+[row]
+name: Rnds 9 and 10
+words: Knit.
+[row]
+name: Rnd 11
+words: K1, m1L, k7, m1R, k to end.
+count: 48 sts
+[row]
+name: Rnds 12 and 13
+words: Knit.
+[page: 2]
+[row]
+name: Rnd 14
+words: K1, m1L, k9, m1R, k to end.
+count: 50 sts
+[row]
+name: Rnds 15 and 16
+words: Knit.
+[row]
+name: Rnd 17
+words: K1, put the next 11 sts on waste yarn, co 1 st, k to end.
+count: 40 sts
+[row]
+name: Rnds 18–32
+words: Knit.
+[part: Right mitten top]
+[row]
+name: Rnd 33
+words: *K1, ssk, k14, k2tog, k1; rep from * once more.
+count: 36 sts
+[row]
+name: Rnd 34
+words: Knit.
+[row]
+name: Rnd 35
+words: *K1, ssk, k12, k2tog, k1; rep from * once more.
+[row]
+name: Rnd 36
+words: Knit.
+[row]
+name: Rnd 37
+words: *K1, ssk, k10, k2tog, k1; rep from * once more.
+[row]
+name: Rnd 38
+words: Knit.
+[row]
+name: Rnd 39
+words: *K1, ssk, k8, k2tog, k1; rep from * once more.
+[row]
+name: Rnd 40
+words: Knit.
+count: 24 sts
+[row]
+name: Rnd 41
+words: *K1, ssk, k6, k2tog, k1; rep from * once more.
+count: 20 sts
+[row]
+words: Graft the front to the back.
+[part: Right mitten thumb]
+[row]
+words: Put the 11 sts back on the needles and pick up 1 st from the hand.
+count: 12 sts
+[repeat 14 times]
+[row]
+words: Knit.
+[end repeat]
+[row]
+name: Next rnd
+words: K2tog to end.
+count: 6 sts
+[row]
+words: Cut the yarn, draw it through the sts and fasten off.
+[part: Left mitten cuff]
+[row]
+words: Cast on 40 sts, join in the round.
+count: 40 sts
+[repeat 16 times]
+[row]
+words: Work k1, p1 rib.
+[end repeat]
+[part: Left mitten hand and thumb gusset]
+[row]
+name: Rnd 1
+words: Knit.
+[row]
+name: Rnd 2
+words: K to last 2 sts, m1L, k1, m1R, k1.
+count: 42 sts
+[row]
+name: Rnds 3 and 4
+words: Knit.
+[row]
+name: Rnd 5
+words: K to last 4 sts, m1L, k3, m1R, k1.
+count: 44 sts
+[row]
+name: Rnds 6 and 7
+words: Knit.
+[row]
+name: Rnd 8
+words: K to last 6 sts, m1L, k5, m1R, k1.
+count: 46 sts
+[row]
+name: Rnds 9 and 10
+words: Knit.
+[row]
+name: Rnd 11
+words: K to last 8 sts, m1L, k7, m1R, k1.
+count: 48 sts
+[row]
+name: Rnds 12 and 13
+words: Knit.
+[row]
+name: Rnd 14
+words: K to last 10 sts, m1L, k9, m1R, k1.
+count: 50 sts
+[row]
+name: Rnds 15 and 16
+words: Knit.
+[row]
+name: Rnd 17
+words: K to last 12 sts, put the next 11 sts on waste yarn, co 1 st, k1.
+count: 40 sts
+[row]
+name: Rnds 18–32
+words: Knit.
+[part: Left mitten top]
+[row]
+name: Rnd 33
+words: *K1, ssk, k14, k2tog, k1; rep from * once more.
+count: 36 sts
+[row]
+name: Rnd 34
+words: Knit.
+[row]
+name: Rnd 35
+words: *K1, ssk, k12, k2tog, k1; rep from * once more.
+[row]
+name: Rnd 36
+words: Knit.
+[row]
+name: Rnd 37
+words: *K1, ssk, k10, k2tog, k1; rep from * once more.
+[row]
+name: Rnd 38
+words: Knit.
+[row]
+name: Rnd 39
+words: *K1, ssk, k8, k2tog, k1; rep from * once more.
+[row]
+name: Rnd 40
+words: Knit.
+count: 24 sts
+[row]
+name: Rnd 41
+words: *K1, ssk, k6, k2tog, k1; rep from * once more.
+count: 20 sts
+[row]
+words: Graft the front to the back.
+[part: Left mitten thumb]
+[row]
+words: Put the 11 sts back on the needles and pick up 1 st from the hand.
+count: 12 sts
+[repeat 14 times]
+[row]
+words: Knit.
+[end repeat]
+[row]
+name: Next rnd
+words: K2tog to end.
+count: 6 sts
+[row]
+words: Cut the yarn, draw it through the sts and fasten off.
+[part: Making up]
+[row]
+words: Weave in all ends.
+[end]
+```

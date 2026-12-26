@@ -8,7 +8,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 
-use cardinal_crypto::{HybridPublicKey, SigningKey};
+use cardinal_crypto::{HybridPublicKey, KemPublicKey};
 
 /// The identity layer as the link sees it.
 pub trait PeerDirectory: Send + Sync + 'static {
@@ -18,25 +18,64 @@ pub trait PeerDirectory: Send + Sync + 'static {
     /// hosts (`link.md#keys`). `None` means "a stranger".
     fn link_key(&self, static_x25519: &[u8; 32]) -> Option<HybridPublicKey>;
 
-    /// Whether `signing_key` is effective in the log of `identity`, and that
-    /// log lists `static_x25519` as the key's link key
-    /// (`link.md#identity-binding`). The signature of the proof has already
-    /// been checked.
+    /// The link key to encapsulate to in answering an initiation from this
+    /// static key, asked once for each. Nothing shows who holds the X25519
+    /// half a log lists, so two logs may list one beside different ML-KEM
+    /// halves, and only the true one makes a session. A directory that
+    /// cannot tell them apart gives a different one each time.
+    fn link_key_to_answer(&self, static_x25519: &[u8; 32]) -> Option<HybridPublicKey> {
+        self.link_key(static_x25519)
+    }
+
+    /// Whether the key whose fingerprint is `key` is effective in the log
+    /// of `identity`, and that log lists as its link key the whole hybrid
+    /// key the session used: `static_x25519` as the X25519 half, and, where
+    /// the handshake encapsulated to an ML-KEM key of the peer, `kem` as
+    /// the ML-KEM half (`link.md#identity-binding`, D191). Where it
+    /// encapsulated to none (an invitation, the restore case), `kem` is
+    /// `None` and the claim rests on X25519.
     fn verify_device(
         &self,
         identity: &[u8; 32],
-        signing_key: &[u8; 32],
+        key: &[u8; 32],
         static_x25519: &[u8; 32],
+        kem: Option<&KemPublicKey>,
     ) -> bool;
+
+    /// The full link key of a device with this X25519 static key that a
+    /// log this device holds once listed and has since removed, its own
+    /// person's or a contact's: such a device is let finish the handshake
+    /// and make its claim, so that it can be sent the removal before the
+    /// session closes (`link.md#identity-binding`, D287). `None` for any
+    /// other.
+    fn removed_link_key(&self, static_x25519: &[u8; 32]) -> Option<HybridPublicKey> {
+        let _ = static_x25519;
+        None
+    }
+
+    /// Whether the key whose fingerprint is `key` was in the log of
+    /// `identity`, as this device holds it, with the whole hybrid key the
+    /// session used as its link key (as [`PeerDirectory::verify_device`]
+    /// checks), and that log has removed it (D287).
+    fn removed_device(
+        &self,
+        identity: &[u8; 32],
+        key: &[u8; 32],
+        static_x25519: &[u8; 32],
+        kem: Option<&KemPublicKey>,
+    ) -> bool {
+        let _ = (identity, key, static_x25519, kem);
+        false
+    }
 }
 
-/// This device's identity, for its `device proof` frames.
+/// This device's identity, for its `device claim` frames.
 #[derive(Clone)]
 pub struct LocalIdentity {
     /// Identity id.
     pub identity: [u8; 32],
-    /// This device's signing key.
-    pub signing_key: Arc<SigningKey>,
+    /// The fingerprint of this device's key.
+    pub signing_key: [u8; 32],
 }
 
 impl std::fmt::Debug for LocalIdentity {
@@ -50,9 +89,9 @@ impl std::fmt::Debug for LocalIdentity {
 /// What a session knows about the peer's identity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PeerIdentity {
-    /// Identity id from the peer's device proof.
+    /// Identity id from the peer's device claim.
     pub identity: [u8; 32],
-    /// The peer's device signing key.
+    /// The fingerprint of the peer's device key.
     pub signing_key: [u8; 32],
     /// `true` if [`PeerDirectory::verify_device`] confirmed the proof
     /// against the identity log. `false` if it was accepted provisionally
@@ -71,7 +110,8 @@ pub struct ExpectedPeer {
     /// invitation's `for` field, or the inviter identity on the invitee's
     /// side).
     pub identity: Option<[u8; 32]>,
-    /// If set, the peer's device proof must use this signing key (pairing).
+    /// If set, the peer's device claim must name this key, by fingerprint
+    /// (pairing).
     pub signing_key: Option<[u8; 32]>,
     /// If set, the peer must present no identity (an empty device proof).
     pub no_identity: bool,
@@ -138,14 +178,13 @@ impl PeerDirectory for MemoryDirectory {
     fn verify_device(
         &self,
         identity: &[u8; 32],
-        signing_key: &[u8; 32],
+        key: &[u8; 32],
         static_x25519: &[u8; 32],
+        kem: Option<&KemPublicKey>,
     ) -> bool {
-        self.inner.read().expect("lock").devices.contains(&(
-            *identity,
-            *signing_key,
-            *static_x25519,
-        ))
+        let g = self.inner.read().expect("lock");
+        g.devices.contains(&(*identity, *key, *static_x25519))
+            && kem.is_none_or(|k| g.peers.get(static_x25519).is_some_and(|l| l.kem() == k))
     }
 }
 

@@ -149,10 +149,12 @@ class Dev:
         self.ip = net.plug(self.ns, router, last)
         self.env = dict(
             os.environ,
-            CARDINAL_HOME=self.home,
-            CARDINAL_SOCKET=f"{SOCKETS}/{name}.sock",
-            CARDINAL_LOG="info,cardinald=debug",
-            CARDINAL_TEST_POWER_SUPPLIES="/nothing/here",
+            CARDINAL2_HOME=self.home,
+            CARDINAL2_SOCKET=f"{SOCKETS}/{name}.sock",
+            CARDINAL2_LOG="info,cardinald=debug",
+            CARDINAL2_TEST_POWER_SUPPLIES="/nothing/here",
+            # no lab device asks the desktop keyring (D147)
+            CARDINAL2_SECRETS="files",
         )
         self.child = None
 
@@ -193,7 +195,7 @@ class Dev:
         """One request over the local interface, as a window makes it."""
         with socket.socket(socket.AF_UNIX) as s:
             s.settimeout(30)
-            s.connect(self.env["CARDINAL_SOCKET"])
+            s.connect(self.env["CARDINAL2_SOCKET"])
             s.sendall((json.dumps(req) + "\n").encode())
             return json.loads(s.makefile().readline())
 
@@ -399,7 +401,7 @@ def talk(a, b, frames=250):
     lines = {}
     for d in (a, b):
         s = socket.socket(socket.AF_UNIX)
-        s.connect(d.env["CARDINAL_SOCKET"])
+        s.connect(d.env["CARDINAL2_SOCKET"])
         s.sendall(b'{"cmd": "call-media"}\n')
         lines[d.name] = s
 
@@ -567,7 +569,7 @@ def mapped():
     him = Dev(net, "cousin", "dan-home", 4)
     for d in (laptop, him):
         # named once held this long, not ten minutes
-        d.env["CARDINAL_TEST_HOLD_SECS"] = "3"
+        d.env["CARDINAL2_TEST_HOLD_SECS"] = "3"
     laptop.start()
     laptop.cli("init", "--yes", "--name", "Daniel")
     # D76: only on a network Daniel said is his is the router asked.
@@ -629,7 +631,7 @@ def unmarked():
     pcp = subprocess.Popen(["ip", "netns", "exec", "cousin-home", "python3", "-I", "-c",
                             PCP_ROUTER, "198.51.101.10"], stdout=pcp_log, stderr=pcp_log)
     laptop = Dev(net, "carbonite", "cousin-home", 3)
-    laptop.env["CARDINAL_TEST_HOLD_SECS"] = "3"
+    laptop.env["CARDINAL2_TEST_HOLD_SECS"] = "3"
     laptop.start()
     laptop.cli("init", "--yes", "--name", "Daniel")
     time.sleep(15)

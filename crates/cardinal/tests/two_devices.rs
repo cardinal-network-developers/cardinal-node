@@ -4,7 +4,7 @@
 //! binary and the real FUSE mounts.
 //!
 //! Skipped (with a message) when `/dev/fuse` or `fusermount3` is missing.
-//! `CARDINAL_TEST_BIG_MB` sets the size of the large-file step (default
+//! `CARDINAL2_TEST_BIG_MB` sets the size of the large-file step (default
 //! 500; 0 skips it).
 
 mod common;
@@ -36,7 +36,7 @@ fn two_devices() {
     b.wait_mounted();
     // Pairing in makes a store, as `init` does: each says which format it is.
     for d in [&a, &b] {
-        assert_eq!(std::fs::read(d.home.join("format")).unwrap(), b"2\n");
+        assert_eq!(std::fs::read(d.home.join("format")).unwrap(), b"3\n");
     }
     let devs = a.status()["devices"].clone();
     assert_eq!(devs.as_array().unwrap().len(), 2, "{devs}");
@@ -214,7 +214,7 @@ fn two_devices() {
     });
 
     // A large file.
-    let mb: u64 = std::env::var("CARDINAL_TEST_BIG_MB")
+    let mb: u64 = std::env::var("CARDINAL2_TEST_BIG_MB")
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(500);

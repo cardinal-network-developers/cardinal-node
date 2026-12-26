@@ -5,10 +5,10 @@
 //!
 //! That is exactly what `apps.md#what-the-application-sees` says an
 //! application never sees, so it is behind a grant the person makes on this
-//! device: off until they turn it on (`cardinal inspect on`), for a time they
+//! device: off until they turn it on (`cardinal2 inspect on`), for a time they
 //! choose, and only for whoever holds the token that turning it on printed.
 //! The grant lives in this service's memory alone: it is never written down,
-//! a restart ends it, and `cardinal inspect off` ends it at once. Nothing
+//! a restart ends it, and `cardinal2 inspect off` ends it at once. Nothing
 //! here writes anything, and no private key leaves the service: an epoch
 //! key, a blob key, a secret node's value, a reach node's presence secret
 //! or an invitation's secret is shown
@@ -104,8 +104,8 @@ impl Inspection {
     pub fn check(&self, token: Option<&Reference>) -> anyhow::Result<()> {
         let off = || {
             anyhow::anyhow!(
-                "inspection is off on this device: its person turns it on with \
-                 `cardinal inspect on`, which gives the token"
+                "inspection is off on this device: its person turns it on, which gives the \
+                 token"
             )
         };
         let mut g = self.lock();
@@ -238,9 +238,9 @@ pub(crate) fn label_of(core: &Core, id: &SpaceId, sp: Option<&Space>) -> Option<
         if let Some(c) = account::contacts(st).into_iter().find(|c| c.space == *id) {
             return Some(c.petname);
         }
-        if let Some(s) = account::spaces(st).into_iter().find(|s| s.space == *id) {
-            if !s.name.is_empty() {
-                return Some(s.name);
+        if let Some(name) = account::space_names(acc).remove(id) {
+            if !name.is_empty() {
+                return Some(name);
             }
         }
     }

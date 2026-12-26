@@ -1,0 +1,186 @@
+{
+ "mood": {
+  "colour": "#12723a",
+  "second": "#ffd84a",
+  "paper": "second",
+  "titles": "round",
+  "words": "round",
+  "corners": "round",
+  "air": "easy"
+ },
+ "home": {
+  "column": [
+   {
+    "row": [
+     {
+      "space": "name",
+      "as": "display",
+      "grow": true
+     },
+     {
+      "progress": "got",
+      "of": "item",
+      "as": "left",
+      "size": "title"
+     }
+    ],
+    "pad": [
+     3,
+     4,
+     2,
+     4
+    ],
+    "align": "centre",
+    "gap": 3,
+    "wrap": true,
+    "wide": {
+     "pad": [
+      5,
+      6,
+      3,
+      6
+     ]
+    }
+   },
+   {
+    "each": "item",
+    "group": "aisle",
+    "gap": 0,
+    "groupGap": 3,
+    "pad": [
+     1,
+     2
+    ],
+    "wide": {
+     "side": true,
+     "pad": [
+      2,
+      5
+     ]
+    },
+    "card": {
+     "pad": [
+      0,
+      2,
+      2,
+      2
+     ]
+    },
+    "head": {
+     "row": [
+      {
+       "column": [
+        {
+         "group": true,
+         "as": "heading"
+        }
+       ],
+       "fill": "strong",
+       "pad": [
+        2,
+        4
+       ],
+       "wide": {
+        "pad": [
+         2,
+         3
+        ]
+       }
+      }
+     ],
+     "pad": [
+      0,
+      0,
+      1,
+      0
+     ]
+    },
+    "show": {
+     "when": "got",
+     "show": {
+      "row": [
+       {
+        "text": "what",
+        "as": "body",
+        "strike": "got",
+        "ink": "soft",
+        "grow": true
+       },
+       {
+        "tick": "got",
+        "size": 2
+       }
+      ],
+      "gap": 3,
+      "pad": [
+       2,
+       0
+      ],
+      "align": "centre",
+      "line": "above"
+     },
+     "else": {
+      "row": [
+       {
+        "column": [
+         {
+          "text": "what",
+          "as": "title"
+         },
+         {
+          "row": [
+           {
+            "text": "amount",
+            "as": "heading"
+           },
+           {
+            "text": "for",
+            "before": "for ",
+            "as": "body"
+           }
+          ],
+          "gap": 2,
+          "wrap": true,
+          "align": "centre",
+          "wide": {
+           "column": [
+            {
+             "text": "amount",
+             "as": "heading"
+            },
+            {
+             "text": "for",
+             "before": "for ",
+             "as": "body"
+            }
+           ],
+           "gap": 0,
+           "align": "start",
+           "wrap": false
+          }
+         }
+        ],
+        "gap": 0,
+        "grow": true
+       },
+       {
+        "tick": "got",
+        "size": 3
+       }
+      ],
+      "gap": 3,
+      "pad": [
+       3,
+       0
+      ],
+      "align": "centre",
+      "line": "above"
+     }
+    },
+    "done": "got",
+    "then": "away"
+   }
+  ]
+ },
+ "add": "bar"
+}

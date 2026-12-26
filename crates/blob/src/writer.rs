@@ -29,12 +29,21 @@ pub struct WriteStats {
     pub new_bytes: u64,
 }
 
-/// Chunk references of earlier versions of a file, by plaintext hash, so
-/// that after an epoch rotation unchanged chunks keep their old reference
-/// instead of being re-encrypted (`blobs.md#encryption`).
+/// Chunk references of earlier versions of a file, so that after an epoch
+/// rotation unchanged chunks keep their old reference instead of being
+/// encrypted again (`blobs.md#encryption`).
+///
+/// Chunks are known by their plaintext ([`add_blob`](Self::add_blob),
+/// which reads all of an earlier version), or by their key alone
+/// ([`add_keys_of`](Self::add_keys_of), which reads only its indexes):
+/// a chunk's key is `BLAKE3.keyed_hash(secret, m)`, so a chunk whose key
+/// under one of the secrets given is an earlier chunk's key, and whose
+/// length is that chunk's, has its plaintext.
 #[derive(Clone, Default)]
 pub struct ReuseMap {
     map: HashMap<[u8; 32], IndexEntry>,
+    keys: HashMap<[u8; 32], IndexEntry>,
+    secrets: Vec<ConvergenceSecret>,
 }
 
 impl ReuseMap {
@@ -63,24 +72,56 @@ impl ReuseMap {
         })
     }
 
+    /// Adds every chunk of an existing blob by its key, reading only its
+    /// indexes: a chunk is then known again by its key under one of the
+    /// [secrets](Self::add_secret), tried in the order given. What it
+    /// read before an index could not be had stays added.
+    pub fn add_keys_of<S: ObjectStore, F: Fetch + ?Sized>(
+        &mut self,
+        store: S,
+        fetch: &F,
+        reference: BlobRef,
+    ) -> Result<(), BlobError> {
+        let mut reader = BlobReader::new(store, fetch, reference);
+        reader.for_each_entry(|entry, chunk| {
+            if chunk {
+                self.keys.insert(entry.key, *entry);
+            }
+        })
+    }
+
+    /// A secret the chunks [added by key](Self::add_keys_of) may have
+    /// been made under. The current epoch's first is cheapest: a chunk
+    /// found under it is not encrypted again either.
+    pub fn add_secret(&mut self, secret: ConvergenceSecret) {
+        self.secrets.push(secret);
+    }
+
     /// Number of chunks known.
     pub fn len(&self) -> usize {
-        self.map.len()
+        self.map.len() + self.keys.len()
     }
 
     /// Whether no chunks are known.
     pub fn is_empty(&self) -> bool {
-        self.map.is_empty()
+        self.map.is_empty() && self.keys.is_empty()
     }
 
     fn get(&self, plaintext: &[u8]) -> Option<IndexEntry> {
-        if self.map.is_empty() {
+        let len = plaintext.len() as u64;
+        if !self.map.is_empty() {
+            let by_text = self.map.get(blake3::hash(plaintext).as_bytes());
+            if let Some(e) = by_text.filter(|e| e.len == len) {
+                return Some(*e);
+            }
+        }
+        if self.keys.is_empty() {
             return None;
         }
-        self.map
-            .get(blake3::hash(plaintext).as_bytes())
-            .filter(|e| e.len == plaintext.len() as u64)
-            .copied()
+        self.secrets.iter().find_map(|s| {
+            let e = self.keys.get(&s.key_of(plaintext))?;
+            (e.len == len).then_some(*e)
+        })
     }
 }
 

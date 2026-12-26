@@ -42,8 +42,8 @@ impl Inspection {
     pub fn check_by_name(&self, token: Option<&str>) -> anyhow::Result<()> {
         let off = || {
             anyhow::anyhow!(
-                "inspection is off on this device: its person turns it on with \
-                 `cardinal inspect on`, which gives the token"
+                "inspection is off on this device: its person turns it on, which gives the \
+                 token"
             )
         };
         let mut g = self.lock();

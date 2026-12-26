@@ -79,7 +79,7 @@ fn slow_source_sends_once() {
 
     // Alpha sends 1 MiB per 80 ms, to everyone together.
     a.env
-        .push(("CARDINAL_TEST_BLOB_DELAY_MS".into(), "80".into()));
+        .push(("CARDINAL2_TEST_BLOB_DELAY_MS".into(), "80".into()));
     a.start();
     let out = a.cli(&["init", "--yes", "--name", "alpha"]);
     assert!(out.contains("Set up"), "{out}");

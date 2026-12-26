@@ -10,7 +10,7 @@ mod common;
 
 use common::*;
 
-/// The 24 words `cardinal init` printed, in order ("  1. word   9. ...").
+/// The 24 words `cardinal2 init` printed, in order ("  1. word   9. ...").
 fn words_from(init: &str) -> Vec<String> {
     let mut words = vec![String::new(); 24];
     for line in init.lines() {

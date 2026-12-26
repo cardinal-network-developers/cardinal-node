@@ -11,6 +11,10 @@ members = [
     "crates/contact",
     "crates/update",
     "crates/interface",
+    "crates/look",
+    "crates/import",
+    "crates/photo",
+    "crates/opens",
     "crates/cardinald",
     "crates/cardinal",
     "crates/cardinal-calendar",
@@ -18,7 +22,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.31"
+version = "0.2.5-trial.7"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT OR Apache-2.0"
@@ -42,6 +46,14 @@ opt-level = 2
 opt-level = 2
 [profile.dev.package.cardinal-sync]
 opt-level = 2
+# its tests draw a hundred thousand screens
+[profile.dev.package.cardinal-look]
+opt-level = 2
+# theirs lay long texts beside each other, and even the light of photos
+[profile.dev.package.cardinal-import]
+opt-level = 2
+[profile.dev.package.cardinal-opens]
+opt-level = 2
 
 [workspace.dependencies]
 # Internal crates.
@@ -55,6 +67,9 @@ cardinal-link = { path = "crates/link" }
 cardinal-contact = { path = "crates/contact" }
 cardinal-update = { path = "crates/update" }
 cardinal-interface = { path = "crates/interface" }
+cardinal-look = { path = "crates/look" }
+cardinal-import = { path = "crates/import" }
+cardinal-photo = { path = "crates/photo" }
 
 # Cryptography (RustCrypto, dalek, BLAKE3 team, Zcash Foundation).
 blake3 = { version = "1.8", features = ["zeroize"] }
@@ -62,8 +77,13 @@ curve25519-dalek = { version = "5.0", features = ["zeroize"] }
 x25519-dalek = { version = "3.0", features = ["static_secrets", "zeroize"] }
 ed25519-zebra = "5.0"
 ml-kem = { version = "0.3", default-features = false, features = ["zeroize", "hazmat"] }
+# The identity suite's signatures (D183-D185, D195): RustCrypto's, pinned,
+# measured in night build 2026-12-03.3 (proposals/pq-signatures.md).
+ml-dsa = { version = "=0.1.2", default-features = false, features = ["alloc", "zeroize"] }
+slh-dsa = { version = "=0.2.0", features = ["zeroize"] }
 chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc"] }
 sha2 = { version = "0.11", default-features = false }
+hmac = { version = "0.13", default-features = false }
 getrandom = "0.4"
 subtle = "2.6"
 zeroize = { version = "1.8", features = ["zeroize_derive"] }

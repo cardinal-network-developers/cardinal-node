@@ -38,7 +38,7 @@ fn one(n: u8) -> One {
     let (space, genesis) = Space::create(
         Profile::FILES,
         &log,
-        &device.signing,
+        &device.space,
         &[encryption.public_key()],
         None,
     )
@@ -56,7 +56,7 @@ impl One {
     fn write(&mut self, ops: Vec<SpaceOp>) -> EntryId {
         let (id, _) = self
             .space
-            .write_entry(&self.log, &self.device.signing, ops, None)
+            .write_entry(&self.log, &self.device.space, ops, None)
             .unwrap();
         id
     }
@@ -137,7 +137,9 @@ fn record_of(space: &Space, id: &NodeId) -> Record {
 }
 
 /// The example of the specification: one entry makes a folder under the
-/// root and a file in that folder.
+/// root and a file in that folder. The example's first `create` has no
+/// field 4; written so it is an op nobody defined (D197), so here it has
+/// empty fields.
 #[test]
 fn the_folder_and_the_file_in_it() {
     let mut p = one(71);
@@ -148,7 +150,8 @@ fn the_folder_and_the_file_in_it() {
                 .with(0, 32u32)
                 .with(1, 1u32)
                 .with(2, ROOT)
-                .with(3, "Trip"),
+                .with(3, "Trip")
+                .with(4, Record::new()),
         ),
         SpaceOp::from_record(
             Record::new()
@@ -525,7 +528,7 @@ fn a_delete_yields_to_work_on_what_an_earlier_op_put_there() {
         }
         let (concurrent, _) = p
             .space
-            .write_concurrent(&p.log, &p.device.signing, &written, vec![edit], None)
+            .write_concurrent(&p.log, &p.device.space, &written, vec![edit], None)
             .unwrap();
         assert!(p.space.state().is_accepted(&concurrent));
         // G stays, flagged; so do Photos and the file, which were touched;
@@ -586,7 +589,7 @@ fn a_rotation_carried_with_ops_does_not_move_them() {
     let recipients = [p.enc.public_key()];
     let (id, _, _) = p
         .space
-        .rotate_entry(&p.log, &p.device.signing, &recipients, ops, None)
+        .rotate_entry(&p.log, &p.device.space, &recipients, ops, None)
         .unwrap();
     let entry = p.space.entry(&id).unwrap();
     assert!(entry.starts_epoch());
@@ -619,7 +622,7 @@ fn a_delete_whose_past_stops_earlier_than_the_one_before_it() {
             .space
             .write_concurrent(
                 &p.log,
-                &p.device.signing,
+                &p.device.space,
                 &[beside],
                 vec![SpaceOp::delete(f)],
                 None,

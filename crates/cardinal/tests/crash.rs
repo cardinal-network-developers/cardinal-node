@@ -42,7 +42,7 @@ fn what_an_application_flushed_survives_a_kill() {
     wait("the flushed file is back", 30, || {
         read(&a.p("drafts/letter.txt")).as_deref() == Some("flushed before the crash")
     });
-    assert!(a.log().contains("taking up 1 flushed files"), "{}", a.log());
+    assert!(a.log().contains("taking up 1 files"), "{}", a.log());
     // and it is committed, not only staged again
     wait("it is committed", 30, || {
         a.status()["pending_changes"] == false
@@ -54,6 +54,91 @@ fn what_an_application_flushed_survives_a_kill() {
         read(&a.p("drafts/letter.txt")).as_deref(),
         Some("flushed before the crash")
     );
+}
+
+/// Review of 2026-12-21, finding 3: what was written and never flushed was
+/// deleted at the start after a kill, though it was whole on the disk.
+#[test]
+fn what_nobody_flushed_is_not_deleted_after_a_kill() {
+    use std::os::unix::fs::PermissionsExt;
+    if !fuse_available() {
+        eprintln!("no FUSE here; skipped");
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let mut a = Dev::new(root.path(), "ana", free_port());
+    a.start();
+    a.cli(&["init", "--yes", "--name", "ana"]);
+    a.wait_mounted();
+    std::fs::write(a.p("letter.txt"), "Dear Bo, all of it").unwrap();
+    a.cli(&["flush"]);
+    // Killed well inside the 200 ms the folder waits to commit: a new file
+    // is where it was, as on any disk; an edit, which may be cut short, is
+    // beside the file it was to change.
+    std::fs::write(a.p("new.txt"), "written").unwrap();
+    std::fs::write(a.p("letter.txt"), "Dear B").unwrap();
+    let mut gone = std::fs::File::create(a.p("gone.txt")).unwrap();
+    gone.write_all(b"deleted while it was open").unwrap();
+    std::fs::remove_file(a.p("gone.txt")).unwrap();
+    kill(&mut a);
+    drop(gone);
+    a.start();
+    a.wait_mounted();
+    let shows = |a: &Dev| {
+        let mut names: Vec<String> = std::fs::read_dir(&a.mount)
+            .map(|rd| rd.flatten())
+            .map(|rd| rd.map(|e| e.file_name().to_string_lossy().into_owned()))
+            .map(|names| names.collect())
+            .unwrap_or_default();
+        names.sort();
+        names
+    };
+    let want = ["letter (recovered).txt", "letter.txt", "new.txt"];
+    wait("all of it is there", 30, || shows(&a) == want);
+    assert_eq!(read(&a.p("new.txt")).as_deref(), Some("written"));
+    assert_eq!(
+        read(&a.p("letter.txt")).as_deref(),
+        Some("Dear Bo, all of it")
+    );
+    assert_eq!(
+        read(&a.p("letter (recovered).txt")).as_deref(),
+        Some("Dear B")
+    );
+    let v = a.status();
+    assert_eq!(v["recovered_files"], 1, "the person is told");
+    assert!(a.cli(&["status"]).contains("(recovered)"));
+    wait("it is saved", 30, || a.status()["pending_changes"] == false);
+
+    // Saving fails for a while, as on a full disk; what is written
+    // meanwhile waits, and outlives a kill, as whole as it was.
+    let tmp = a.home.join("blobs").join("tmp");
+    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o555)).unwrap();
+    std::fs::write(a.p("thesis.odt"), vec![b'x'; 100_000]).unwrap();
+    std::fs::write(a.p("new.txt"), vec![b'y'; 100_000]).unwrap();
+    wait("a commit fails", 20, || {
+        a.log().contains("cannot save changes")
+    });
+    let flushed = |a: &Dev| {
+        let rd = std::fs::read_dir(a.home.join("staging")).unwrap().flatten();
+        rd.filter_map(|e| read(&e.path()))
+            .filter(|place| place.contains("\"flushed\":true"))
+            .count()
+    };
+    wait("both are flushed while they wait", 20, || flushed(&a) == 2);
+    kill(&mut a);
+    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+    a.start();
+    a.wait_mounted();
+    for (name, byte) in [("thesis.odt", b'x'), ("new.txt", b'y')] {
+        wait("it is there", 30, || {
+            std::fs::read(a.p(name)).is_ok_and(|b| b == vec![byte; 100_000])
+        });
+    }
+    assert_eq!(a.status()["recovered_files"], 0);
+    wait("it is saved", 30, || a.status()["pending_changes"] == false);
+    wait("nothing is left waiting", 30, || {
+        std::fs::read_dir(a.home.join("staging")).is_ok_and(|rd| rd.count() == 0)
+    });
 }
 
 #[test]
@@ -148,4 +233,69 @@ fn an_edit_taken_up_after_a_crash_keeps_one_made_elsewhere_meanwhile() {
         let want = vec!["alpha's edit".to_owned(), "beta's edit".to_owned()];
         versions(&a) == want && versions(&b) == want
     });
+}
+
+/// The logs of a device's spaces, with their lengths.
+fn logs(d: &Dev) -> Vec<(std::path::PathBuf, u64)> {
+    let spaces = std::fs::read_dir(d.home.join("spaces")).unwrap().flatten();
+    let logs = spaces.map(|s| s.path().join("entries.log"));
+    logs.filter_map(|p| Some((p.clone(), std::fs::metadata(&p).ok()?.len())))
+        .collect()
+}
+
+/// Review of 2026-12-21, finding 18: a wrong length in the middle of a
+/// space's log cut off every entry after it, and with them files that no
+/// other device had yet.
+#[test]
+fn damage_in_a_log_costs_no_other_entry() {
+    if !fuse_available() {
+        eprintln!("no FUSE here; skipped");
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let mut a = Dev::new(root.path(), "alpha", free_port());
+    let mut b = Dev::new(root.path(), "beta", free_port());
+    a.start();
+    a.cli(&["init", "--yes", "--name", "alpha"]);
+    a.wait_mounted();
+    b.start();
+    pair(&a, &b);
+    b.wait_mounted();
+    let both_have = |a: &Dev, b: &Dev, name: &str| {
+        wait(&format!("both have {name}"), 60, || {
+            [a, b].iter().all(|d| read(&d.p(name)).is_some())
+        });
+    };
+    std::fs::write(a.p("before.txt"), "before").unwrap();
+    both_have(&a, &b, "before.txt");
+    let before = logs(&a);
+    std::fs::write(a.p("both.txt"), "both").unwrap();
+    both_have(&a, &b, "both.txt");
+    b.stop();
+    for n in 0..3 {
+        std::fs::write(a.p(&format!("here{n}.txt")), "only here").unwrap();
+        a.cli(&["flush"]);
+    }
+    a.stop();
+    // the entry of both.txt, which beta has
+    let mut damaged = 0;
+    for (path, now) in logs(&a) {
+        let Some((_, was)) = before.iter().find(|(p, was)| *p == path && *was < now) else {
+            continue;
+        };
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[*was as usize + 3] ^= 0x40;
+        std::fs::write(&path, &bytes).unwrap();
+        damaged += 1;
+        println!("{} damaged at {was} of {now}", path.display());
+    }
+    assert!(damaged > 0);
+    a.start();
+    b.start();
+    a.wait_mounted();
+    b.wait_mounted();
+    for name in ["both.txt", "here0.txt", "here1.txt", "here2.txt"] {
+        both_have(&a, &b, name);
+    }
+    assert!(a.log().contains("is damaged"), "{}", a.log());
 }

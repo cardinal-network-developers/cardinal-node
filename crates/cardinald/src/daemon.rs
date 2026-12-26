@@ -25,6 +25,7 @@ use crate::core::{short, Core, Ingested};
 use crate::directory::Directory;
 use crate::keys::Keys;
 use crate::net::{self, Access};
+use crate::order;
 use crate::paths::{write_private, Paths};
 
 /// Who a session's peer is.
@@ -40,6 +41,14 @@ pub enum PeerKind {
     Restoring,
     /// The same device after it did.
     Proven,
+    /// The same, where the root key is of someone this person's device
+    /// stores for (`returning.rs`), until it is in their log: from then on
+    /// it is a device of theirs as any.
+    Returning([u8; 32]),
+    /// A new device of a contact's in the first session of the code this
+    /// person showed them (`helped.rs`, D341), which proved their root key:
+    /// their identity log to read, and nothing else.
+    Helped([u8; 32]),
     /// A device of someone this person has a relationship with (their
     /// identity, and the device's signing key).
     Contact([u8; 32], KeyId),
@@ -49,8 +58,10 @@ pub enum PeerKind {
     /// there is one.
     Inviting([u8; 32], Option<SpaceId>),
     /// A session opened with a delivery token, by someone this device need
-    /// not know (`hosts.md#delivery-tokens`).
-    Token(crate::mailbox::Token),
+    /// not know (`hosts.md#delivery-tokens`), and who its device proof says
+    /// asks, where it carries one: what the token's space is served by
+    /// (D150, [`Core::token_member`](crate::core::Core::token_member)).
+    Token(crate::mailbox::Token, Option<crate::core::Asker>),
     /// Anyone else.
     Stranger,
 }
@@ -185,6 +196,8 @@ pub enum PairState {
     Showing {
         /// The code.
         code: String,
+        /// Where its pairing socket listens, as `pair-show` gave them.
+        addrs: Vec<String>,
     },
     /// Paired with an admin device; waiting for its identity log.
     Joining {
@@ -194,8 +207,10 @@ pub enum PairState {
         admin_static: [u8; 32],
         /// Its name.
         admin_name: String,
-        /// Its signing key.
-        admin_key: [u8; 32],
+        /// The fingerprint of its key, where known: a host restored from
+        /// names it; an admin device paired with names it in the session's
+        /// device claim, since pairing carries no key (D201).
+        admin_key: Option<[u8; 32]>,
         /// Its link endpoint, as it told us (the IP may be unspecified).
         admin_addr: Option<SocketAddr>,
         /// The power this device joins at, as the admin device named it
@@ -245,6 +260,9 @@ pub struct Progress {
     pub last_error: Option<String>,
 }
 
+/// A space key refused by its suite, told of: identity, device key, suite.
+pub type KeyRefused = ([u8; 32], [u8; 32], [u8; 32]);
+
 /// The daemon.
 pub struct Daemon {
     /// Paths.
@@ -260,6 +278,8 @@ pub struct Daemon {
     pub endpoint: Endpoint,
     /// The link's view of the identity log.
     pub directory: Arc<Directory>,
+    /// Held while that view is read from the core and written.
+    directory_turn: Mutex<()>,
     /// The tokio runtime.
     pub rt: tokio::runtime::Handle,
     sessions: Mutex<HashMap<[u8; 32], Conn>>,
@@ -275,6 +295,10 @@ pub struct Daemon {
     /// (`unreadable.rs`).
     pub unreadable: crate::unreadable::Unreadables,
     pub(crate) connecting: Mutex<HashSet<KeyId>>,
+    /// The spaces with an epoch this device cannot open, for which it is
+    /// bringing its person's own log up to date before it takes itself to
+    /// be locked out (`locked_out.rs`).
+    pub(crate) own_log_asked: Mutex<HashSet<Label>>,
     /// Bumped on every change to the identity or a space.
     pub changed: watch::Sender<u64>,
     /// What a `watch` tells beside `changed`, as it happens ([`Daemon::tell`]).
@@ -282,27 +306,56 @@ pub struct Daemon {
     /// The windows watching now, and what was told while none was, kept for
     /// the next one (`interface.md`, Watching): in memory only.
     told: Mutex<Kept>,
+    /// Invitations this device refused, silently, because whoever used
+    /// them is contested or frozen: whom, and what the person is shown
+    /// (`contact.md#accepting`, D139). In memory, the latest few, until an
+    /// event can carry them.
+    pub refused_invitations: Mutex<std::collections::VecDeque<([u8; 32], String)>>,
+    /// The codes on show that help a contact come back (`helped.rs`).
+    pub(crate) helping: Mutex<Vec<crate::helped::Help>>,
+    /// The sessions such codes were used in, through a host (D343).
+    pub(crate) helping_now: Mutex<crate::helped::Using>,
+    /// How many such codes are being made: a token noted then is not shown
+    /// yet, and has not ended either.
+    pub(crate) help_being_made: std::sync::atomic::AtomicUsize,
+    /// The contacts' devices asked for what they keep of an account this
+    /// person had before ([`crate::old`]).
+    pub(crate) old_asked: crate::old::Asked,
+    /// Invitations a contact sent as a message to move a relationship, by
+    /// secret, and when this device last tried to use one while it runs
+    /// (D206).
+    pub moves_tried: Mutex<HashMap<[u8; 16], std::time::Instant>>,
+    /// Space keys refused by their suites that whoever watches was told of
+    /// while the service runs (event 6, D206): identity, device key, suite.
+    pub keys_refused_told: Mutex<std::collections::HashSet<KeyRefused>>,
     /// News waiting to be passed on.
     pub news: Mutex<crate::news::Waiting>,
     /// Static keys of restore sessions that proved the root key.
-    proven: Mutex<HashSet<[u8; 32]>>,
+    proven: Mutex<HashMap<[u8; 32], [u8; 32]>>,
     /// The recovery helper of a recovery through guardians under way on
     /// this new device (`helper.rs`).
     pub helper: Mutex<Option<Arc<crate::helper::Helper>>>,
     /// The services of this person's personas this device acts as
     /// (`helper.rs`), by persona id.
     pub personas: Mutex<HashMap<[u8; 32], Arc<crate::helper::Helper>>>,
+    /// The pictures this person's contacts give (`cards.rs`).
+    pub cards: crate::cards::Cards,
     saving_book: Mutex<()>,
     /// Rendezvous and relay, as a device and as a host.
     pub rendezvous: crate::rendezvous::Rendezvous,
     /// The known paths to trusted contacts' devices (D86).
     pub known: crate::known::Known,
+    /// What the host names in endpoints this device dials resolve to.
+    pub names: crate::resolved::Names,
     /// The trusted contacts' devices kept in touch with (`sync.md#neighbours`).
     pub neighbours: crate::neighbours::Neighbours,
     /// What this device, as a host, holds for its owner.
     pub mailbox: crate::mailbox::Mailbox,
     /// Pairing.
     pub pairing: Mutex<PairState>,
+    /// The code on show, by the number its showing was given, and how to
+    /// end it (D315): taken only with `pairing` held, after it.
+    pub shown: Mutex<Option<crate::pair::OnShow>>,
     /// The call under way.
     pub call: Mutex<Option<crate::calls::Call>>,
     /// How the last call here ended, for whoever looks after it has gone.
@@ -315,26 +368,40 @@ pub struct Daemon {
     pub outside: Mutex<crate::outside::Outside>,
     /// The group calls this device is on or carries, by call.
     pub group_calls: Mutex<HashMap<[u8; 16], crate::calls::Group>>,
+    /// This device's call keys on group calls of space suite 2 it left
+    /// lately, with when it last sent a statement: one taken up again
+    /// within 10 seconds keeps its key (`calls.md#call-keys`).
+    pub call_keys_left: Mutex<HashMap<[u8; 16], (crate::callkeys::OwnKeys, std::time::Instant)>>,
     /// The group calls this device rang for lately, or its person made.
     pub rung_calls: Mutex<std::collections::VecDeque<[u8; 16]>>,
+    /// The calls this device was told lately had ended, whose `ring` may
+    /// come after.
+    pub ended_calls: Mutex<crate::calls::Ended>,
     /// The group calls whose ring this device passed on lately.
     pub passed_rings: Mutex<std::collections::VecDeque<[u8; 16]>>,
     /// A `ring` in a group offered to this person that came before the
     /// offer, or before the group opened: the last from each contact, kept
-    /// for no longer than a call rings (`profiles.md#calls-guidance`).
+    /// for no longer than a call rings (`calls.md#someone-only-offered-the-group`).
     pub kept_rings: Mutex<HashMap<[u8; 32], crate::calls::Kept>>,
     /// A group's `ring` from the person this device is on a call between
     /// two with, waiting for that call to end: only the last, by how many
-    /// came before it (`profiles.md#calls-guidance`, "A ring that comes
+    /// came before it (`calls.md#a-ring-that-comes-before-a-call-has-ended`, "A ring that comes
     /// before a call has ended").
     pub after_call: Mutex<crate::calls::AfterCall>,
     /// Whether this device can help others now (`conditions.rs`).
     pub conditions: crate::conditions::Conditions,
+    /// Whether this service goes on once its person logs out (`stays.rs`).
+    pub stays: crate::stays::Stays,
     /// When each contact rang lately, so they can ring only so often.
     pub rang: Mutex<HashMap<[u8; 32], std::collections::VecDeque<Instant>>>,
     /// What this device lacks of each set, which peers hold it and which
     /// is being asked, so `want`s spread across peers (`sync.md#fetching-objects`).
     pub spread: Mutex<cardinal_sync::Spread<[u8; 32]>>,
+    /// Told when something asked for came, or is to be asked for again.
+    pub spread_moved: tokio::sync::Notify,
+    /// Tests: fetches held up, and made to fail.
+    #[cfg(test)]
+    pub(crate) fetch_trouble: crate::net::FetchTrouble,
     /// The exchanges open, for stripes and what waits on a push, and the
     /// devices seen running software from before D113 (`exchange.rs`).
     pub exchanges: crate::exchange::Exchanges,
@@ -366,6 +433,8 @@ pub struct Daemon {
     pub setting_up: Mutex<Option<(crate::setup::Prepared, [usize; 2])>>,
     /// The mount, if mounted.
     pub mount: Mutex<Option<crate::fs::Mounted>>,
+    /// The files space the mount shows.
+    mounted: Mutex<Option<SpaceId>>,
     /// Why mounting is impossible here (no FUSE), if it is.
     pub mount_unavailable: Mutex<Option<String>>,
     /// Held while mounting or unmounting, so concurrent housekeeping
@@ -381,9 +450,27 @@ pub struct Daemon {
     pub copies: crate::copies::Tracker,
     /// Freeing deleted files and old versions (`cleanup.rs`).
     pub cleanup: crate::cleanup::Cleaner,
+    /// The time this device has seen pass, for what is kept for a while.
+    pub elapsed: crate::elapsed::Elapsed,
+    /// What this device stores for contacts (`stored.rs`).
+    pub(crate) stored: crate::stored::Stored,
+    /// The contacts' devices that store for this person (`filling.rs`).
+    pub(crate) storing: crate::filling::Hosts,
+    /// Deleted spaces, and when they are erased (`deleted.rs`).
+    pub(crate) deleted: crate::deleted::Deleted,
+    /// Sessions with hosts that members of this person's spaces name, for
+    /// pieces nobody in touch holds (`through.rs`).
+    pub(crate) through: crate::through::Through,
     /// Objects being dropped: answered as not held until they are gone or
     /// kept (`blobs.md#dropping-a-chunk`).
     pub leaving: Arc<Mutex<HashSet<[u8; 32]>>>,
+    /// Which pieces this device keeps, where it does not keep everything
+    /// (`keeping.rs`).
+    pub keeping: crate::keeping::Marks,
+    /// The indexes it can look beneath to say so.
+    pub indexes: Mutex<crate::keeping::Indexes>,
+    /// What the person's other devices said they hold (`spread.rs`).
+    pub elsewhere: crate::spread::Elsewhere,
     /// Speed tests this device serves (`speedtest.rs`).
     pub speedtest: crate::speedtest::Limiter,
     /// Bluetooth Low Energy (`bluetooth.rs`).
@@ -402,13 +489,20 @@ pub struct Daemon {
     /// their one exchange.
     exchanging: Mutex<HashSet<[u8; 32]>>,
     /// Held while this device's own account nodes are checked and
-    /// written, so concurrent housekeeping writes them once.
-    placement_lock: Mutex<()>,
+    /// written, so concurrent housekeeping writes them once; and while
+    /// pairing again keeps its removed key (D270).
+    pub(crate) placement_lock: Mutex<()>,
+    /// Held while the guardians in office are given what is theirs
+    /// (`guardians.rs`, `tend_person`).
+    pub(crate) guardians_lock: Mutex<()>,
     /// Set when the daemon should stop.
     pub stopping: watch::Sender<bool>,
     next_gen: AtomicU64,
     started: Instant,
     discovery_started: AtomicBool,
+    /// Whether the first look for a journal is still to come
+    /// ([`crate::journal::ensure`]).
+    journal_unchecked: AtomicBool,
     /// Told when the network changes: LAN discovery opens its sockets
     /// again, on the network this device is on now.
     rediscover: tokio::sync::Notify,
@@ -418,7 +512,10 @@ pub struct Daemon {
 #[derive(Default, Serialize, Deserialize)]
 struct LinkState {
     last_counter: u64,
-    confirmed: HashMap<String, u64>,
+    /// The last counter taken from each static key (`confirmed` before D336,
+    /// and read so still).
+    #[serde(alias = "confirmed")]
+    taken: HashMap<String, u64>,
 }
 
 pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -492,8 +589,7 @@ fn cannot_listen(paths: &Paths, listen: SocketAddr, e: &std::io::Error) -> anyho
         anyhow::anyhow!(
             "cannot listen on {listen}: another program uses port {port}, perhaps another \
              person's Cardinal on this machine. Choose another port: set `listen = \
-             \"0.0.0.0:PORT\"` under [daemon] in {config} and start again (or, by hand, \
-             `cardinal daemon --listen 0.0.0.0:PORT`).",
+             \"0.0.0.0:PORT\"` under [daemon] in {config} and start again.",
             port = listen.port(),
             config = paths.config().display()
         )
@@ -527,13 +623,19 @@ impl Daemon {
 
     /// [`start`](Self::start), on a directory already taken.
     pub async fn start_holding(
-        paths: Paths,
+        mut paths: Paths,
         mut config: Config,
         lock: crate::lock::Lock,
     ) -> anyhow::Result<Arc<Daemon>> {
         raise_fd_limit();
         crate::format::check(&paths)?;
-        let keys = Arc::new(Keys::load_or_create(&paths.device_key())?);
+        // the secret files, under the platform's key where it can keep one
+        // (D147); a store inside another's has them opened already
+        // a device set to start before anyone signs in keeps files (D147,
+        // amended again 2026-12-09)
+        let choice = crate::secrets::Choice::of(&config.secrets)?.for_device(config.starts_at_boot);
+        paths.secrets = paths.secrets.open_waiting(&paths.home, choice).await?;
+        let keys = Arc::new(Keys::open(&paths)?);
         let mut core = Core::load(&paths, keys.clone())?;
         core.takes_recovery_copies = config.this_run.helper;
         let store = Arc::new(FsStore::open(paths.blobs(), Fsync::Deferred)?);
@@ -543,19 +645,20 @@ impl Daemon {
             core.identity.as_ref().map(|i| i.state()).as_deref(),
             &core.connectable_states(),
         );
+        directory.set_removed(core.removed_claims());
         let mut ec = EndpointConfig::new(keys.link.clone(), directory.clone());
-        ec.udp_gateway = std::env::var("CARDINAL_TEST_UDP_GATEWAY")
+        ec.udp_gateway = std::env::var("CARDINAL2_TEST_UDP_GATEWAY")
             .ok()
             .and_then(|a| a.parse().ok());
         ec.identity = core.identity.as_ref().map(|i| LocalIdentity {
             identity: i.id(),
-            signing_key: keys.signing.clone(),
+            signing_key: keys.key(),
         });
         ec.connect_timeout = Duration::from_secs(5);
         ec.allow_restore = config.host;
         ec.session = SessionConfig {
             keepalive: Some(KEEPALIVE),
-            software: Some(format!("cardinal {}", cardinal_update::VERSION)),
+            software: Some(crate::unreadable::software()),
             ..SessionConfig::default()
         };
         let listen: SocketAddr = config.listen.parse().map_err(|_| {
@@ -607,8 +710,16 @@ impl Daemon {
             .unwrap_or_default();
         let copies_path = paths.copies();
         let old_versions = paths.old_versions();
+        let elapsed = crate::elapsed::Elapsed::load(paths.elapsed());
+        let kept = paths.kept();
+        let held_elsewhere = paths.held_elsewhere();
+        let stored = paths.stored();
+        let storing = paths.storing();
+        let deleted = crate::deleted::Deleted::load(paths.deleted());
         let mailbox = crate::mailbox::Mailbox::load(paths.mailbox());
         let rendezvous = crate::rendezvous::Rendezvous::load(paths.in_use());
+        let names = crate::resolved::Names::new(paths.resolved());
+        let apps = crate::apps::Apps::new(paths.asked());
         // Each device asks for what it lacks in an order of its own
         // (`exchange.rs`, `Flow`).
         let own_order = *blake3::hash(&keys.key()).as_bytes();
@@ -620,6 +731,7 @@ impl Daemon {
             store,
             endpoint,
             directory,
+            directory_turn: Mutex::new(()),
             rt: tokio::runtime::Handle::current(),
             sessions: Mutex::new(HashMap::new()),
             book: Mutex::new(book),
@@ -628,26 +740,41 @@ impl Daemon {
             dials: Mutex::new(HashMap::new()),
             unreadable: Default::default(),
             connecting: Mutex::new(HashSet::new()),
+            own_log_asked: Mutex::new(HashSet::new()),
             changed: watch::channel(0).0,
             notices: tokio::sync::broadcast::channel(16).0,
+            refused_invitations: Mutex::new(Default::default()),
+            helping: Mutex::new(Vec::new()),
+            helping_now: Mutex::new(Vec::new()),
+            help_being_made: Default::default(),
+            old_asked: Default::default(),
+            moves_tried: Mutex::new(Default::default()),
+            keys_refused_told: Mutex::new(Default::default()),
             told: Mutex::new(Kept::default()),
             pairing: Mutex::new(PairState::Idle),
+            shown: Mutex::new(None),
             call: Mutex::new(None),
             call_ended: Mutex::new(None),
             clip: Mutex::new(None),
             portmap: Mutex::new(crate::portmap::State::default()),
             outside: Mutex::new(crate::outside::Outside::default()),
             group_calls: Mutex::new(HashMap::new()),
+            call_keys_left: Mutex::new(HashMap::new()),
             rung_calls: Mutex::new(std::collections::VecDeque::new()),
+            ended_calls: Mutex::new(crate::calls::Ended::new()),
             passed_rings: Mutex::new(std::collections::VecDeque::new()),
             kept_rings: Mutex::new(HashMap::new()),
             after_call: Mutex::new(crate::calls::AfterCall::default()),
             conditions: crate::conditions::Conditions::default(),
+            stays: crate::stays::Stays::default(),
             rang: Mutex::new(HashMap::new()),
             spread: Mutex::new(cardinal_sync::Spread::new().in_own_order(own_order)),
+            spread_moved: tokio::sync::Notify::new(),
+            #[cfg(test)]
+            fetch_trouble: Default::default(),
             exchanges: Default::default(),
             inspection: Default::default(),
-            apps: Default::default(),
+            apps,
             _lock: lock,
             call_audio: tokio::sync::broadcast::channel(64).0,
             call_video: tokio::sync::broadcast::channel(512).0,
@@ -655,22 +782,33 @@ impl Daemon {
             call_viewport: tokio::sync::broadcast::channel(64).0,
             setting_up: Mutex::new(None),
             mount: Mutex::new(None),
+            mounted: Mutex::new(None),
             mount_unavailable: Mutex::new(None),
             mount_lock: Mutex::new(()),
             progress: Mutex::new(Progress::default()),
             blob_stats: Mutex::new(HashMap::new()),
             news: Mutex::new(HashMap::new()),
-            proven: Mutex::new(HashSet::new()),
+            proven: Mutex::new(HashMap::new()),
             helper: Mutex::new(None),
             personas: Mutex::new(HashMap::new()),
+            cards: Default::default(),
             saving_book: Mutex::new(()),
             rendezvous,
             known: Default::default(),
+            names,
             neighbours: Default::default(),
             mailbox,
             copies: crate::copies::Tracker::load(copies_path, crate::copies::Rules::from_env()),
             cleanup: crate::cleanup::Cleaner::load(old_versions),
+            elapsed,
+            stored: crate::stored::Stored::new(stored),
+            storing: crate::filling::Hosts::new(storing),
+            deleted,
+            through: crate::through::Through::default(),
             leaving: Arc::default(),
+            keeping: crate::keeping::Marks::load(kept),
+            indexes: Mutex::default(),
+            elsewhere: crate::spread::Elsewhere::load(held_elsewhere),
             speedtest: crate::speedtest::Limiter::default(),
             bluetooth: crate::bluetooth::Bluetooth::default(),
             invitations: Mutex::new(HashMap::new()),
@@ -679,10 +817,12 @@ impl Daemon {
             invited: Mutex::new(HashMap::new()),
             exchanging: Mutex::new(HashSet::new()),
             placement_lock: Mutex::new(()),
+            guardians_lock: Mutex::new(()),
             stopping: watch::channel(false).0,
             next_gen: AtomicU64::new(1),
             started: Instant::now(),
             discovery_started: AtomicBool::new(false),
+            journal_unchecked: AtomicBool::new(true),
             rediscover: tokio::sync::Notify::new(),
         });
         d.restore_counters();
@@ -695,8 +835,17 @@ impl Daemon {
     }
 
     /// The core, locked.
-    pub fn core(&self) -> MutexGuard<'_, Core> {
-        lock(&self.core)
+    #[track_caller]
+    pub(crate) fn core(&self) -> order::Held<'_, Core> {
+        order::take(&self.core, order::Rank::Core)
+    }
+
+    /// Waits for what another device is asked, on a thread that may wait:
+    /// never under one of the large locks (`order.rs`).
+    #[track_caller]
+    pub(crate) fn wait_for<F: std::future::Future>(&self, asking: F) -> F::Output {
+        order::may_wait();
+        self.rt.block_on(asking)
     }
 
     /// The settings, locked.
@@ -725,16 +874,28 @@ impl Daemon {
         if s.role() == cardinal_link::Role::Responder
             && s.admission() == cardinal_link::Admission::Restore
         {
-            return if self.is_proven(&ps) {
-                PeerKind::Proven
-            } else {
-                PeerKind::Restoring
+            let proven = lock(&self.proven).get(&ps).copied();
+            return match proven {
+                None => PeerKind::Restoring,
+                Some(who) => crate::returning::kind(self, who, &ps),
+            };
+        }
+        if let Some(who) = crate::helped::session_of(self, s) {
+            let proven = lock(&self.proven).get(&ps).copied();
+            return match proven == Some(who) {
+                true => PeerKind::Helped(who),
+                false => PeerKind::Restoring,
             };
         }
         // Before anything else: a session opened with a token is for that,
         // whoever opened it.
         if let Some(token) = self.mailbox.token_of(s) {
-            return PeerKind::Token(token);
+            let asker = s.peer_identity().map(|p| crate::core::Asker {
+                identity: p.identity,
+                key: p.signing_key,
+                link: ps,
+            });
+            return PeerKind::Token(token, asker);
         }
         let known = self.core().is_own_device(&ps);
         if let Some(k) = known {
@@ -783,12 +944,12 @@ impl Daemon {
 
     /// Whether a restore session with this static key proved the root key.
     pub fn is_proven(&self, peer_static: &[u8; 32]) -> bool {
-        lock(&self.proven).contains(peer_static)
+        lock(&self.proven).contains_key(peer_static)
     }
 
-    /// Records that a restore session proved the root key.
-    pub fn set_proven(&self, peer_static: [u8; 32]) {
-        lock(&self.proven).insert(peer_static);
+    /// Records that a restore session proved the root key of `who`.
+    pub fn set_proven(&self, peer_static: [u8; 32], who: [u8; 32]) {
+        lock(&self.proven).insert(peer_static, who);
     }
 
     /// Sessions with this person's devices.
@@ -897,6 +1058,19 @@ impl Daemon {
         v.into_iter().map(|c| c.session).collect()
     }
 
+    /// [`own_sessions`](Self::own_sessions), each with the device's signing
+    /// key.
+    pub fn own_sessions_keyed(&self) -> Vec<(KeyId, Session)> {
+        lock(&self.sessions)
+            .values()
+            .filter(|c| !c.session.is_closed())
+            .filter_map(|c| match c.kind {
+                PeerKind::Own(k) => Some((k, c.session.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// The sessions with contacts entitled to `label`. A contact's session
     /// hears of nothing else (`spaces.md#holding-a-space`).
     pub fn contact_sessions(&self, label: &[u8; 32]) -> Vec<Session> {
@@ -968,6 +1142,98 @@ impl Daemon {
             .filter(|c| !c.session.is_closed() && theirs(&c.kind))
             .map(|c| c.session.clone())
             .collect()
+    }
+
+    /// The open sessions that link this device with another member's for
+    /// `label`, a space both are in, through a token (round 1220d,
+    /// [`crate::members`]): each with whose device it is. Whoever opened
+    /// it, it carries that space, and what stands in its place, both ways:
+    /// by the token it was opened with, or one it was reached with since
+    /// (round 1220f).
+    pub fn member_sessions(&self, label: &[u8; 32]) -> Vec<([u8; 32], Session)> {
+        let open = self.open_member_sessions();
+        if open.is_empty() {
+            return Vec::new();
+        }
+        let core = self.core();
+        let here = core.current(label);
+        open.into_iter()
+            .filter(|(tokens, a, _)| tokens.iter().any(|t| core.member_link(t, a) == Some(here)))
+            .map(|(_, a, s)| (a.identity, s))
+            .collect()
+    }
+
+    /// Every session that links this device with another member's for a
+    /// space through a token, whatever the space.
+    pub fn all_member_sessions(&self) -> Vec<([u8; 32], Session)> {
+        let open = self.open_member_sessions();
+        if open.is_empty() {
+            return Vec::new();
+        }
+        let core = self.core();
+        open.into_iter()
+            .filter(|(tokens, a, _)| tokens.iter().any(|t| core.member_link(t, a).is_some()))
+            .map(|(_, a, s)| (a.identity, s))
+            .collect()
+    }
+
+    /// The open sessions opened with a token by a device that says whose
+    /// it is: each with every token it was reached with, the one it was
+    /// opened with first.
+    fn open_member_sessions(
+        &self,
+    ) -> Vec<(Vec<crate::mailbox::Token>, crate::core::Asker, Session)> {
+        let open: Vec<(crate::mailbox::Token, crate::core::Asker, Session)> = lock(&self.sessions)
+            .values()
+            .filter(|c| !c.session.is_closed())
+            .filter_map(|c| match c.kind {
+                PeerKind::Token(t, Some(a)) => Some((t, a, c.session.clone())),
+                _ => None,
+            })
+            .collect();
+        open.into_iter()
+            .map(|(t, a, s)| {
+                let mut tokens = vec![t];
+                tokens.extend(self.mailbox.carried_by(&s));
+                (tokens, a, s)
+            })
+            .collect()
+    }
+
+    /// The spaces the session opened with `token` by `asker`'s device links
+    /// this device with theirs for, each as what stands in its place now:
+    /// the token's, and those of the tokens it was reached with since
+    /// (round 1220f, [`crate::members`]). None where it links nothing.
+    /// The core must not be locked here.
+    pub fn member_spaces(
+        &self,
+        token: &crate::mailbox::Token,
+        asker: &crate::core::Asker,
+    ) -> Vec<SpaceId> {
+        let more = self
+            .session(&asker.link)
+            .map(|s| self.mailbox.carried_by(&s))
+            .unwrap_or_default();
+        let core = self.core();
+        let mut out = Vec::new();
+        for t in std::iter::once(*token).chain(more) {
+            if let Some(space) = core.member_link(&t, asker) {
+                if !out.contains(&space) {
+                    out.push(space);
+                }
+            }
+        }
+        out
+    }
+
+    /// Whether a device of `member`'s is in session with this one through
+    /// a token, as two members' are for a space they share
+    /// ([`member_sessions`](Self::member_sessions)).
+    pub fn member_in_touch(&self, member: &[u8; 32]) -> bool {
+        lock(&self.sessions).values().any(|c| {
+            !c.session.is_closed()
+                && matches!(c.kind, PeerKind::Token(_, Some(a)) if a.identity == *member)
+        })
     }
 
     /// Every open session's peer, by its static key, and who it was last
@@ -1106,7 +1372,7 @@ impl Daemon {
     pub fn end_token_sessions(&self, token: &crate::mailbox::Token) {
         let sessions: Vec<Session> = lock(&self.sessions)
             .values()
-            .filter(|c| c.kind == PeerKind::Token(*token))
+            .filter(|c| matches!(c.kind, PeerKind::Token(t, _) if t == *token))
             .map(|c| c.session.clone())
             .collect();
         for s in sessions {
@@ -1194,6 +1460,17 @@ impl Daemon {
         )
     }
 
+    /// Where the devices this one has a direct session with are seen,
+    /// for [`crate::addresses::offered`].
+    pub fn direct_peer_ips(&self) -> Vec<std::net::IpAddr> {
+        lock(&self.sessions)
+            .values()
+            .filter(|c| !c.session.is_closed() && !c.session.is_relayed())
+            .filter_map(|c| c.session.remote_addr())
+            .map(|a| a.ip())
+            .collect()
+    }
+
     /// The remote address of a device's session.
     pub fn session_addr(&self, link_x25519: &[u8; 32]) -> Option<SocketAddr> {
         lock(&self.sessions)
@@ -1203,6 +1480,13 @@ impl Daemon {
 
     /// Takes on a new session: serves it and syncs everything.
     pub fn on_session(self: &Arc<Self>, s: Session) {
+        // A removed device's: it is sent its removal, and nothing else
+        // (`link.md#identity-binding`, D287).
+        if s.peer_removed() {
+            let d = self.clone();
+            self.rt.spawn(crate::net::tell_removed(d, s));
+            return;
+        }
         // A newer session with a device closes the one before, and may come
         // here before that one's close does, which then finds it in its
         // place and ends nothing. It ends first: what it did is kept by the
@@ -1229,12 +1513,23 @@ impl Daemon {
             s.close("unknown device");
             return;
         }
-        if let PeerKind::Token(token) = kind {
+        if let PeerKind::Token(token, asker) = kind {
             let open = lock(&self.sessions)
                 .values()
-                .filter(|c| c.kind == PeerKind::Token(token) && !c.session.is_closed())
+                .filter(|c| {
+                    matches!(c.kind, PeerKind::Token(t, _) if t == token) && !c.session.is_closed()
+                })
                 .count();
-            if open >= crate::mailbox::TOKEN_SESSIONS {
+            // A token is given to every member of a space: its members'
+            // devices, each linked for it, are as many as they are, and
+            // anyone else as few as ever (round 1220d).
+            let member = asker.is_some_and(|a| self.core().member_link(&token, &a).is_some());
+            let most = if member {
+                crate::members::MOST_LINKS
+            } else {
+                crate::mailbox::TOKEN_SESSIONS
+            };
+            if open >= most {
                 s.abandon();
                 return;
             }
@@ -1263,10 +1558,13 @@ impl Daemon {
         }
         let name = match kind {
             PeerKind::Own(k) => self.device_name(&k),
-            PeerKind::Restoring | PeerKind::Proven => "a device restoring".into(),
+            PeerKind::Restoring
+            | PeerKind::Proven
+            | PeerKind::Returning(_)
+            | PeerKind::Helped(_) => "a device restoring".into(),
             PeerKind::Contact(_, _) => "a contact's device".into(),
             PeerKind::Inviting(..) => "someone with an invitation".into(),
-            PeerKind::Token(_) => "someone with a token".into(),
+            PeerKind::Token(..) => "someone with a token".into(),
             _ => "the device being paired".into(),
         };
         tracing::info!(
@@ -1280,6 +1578,10 @@ impl Daemon {
         );
         self.bump();
         if let PeerKind::Contact(who, k) = kind {
+            // reached again, after a recovery by guardians (D242)
+            crate::recovering::reached(self, &who);
+            // and told of one under way of them that this person guards (D292)
+            crate::guardians::alert_soon(self, who);
             self.rendezvous.event(
                 &who,
                 true,
@@ -1300,6 +1602,21 @@ impl Daemon {
         let d = self.clone();
         let s2 = s.clone();
         tokio::spawn(net::serve(d, s2, gen));
+        // A new device sends its key and proof first in the session with
+        // the admin device that typed its code (D201).
+        if let PeerKind::PairingAdmin(identity) = kind {
+            let power = match &*lock(&self.pairing) {
+                PairState::Joining { power, .. } => power.map(|p| p.value()),
+                _ => None,
+            };
+            let (d, s2) = (self.clone(), s.clone());
+            tokio::spawn(async move {
+                let power = power.unwrap_or(cardinal_contact::pairing::POWER_DEVICE);
+                if let Err(e) = crate::pair::send_device(&d, &s2, identity, power).await {
+                    tracing::warn!("sending this device's key to the admin device: {e:#}");
+                }
+            });
+        }
         if matches!(kind, PeerKind::Own(_)) {
             tokio::spawn(crate::rendezvous::session_opened(self.clone(), s.clone()));
         }
@@ -1313,19 +1630,21 @@ impl Daemon {
             });
             return;
         }
-        if matches!(kind, PeerKind::Inviting(..) | PeerKind::Token(_)) {
+        if matches!(kind, PeerKind::Inviting(..) | PeerKind::Token(..)) {
             return;
         }
         tokio::spawn(async move { net::sync_all(&d, &s).await });
     }
 
     /// Forgets a closed session.
-    pub fn session_closed(&self, peer_static: &[u8; 32], gen: u64) {
+    pub fn session_closed(self: &Arc<Self>, peer_static: &[u8; 32], gen: u64) {
         let mut m = lock(&self.sessions);
         if m.get(peer_static).is_some_and(|c| c.gen == gen) {
             let mut refused = None;
             let mut unread = None;
+            let mut replaced = false;
             if let Some(c) = m.remove(peer_static) {
+                replaced = c.session.close_reason().is_some_and(|r| r.is_replaced());
                 if let PeerKind::Own(k) | PeerKind::Contact(_, k) = c.kind {
                     if is_prove_first(c.session.close_reason().as_ref()) {
                         refused = Some(k);
@@ -1375,7 +1694,7 @@ impl Daemon {
             lock(&self.invited).remove(peer_static);
             lock(&self.exchanging).remove(peer_static);
             tracing::info!("disconnected from {}", short(peer_static));
-            crate::rendezvous::session_closed(self, peer_static);
+            crate::rendezvous::session_closed(self, peer_static, replaced);
             // A device has one session with another, so a fetch may have
             // been waiting for this one to end.
             self.bump();
@@ -1384,6 +1703,21 @@ impl Daemon {
 
     /// Who a device that could not be read is to the person: their own
     /// device's name, or a contact's device.
+    /// A device of `kind`, under link key `link`, said it does not know
+    /// a service (`reason` 1) or a message (2) of this device's
+    /// (`link.md#streams`), or sent one this device does not know: its
+    /// person is told, in `status` or `contacts`, what this device knows
+    /// (D158, D132), and it is logged once. `what` names it for the log.
+    pub fn not_known(&self, kind: &PeerKind, link: [u8; 32], reason: u64, what: &str) {
+        let (PeerKind::Own(k) | PeerKind::Contact(_, k)) = *kind else {
+            return;
+        };
+        if self.unreadable.not_known(k, link, reason) {
+            let says = crate::unreadable::speaks_something(&self.unreadable_name(kind));
+            tracing::info!("{says} ({what}, reason {reason})");
+        }
+    }
+
     pub fn unreadable_name(&self, kind: &PeerKind) -> String {
         match kind {
             PeerKind::Own(k) => self.device_name(k),
@@ -1421,17 +1755,16 @@ impl Daemon {
         access: Access,
     ) -> anyhow::Result<Ingested> {
         let mut core = self.core();
-        let other = match access {
-            Access::Other(identity) => Some(identity),
-            _ => core.other_of_label(&label),
-        };
+        // Another person's log: from one of this person's devices, one
+        // under its own label that this device does not know yet included,
+        // such as a persona's or a contact's that comes before the account
+        // node that names it. Never taken for a space.
+        let other = net::log_owner(&core, &label, access, &objects);
         if let Some(identity) = other {
             let changed = core.ingest_other(identity, &objects)?;
             // Entries whose parents are not here yet, as a notice that named
             // only the heads brings: the rest is asked for.
             let missing_parents = core.is_waiting(&label);
-            let states = core.connectable_states();
-            let own = core.identity.as_ref().map(|i| i.state());
             drop(core);
             if !changed {
                 return Ok(Ingested {
@@ -1439,19 +1772,28 @@ impl Daemon {
                     ..Ingested::default()
                 });
             }
-            // a recovery of someone this person guards may be pending now
+            // a recovery of someone this person guards may be pending now,
+            // which their devices are told of (D292)
             crate::guardians::observe(self);
+            crate::guardians::alert_soon(self, identity);
             // and when their policy was first seen here, for the date shown
             crate::contacts::note_policies(self, &identity);
+            // a space key of theirs that its suite refuses is told (D206)
+            crate::contacts::tell_refused_space_keys(self, &identity);
+            // what waited for a listing their log may give now (D207)
+            self.take_late();
             // and a succession judged with this log may be checked now
             crate::following::follow(self);
-            self.directory.update(own.as_deref(), &states);
+            // a member learned to be contested is left out at once
+            crate::contest::settle(self);
+            self.refresh_directory();
             self.endpoint.recheck_peers();
             return Ok(Ingested {
                 new: objects.len(),
                 complete: objects.len(),
                 objects,
                 missing_parents,
+                unlisted: Vec::new(),
             });
         }
         if Some(label) == core.identity_label() {
@@ -1465,11 +1807,14 @@ impl Daemon {
                 });
             }
             self.identity_changed();
+            // a device of theirs may have been removed, by another one
+            crate::recovering::keep_for_others(self);
             return Ok(Ingested {
                 new: objects.len(),
                 missing_parents,
                 complete: objects.len(),
                 objects,
+                unlisted: Vec::new(),
             });
         }
         if let Access::Join(identity) = access {
@@ -1483,27 +1828,76 @@ impl Daemon {
         if core.identity.is_none() {
             return Ok(Ingested::default());
         }
-        let account = core.account_id() == Some(label);
         let out = core.ingest_space(label, &objects)?;
+        // Judged once it is in: the account space a device just added
+        // takes in its catch-up is the account only from its first entries
+        // on, and its contacts' devices may reach this one from then on
+        // (node round 1219g).
+        let account = core.account_id() == Some(label);
         drop(core);
         if out.new > 0 {
             tracing::debug!("space {}: {} new entries", short(&label), out.new);
-            if account {
-                self.peers_changed();
-            }
-            // this person may have left it, on another of their devices
-            crate::mailbox::revoke_left(self, &label);
-            // a copy given this person to hold may be named in it (D80)
-            crate::guardians::held_named(self, &label);
-            // it may have ended, or brought what stands in its place
-            crate::following::follow(self);
-            // after a recovery, what the removed devices wrote in it: kept
-            // up to the time lost, but for their successions, which fall
-            crate::recovering::tend_recovered(self);
-            self.bump();
-            self.housekeeping();
+            self.entries_arrived(&[label], account);
         }
+        self.take_late();
         Ok(out)
+    }
+
+    /// Does what arriving entries call for in every space where some came
+    /// to count since, though none arrived there ([`Core::take_late`]): as
+    /// the logs changed, what waited for a listing is taken (D207), and
+    /// what came before the entry of its author's log it cites counts.
+    /// After every change of a log held.
+    pub fn take_late(self: &Arc<Self>) {
+        let (took, account) = {
+            let mut core = self.core();
+            (core.take_late(), core.account_id())
+        };
+        if !took.is_empty() {
+            let account = account.is_some_and(|a| took.contains(&a));
+            self.entries_arrived(&took, account);
+        }
+    }
+
+    /// What new entries in the spaces `labels` call for, the account among
+    /// them or not.
+    fn entries_arrived(self: &Arc<Self>, labels: &[Label], account: bool) {
+        if account {
+            self.peers_changed();
+            // one of their devices may have deleted a space (D369)
+            self.deleted.poke();
+        }
+        // or a contact offered one again
+        self.deleted.poke_if_refusing();
+        for label in labels {
+            // this person may have left it, on another of their devices
+            crate::mailbox::revoke_left(self, label);
+            // a copy given this person to hold may be named in it (D80)
+            crate::guardians::held_named(self, label);
+            // a guardian's alert carried in a relationship (D298)
+            crate::guardians::take_alert(self, label);
+        }
+        // one may have ended, or brought what stands in its place
+        crate::following::follow(self);
+        // after a recovery, what the removed devices wrote: kept up to the
+        // time lost, but for their successions, which fall
+        crate::recovering::tend_recovered(self);
+        for label in labels {
+            // a key that came may end this device's being locked out
+            crate::locked_out::judge(self, label, false);
+        }
+        // a space joined before it could be opened, open now (D170)
+        crate::groups::write_owed_joins(self);
+        for label in labels {
+            // someone this person refuses added to a group with them (D179)
+            self.core().note_refused_added(label);
+            // a contact's move of the relationship, sent as a message (D206)
+            crate::contacts::take_moves_offered(self, label);
+            // what this person had standing in a relationship moved from
+            crate::contacts::carry_standing_after(self, label);
+        }
+        self.bump();
+        self.housekeeping();
     }
 
     /// After the identity log changed.
@@ -1542,22 +1936,41 @@ impl Daemon {
         (Watching(self.clone()), hears, kept)
     }
 
-    pub fn identity_changed(&self) {
+    pub fn identity_changed(self: &Arc<Self>) {
         self.core().identity_updated();
         self.peers_changed();
+        // what waited for a listing this person's log may give now (D207)
+        self.take_late();
+        // and a succession judged with this log may be checked now: one
+        // a device of theirs made, followed here, falls when that device
+        // is removed as lost, and is noted as not standing (D252), though
+        // nothing arrives after (node round 1217c)
+        crate::following::follow(self);
+    }
+
+    /// Tells the link who may reach this device, as things stand now. Read
+    /// and written in one turn: read before another change and written after
+    /// it, the older list would stand, and turn away a contact this device
+    /// had just learned of, or let in one it had just lost, until the next
+    /// change. Not to be called while the core is held.
+    pub(crate) fn refresh_directory(&self) {
+        let _turn = lock(&self.directory_turn);
+        let (own, others, removed) = {
+            let core = self.core();
+            (
+                core.identity.as_ref().map(|i| i.state()),
+                core.connectable_states(),
+                core.removed_claims(),
+            )
+        };
+        self.directory.update(own.as_deref(), &others);
+        self.directory.set_removed(removed);
     }
 
     /// After who may reach this device changed: its person's devices, or how
     /// they regard someone.
     pub fn peers_changed(&self) {
-        let (st, others) = {
-            let core = self.core();
-            (
-                core.identity.as_ref().map(|i| i.state()),
-                core.connectable_states(),
-            )
-        };
-        self.directory.update(st.as_deref(), &others);
+        self.refresh_directory();
         crate::mailbox::revoke_refused(self);
         let conns: Vec<Conn> = lock(&self.sessions).values().cloned().collect();
         for c in conns {
@@ -1591,18 +2004,59 @@ impl Daemon {
         self.bump();
     }
 
+    /// Lists this device's space key of every space suite this software
+    /// implements in its log, each alone in an entry it signs itself, where
+    /// the log as held here gives it none: once it holds the log after
+    /// pairing or a restore, and on a start, so that software that brought
+    /// a suite lists it (`identity.md#space-keys`, D187). Until one is in
+    /// effect it writes in no space of that suite.
+    pub fn list_own_space_key(self: &Arc<Self>) {
+        let mut entries = Vec::new();
+        {
+            let mut core = self.core();
+            let Some(ident) = core.identity.as_mut() else {
+                return;
+            };
+            for suite in cardinal_identity::suites::space_suites() {
+                let st = ident.state();
+                let me = self.keys.key();
+                let Some(mine) = self.keys.device.space_key_in(&suite) else {
+                    continue;
+                };
+                let has = st.space_key_of(&me, &suite).as_deref() == Some(&mine[..]);
+                if has || st.power(&me).is_none() || st.held_unjudged() {
+                    continue;
+                }
+                match ident.log.list_space_key_in(&self.keys.device, &suite) {
+                    Ok(e) => {
+                        if let Err(err) = ident.record_own(&e) {
+                            tracing::warn!("keeping this device's space key listing: {err:#}");
+                        }
+                        entries.push(e.encode());
+                    }
+                    Err(err) => {
+                        tracing::warn!("listing this device's space key: {err}");
+                        break;
+                    }
+                }
+            }
+        }
+        if entries.is_empty() {
+            return;
+        }
+        self.identity_changed();
+        self.push_identity(entries);
+    }
+
     /// After this device joined an identity by pairing.
     fn joined(self: &Arc<Self>) {
-        let (id, st) = {
-            let core = self.core();
-            let i = core.identity.as_ref().expect("joined");
-            (i.id(), i.state())
-        };
+        self.list_own_space_key();
+        let id = self.core().identity.as_ref().expect("joined").id();
         self.endpoint.set_identity(Some(LocalIdentity {
             identity: id,
-            signing_key: self.keys.signing.clone(),
+            signing_key: self.keys.key(),
         }));
-        self.directory.update(Some(&st), &[]);
+        self.refresh_directory();
         let prev = std::mem::take(&mut *lock(&self.pairing));
         let (admin_name, power) = match &prev {
             PairState::Joining {
@@ -1621,7 +2075,12 @@ impl Daemon {
         } = prev
         {
             let old = lock(&self.sessions).remove(&admin_static);
-            if let Some(mut a) = admin_addr {
+            let admin_key = admin_key.or_else(|| {
+                old.as_ref()
+                    .and_then(|c| c.session.peer_identity())
+                    .map(|p| p.signing_key)
+            });
+            if let (Some(admin_key), Some(mut a)) = (admin_key, admin_addr) {
                 if a.ip().is_unspecified() {
                     if let Some(r) = old.as_ref().and_then(|c| c.session.remote_addr()) {
                         a.set_ip(r.ip());
@@ -1663,11 +2122,22 @@ impl Daemon {
         ops: Vec<cardinal_space::SpaceOp>,
         still: impl FnOnce(&Core) -> bool,
     ) -> anyhow::Result<Option<Vec<cardinal_identity::EntryId>>> {
+        self.write_and_push_with(space, |core| Ok(still(core).then_some(ops)))
+    }
+
+    /// [`write_and_push`](Self::write_and_push) of what `ops` makes of the
+    /// core at the moment of writing, so that nothing arrives between what
+    /// it looked at and the entry. With `None`, nothing is written.
+    pub fn write_and_push_with(
+        self: &Arc<Self>,
+        space: &SpaceId,
+        ops: impl FnOnce(&Core) -> anyhow::Result<Option<Vec<cardinal_space::SpaceOp>>>,
+    ) -> anyhow::Result<Option<Vec<cardinal_identity::EntryId>>> {
         let written = {
             let mut core = self.core();
-            if !still(&core) {
+            let Some(ops) = ops(&core)? else {
                 return Ok(None);
-            }
+            };
             core.write(space, ops)?
         };
         let ids: Vec<_> = written.iter().map(|(i, _)| *i).collect();
@@ -1691,6 +2161,19 @@ impl Daemon {
         }
     }
 
+    /// Whether this is the first look for a journal since the service
+    /// started ([`crate::journal::ensure`]): true once, then never.
+    pub fn journal_unchecked(&self) -> bool {
+        self.journal_unchecked.swap(false, Ordering::SeqCst)
+    }
+
+    /// As if the service had just started: the next look checks for a
+    /// journal again ([`crate::journal::ensure`]).
+    #[cfg(test)]
+    pub(crate) fn journal_unchecked_again(&self) {
+        self.journal_unchecked.store(true, Ordering::SeqCst);
+    }
+
     /// Keeps the account space describing this device, and the mount up.
     pub fn housekeeping(self: &Arc<Self>) {
         let d = self.clone();
@@ -1698,10 +2181,8 @@ impl Daemon {
             if let Err(e) = d.ensure_placement() {
                 tracing::debug!("housekeeping: {e:#}");
             }
-            // a grant to itself, as 0.1.29 wrote, is its device node now
-            if let Err(e) = crate::host::migrate_own_grant(&d) {
-                tracing::debug!("housekeeping: {e:#}");
-            }
+            crate::journal::ensure(&d);
+            crate::journal::tend(&d);
             if let Err(e) = crate::host::refresh(&d) {
                 tracing::debug!("housekeeping: {e:#}");
             }
@@ -1728,9 +2209,15 @@ impl Daemon {
     /// (`blobs.md#counting-copies`).
     fn ensure_placement(self: &Arc<Self>) -> anyhow::Result<()> {
         let _one = lock(&self.placement_lock);
-        let (acc, files, has_device, space_node, mine, others, named) = {
+        // After a recovery by guardians the files may come only once an old
+        // device is paired again, or never: this one is in the account, by
+        // its name, all the same. Otherwise the two come together, and a
+        // device just paired waits for both, its node among them.
+        let recovered = crate::recovering::recovered_by_guardians(self);
+        let (acc, files, has_device, space_node, mine, others, named, forget) = {
             let core = self.core();
-            let (Some(acc), Some(files)) = (core.account_id(), core.files_id()) else {
+            let files = core.files_id();
+            let Some(acc) = core.account_id().filter(|_| files.is_some() || recovered) else {
                 return Ok(());
             };
             let st = core.spaces[&acc].space.as_ref().expect("open").state();
@@ -1741,12 +2228,20 @@ impl Daemon {
                 .into_iter()
                 .find(|d| d.key == me)
                 .map(|d| d.name);
+            // A device paired again (D268) that named its removed key in
+            // field 6 (D270) gets its node from the admin device that adds
+            // it: it writes none of its own meanwhile, from the account it
+            // held before.
+            let waits = !has_device && crate::pair::removed_key(&self.paths).is_some();
+            let forget = has_device;
+            let has_device = has_device || waits;
             let others: Vec<String> = account::devices(st)
                 .into_iter()
                 .filter(|d| d.key != me)
                 .map(|d| d.name)
                 .collect();
-            let rec = account::spaces(st).into_iter().find(|r| r.space == files);
+            let mut all = account::spaces(st).into_iter();
+            let rec = files.and_then(|files| all.find(|r| r.space == files));
             let space_node = rec.as_ref().map(|r| r.node);
             let mine: Vec<account::PlacementRecord> = rec
                 .map(|r| {
@@ -1756,8 +2251,13 @@ impl Daemon {
                         .collect()
                 })
                 .unwrap_or_default();
-            (acc, files, has_device, space_node, mine, others, named)
+            (
+                acc, files, has_device, space_node, mine, others, named, forget,
+            )
         };
+        if forget && !self.paths.pair_again().exists() {
+            crate::pair::forget_removed_key(&self.paths);
+        }
         if let Some(named) = named.filter(|n| !n.is_empty() && *n != self.config().name) {
             tracing::info!("this device is called {named:?} now");
             let mut saved = crate::config::Config::load(&self.paths.config())?;
@@ -1784,17 +2284,20 @@ impl Daemon {
             }
             ops.push(account::create_device(&me, &name, false, false));
         }
-        match space_node {
-            Some(node) if mine.is_empty() => {
+        match (files, space_node) {
+            (None, _) => {}
+            (Some(files), Some(node)) if mine.is_empty() => {
                 ops.push(crate::setup::placement_op(node, &files, &me, &cfg));
             }
-            None => {
-                let ids =
-                    self.write_and_push(&acc, vec![account::create_space(&files, "Cardinal")])?;
+            (Some(files), None) => {
+                let ids = self.write_and_push(
+                    &acc,
+                    vec![account::create_space(&files, crate::setup::FILES_NAMED)],
+                )?;
                 let node = created_node(&ids[0], 0);
                 ops.push(crate::setup::placement_op(node, &files, &me, &cfg));
             }
-            Some(_) => {
+            (Some(files), Some(_)) => {
                 let want = crate::setup::retention(&cfg, &files);
                 let days = crate::setup::history_days(&cfg, &files);
                 for p in mine
@@ -1828,21 +2331,35 @@ impl Daemon {
     /// it is not mounted yet, and the daemon is not stopping.
     pub fn ensure_mounted(self: &Arc<Self>) {
         let _one_at_a_time = lock(&self.mount_lock);
-        if lock(&self.mount).is_some() || *self.stopping.borrow() {
+        if *self.stopping.borrow() {
             return;
         }
+        // An old device paired again shows the files it held until the
+        // person's account comes, and then those of that (D341).
+        let now = self.core().files_id();
+        if lock(&self.mount).is_some() {
+            if now.is_none() || now == *lock(&self.mounted) {
+                return;
+            }
+            tracing::info!("your files are another space now: mounting them");
+            let old = lock(&self.mount).take();
+            if let Some(m) = old {
+                m.unmount();
+            }
+        }
         let Some(path) = self.config().mount_here().cloned() else {
+            *lock(&self.mount_unavailable) = None;
             return;
         };
         let Some(files) = self.core().files_id() else {
             return;
         };
         if let Err(why) = fuse_usable() {
+            let why = format!("FUSE is not available here ({why}).");
             let mut prev = lock(&self.mount_unavailable);
-            if prev.as_deref() != Some(why.as_str()) {
+            if prev.as_ref() != Some(&why) {
                 tracing::warn!(
-                    "FUSE is not available here ({why}); syncing without a mount. \
-                     `cardinal unmount` stops trying for good."
+                    "{why} Syncing without a mount. Turning the mount off stops trying for good."
                 );
                 *prev = Some(why);
             }
@@ -1853,8 +2370,12 @@ impl Daemon {
             Ok(m) => {
                 tracing::info!("mounted your files at {}", path.display());
                 *lock(&self.mount) = Some(m);
+                *lock(&self.mounted) = Some(files);
             }
-            Err(e) => tracing::error!("cannot mount at {}: {e:#}", path.display()),
+            Err(e) => {
+                tracing::error!("cannot mount at {}: {e:#}", path.display());
+                *lock(&self.mount_unavailable) = Some(format!("{e:#}"));
+            }
         }
     }
 
@@ -1891,6 +2412,7 @@ impl Daemon {
         if let Some(what) = self.pass(Instant::now()) {
             self.connect_to(what).await;
         }
+        crate::rendezvous::look_again(self);
     }
 
     /// What a pass of the reconnect loop at `now` dials, if anything.
@@ -2093,7 +2615,12 @@ impl Daemon {
         self.endpoint.connect(tcp).await
     }
 
-    async fn candidate_addrs(&self, key: &KeyId) -> Vec<(SocketAddr, Option<String>)> {
+    /// Where to try `key`: with `names` false, the addresses known as they
+    /// are, which are dialled first; with `names` true, what the host names
+    /// among them resolve to, dialled only when none of those answered
+    /// (`hosts.md#grants`, D142). Each pair carries the manual peer it came
+    /// from, if any.
+    async fn candidate_addrs(&self, key: &KeyId, names: bool) -> Vec<(SocketAddr, Option<String>)> {
         let (known, manual): (Vec<String>, Vec<(String, Option<String>)>) = {
             let book = lock(&self.book);
             let known = book
@@ -2122,46 +2649,83 @@ impl Daemon {
                 .collect();
             (known, manual)
         };
-        let mut out: Vec<(SocketAddr, Option<String>)> = Vec::new();
-        for a in known {
-            if let Ok(sa) = a.parse() {
-                out.push((sa, None));
-            }
-        }
-        // What a host's grant gives, unless that is a name: names are for
-        // the recovery sheet, and nothing here should depend on a registrar.
+        // What a host's grant or a contact's reach node gives.
         let hosting = {
             let core = self.core();
-            let mut v = core.host_addresses(key);
-            v.extend(core.contact_host_addresses(key));
+            let mut v = core.host_endpoints(key);
+            v.extend(core.contact_host_endpoints(key));
             v
         };
-        for sa in hosting {
+        let mut out: Vec<(SocketAddr, Option<String>)> = Vec::new();
+        let mut add = |sa: SocketAddr, tag: Option<String>| {
             if !out.iter().any(|(x, _)| *x == sa) {
-                out.push((sa, None));
+                out.push((sa, tag));
             }
+        };
+        if !names {
+            for sa in known.iter().filter_map(|a| a.parse().ok()) {
+                add(sa, None);
+            }
+            for sa in crate::resolved::literal(&hosting) {
+                add(sa, None);
+            }
+            for (p, tag) in manual {
+                if let Ok(sa) = p.parse() {
+                    add(sa, tag.or(Some(p)));
+                }
+            }
+            return out;
+        }
+        for sa in self.names.looked_up(&hosting, &[]).await {
+            add(sa, None);
         }
         for (p, tag) in manual {
+            if p.parse::<SocketAddr>().is_ok() {
+                continue;
+            }
             // what the name gave before, where it gives nothing now (D107)
             for sa in crate::resolved::lookup(&self.paths.resolved(), &p).await {
-                if !out.iter().any(|(x, _)| *x == sa) {
-                    out.push((sa, tag.clone().or(Some(p.clone()))));
-                }
+                add(sa, tag.clone().or(Some(p.clone())));
             }
         }
         out
     }
 
     /// Tries every known address at once: most of them are old, and each
-    /// one tried in turn would keep a returning device waiting.
-    async fn try_device(
+    /// one tried in turn would keep a returning device waiting. Host names
+    /// are looked up only when none of the addresses answered (D142).
+    pub(crate) async fn try_device(
         self: &Arc<Self>,
         key: KeyId,
         link: cardinal_crypto::HybridPublicKey,
     ) -> bool {
+        let first = self.candidate_addrs(&key, false).await;
+        if self.try_addrs(&key, &link, first.clone()).await {
+            return true;
+        }
+        let named: Vec<_> = self.candidate_addrs(&key, true).await;
+        let named: Vec<_> = named
+            .into_iter()
+            .filter(|(a, _)| !first.iter().any(|(b, _)| a == b))
+            .collect();
+        if !named.is_empty() && self.try_addrs(&key, &link, named).await {
+            return true;
+        }
+        self.is_direct_ip(link.x25519())
+    }
+
+    /// Dials `key` at every one of `addrs` at once; says whether one
+    /// answered.
+    async fn try_addrs(
+        self: &Arc<Self>,
+        key: &KeyId,
+        link: &cardinal_crypto::HybridPublicKey,
+        addrs: Vec<(SocketAddr, Option<String>)>,
+    ) -> bool {
+        let key = *key;
         let (done, give_up) = tokio::sync::watch::channel(false);
         let mut tries = tokio::task::JoinSet::new();
-        for (addr, manual) in self.candidate_addrs(&key).await {
+        for (addr, manual) in addrs {
             let (d, link, give_up) = (self.clone(), link.clone(), give_up.clone());
             tries.spawn(async move {
                 let target = |c| Target::new(addr, c, &link).unless(give_up.clone());
@@ -2197,7 +2761,7 @@ impl Daemon {
                 }
             }
         }
-        reached || self.is_direct_ip(link.x25519())
+        reached
     }
 
     /// Where this device has reached its own devices, for the others.
@@ -2460,14 +3024,14 @@ impl Daemon {
     /// looks on the local network, pairing included: `None` where this run
     /// does neither (`--no-discovery`, or a listen address multicast does
     /// not go with). It follows the address this device listens on
-    /// ([`multicast_on`]). `CARDINAL_TEST_MDNS_INTERFACE` names the
+    /// ([`multicast_on`]). `CARDINAL2_TEST_MDNS_INTERFACE` names the
     /// interface address to use instead, as tests on loopback do.
     pub fn mdns_config(&self) -> Option<cardinal_contact::mdns::MdnsConfig> {
         let config = self.config();
         if !config.discovers() {
             return None;
         }
-        let named = std::env::var("CARDINAL_TEST_MDNS_INTERFACE").ok();
+        let named = std::env::var("CARDINAL2_TEST_MDNS_INTERFACE").ok();
         Some(cardinal_contact::mdns::MdnsConfig {
             port: config.mdns(),
             interface: multicast_on(self.listen_ip()?, named.as_deref())?,
@@ -2530,10 +3094,10 @@ impl Daemon {
         };
         // A margin covers initiations made after the last save.
         self.endpoint.set_last_counter(ls.last_counter + 1024);
-        for (k, c) in ls.confirmed {
+        for (k, c) in ls.taken {
             if let Ok(v) = hex::decode(&k) {
                 if let Ok(a) = <[u8; 32]>::try_from(&v[..]) {
-                    self.endpoint.set_confirmed_counter(a, c);
+                    self.endpoint.set_taken_counter(a, c);
                 }
             }
         }
@@ -2541,28 +3105,13 @@ impl Daemon {
 
     /// Saves the link counters.
     pub fn save_counters(&self) {
-        let mut ls = LinkState {
+        // of contacts' devices too: a recorded initiation of theirs must
+        // stay without an answer after a restart (D336)
+        let taken = self.endpoint.taken_counters();
+        let ls = LinkState {
             last_counter: self.endpoint.last_counter(),
-            confirmed: HashMap::new(),
+            taken: taken.iter().map(|(k, c)| (hex::encode(k), *c)).collect(),
         };
-        let statics: Vec<[u8; 32]> = {
-            let core = self.core();
-            core.identity
-                .as_ref()
-                .map(|i| {
-                    i.state()
-                        .keys
-                        .values()
-                        .filter_map(|k| k.link_key.as_ref().map(|l| *l.x25519()))
-                        .collect()
-                })
-                .unwrap_or_default()
-        };
-        for s in statics {
-            if let Some(c) = self.endpoint.confirmed_counter(&s) {
-                ls.confirmed.insert(hex::encode(s), c);
-            }
-        }
         if let Ok(b) = serde_json::to_vec(&ls) {
             let _ = write_private(&self.paths.link_state(), &b, 0o600);
         }
@@ -2572,6 +3121,7 @@ impl Daemon {
 
     /// Runs until stopped.
     pub async fn run(self: Arc<Self>) -> anyhow::Result<()> {
+        self.list_own_space_key();
         // A recovery helper is driven by the service it runs in.
         let helper = self.config().this_run.inside();
         let control = match helper {
@@ -2584,7 +3134,8 @@ impl Daemon {
             false => Some(crate::apps::serve(self.clone())?),
         };
         tracing::info!(
-            "cardinal {} daemon started: data in {}, listening on {}, control socket {}",
+            "{} {} daemon started: data in {}, listening on {}, control socket {}",
+            cardinal_update::LINE,
             cardinal_update::VERSION,
             self.paths.home.display(),
             self.endpoint
@@ -2594,14 +3145,16 @@ impl Daemon {
             self.paths.socket.display()
         );
         if self.core().identity.is_none() && !helper {
-            tracing::info!(
-                "this device does not belong to anyone yet: run `cardinal init` (first device) \
-                 or `cardinal pair` (to add it to your other devices)"
-            );
+            tracing::info!("{}", crate::pair::BELONGS_TO_NO_ONE);
         }
         // what stopped half way: a successor not followed yet, work not
         // posted again yet
         crate::following::follow(&self);
+        // what a device removed before this run left for others, where it
+        // was not gone through yet (D338), before anything new comes
+        if !helper {
+            crate::recovering::keep_for_others(&self);
+        }
         // accept sessions
         let d = self.clone();
         tokio::spawn(async move {
@@ -2628,6 +3181,16 @@ impl Daemon {
                             if closed {
                                 d.session_closed(&peer_static, g);
                             }
+                        }
+                    }
+                    Ok(EndpointEvent::NotKnown {
+                        peer_static,
+                        service,
+                        reason,
+                    }) => {
+                        let kind = lock(&d.sessions).get(&peer_static).map(|c| c.kind);
+                        if let Some(kind) = kind {
+                            d.not_known(&kind, peer_static, reason, &format!("{service:?}"));
                         }
                     }
                     Ok(_) => {}
@@ -2665,6 +3228,8 @@ impl Daemon {
         crate::fetch::start(self.clone());
         crate::copies::start(self.clone());
         crate::cleanup::start(self.clone());
+        crate::deleted::start(self.clone());
+        crate::spread::start(self.clone());
         // Objects put without a sync (chunks read on demand) are flushed
         // within a second, so a killed process does not leave them in tmp.
         {
@@ -2693,13 +3258,19 @@ impl Daemon {
             });
         }
         crate::mailbox::start(self.clone());
+        crate::net::fetch_logs_wanted(self.clone());
+        crate::members::start(self.clone());
+        crate::through::start(self.clone());
         crate::groups::start(self.clone());
+        crate::invited::start(self.clone());
         crate::calls::ring_kept(self.clone());
         crate::introductions::start(self.clone());
         crate::names::start(self.clone());
+        crate::cards::start(self.clone());
         // Report (never install) new releases, if the person allows it.
         let cfg_path = self.paths.config();
-        let looks = !helper;
+        // The unit tests' services never do: no test reaches the internet.
+        let looks = !helper && !cfg!(test);
         tokio::spawn(async move {
             if !looks {
                 return;
@@ -2716,7 +3287,8 @@ impl Daemon {
                 .await;
                 match r {
                     Ok(Ok(Some(v))) => tracing::info!(
-                        "cardinal {v} is available (this is {}); run `cardinal update`",
+                        "{} {v} is available (this is {}); run `cardinal2 update`",
+                        cardinal_update::LINE,
                         cardinal_update::VERSION
                     ),
                     Ok(Err(e)) => tracing::debug!("update check: {e:#}"),

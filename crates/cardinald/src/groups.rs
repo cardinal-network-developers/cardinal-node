@@ -28,7 +28,7 @@
 //! hosts (`spaces.md#holding-a-space`): being in a group opens no connection.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use cardinal_blob::BlobRef;
@@ -41,15 +41,15 @@ use serde_json::{json, Value as Json};
 
 use crate::api::{self, Ref};
 use crate::contacts::{self, identity};
-use crate::core::{now_ms, Core};
+use crate::core::{now_ms, Core, OwnEnd};
 use crate::daemon::Daemon;
 
-/// How far apart one offered group is fetched from whoever offered it.
-const FETCH_GAP: Duration = Duration::from_secs(10);
-
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
-}
+/// How long after one offered group was asked for it is asked for again,
+/// where it did not come: twice as long each time, up to
+/// [`FETCH_GAP_MOST`], and from the start once whoever offered it is back
+/// in touch.
+const FETCH_GAP: Duration = Duration::from_secs(2);
+const FETCH_GAP_MOST: Duration = Duration::from_secs(600);
 
 /// A group this device holds, by its id, a prefix of it, or its name.
 #[derive(Clone)]
@@ -57,6 +57,44 @@ struct Found {
     id: SpaceId,
     name: String,
     joined: bool,
+}
+
+/// A group held here. One this person started with a device since lost has
+/// no name that counts until they take it up again, and goes by the one it
+/// is offered by ([`Core::own_offered_back`]).
+fn found(core: &Core, id: &SpaceId, sp: &Space) -> Found {
+    Found {
+        id: *id,
+        name: match group::name(sp) {
+            n if n.is_empty() => core.own_offered_back(id).map_or(n, |o| o.name),
+            n => n,
+        },
+        joined: core.is_joined(id),
+    }
+}
+
+/// The person says yes to a space they started with a device since lost,
+/// offered them again (D341): it is listed in their account first, so that
+/// another of their devices, or this one after a stop, finishes; then what
+/// others rest on there is kept, and it stands again for everyone in it.
+/// Nothing for any other space.
+pub(crate) fn take_up_own(d: &Arc<Daemon>, space: &SpaceId, name: &str) -> anyhow::Result<()> {
+    let account = {
+        let core = d.core();
+        if core.own_offered_back(space).is_none() {
+            return Ok(());
+        }
+        core.account_id()
+            .ok_or_else(|| anyhow::anyhow!("the account space is not here yet"))?
+    };
+    let op = cardinal_space::account::create_space(space, name);
+    d.write_and_push(&account, vec![op])?;
+    let kept = d.core().take_up_own(space)?;
+    if let Some(bytes) = kept {
+        d.push(space, vec![bytes]);
+    }
+    crate::following::follow(d);
+    Ok(())
 }
 
 fn find(d: &Daemon, group: &str) -> anyhow::Result<Found> {
@@ -85,11 +123,7 @@ fn find_among(d: &Daemon, group: Ref<'_>, in_it: bool) -> anyhow::Result<Found> 
             was.push((*id, core.current(id)));
             continue;
         }
-        all.push(Found {
-            id: *id,
-            name: group::name(sp),
-            joined: core.is_joined(id),
-        });
+        all.push(found(&core, id, sp));
     }
     all.retain(|g| g.joined || !in_it);
     // given as bytes: the group whose id it is, or the one in its place
@@ -178,6 +212,11 @@ fn joined(d: &Daemon, group: &str) -> anyhow::Result<Found> {
     }
 }
 
+/// The id of a group this person joined, by a `ref` as it came.
+pub(crate) fn joined_id(d: &Daemon, group: Ref<'_>) -> anyhow::Result<SpaceId> {
+    joined_ref(d, group).map(|g| g.id)
+}
+
 /// [`joined`], by a `ref` as it came.
 fn joined_ref(d: &Daemon, group: Ref<'_>) -> anyhow::Result<Found> {
     match find_among(d, group, true) {
@@ -196,6 +235,16 @@ fn joined_ref(d: &Daemon, group: Ref<'_>) -> anyhow::Result<Found> {
     }
 }
 
+/// The space whose answer about this person's hosts `group-reach` changes:
+/// a group they joined, or any space of an application they joined, by
+/// its id (D182).
+fn reach_ref(d: &Daemon, group: Ref<'_>) -> anyhow::Result<Found> {
+    match joined_ref(d, group) {
+        Ok(g) => Ok(g),
+        Err(not_a_group) => application_ref(d, group).map_err(|_| not_a_group),
+    }
+}
+
 /// Whether this person may add to a group and change what it is called: its
 /// owner, and its admins.
 fn may_manage(sp: &Space, me: &[u8; 32]) -> bool {
@@ -211,11 +260,15 @@ fn people(d: &Daemon, who: &[api::typed::Reference]) -> anyhow::Result<Vec<Conta
 }
 
 /// The name the others in a group are shown for a contact, unless the adder
-/// says another: the one they suggest for themselves, since a petname is
-/// this person's own (`profiles.md#account`). A contact recorded before
-/// that was kept is shown by the petname, which began as the same.
-fn offered_as(c: &ContactRecord) -> &str {
-    c.suggested.as_deref().unwrap_or(&c.petname)
+/// says another (`profiles.md#group`, D143): the public name this person
+/// saved for them, or else the one they suggest for themselves, or else the
+/// start of their id. Never the petname unasked: it is this person's own,
+/// a claim they make to themselves.
+fn offered_as(c: &ContactRecord) -> String {
+    c.public_name
+        .clone()
+        .or_else(|| c.suggested.clone())
+        .unwrap_or_else(|| cardinal_space::account::short_key(&c.identity))
 }
 
 /// Puts an offer of a group in the relationship space with each of `to`.
@@ -245,6 +298,54 @@ pub(crate) fn offer_to(d: &Arc<Daemon>, id: &SpaceId, who: &[[u8; 32]]) -> anyho
     offer(d, id, &name, &to)
 }
 
+/// Offers `who`, a contact just reached again, every space the two are both
+/// in that no offer of this person's to them names yet: they may have lost
+/// their account, and with it the list of their groups
+/// (`contact.md#reaching-a-contact-again`, D341). Whoever has one already
+/// is shown nothing. A group they started with a device since lost counts
+/// for nobody until they keep it, and is offered all the same.
+pub(crate) fn offer_again(d: &Arc<Daemon>, who: &[u8; 32]) {
+    let ops: Vec<(SpaceId, SpaceOp)> = {
+        let core = d.core();
+        let Some(me) = core.me() else { return };
+        let mut contacts = core.contacts().into_iter();
+        let to = contacts.find(|c| c.identity == *who && !c.refused && c.recovery_of.is_none());
+        let Some(to) = to else { return };
+        let Some(rel) = core.spaces.get(&to.space).and_then(|h| h.space.as_ref()) else {
+            return;
+        };
+        let offers = group::offers(rel.state());
+        let mut ops = Vec::new();
+        for (id, h) in &core.spaces {
+            let Some(sp) = h.space.as_ref() else { continue };
+            let profile = sp.profile();
+            let kind =
+                profile == group::GROUP || matches!(profile, cardinal_space::Profile::Named(_));
+            if !kind || !core.links_for(id) || !core.shares(who, id) {
+                continue;
+            }
+            let of_it = || offers.iter().filter(|o| o.space == *id);
+            if of_it().any(|o| o.from == me) {
+                continue;
+            }
+            // by the name it has, or had when the person made it: that entry
+            // counts for nobody until they keep it
+            let had = || [group::founding_name(sp), group::name_once_offered(rel, id)];
+            let mut names = std::iter::once(group::name(sp))
+                .chain(of_it().map(|o| o.name.clone()))
+                .chain(std::iter::once_with(had).flatten());
+            let name = names.find(|n| !n.is_empty()).unwrap_or_default();
+            ops.push((to.space, group::create_offer_of(id, &name, profile)));
+        }
+        ops
+    };
+    for (space, op) in ops {
+        if let Err(e) = d.write_and_push(&space, vec![op]) {
+            tracing::debug!("offering a group again: {e:#}");
+        }
+    }
+}
+
 /// Makes a group of this person and `who`, and offers it to each of them.
 /// With `for_call` it is one [made for a call](`profiles.md#a-group-made-for-a-call`).
 /// Every group shares its history with those added later (D111).
@@ -254,17 +355,40 @@ pub fn create(
     who: &[api::typed::Reference],
     for_call: bool,
 ) -> anyhow::Result<api::GroupCreateReply> {
+    create_in(d, name, who, for_call, None)
+}
+
+/// The space suite a window asked for by number, or, left out, the one
+/// this service chooses: suite 1 (Daniel, 2026-12-14; the specification
+/// sets no default, `interface.md#space-suites`, D206). Refused where this
+/// software does not read the suite asked for.
+pub(crate) fn suite_asked(suite: Option<u64>) -> anyhow::Result<[u8; 32]> {
+    match suite {
+        None => Ok(cardinal_identity::suites::space_suite_1()),
+        Some(n) => cardinal_identity::suites::space_suite_numbered(n)
+            .ok_or_else(|| anyhow::anyhow!("suite {n} is a format this app doesn't speak")),
+    }
+}
+
+/// [`create`] in the space suite numbered `suite`, or the one this
+/// service chooses ([`suite_asked`]); the reply says which (D206).
+pub fn create_in(
+    d: &Arc<Daemon>,
+    name: &str,
+    who: &[api::typed::Reference],
+    for_call: bool,
+    suite: Option<u64>,
+) -> anyhow::Result<api::GroupCreateReply> {
+    let in_suite = suite_asked(suite)?;
     let name = name.trim();
     anyhow::ensure!(!name.is_empty(), "a group needs a name");
     let theirs = people(d, who)?;
     let me_as = crate::names::my_name(d);
-    let members: Vec<([u8; 32], String)> = theirs
-        .iter()
-        .map(|c| (c.identity, offered_as(c).to_owned()))
-        .collect();
+    let members: Vec<([u8; 32], String)> =
+        theirs.iter().map(|c| (c.identity, offered_as(c))).collect();
     let id = d
         .core()
-        .create_group_with(name, &me_as, &members, for_call)?;
+        .create_group_in(name, &me_as, &members, for_call, &in_suite)?;
     let genesis = {
         let core = d.core();
         let open = core.spaces.get(&id).and_then(|h| h.space.as_ref());
@@ -278,7 +402,71 @@ pub fn create(
     Ok(api::GroupCreateReply {
         group: id,
         name: name.to_owned(),
+        same_name: added_same_name(d, &members),
+        shared: None,
+        waiting: None,
+        suite: cardinal_identity::suites::space_suite_number(&in_suite),
     })
+}
+
+/// `group-create`: [`create`], and the creator's answer about naming their
+/// hosts in it, asked as they make it where they have a host; left out, a
+/// no written as theirs (D182, `hosts.md#telling-others-where-to-reach-you`).
+pub async fn create_answering(
+    d: &Arc<Daemon>,
+    name: &str,
+    who: &[api::typed::Reference],
+    for_call: bool,
+    reach: Option<bool>,
+    suite: Option<u64>,
+) -> anyhow::Result<api::GroupCreateReply> {
+    let mut made = create_in(d, name, who, for_call, suite)?;
+    // said only where there was something to answer: a host, or an answer
+    let asked = reach.is_some() || d.core().telling(&made.group).has_hosts();
+    let (shared, waiting) = answer_reach(d, &made.group, reach).await?;
+    if asked {
+        made.shared = Some(shared);
+        made.waiting = Some(waiting);
+    }
+    d.bump();
+    Ok(made)
+}
+
+/// The person's answer about naming their hosts in `space`, given as they
+/// make, join or accept it: a yes shares them, or waits where a host could
+/// not be reached for a token; no answer is a no (D166, D182), written as
+/// theirs where they have a host. With no host and nothing said there is
+/// nothing to say (D75). Gives whether they are named, and whether a yes
+/// waits.
+pub(crate) async fn answer_reach(
+    d: &Arc<Daemon>,
+    space: &SpaceId,
+    reach: Option<bool>,
+) -> anyhow::Result<(bool, bool)> {
+    let t = d.core().telling(space);
+    let share = t.joins_sharing(reach);
+    let no = !share && (t.has_hosts() || reach == Some(false));
+    let shared = match share || no {
+        true => crate::mailbox::say_reach(d, space, share).await?,
+        false => false,
+    };
+    let waiting = share && !shared && t.hosted;
+    if waiting {
+        d.core().keep_yes(space);
+    }
+    Ok((shared, waiting))
+}
+
+/// The same-name warning for those added to a group, each by the name the
+/// group gives them (D141): whoever else this device remembers by it.
+fn added_same_name(d: &Daemon, members: &[([u8; 32], String)]) -> Option<Vec<api::SameName>> {
+    let index = d.core().name_index();
+    let all: Vec<api::SameName> = members
+        .iter()
+        .flat_map(|(who, name)| crate::names::warning_for(&index, who, &[name]))
+        .flatten()
+        .collect();
+    (!all.is_empty()).then_some(all)
 }
 
 /// Adds contacts to a group, with the names the others will see, and offers
@@ -288,7 +476,10 @@ pub fn add(
     group: Ref<'_>,
     who: &[api::typed::Reference],
     shown: Option<&str>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<api::GroupAddReply> {
+    if let Some(n) = shown {
+        crate::names::travels(n.trim())?;
+    }
     let g = joined_ref(d, group)?;
     let me = identity(d)?;
     {
@@ -305,18 +496,35 @@ pub fn add(
     let members: Vec<([u8; 32], String)> = theirs
         .iter()
         .map(|c| {
-            let name = shown.filter(|_| theirs.len() == 1).unwrap_or(offered_as(c));
-            (c.identity, name.to_owned())
+            let name = shown.filter(|_| theirs.len() == 1).map(str::to_owned);
+            (c.identity, name.unwrap_or_else(|| offered_as(c)))
         })
         .collect();
     let bytes = d.core().add_to_group(&g.id, &members)?;
     d.push(&g.id, vec![bytes]);
     offer(d, &g.id, &g.name, &theirs)?;
     d.bump();
-    Ok(())
+    Ok(api::GroupAddReply {
+        same_name: added_same_name(d, &members),
+    })
 }
 
 /// [`member_named`], by a `ref` as it came.
+/// The identity of `who`, a member of `group`, as `group-member` finds
+/// them, and the group's members, for naming them.
+pub(crate) fn member_id(
+    d: &Daemon,
+    group: Ref<'_>,
+    who: Ref<'_>,
+) -> anyhow::Result<([u8; 32], Vec<Member>)> {
+    let g = find_among(d, group, false)?;
+    let core = d.core();
+    let sp = core.spaces.get(&g.id).and_then(|h| h.space.as_ref());
+    let sp = sp.ok_or_else(|| anyhow::anyhow!("that group is not open yet"))?;
+    let id = member_named_ref(&core.contacts(), sp, who)?;
+    Ok((id, group::members(sp)))
+}
+
 fn member_named_ref(
     contacts: &[ContactRecord],
     sp: &Space,
@@ -360,7 +568,7 @@ fn member_named_ref(
 /// and give `lowered` the role with it: everyone else in it who has not
 /// left, each with the highest role they hold. Someone who left is not
 /// named: the next key is not theirs either (`spaces.md#members-and-roles`).
-fn staying(
+pub(crate) fn staying(
     sp: &Space,
     out: Option<&[u8; 32]>,
     lowered: Option<(&[u8; 32], u64)>,
@@ -503,7 +711,16 @@ pub async fn set_role(
 /// D106). Each is a new entry written now.
 pub fn post_again(d: &Arc<Daemon>, group: Ref<'_>) -> anyhow::Result<api::GroupPostAgainReply> {
     let g = joined_ref(d, group)?;
-    let held = d.core().held_back(&g.id);
+    let (held, cannot) = {
+        let core = d.core();
+        (core.held_back(&g.id), core.not_sendable(&g.id))
+    };
+    anyhow::ensure!(
+        held > 0 || cannot == 0,
+        "what you wrote cannot be sent again in {}: you may not write there, or it changed \
+         something of somebody else's that is not there",
+        g.name
+    );
     anyhow::ensure!(held > 0, "nothing of yours was left out of {}", g.name);
     let n = crate::following::post_held_back(d, &g.id)?;
     Ok(api::GroupPostAgainReply { posted: n as u64 })
@@ -531,6 +748,99 @@ pub fn leave(
     anyway: bool,
 ) -> anyhow::Result<api::GroupLeaveReply> {
     let g = joined_ref(d, group)?;
+    let admins = leave_found(d, &g, admins, anyway, || Ok(()))?;
+    Ok(api::GroupLeaveReply { admins })
+}
+
+/// Deletes an application's space for this person
+/// (`spaces.md#deleting-a-space`, D369), by its id or the start of it, and
+/// leaves it first where others are in it, as [`leave`] leaves a group
+/// (`apps.md#approvals`, D321): its id, whether it was left, and whom
+/// leaving made admins.
+pub(crate) fn leave_application_space(
+    d: &Arc<Daemon>,
+    space: Ref<'_>,
+    admins: &[api::typed::Reference],
+    anyway: bool,
+) -> anyhow::Result<(SpaceId, bool, Vec<String>)> {
+    let g = application_ref(d, space)?;
+    let account = d.core().account_id();
+    let account = account.ok_or_else(|| anyhow::anyhow!("the account space is not here yet"))?;
+    // decided as it is written, since someone may join meanwhile
+    let alone = d.write_and_push_with(&account, |core| {
+        let alone = !core.in_with_others(&g.id);
+        Ok(alone.then(|| vec![crate::deleted::deletion_of(core, &g.id)]))
+    })?;
+    let made = match alone {
+        Some(_) => Vec::new(),
+        // The deletion first: it does not stand until the leave is there,
+        // and a crash between the two leaves the person in it, asked again.
+        None => leave_found(d, &g, admins, anyway, || {
+            let op = crate::deleted::deletion_of(&d.core(), &g.id);
+            d.write_and_push(&account, vec![op]).map(|_| ())
+        })?,
+    };
+    d.deleted.poke();
+    Ok((g.id, alone.is_none(), made))
+}
+
+/// The space `space` names, as [`leave_application_space`] takes it, but
+/// not one the person left.
+pub(crate) fn application_space(d: &Daemon, space: Ref<'_>) -> anyhow::Result<SpaceId> {
+    let g = application_ref(d, space)?;
+    anyhow::ensure!(g.joined, "you left {}", g.name);
+    Ok(g.id)
+}
+
+/// An application's space this person has and has not deleted, by its id
+/// or the start of it, at least 8 hex digits, as `group-reach` names one:
+/// one they are in, one that ended, and one they left before there were
+/// deletions.
+fn application_ref(d: &Daemon, space: Ref<'_>) -> anyhow::Result<Found> {
+    let me = identity(d)?;
+    let core = d.core();
+    let is = |id: &SpaceId| match space {
+        Ref::Id(_) => space.is_id(id),
+        Ref::Typed(t) => {
+            let t = t.to_ascii_lowercase();
+            t.len() >= 8 && hex::encode(id).starts_with(&t)
+        }
+    };
+    // An approval of one space names it by the id it had when it was
+    // approved: once it has moved on, the one that goes on.
+    let is = |id: &SpaceId| is(id) || core.chain(id).iter().any(is);
+    let found: Vec<SpaceId> = core
+        .spaces
+        .iter()
+        .filter(|(id, h)| {
+            h.space.as_ref().is_some_and(|sp| {
+                matches!(sp.profile(), cardinal_space::Profile::Named(_))
+                    && (core.is_joined(id) || (sp.has_left(&me) && !core.is_deleted(id)))
+                    && !core.is_superseded(id)
+            }) && is(id)
+        })
+        .map(|(id, _)| *id)
+        .collect();
+    match found[..] {
+        [id] => Ok(Found {
+            id,
+            name: crate::apps::local_name(&core, &id),
+            joined: core.is_joined(&id),
+        }),
+        [] => anyhow::bail!("you are in no application's space {space}"),
+        _ => anyhow::bail!("more than one application's space is {space}: give its id"),
+    }
+}
+
+/// [`leave`], of a space found; `first` once nothing is left to ask, before
+/// anything is written.
+fn leave_found(
+    d: &Arc<Daemon>,
+    g: &Found,
+    admins: &[api::typed::Reference],
+    anyway: bool,
+    first: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<Vec<String>> {
     let me = identity(d)?;
     let (made, names) = {
         let core = d.core();
@@ -567,21 +877,32 @@ pub fn leave(
         let left = Leaving::of(&core, &g.id, sp, &me);
         if left.choose_admin && made.is_empty() {
             let others: Vec<String> = left.others.iter().map(|(_, n)| n.clone()).collect();
-            anyhow::bail!(
+            let why = format!(
                 "Who looks after {name}? You own it, and once you leave nobody in it can add \
-                 anyone, you included. Choose one or more of {who} to be its admins: \
-                 cardinal group leave {name} --admin <member>",
+                 anyone, you included. Choose one or more of {who} to be its admins as you \
+                 leave.",
                 name = g.name,
                 who = others.join(", "),
             );
+            let choose_admins = left.others.iter().map(someone).collect();
+            return Err(LeaveAsks {
+                why,
+                choose_admins,
+                relayed_for: Vec::new(),
+            }
+            .into());
         }
         if !left.relayed_for.is_empty() && !anyway {
-            anyhow::bail!(
-                "{} Introduce them first (cardinal introduce <who> <to>), or leave {} anyway: \
-                 --anyway",
+            let why = format!(
+                "{} Introduce them to each other first, or leave anyway.",
                 relayed_warning(&left.relayed_for, &g.name),
-                g.name
             );
+            return Err(LeaveAsks {
+                why,
+                choose_admins: Vec::new(),
+                relayed_for: relayed_for_shown(&left.relayed_for),
+            }
+            .into());
         }
         (made, names)
     };
@@ -590,18 +911,21 @@ pub fn leave(
         .map(|m| SpaceOp::add_member(*m, group::ADMIN))
         .collect();
     ops.extend(relationship::leave_ops(&me));
+    first()?;
     d.write_and_push(&g.id, ops)?;
-    // The account's node for it goes, and with it any "no hosts here" or
-    // "not this host here": an offer made again asks afresh (D75).
+    // The account's nodes for it and for each it succeeds go, and with them
+    // any "no hosts here" or "not this host here": an offer made again asks
+    // afresh (D75).
     let gone = {
         let core = d.core();
+        let chain = core.chain(&g.id);
         let acc = core
             .account()
             .and_then(|a| a.space.as_ref().map(|s| (a.id, s)));
         acc.map(|(id, st)| {
             let nodes = cardinal_space::account::spaces(st.state()).into_iter();
             let ops: Vec<_> = nodes
-                .filter(|r| r.space == g.id && !r.declined)
+                .filter(|r| chain.contains(&r.space) && !r.declined)
                 .map(|r| SpaceOp::delete(r.node))
                 .collect();
             (id, ops)
@@ -612,7 +936,7 @@ pub fn leave(
     }
     crate::mailbox::revoke_left(d, &g.id);
     d.bump();
-    Ok(api::GroupLeaveReply { admins: names })
+    Ok(names)
 }
 
 /// How what this person writes in a group gets to another member, as
@@ -759,6 +1083,127 @@ impl Leaving {
     }
 }
 
+/// A leaving refused to ask first (D89, D321), as `group-leave` and
+/// `app-leave` refuse it: the question in words, and, as fields of the
+/// error (`interface.md`, What an error says), whom the person may choose
+/// to look after it or whom their devices have been passing messages
+/// between, so that a window need not read them out of the words.
+#[derive(Debug)]
+pub struct LeaveAsks {
+    pub why: String,
+    pub choose_admins: Vec<api::Someone>,
+    pub relayed_for: Vec<api::RelayedFor>,
+}
+
+impl std::fmt::Display for LeaveAsks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.why)
+    }
+}
+
+impl std::error::Error for LeaveAsks {}
+
+impl LeaveAsks {
+    /// What the error says besides why.
+    pub fn more(&self) -> api::ErrorMore {
+        api::ErrorMore {
+            choose_admins: (!self.choose_admins.is_empty()).then(|| self.choose_admins.clone()),
+            relayed_for: (!self.relayed_for.is_empty()).then(|| self.relayed_for.clone()),
+            ..api::ErrorMore::new()
+        }
+    }
+}
+
+/// Someone named, as a request may name them.
+fn someone((id, name): &Named) -> api::Someone {
+    api::Someone {
+        id: api::short_id(id),
+        name: name.clone(),
+    }
+}
+
+/// Pairs of members passed messages between, as a reply gives them.
+fn relayed_for_shown(pairs: &[RelayedFor]) -> Vec<api::RelayedFor> {
+    pairs
+        .iter()
+        .map(|o| api::RelayedFor {
+            a: o.a.1.clone(),
+            a_id: api::short_id(&o.a.0),
+            b: o.b.1.clone(),
+            b_id: api::short_id(&o.b.0),
+        })
+        .collect()
+}
+
+/// What the question a program's `leave` puts to the person carries (D367):
+/// what [`leave_found`] would ask, ahead of the answer.
+pub(crate) struct LeavingAsked {
+    /// Whether nobody else is in it, whether it ended, and what coming back
+    /// takes (D369).
+    pub what: api::Leaving,
+    /// Whom the person may choose to look after it, where they must.
+    pub choose_admins: Vec<api::Someone>,
+    pub relayed_for: Vec<api::RelayedFor>,
+    /// [`Self::relayed_for`] in words; empty where there is none.
+    pub warning: String,
+}
+
+/// [`LeavingAsked`] of a space, as things are now. Of one not open here,
+/// what claims nothing: that others keep it.
+pub(crate) fn leaving_asked(d: &Daemon, id: &SpaceId) -> LeavingAsked {
+    let core = d.core();
+    let what = leaving_shown(&core, id);
+    let sp = core.spaces.get(id).and_then(|h| h.space.as_ref());
+    let Some((sp, me)) = sp.zip(core.me()) else {
+        return LeavingAsked {
+            what,
+            choose_admins: Vec::new(),
+            relayed_for: Vec::new(),
+            warning: String::new(),
+        };
+    };
+    let mut l = Leaving::of(&core, id, sp, &me);
+    if what.alone {
+        l.choose_admin = false;
+        l.relayed_for.clear();
+    }
+    let choose = l.others.iter().filter(|_| l.choose_admin);
+    LeavingAsked {
+        choose_admins: choose.map(someone).collect(),
+        warning: relayed_warning(&l.relayed_for, &crate::apps::local_name(&core, id)),
+        relayed_for: relayed_for_shown(&l.relayed_for),
+        what,
+    }
+}
+
+/// What leaving `space` does as things are now, as a window that asks says
+/// it (D369).
+fn leaving_shown(core: &Core, id: &SpaceId) -> api::Leaving {
+    use crate::core::Back;
+    let days = Some(crate::deleted::DAYS);
+    let sp = core.spaces.get(id).and_then(|h| h.space.as_ref());
+    let Some((sp, me)) = sp.zip(core.me()) else {
+        return api::Leaving {
+            alone: false,
+            ended: false,
+            days,
+            ask: None,
+        };
+    };
+    let alone = !core.in_with_others(id);
+    // left before there were deletions, it comes back as any left does
+    let comes_back = match alone {
+        true => core.back_from_deletion(id) != Back::Ask,
+        false => may_manage(sp, &me),
+    };
+    api::Leaving {
+        alone,
+        ended: alone && sp.ended(),
+        days: days.filter(|_| comes_back),
+        ask: (!comes_back).then(|| crate::deleted::who_could_add(core, id)),
+    }
+}
+
 /// What leaving a group would leave behind, for a client to ask about
 /// before it leaves (D89): who looks after it, whether the person must
 /// choose someone to, and whom their devices have been passing messages
@@ -770,16 +1215,7 @@ pub fn leaving(d: &Daemon, group: Ref<'_>) -> anyhow::Result<api::GroupLeavingRe
     let sp = core.spaces.get(&g.id).and_then(|h| h.space.as_ref());
     let sp = sp.ok_or_else(|| anyhow::anyhow!("that group is not open yet"))?;
     let l = Leaving::of(&core, &g.id, sp, &me);
-    let relayed_for = l
-        .relayed_for
-        .iter()
-        .map(|o| api::RelayedFor {
-            a: o.a.1.clone(),
-            a_id: api::short_id(&o.a.0),
-            b: o.b.1.clone(),
-            b_id: api::short_id(&o.b.0),
-        })
-        .collect();
+    let relayed_for = relayed_for_shown(&l.relayed_for);
     Ok(api::GroupLeavingReply {
         group: g.id,
         name: g.name,
@@ -846,11 +1282,13 @@ fn rejoinable(core: &Core, me: &[u8; 32]) -> Vec<api::Rejoin> {
 /// An owner, or an admin, who left a group comes back: a leave takes no
 /// role away, so they add themselves again, by an `add_member` that
 /// descends from their leave, and have accepted it by doing so
-/// (`spaces.md#holding-a-space`). Their reach node stays the empty list
-/// the leave left there until they share their host again. Whoever writes
-/// next in it starts a key that is theirs too, and with it they read what
-/// was written while they were away.
-pub fn rejoin(
+/// (`spaces.md#holding-a-space`). Leaving is not a no (D280): where the
+/// last answer they gave there before leaving named their hosts, they are
+/// named again; otherwise their reach node stays the empty list the leave
+/// left there until they share their host again. Whoever writes next in it
+/// starts a key that is theirs too, and with it they read what was written
+/// while they were away.
+pub async fn rejoin(
     d: &Arc<Daemon>,
     group: &api::typed::Reference,
 ) -> anyhow::Result<api::GroupCreateReply> {
@@ -883,11 +1321,293 @@ pub fn rejoin(
         let sp = core.spaces.get(&g.id).and_then(|h| h.space.as_ref());
         sp.ok_or_else(|| anyhow::anyhow!("that group is not open yet"))?;
     }
-    d.write_and_push(&g.id, vec![SpaceOp::add_member(me, group::ADMIN)])?;
+    come_back(d, &g.id, &g.name).await?;
     d.bump();
+    // It answers as `group-create` does (`interface.md`, D273): where the
+    // person has a host, whether their hosts are named in it and whether a
+    // yes waits, as the group stands. Nothing is asked again here.
+    let (t, suite, mine) = {
+        let core = d.core();
+        // the name the group gives this person, which they come back by
+        let mine = core
+            .spaces
+            .get(&g.id)
+            .and_then(|h| h.space.as_ref())
+            .and_then(|sp| group::members(sp).into_iter().find(|m| m.identity == me))
+            .and_then(|m| m.name);
+        let t = core.telling(&g.id);
+        (t, core.space_suite_number_of(&g.id), mine)
+    };
+    // and, as `group-create` warns of the names it gives, whoever else
+    // this device remembers by that name (D141, D283)
+    let same_name = mine.and_then(|n| added_same_name(d, &[(me, n)]));
     Ok(api::GroupCreateReply {
         group: g.id,
         name: g.name,
+        same_name,
+        shared: t.has_hosts().then_some(t.shared),
+        waiting: t.has_hosts().then_some(t.waiting),
+        suite,
+    })
+}
+
+/// Writes that this person is back in `space`, which they left and look
+/// after ([`rejoin`]).
+pub(crate) async fn come_back(d: &Arc<Daemon>, space: &SpaceId, name: &str) -> anyhow::Result<()> {
+    let me = identity(d)?;
+    d.write_and_push(space, vec![SpaceOp::add_member(me, group::ADMIN)])?;
+    share_again(d, space, &me).await;
+    unasked_again(d, space, name);
+    Ok(())
+}
+
+/// Whether this person's answer in `sp` before they last left it was a
+/// yes: whether the last list their own entries set in their reach node,
+/// but for the empty one each leave writes, named hosts (D280). No answer
+/// is a no, and so is an empty list.
+fn shared_before_leaving(sp: &Space, me: &[u8; 32]) -> bool {
+    use cardinal_space::entry::SpaceOpBody;
+    let node = cardinal_space::state::reach_node_id(me);
+    let mut yes = false;
+    for id in sp.dag().log_order() {
+        let Some(e) = sp.entry(id).filter(|e| e.author() == *me) else {
+            continue;
+        };
+        if !sp.validity().is_valid(id) {
+            continue;
+        }
+        let ops = e.ops();
+        if ops.iter().any(|o| matches!(o.body(), SpaceOpBody::Leave)) {
+            continue;
+        }
+        for o in ops {
+            if let SpaceOpBody::Set {
+                node: n,
+                key: 1,
+                value,
+                ..
+            } = o.body()
+            {
+                if *n == node {
+                    yes = value
+                        .as_ref()
+                        .and_then(|v| v.as_list())
+                        .is_some_and(|l| !l.is_empty());
+                }
+            }
+        }
+    }
+    yes
+}
+
+/// After a rejoin, or joining again when added back: where this person
+/// had said no to introducing unasked in the group when they left it, the
+/// no is written again, since the leave took the account's node for it
+/// (D75) and leaving is not a change of mind (as D280 keeps a yes to
+/// sharing). A failure is logged, and the joining stands.
+fn unasked_again(d: &Arc<Daemon>, space: &SpaceId, name: &str) {
+    let write = {
+        let core = d.core();
+        let (Some(id), Some(acc)) = (
+            core.account_id(),
+            core.account().and_then(|h| h.space.as_ref()),
+        ) else {
+            return;
+        };
+        let st = acc.state();
+        let dag = acc.dag();
+        let no_now = !cardinal_space::account::introduces_unasked_in(st, &[*space]);
+        let no_before =
+            cardinal_space::account::left_saying_no_unasked(st, space, |e| dag.position(e));
+        (no_before && !no_now).then(|| {
+            (
+                id,
+                cardinal_space::account::introduce_unasked_ops(st, space, name, false),
+            )
+        })
+    };
+    if let Some((account, ops)) = write {
+        if let Err(e) = d.write_and_push(&account, ops) {
+            tracing::warn!(
+                "keeping the no to introducing unasked in {}: {e:#}",
+                crate::core::short(space)
+            );
+        }
+    }
+}
+
+/// After a rejoin: names this person's hosts in `space` again where their
+/// answer before leaving was a yes (D280). One that cannot be named now is
+/// kept, as any yes is; a failure is logged, and the rejoin stands.
+async fn share_again(d: &Arc<Daemon>, space: &SpaceId, me: &[u8; 32]) {
+    let yes = {
+        let core = d.core();
+        let sp = core.spaces.get(space).and_then(|h| h.space.as_ref());
+        sp.is_some_and(|sp| shared_before_leaving(sp, me))
+    };
+    if !yes {
+        return;
+    }
+    match crate::mailbox::share_reach(d, space).await {
+        Ok(_) => d.core().told_of_all(space),
+        Err(e) => tracing::warn!(
+            "naming the hosts again in {}: {e:#}",
+            crate::core::short(space)
+        ),
+    }
+}
+
+/// `group-hand-on` (D293): the owner asks `who`, a member, to take the
+/// group on, by field 4 of their member node, which every member's device
+/// holds (as round 1217f reads it); with `ask` false, withdraws an ask not
+/// yet taken up. Refused where this person does not own it, `who` is not a
+/// member who has not left, or is this person, or is frozen.
+pub fn hand_on_ask(
+    d: &Arc<Daemon>,
+    group: Ref<'_>,
+    who: Ref<'_>,
+    ask: bool,
+) -> anyhow::Result<api::Done> {
+    let g = joined_ref(d, group)?;
+    let me = identity(d)?;
+    let ops = {
+        let core = d.core();
+        let sp = core.spaces.get(&g.id).and_then(|h| h.space.as_ref());
+        let sp = sp.ok_or_else(|| anyhow::anyhow!("that group is not open yet"))?;
+        anyhow::ensure!(
+            sp.owner() == Some(me),
+            "only the owner of {} can hand it on",
+            g.name
+        );
+        anyhow::ensure!(!sp.ended(), "{} has ended already", g.name);
+        let them = member_named_ref(&core.contacts(), sp, who)?;
+        anyhow::ensure!(them != me, "you own it already");
+        anyhow::ensure!(
+            sp.role_of(&them).is_some() && !sp.has_left(&them),
+            "they are not in {}",
+            g.name
+        );
+        anyhow::ensure!(
+            core.untrusted(&them) != Some(crate::core::Untrusted::Frozen),
+            "they can no longer be trusted: nothing is handed to them"
+        );
+        let m = group::members(sp).into_iter().find(|m| m.identity == them);
+        let node = m.as_ref().and_then(|m| m.node);
+        let asked = m.as_ref().is_some_and(|m| m.asked_to_take_on.is_some());
+        match (node, ask) {
+            _ if asked == ask => Vec::new(),
+            (Some(node), _) => vec![group::set_take_on(node, ask)],
+            (None, true) => {
+                let named = group::members(sp);
+                let shown = name_of(&me, &core.contacts(), &named, &them);
+                vec![group::create_member_asked(&them, &shown)]
+            }
+            (None, false) => Vec::new(),
+        }
+    };
+    if !ops.is_empty() {
+        d.write_and_push(&g.id, ops)?;
+    }
+    d.bump();
+    Ok(api::Done {})
+}
+
+/// `group-take-on` (D293): this person answers the owner's ask to take
+/// the group on. A yes makes the group they will own, every member in it
+/// as they are and its owner as an admin, whose sealed genesis goes in the
+/// group's set, where the owner's device finds it and hands the group on;
+/// a no is kept in the person's journal, for all their devices, and the
+/// owner is not told (D311).
+pub fn take_on(d: &Arc<Daemon>, group: Ref<'_>, yes: bool) -> anyhow::Result<api::Done> {
+    let g = joined_ref(d, group)?;
+    if !yes {
+        let written = d.core().decline_take_on(&g.id)?;
+        for (space, bytes) in written {
+            d.push(&space, vec![bytes]);
+        }
+        d.bump();
+        return Ok(api::Done {});
+    }
+    let (s, genesis) = {
+        let mut core = d.core();
+        anyhow::ensure!(
+            core.take_on_asked(&g.id).is_some(),
+            "nobody asked you to take {} on",
+            g.name
+        );
+        let me = core.me().ok_or_else(|| anyhow::anyhow!("no identity"))?;
+        let sp = core.spaces.get(&g.id).and_then(|h| h.space.as_ref());
+        let sp = sp.ok_or_else(|| anyhow::anyhow!("that group is not open yet"))?;
+        let owner = sp.owner();
+        let named: Vec<([u8; 32], u64)> = sp
+            .present()
+            .into_iter()
+            .filter(|w| *w != me)
+            .filter_map(|w| {
+                let r = sp.role_of(&w)?;
+                Some((w, if Some(w) == owner { group::ADMIN } else { r }))
+            })
+            .collect();
+        core.make_handed(&*d.store, &g.id, &named)?
+    };
+    tracing::info!("made {} to take {} on", crate::core::short(&s), g.name);
+    // in the group's set, which its holders reconcile: a notice alone
+    // does not bring a sealed genesis of another space
+    d.push(&g.id, vec![genesis]);
+    let (d2, space) = (d.clone(), g.id);
+    d.rt.spawn(async move {
+        crate::following::reconcile_with_peers(&d2, &space).await;
+    });
+    d.bump();
+    Ok(api::Done {})
+}
+
+/// `group-start-fresh` (D294): the owner starts the group fresh, every
+/// member and role kept, holding what is current and nothing deleted.
+/// Answers the successor.
+pub async fn start_fresh(
+    d: &Arc<Daemon>,
+    group: Ref<'_>,
+) -> anyhow::Result<api::GroupStartFreshReply> {
+    let g = joined_ref(d, group)?;
+    let me = identity(d)?;
+    {
+        let core = d.core();
+        let sp = core.spaces.get(&g.id).and_then(|h| h.space.as_ref());
+        let sp = sp.ok_or_else(|| anyhow::anyhow!("that group is not open yet"))?;
+        anyhow::ensure!(
+            sp.owner() == Some(me),
+            "only the owner of {} can start it fresh",
+            g.name
+        );
+    }
+    let done = crate::following::start_fresh(d, &g.id).await?;
+    d.bump();
+    Ok(api::GroupStartFreshReply { group: done.new })
+}
+
+/// `group-move` (D206): the owner moves a group to the stronger space
+/// suite numbered `suite` (`spaces.md#moving-to-a-stronger-suite`).
+/// Refused, with nothing written, where this person does not own it,
+/// where the suite does not replace the group's, or where this software
+/// lacks it. Answers the group it moved to, and the one it left.
+pub fn group_move(
+    d: &Arc<Daemon>,
+    group: Ref<'_>,
+    suite: u64,
+) -> anyhow::Result<api::GroupMoveReply> {
+    let g = joined_ref(d, group)?;
+    let to = cardinal_identity::suites::space_suite_numbered(suite)
+        .ok_or_else(|| anyhow::anyhow!("suite {suite} is a format this app doesn't speak"))?;
+    let done = crate::following::move_to_suite(d, &g.id, &to)?;
+    let was = {
+        let core = d.core();
+        let sp = core.spaces.get(&done.new).and_then(|h| h.space.as_ref());
+        sp.and_then(|s| s.succeeds()).unwrap_or(g.id)
+    };
+    Ok(api::GroupMoveReply {
+        group: done.new,
+        was,
     })
 }
 
@@ -967,27 +1687,13 @@ pub fn naming_hosts_to_by_name(core: &Core, who: &[u8; 32]) -> Json {
     json!(all)
 }
 
-/// What the person has to be asked, in words.
-fn question(reach: &api::GroupReach, name: &str) -> String {
-    let who = &reach.who;
-    let what = reach.what.join(", ");
-    format!(
-        "{} in {name} {} not a contact of yours, and would learn where your host is ({what}), \
-         as would anyone added later. Say whether to share it there: with it they can leave you messages while you \
-         are away, and without it they reach you only through someone in touch with both",
-        who.join(", "),
-        if who.len() == 1 { "is" } else { "are" },
-    )
-}
-
 /// Joins a group offered to this person with a first entry of theirs there
 /// (`profiles.md#group`): their reach node set to their hosts, or to an
 /// empty list where they do not want every member to have them, which the
 /// account records as their no (D75). With no host to name, and no no,
-/// the list is left unset and the entry is empty. Where someone in the
-/// group is not a contact of theirs, and they have a host, that is theirs
-/// to say: `reach` is their answer, and without it nothing is written.
-/// Anywhere, among contacts too, `reach` is their answer if they give one.
+/// the list is left unset and the entry is empty. Where they have a host,
+/// among contacts too, that is theirs to say (D166): `reach` is their
+/// answer, and with none it is a no, written as theirs.
 /// `shared` in what comes back says whether the list names a host.
 pub async fn join(
     d: &Arc<Daemon>,
@@ -1000,7 +1706,7 @@ pub async fn join(
 
 /// [`join`], of the group whose id is exactly `id`, and no other: not the
 /// one in its place, nor one found by name, as answering a call there joins
-/// that group alone (`profiles.md#calls-guidance`).
+/// that group alone (`calls.md#someone-only-offered-the-group`).
 pub(crate) async fn join_exact(
     d: &Arc<Daemon>,
     id: &SpaceId,
@@ -1013,13 +1719,30 @@ pub(crate) async fn join_exact(
         let sp = sp.filter(|sp| sp.profile() == group::GROUP && !sp.has_left(&me));
         let sp = sp.filter(|_| !core.is_superseded(id));
         let sp = sp.ok_or_else(|| anyhow::anyhow!("that group is not here to join"))?;
-        Found {
-            id: *id,
-            name: group::name(sp),
-            joined: core.is_joined(id),
-        }
+        found(&core, id, sp)
     };
     join_found(d, g, reach).await
+}
+
+/// Why a space offered to `me` is not joined, where whoever added them
+/// there is contested or frozen: contacts SHOULD NOT accept new space
+/// memberships from a contested identity
+/// (`identity.md#contested-identities`), and a frozen one can no longer
+/// be trusted (`#frozen-identities`). In words, naming them.
+pub(crate) fn offered_by_untrusted(core: &Core, space: &SpaceId, me: &[u8; 32]) -> Option<String> {
+    // A successor offered in place of a group this person is in is no new
+    // membership: it is shown as a space handed on, which they accept or
+    // decline, a frozen owner's included (`spaces.md#following`).
+    // One they were left out of and are added to again is.
+    let offer = core.offered_successor(space);
+    if offer.is_some_and(|o| o.why != crate::core::Offered::AddedAgain) {
+        return None;
+    }
+    let sp = core.spaces.get(space)?.space.as_ref()?;
+    let by = sp.added_by(me).filter(|by| by != me)?;
+    let why = core.untrusted(&by)?;
+    let name = name_of(me, &core.contacts(), &group::members(sp), &by);
+    Some(format!("not joined: {}", why.said_of(&name)))
 }
 
 async fn join_found(
@@ -1031,39 +1754,33 @@ async fn join_found(
         return Ok(api::GroupJoinReply::new());
     }
     let me = identity(d)?;
-    let (t, telling) = {
-        let core = d.core();
-        (core.telling(&g.id), telling_of(&core, &g.id, &me))
-    };
-    anyhow::ensure!(
-        !t.ask() || reach.is_some(),
-        "{}",
-        question(&telling, &g.name)
-    );
-    let share = t.joins_sharing(reach);
-    // A no is the person's to say: with no host and nothing said, there is
-    // nothing to say, and joining leaves the list unset (D75).
-    let no = !share && (t.hosted || reach == Some(false));
-    let shared = match share || no {
-        true => crate::mailbox::say_reach(d, &g.id, share).await?,
-        false => false,
-    };
+    if let Some(why) = offered_by_untrusted(&d.core(), &g.id, &me) {
+        anyhow::bail!(why);
+    }
+    take_up_own(d, &g.id, &g.name)?;
+    // Their answer, asked as they join; no answer is a no (D166), which is
+    // written as theirs where they have a host. With no host and nothing
+    // said, there is nothing to say, and joining leaves the list unset
+    // (D75). A yes with a host that could not be reached for a token is
+    // kept on this device, against the list as it is, and finished later.
+    let (shared, waiting) = answer_reach(d, &g.id, reach).await?;
+    // Joining always writes an entry (D162): where the reach node said
+    // nothing, one with no ops, which changes nothing in the state and
+    // tells every member, and this person's own devices, that they joined.
+    accept_with_an_entry(d, &g.id, &me)?;
     if !d.core().is_joined(&g.id) {
-        // With nothing to say in the group, nothing is written there: the
-        // joining is kept in the account, as a node for the space (D75).
+        // The joining is kept in the account too, as a node for the space
+        // (D75).
         let account = d
             .core()
             .account_id()
             .ok_or_else(|| anyhow::anyhow!("the account space is not here yet"))?;
-        let op = cardinal_space::account::create_space(&g.id, &g.name);
-        d.write_and_push(&account, vec![op])?;
+        // a successor offered in place of a group they were in takes its
+        // place in the account, as one followed does
+        let ops = d.core().joining_ops(&g.id, &g.name);
+        d.write_and_push(&account, ops)?;
     }
-    // A yes with a host that could not be reached for a token is kept on
-    // this device, against the list as it is, and finished later.
-    let waiting = share && !shared && t.hosted;
-    if waiting {
-        d.core().keep_yes(&g.id);
-    }
+    unasked_again(d, &g.id, &g.name);
     d.bump();
     Ok(api::GroupJoinReply {
         group: Some(g.id),
@@ -1071,6 +1788,72 @@ async fn join_found(
         shared: Some(shared),
         waiting: Some(waiting),
     })
+}
+
+/// Writes the joining owed in every space this person joined before it
+/// opened here: open now, recorded in their account as joined, their own
+/// role there, and no entry of theirs yet (`spaces.md#holding-a-space`,
+/// D170). Another device of theirs may have joined it, or this one before
+/// the key arrived; a second empty entry from another of their devices
+/// changes nothing.
+pub(crate) fn write_owed_joins(d: &Arc<Daemon>) {
+    let (me, owed) = {
+        let core = d.core();
+        let Some(me) = core.me() else {
+            return;
+        };
+        if core.untrusted(&me).is_some() {
+            return;
+        }
+        let owed: Vec<SpaceId> = core
+            .spaces
+            .iter()
+            .filter_map(|(id, h)| {
+                let sp = h.space.as_ref()?;
+                let owed = !sp.accepted_by(&me)
+                    && sp.role_of(&me).is_some()
+                    && !sp.has_left(&me)
+                    && !sp.ended();
+                (owed && core.is_joined(id)).then_some(*id)
+            })
+            .collect();
+        (me, owed)
+    };
+    for id in owed {
+        if let Err(e) = accept_with_an_entry(d, &id, &me) {
+            tracing::debug!("joining {} now it is open: {e:#}", crate::core::short(&id));
+        }
+    }
+}
+
+/// Writes an entry with no ops in `space`, where `me` has written none
+/// that counts there yet: a join with nothing else to say
+/// (`spaces.md#holding-a-space`, D162). Acceptance is any valid entry.
+pub(crate) fn accept_with_an_entry(
+    d: &Arc<Daemon>,
+    space: &SpaceId,
+    me: &[u8; 32],
+) -> anyhow::Result<()> {
+    let written = {
+        let mut core = d.core();
+        let sp = core.spaces.get(space).and_then(|h| h.space.as_ref());
+        let Some(sp) = sp else {
+            // not open here yet: the first entry written once it is
+            // accepts it
+            tracing::debug!(
+                "space {} not open: no entry to join it yet",
+                crate::core::short(space)
+            );
+            return Ok(());
+        };
+        if sp.accepted_by(me) {
+            return Ok(());
+        }
+        core.write_entry(space, Vec::new())?
+    };
+    d.push(space, vec![written.1]);
+    d.bump();
+    Ok(())
 }
 
 /// Says whether the members of a group have where this person's hosts are,
@@ -1089,7 +1872,7 @@ pub async fn set_reach(
     share: bool,
 ) -> anyhow::Result<api::GroupReachReply> {
     use crate::mailbox::Shared;
-    let g = joined_ref(d, group)?;
+    let g = reach_ref(d, group)?;
     if !share {
         // Written even where the list is empty already: a yes that
         // another of their devices keeps for later gives way to a list
@@ -1130,7 +1913,7 @@ pub async fn no_host(
     group: Ref<'_>,
     host: &str,
 ) -> anyhow::Result<api::GroupReachReply> {
-    let g = joined_ref(d, group)?;
+    let g = reach_ref(d, group)?;
     let key = crate::mailbox::host_by_name(d, host)?;
     let named = crate::mailbox::take_out_host(d, &g.id, &key).await?;
     d.bump();
@@ -1151,11 +1934,12 @@ pub fn decline(d: &Arc<Daemon>, group: Ref<'_>) -> anyhow::Result<()> {
         .account_id()
         .ok_or_else(|| anyhow::anyhow!("the account space is not here yet"))?;
     let op = cardinal_space::account::create_declined(&g.id, &g.name);
-    d.write_and_push(&account, vec![op])?;
     // A call there that rings stops: a ring in a declined group does not
-    // ring (`profiles.md#calls-guidance`). The person's other devices stop
-    // once the decline reaches them.
+    // ring (`calls.md#someone-only-offered-the-group`). The person's other devices stop
+    // once the decline reaches them. Before it is written, or what looks at
+    // every change could find it first, and take it for another device's.
     crate::calls::stop_ringing_in(d, &g.id, true);
+    d.write_and_push(&account, vec![op])?;
     d.bump();
     Ok(())
 }
@@ -1172,13 +1956,199 @@ fn named_in(sp: &Space) -> Vec<Member> {
 }
 
 /// How a client names a role.
-fn role_name(role: u64) -> &'static str {
+pub(crate) fn role_name(role: u64) -> &'static str {
     match role {
         group::OWNER => "owner",
         group::ADMIN => "admin",
         group::READER => "reader",
         _ => "member",
     }
+}
+
+/// The successions this person made of the group `id`, or of the one it
+/// succeeds (`was`), that did not stand, each with the group it left: what
+/// the old group alone says of them, their successor held here or not.
+fn fell_here(core: &Core, id: &SpaceId, was: Option<SpaceId>) -> Vec<(SpaceId, OwnEnd)> {
+    let of = |s: SpaceId| core.fallen_successions(&s).into_iter().map(move |e| (s, e));
+    of(*id).chain(was.into_iter().flat_map(of)).collect()
+}
+
+/// One of this person's own successions, as a window shows it: the *group
+/// change* of the `succeed` `e` in `old`, with the group it left and the one
+/// it moved to, the device of theirs that made it, whom it left out, what
+/// roles it changed where its successor is held, and whom it handed the
+/// group on to (D334).
+fn own_change(
+    core: &Core,
+    me: &[u8; 32],
+    contacts: &[ContactRecord],
+    named: &[Member],
+    old: &SpaceId,
+    e: &OwnEnd,
+) -> api::GroupChange {
+    let mut all: Vec<Member> = named.to_vec();
+    if let Some(o) = core.spaces.get(old).and_then(|h| h.space.as_ref()) {
+        all.extend(named_in(o));
+    }
+    let name = |w: &[u8; 32]| name_of(me, contacts, &all, w);
+    let mut c = change_of(core, me, contacts, &all, &e.to);
+    if core.changes_of(&e.to).is_none() {
+        c.taken_out = e.left_out.iter().map(name).collect();
+    }
+    c.group = Some(*old);
+    c.to = Some(e.to);
+    c.by = Some(name(me));
+    c.at = e.time;
+    c.seen = core.spaces.get(&e.to).and_then(|h| h.notes().first_seen_ms);
+    // a device since removed is named by its deleted node
+    c.device = device_called(core, &e.device);
+    c.id = Some(e.entry);
+    c.handed_to = e
+        .new_owner
+        .map(|o| o.map_or_else(|| "nobody".to_owned(), |o| name(&o)));
+    c
+}
+
+/// [`own_change`] of a succession that does not count, or would not were
+/// the device that made it removed as lost now: whether it waits for the
+/// person's review, or, handed on, for a yes of its own, which `waits` does
+/// not say.
+fn lost_change(
+    core: &Core,
+    me: &[u8; 32],
+    contacts: &[ContactRecord],
+    named: &[Member],
+    old: &SpaceId,
+    e: &OwnEnd,
+) -> api::GroupChange {
+    let mut c = own_change(core, me, contacts, named, old, e);
+    // read from what was kept (D282): its entry is work of a removed key
+    // that was not kept. A device removed as no longer used had its work
+    // kept first, and one still in use wrote one that fell otherwise
+    let lost = core.is_set_aside(old, &e.entry);
+    c.lost = Some(lost);
+    c.waits = Some(lost && core.moves_awaiting(old).iter().any(|w| w.entry == e.entry));
+    c
+}
+
+/// The moves of the group `id` among the person's work that awaits their
+/// review (D334), each a *group change*: until they answer, its members are
+/// back in `id`.
+pub(crate) fn changes_awaiting(core: &Core, id: &SpaceId) -> Vec<api::GroupChange> {
+    let Some(me) = core.me() else {
+        return Vec::new();
+    };
+    let contacts = core.contacts();
+    let ends = core.moves_awaiting(id);
+    ends.iter()
+        .map(|e| lost_change(core, &me, &contacts, &[], id, e))
+        .collect()
+}
+
+/// What the device `key`, removed as lost or about to be, did to this
+/// person's groups that will not count: each succession of its that nothing
+/// vouched for or kept, and that the review, or a yes of its own where it
+/// hands the group on, may bring back (D334).
+pub(crate) fn changes_not_counting(
+    core: &Core,
+    key: &cardinal_identity::KeyId,
+) -> Vec<api::GroupChange> {
+    let Some(me) = core.me() else {
+        return Vec::new();
+    };
+    let contacts = core.contacts();
+    let mut out = Vec::new();
+    for (id, h) in &core.spaces {
+        let Some(sp) = h.space.as_ref().filter(|s| s.profile() == group::GROUP) else {
+            continue;
+        };
+        for e in core.own_ends(id).iter().filter(|e| e.device == *key) {
+            if !core.is_set_aside(id, &e.entry) && !sp.not_yet_witnessed(&e.entry) {
+                continue;
+            }
+            let mut c = lost_change(core, &me, &contacts, &[], id, e);
+            c.lost = Some(true);
+            c.waits = Some(e.new_owner.is_none());
+            c.name = Some(core.space_called(id));
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// A *group change* as the way by name gives it.
+#[cfg(any(test, debug_assertions, feature = "by-name"))]
+fn group_change_json(c: &api::GroupChange) -> Json {
+    let mut v = json!({
+        "taken_out": c.taken_out,
+        "roles": c.roles.iter().map(|r| json!({
+            "name": r.name,
+            "from": r.from,
+            "to": r.to,
+        })).collect::<Vec<_>>(),
+        "group": c.group.map(hex::encode),
+        "to": c.to.map(hex::encode),
+        "by": c.by,
+        "at": c.at,
+        "seen": c.seen,
+        "device": c.device,
+        "id": c.id.map(hex::encode),
+    });
+    if let Some(l) = c.lost {
+        v["lost"] = json!(l);
+    }
+    if let Some(w) = c.waits {
+        v["waits"] = json!(w);
+    }
+    if let Some(h) = &c.handed_to {
+        v["handed_to"] = json!(h);
+    }
+    if let Some(n) = &c.name {
+        v["name"] = json!(n);
+    }
+    if c.fresh == Some(true) {
+        v["fresh"] = json!(true);
+    }
+    v
+}
+
+/// Who moved a group to `succ`, by what this person calls them: this person
+/// where a `succeed` of theirs names it, else whoever made it.
+fn mover(
+    core: &Core,
+    me: &[u8; 32],
+    contacts: &[ContactRecord],
+    named: &[Member],
+    succ: &SpaceId,
+    sp: &cardinal_space::Space,
+) -> (String, Option<OwnEnd>) {
+    let ends = sp.succeeds().map(|o| core.own_ends(&o)).unwrap_or_default();
+    let own = ends.into_iter().find(|e| e.to == *succ);
+    let who = own.as_ref().map_or(sp.creator(), |_| *me);
+    (name_of(me, contacts, named, &who), own)
+}
+
+/// What the person calls the device of theirs whose key is `key`: none
+/// where it is this one.
+pub(crate) fn device_called(core: &Core, key: &cardinal_identity::KeyId) -> Option<String> {
+    if *key == core.keys.key() {
+        return None;
+    }
+    let acc = core.account().and_then(|a| a.space.as_ref())?;
+    cardinal_space::account::device_name_ever(acc.state(), key)
+}
+
+/// Who made the successor `succ`, by what this person calls them, where
+/// it is held here.
+fn made_by(
+    core: &Core,
+    me: &[u8; 32],
+    contacts: &[ContactRecord],
+    named: &[Member],
+    succ: &SpaceId,
+) -> Option<String> {
+    let sp = core.spaces.get(succ)?.space.as_ref()?;
+    Some(name_of(me, contacts, named, &sp.creator()))
 }
 
 /// What a successor changed, as this person names those it concerns:
@@ -1192,7 +2162,11 @@ fn change_json(
     succ: &SpaceId,
 ) -> Json {
     let Some((out, roles)) = core.changes_of(succ) else {
-        return json!({"taken_out": [], "roles": []});
+        let mut c = json!({"taken_out": [], "roles": []});
+        if was_fresh(core, succ) {
+            c["fresh"] = json!(true);
+        }
+        return c;
     };
     // the old space knows them all by name
     let old = core
@@ -1205,14 +2179,29 @@ fn change_json(
         all.extend(named_in(o));
     }
     let name = |w: &[u8; 32]| name_of(me, contacts, &all, w);
-    json!({
+    let mut c = json!({
         "taken_out": out.iter().map(name).collect::<Vec<_>>(),
         "roles": roles.iter().map(|(w, from, to)| json!({
             "name": name(w),
             "from": role_name(*from),
             "to": role_name(*to),
         })).collect::<Vec<_>>(),
-    })
+    });
+    if was_fresh(core, succ) {
+        c["fresh"] = json!(true);
+    }
+    c
+}
+
+/// Whether the successor `succ`, held here, is a fresh start (D294): its
+/// *group change* says so (`fresh`, D305), so that a window says what was
+/// deleted was left behind.
+fn was_fresh(core: &Core, succ: &SpaceId) -> bool {
+    core.spaces
+        .get(succ)
+        .and_then(|h| h.space.as_ref())
+        .and_then(|sp| sp.succession())
+        .is_some_and(|s| s.fresh_start)
 }
 
 /// [`change_json`], typed: what a group's move changed, by the names this
@@ -1228,6 +2217,7 @@ fn change_of(
         roles: Vec::new(),
         taken_out: Vec::new()
     });
+    c.fresh = was_fresh(core, succ).then_some(true);
     let Some((out, roles)) = core.changes_of(succ) else {
         return c;
     };
@@ -1254,10 +2244,10 @@ fn change_of(
     c
 }
 
-/// A group change kept after a recovery by guardians (D84): another of
-/// the person's old devices made it and one confirmed it before the loss,
-/// so it stands, and the recovered device lists it for the person to undo
-/// if they do not recognise it. `group`, the group it left, and `to`, the
+/// A group change that stands though the device that made it was lost (D84,
+/// D334): another device vouched for it, or the person kept it, before the
+/// loss or in their review, and it is listed for the person to undo if they
+/// do not recognise it. `group`, the group it left, and `to`, the
 /// one it moved to (what `recover-undo` takes); who and which device, when,
 /// what it changed, who it was handed on to if it was, whether undo can
 /// put it right and what undo does, in words, and `undone`, the group an
@@ -1284,6 +2274,9 @@ pub(crate) fn kept_change_of(
             "Undo cannot take {group_name} back: it was handed on to {h}, who holds it now. \
              Only they can hand it back."
         ),
+        None if c.taken_out.is_empty() && c.roles.is_empty() => {
+            format!("There is nothing to undo: nobody in {group_name} was taken out by it.")
+        }
         None => {
             let mut parts = Vec::new();
             if !c.taken_out.is_empty() {
@@ -1313,10 +2306,10 @@ pub(crate) fn kept_change_of(
         group: *old,
         to: *new,
         name: group_name,
-        by: name(&sp.creator()),
+        by: mover(core, &me, &contacts, &all, new, sp).0,
         at: sp.entry(new).and_then(|g| g.time()),
         device: core.moved_by_device(new),
-        can_undo: handed.is_none(),
+        can_undo: handed.is_none() && !(c.taken_out.is_empty() && c.roles.is_empty()),
         handed_to: handed,
         undo,
         undone,
@@ -1341,14 +2334,24 @@ pub(crate) fn kept_change_json(
         all.extend(named_in(o));
     }
     let mut c = change_json(core, &me, &contacts, &all, new);
+    // a *kept change* says nothing of a fresh start, as main had it
+    if let Some(o) = c.as_object_mut() {
+        o.remove("fresh");
+    }
     let name = |w: &[u8; 32]| name_of(&me, &contacts, &all, w);
     let group_name = group::name(sp);
     let handed = sp.owner().filter(|o| *o != me).map(|o| name(&o));
+    let nothing = [&c["taken_out"], &c["roles"]]
+        .iter()
+        .all(|v| v.as_array().is_none_or(|a| a.is_empty()));
     let undo = match &handed {
         Some(h) => format!(
             "Undo cannot take {group_name} back: it was handed on to {h}, who holds it now. \
              Only they can hand it back."
         ),
+        None if nothing => {
+            format!("There is nothing to undo: nobody in {group_name} was taken out by it.")
+        }
         None => {
             let mut parts = Vec::new();
             let out: Vec<String> = c["taken_out"]
@@ -1378,11 +2381,11 @@ pub(crate) fn kept_change_json(
     c["group"] = json!(hex::encode(old));
     c["to"] = json!(hex::encode(new));
     c["name"] = json!(group_name);
-    c["by"] = json!(name(&sp.creator()));
+    c["by"] = json!(mover(core, &me, &contacts, &all, new, sp).0);
     c["at"] = json!(sp.entry(new).and_then(|g| g.time()));
     c["device"] = json!(core.moved_by_device(new));
     c["handed_to"] = json!(handed);
-    c["can_undo"] = json!(handed.is_none());
+    c["can_undo"] = json!(handed.is_none() && !nothing);
     c["undo"] = json!(undo);
     c["undone"] = json!(undone);
     Some(c)
@@ -1408,6 +2411,24 @@ fn may_write_in(d: &Daemon, g: &Found) -> anyhow::Result<()> {
 }
 
 /// The person cleared the note of how a group moved.
+/// `group-refused-seen` (D179): the person has seen that someone they
+/// refuse was added to the group; `groups` says it no longer.
+pub fn refused_seen(d: &Daemon, group: Ref<'_>) -> anyhow::Result<api::Done> {
+    let g = find_among(d, group, false)?;
+    d.core().refused_seen(&g.id);
+    d.bump();
+    Ok(api::Done {})
+}
+
+/// `group-not-added-seen` (D305): the person puts aside the note of whom
+/// the move to a group left out; `groups` gives them no longer.
+pub fn not_added_seen(d: &Daemon, group: Ref<'_>) -> anyhow::Result<api::Done> {
+    let g = find_among(d, group, false)?;
+    d.core().not_added_seen(&g.id);
+    d.bump();
+    Ok(api::Done {})
+}
+
 pub fn moved_seen(d: &Daemon, group: Ref<'_>) -> anyhow::Result<api::Done> {
     let g = find_among(d, group, false)?;
     d.core().moved_seen(&g.id);
@@ -1415,13 +2436,13 @@ pub fn moved_seen(d: &Daemon, group: Ref<'_>) -> anyhow::Result<api::Done> {
     Ok(api::Done {})
 }
 
-/// The person's OK to how another of their devices moved a group
-/// (`spaces.md#a-succession-by-a-device-that-is-later-removed`, "Kept when
-/// the person confirms it"): keeps each succession `moves` names (by the
+/// The person's OK to a group another of their devices handed on
+/// (`spaces.md#a-succession-by-a-device-that-is-later-removed`, "A hand-on
+/// is confirmed on purpose", D334): keeps each hand-on `moves` names (by the
 /// earlier group it left, and in `to`, beside it, the group it moved to,
-/// as `to_confirm` gives them) that still awaits their word, a `keep` of
-/// the `succeed` and of the genesis it names, and clears the note as
-/// [`moved_seen`] does. A move the person was not shown, one that arrived
+/// as `to_confirm` gives them, or `did_not_stand_changes` one that fell with
+/// a lost device) that still awaits their word, a `keep` of the `succeed`,
+/// and clears the note as [`moved_seen`] does. A move the person was not shown, one that arrived
 /// after, is not kept. Without `to`, a move is named by the group it left
 /// alone, which is refused where the person's devices moved that group to
 /// two places. Answers how many entries it wrote.
@@ -1459,11 +2480,15 @@ pub fn confirm_move(
     for (space, bytes) in written {
         d.push(&space, vec![bytes]);
     }
+    // one that fell stands again now
+    crate::following::follow(d);
+    crate::recovering::said_theirs(d, moves, to);
     d.bump();
     Ok(api::GroupConfirmMoveReply { kept })
 }
 
-/// [`to_confirm_json`], typed.
+/// The hand-ons that await the person's word, on the way to group `id` or
+/// of `id` itself ([`Core::moves_to_confirm`]), each a *group change*.
 fn to_confirm_of(
     core: &Core,
     me: &[u8; 32],
@@ -1471,22 +2496,60 @@ fn to_confirm_of(
     named: &[Member],
     id: &SpaceId,
 ) -> Vec<api::GroupChange> {
-    core.moves_to_confirm(id)
-        .iter()
-        .filter_map(|(old, new)| {
-            let new = *new;
-            let sp = core.spaces.get(&new)?.space.as_ref()?;
-            Some(api::GroupChange {
-                group: Some(*old),
-                to: Some(new),
-                by: Some(name_of(me, contacts, named, &sp.creator())),
-                at: sp.entry(&new).and_then(|g| g.time()),
-                seen: core.spaces.get(&new).and_then(|h| h.notes().first_seen_ms),
-                device: core.moved_by_device(&new),
-                ..change_of(core, me, contacts, named, &new)
-            })
-        })
-        .collect()
+    let mut out = Vec::new();
+    for (old, new) in core.moves_to_confirm(id) {
+        let ends = core.own_ends(&old);
+        if let Some(e) = ends.iter().find(|e| e.to == new) {
+            out.push(own_change(core, me, contacts, named, &old, e));
+        }
+    }
+    out
+}
+
+/// How a group moved to `id`, held here as `sp`: who moved it, what that
+/// changed, and, where this person did, whom it was handed on to.
+fn moved_of(
+    core: &Core,
+    me: &[u8; 32],
+    contacts: &[ContactRecord],
+    named: &[Member],
+    id: &SpaceId,
+    sp: &cardinal_space::Space,
+) -> api::GroupChange {
+    let (by, own) = mover(core, me, contacts, named, id, sp);
+    let mut c = change_of(core, me, contacts, named, id);
+    c.by = Some(by);
+    if let Some((e, old)) = own.as_ref().zip(sp.succeeds()) {
+        c.handed_to = own_change(core, me, contacts, named, &old, e).handed_to;
+    }
+    c
+}
+
+/// The succession of this person's to `succ` that did not stand, as
+/// `groups` tells it: what it did, by which device, and whether it waits
+/// for them. `fell` is what the old groups say of them ([`fell_here`]).
+fn did_not_stand(
+    core: &Core,
+    me: &[u8; 32],
+    contacts: &[ContactRecord],
+    named: &[Member],
+    fell: &[(SpaceId, OwnEnd)],
+    succ: &SpaceId,
+) -> api::GroupChange {
+    let Some((old, e)) = fell.iter().find(|(_, e)| e.to == *succ) else {
+        // the old group does not say: what the successor does, if held
+        return api::GroupChange {
+            group: Some(*succ),
+            lost: Some(false),
+            device: core.moved_by_device(succ),
+            by: made_by(core, me, contacts, named, succ),
+            ..change_of(core, me, contacts, named, succ)
+        };
+    };
+    let mut c = lost_change(core, me, contacts, named, old, e);
+    // named by the group it would have moved to, as `did_not_stand` is
+    c.group = Some(*succ);
+    c
 }
 
 pub(crate) fn name_of(
@@ -1510,6 +2573,106 @@ pub(crate) fn name_of(
         .find(|m| m.identity == *who)
         .and_then(|m| m.name.clone());
     shown.unwrap_or_else(|| "Someone".into())
+}
+
+/// The members of group `id` this device knows to be frozen, but for this
+/// person, as `groups` shows them
+/// (`spaces.md#a-member-who-can-no-longer-be-trusted`): `None` where there
+/// are none.
+fn frozen_shown(
+    core: &Core,
+    me: &[u8; 32],
+    contacts: &[ContactRecord],
+    members: &[Member],
+    id: &SpaceId,
+) -> Option<Vec<api::FrozenMember>> {
+    let out: Vec<api::FrozenMember> = core
+        .frozen_members(id)
+        .into_iter()
+        .filter(|f| f.who != *me)
+        .map(|f| api::FrozenMember {
+            added: f
+                .added
+                .iter()
+                .map(|a| name_of(me, contacts, members, a))
+                .collect(),
+            id: api::short_id(&f.who),
+            name: name_of(me, contacts, members, &f.who),
+            owner: f.owner,
+        })
+        .collect();
+    (!out.is_empty()).then_some(out)
+}
+
+/// How many people this person refuses are in group `id`, where any are:
+/// counted, not named (`contact.md#who-a-person-knows`).
+fn refused_count(core: &Core, id: &SpaceId) -> Option<u64> {
+    let n = core.refused_in(id).len() as u64;
+    (n > 0).then_some(n)
+}
+
+/// Where group `id` is offered in place of one this person is in, handed
+/// on or moved by an owner known here to be frozen (`spaces.md#following`):
+/// what a window says of it, and the group it takes the place of.
+fn handed_on(
+    core: &Core,
+    me: &[u8; 32],
+    contacts: &[ContactRecord],
+    members: &[Member],
+    id: &SpaceId,
+) -> Option<(String, SpaceId)> {
+    let o = core.offered_successor(id)?;
+    let old = core.spaces.get(&o.old).and_then(|h| h.space.as_ref());
+    let new = core.spaces.get(id).and_then(|h| h.space.as_ref());
+    let group = old.or(new).map(group::name).unwrap_or_default();
+    let from = o
+        .from
+        .map(|f| name_of(me, contacts, members, &f))
+        .unwrap_or_else(|| "Its owner".into());
+    let text = match (o.why, o.to) {
+        // an offer like any other, from whoever added them
+        (crate::core::Offered::AddedAgain, _) => return None,
+        (crate::core::Offered::FrozenOwner, _) => {
+            format!("{from} moved {group} here, and can no longer be trusted")
+        }
+        (crate::core::Offered::HandedOn, Some(to)) if to == *me => {
+            format!("{from} handed {group} to you")
+        }
+        (crate::core::Offered::HandedOn, Some(to)) => {
+            format!(
+                "{from} handed {group} to {}",
+                name_of(me, contacts, members, &to)
+            )
+        }
+        (crate::core::Offered::HandedOn, None) => {
+            format!("{from} handed {group} on, with no owner")
+        }
+    };
+    Some((text, o.old))
+}
+
+/// Whether `node` was carried by a successor this device opened unchecked,
+/// as `carried` (`Core::carried_unchecked`): `Some(true)`, or left out.
+pub(crate) fn carried_mark(
+    carried: Option<&crate::core::CarriedOver>,
+    node: &cardinal_space::NodeId,
+) -> Option<bool> {
+    carried
+        .is_some_and(|c| c.nodes.contains_key(node))
+        .then_some(true)
+}
+
+/// Where this device opened group `id` on a state it could not check, who
+/// wrote it, by what this person calls them (`spaces.md#what-comes-across`).
+fn carried_by(
+    core: &Core,
+    me: &[u8; 32],
+    contacts: &[ContactRecord],
+    members: &[Member],
+    id: &SpaceId,
+) -> Option<String> {
+    let c = core.carried_unchecked(id)?;
+    Some(name_of(me, contacts, members, &c.by))
 }
 
 /// The groups this person is in, most recent first, those offered to them,
@@ -1551,8 +2714,25 @@ pub fn list_of(core: &Core) -> api::GroupsReply {
         let how_many = members.iter().filter(|m| !m.left).count() as u64;
         let name = group::name(sp);
         if !core.is_joined(id) {
+            let back = core.own_offered_back(id);
+            if let Some(o) = back.filter(|_| !in_it) {
+                // one they started themselves, with a device since lost
+                out.offers.push(api::Offer {
+                    group: *id,
+                    from: name_of(&me, &contacts, &members, &o.from),
+                    members: core.own_fallen_with(id).len() as u64 + 1,
+                    reach: telling_of(core, id, &me),
+                    for_call: Some(group::for_call(sp)),
+                    last_call: core.last_call_typed(id),
+                    name: o.name,
+                    was: None,
+                    handed_on: None,
+                });
+                continue;
+            }
             if in_it && !declined.contains(id) {
                 let from = sp.added_by(&me).unwrap_or(sp.creator());
+                let handed = handed_on(core, &me, &contacts, &members, id);
                 out.offers.push(api::Offer {
                     group: *id,
                     from: name_of(&me, &contacts, &members, &from),
@@ -1561,6 +2741,8 @@ pub fn list_of(core: &Core) -> api::GroupsReply {
                     for_call: Some(group::for_call(sp)),
                     last_call: core.last_call_typed(id),
                     name,
+                    was: handed.as_ref().map(|(_, was)| *was),
+                    handed_on: handed.map(|(text, _)| text),
                 });
             }
             continue;
@@ -1573,10 +2755,11 @@ pub fn list_of(core: &Core) -> api::GroupsReply {
         let unread = said
             .iter()
             .zip(read)
-            .filter(|(m, read)| m.author != me && !read)
+            .filter(|(m, read)| m.author != me && !read && !m.taken_down)
             .count() as u64;
-        let last = said.last().cloned();
+        let last = said.iter().rfind(|m| !m.taken_down).cloned();
         let when = last.as_ref().and_then(|m| m.time).map(|t| t.min(now_ms()));
+        let since = core.group_since(id);
         let (ended, mut lost) = core.succession_news(id);
         // what did not stand is noted in the space it would have succeeded
         if let Some(o) = sp.succeeds() {
@@ -1595,20 +2778,42 @@ pub fn list_of(core: &Core) -> api::GroupsReply {
         let told = fresh && !notes.is_some_and(|n| n.moved_seen);
         let moved =
             (sp.succeeds().is_some() && (told || !confirm.is_empty())).then(|| api::GroupChange {
-                by: Some(name_of(&me, &contacts, &named, &sp.creator())),
                 at,
                 seen,
                 device: core.moved_by_device(id),
-                ..change_of(core, &me, &contacts, &named, id)
+                ..moved_of(core, &me, &contacts, &named, id, sp)
             });
+        // each with what it did, and the device of the person's that made
+        // it, a lost one's among them: "Your lost phone removed Cy from
+        // Garden club. That waits for you.", or "That was undone." (D334)
+        let fell = fell_here(core, id, sp.succeeds());
         let did_not_stand_changes = lost
             .iter()
-            .map(|l| api::GroupChange {
-                group: Some(*l),
-                ..change_of(core, &me, &contacts, &named, l)
-            })
+            .map(|l| did_not_stand(core, &me, &contacts, &named, &fell, l))
             .collect();
+        // whom this person added after the cut, not held here (D295); the
+        // owner's ask to take it on, and whom the owner asked (D293)
+        let not_added = core.not_added(id);
+        let asked = core.asked_take_on(id);
+        let names = |v: &[[u8; 32]]| -> Option<Vec<String>> {
+            (!v.is_empty()).then(|| {
+                v.iter()
+                    .map(|w| name_of(&me, &contacts, &named, w))
+                    .collect()
+            })
+        };
+        let ids = |v: &[[u8; 32]]| -> Option<Vec<[u8; 8]>> {
+            (!v.is_empty()).then(|| v.iter().map(api::short_id).collect())
+        };
         let group = api::Group {
+            not_added: names(&not_added),
+            not_added_ids: ids(&not_added),
+            take_on: core
+                .take_on_asked(id)
+                .and_then(|_| sp.owner())
+                .map(|o| name_of(&me, &contacts, &named, &o)),
+            asked_take_on: names(&asked),
+            asked_take_on_ids: ids(&asked),
             ended,
             moved,
             confirm: Some(confirm),
@@ -1627,15 +2832,31 @@ pub fn list_of(core: &Core) -> api::GroupsReply {
             introductions: group::introductions(sp),
             for_call: Some(group::for_call(sp)),
             last_call: core.last_call_typed(id),
+            frozen: frozen_shown(core, &me, &contacts, &members, id),
+            refused: refused_count(core, id),
+            // to an owner or admin, their own setting (D167, D182)
+            introduce_unasked: may_manage(sp, &me).then(|| core.introduces_unasked(id)),
+            // its space suite, by its document's number (D206)
+            suite: cardinal_identity::suites::space_suite_number(&sp.space_suite()),
+            // of a group this person owns, the suite a move would go to
+            // (D290)
+            move_to: (sp.role_of(&me) == Some(group::OWNER))
+                .then(|| core.move_to(id))
+                .flatten(),
+            refused_added: core.spaces.get(id).and_then(|h| h.notes().refused_added),
+            moved_by_frozen: core.moved_by_frozen(id).then_some(true),
+            carried_by: carried_by(core, &me, &contacts, &members, id),
+            since,
             unread,
             last: last.map(|m| api::Last {
                 mine: m.author == me,
+                author: (m.author != me).then(|| api::short_id(&m.author)),
                 from: Some(name_of(&me, &contacts, &named, &m.author)),
                 text: m.text,
                 time: m.time,
             }),
         };
-        groups.push((when, group));
+        groups.push((when.max(since), group));
     }
     groups.sort_by_key(|(when, _)| std::cmp::Reverse(*when));
     out.groups = groups.into_iter().map(|(_, g)| g).collect();
@@ -1647,6 +2868,23 @@ pub fn list_of(core: &Core) -> api::GroupsReply {
 /// of it: all of them, which the request's page is cut from.
 pub fn members(d: &Daemon, group: Ref<'_>) -> anyhow::Result<api::GroupMembersReply> {
     let g = find_among(d, group, false)?;
+    members_of(d, g)
+}
+
+/// `app-members`: who is in an application's space this person took, by
+/// its id, as [`members`] gives a group's (round 1220d): a window offers
+/// "Add as a contact" on those who are not contacts (D324).
+/// With it, what leaving it does.
+pub fn app_members(
+    d: &Daemon,
+    space: Ref<'_>,
+) -> anyhow::Result<(api::GroupMembersReply, api::Leaving)> {
+    let g = application_ref(d, space)?;
+    let leaving = leaving_shown(&d.core(), &g.id);
+    Ok((members_of(d, g)?, leaving))
+}
+
+fn members_of(d: &Daemon, g: Found) -> anyhow::Result<api::GroupMembersReply> {
     let me = identity(d)?;
     let core = d.core();
     let sp = core.spaces.get(&g.id).and_then(|h| h.space.as_ref());
@@ -1654,6 +2892,11 @@ pub fn members(d: &Daemon, group: Ref<'_>) -> anyhow::Result<api::GroupMembersRe
     let members = group::members(sp);
     let contacts = core.contacts();
     let seen = Seen::of(&core, sp, &me);
+    // every name remembered, worked out once for the list (D141)
+    let index = core.name_index();
+    // and everyone seen, for the name each gave themselves (D283)
+    let seen_people = core.seen();
+    let gave = |who: &[u8; 32]| crate::core::last_self_given(&seen_people, who);
     let mut out: Vec<api::Member> = members
         .iter()
         .map(|m| {
@@ -1674,14 +2917,34 @@ pub fn members(d: &Daemon, group: Ref<'_>) -> anyhow::Result<api::GroupMembersRe
                 v.through = through;
                 v.reaches_you = Some(seen.reaches_me(&m.identity));
             }
-            known_as_contact(d, &me, &contacts, &members, known, v)
+            let mut v = known_as_contact(d, &me, &contacts, &members, known, v);
+            // of every member, contact or not, the last name they gave
+            // themselves that this device saw, as `names` gives it (D283)
+            if v.suggested.is_none() && m.identity != me {
+                v.suggested = gave(&m.identity);
+            }
+            v.same_name = member_same_name(&index, &m.identity, &v.name, v.shown.as_deref());
+            if m.identity != me {
+                let untrust = crate::names::untrust(&core, &m.identity, &v.name);
+                v.untrusted = untrust.text;
+                v.contested = untrust.contested;
+                v.frozen = untrust.frozen;
+            }
+            v
         })
         .collect();
     // and whoever was taken out when it moved, marked: by the name the
     // others saw
     let named = named_in(sp);
     for m in group::taken_out(sp) {
+        let name = name_of(&me, &contacts, &named, &m.identity);
         out.push(api::Member {
+            same_name: member_same_name(&index, &m.identity, &name, m.name.as_deref()),
+            suggested: contacts
+                .iter()
+                .find(|c| c.identity == m.identity && !c.refused)
+                .and_then(|c| c.suggested.clone())
+                .or_else(|| (m.identity != me).then(|| gave(&m.identity)).flatten()),
             taken_out: Some(true),
             shown: m.name.clone(),
             ..cardinal_interface::new!(api::Member {
@@ -1691,12 +2954,13 @@ pub fn members(d: &Daemon, group: Ref<'_>) -> anyhow::Result<api::GroupMembersRe
                 id: api::short_id(&m.identity),
                 introduce: false,
                 left: false,
-                name: name_of(&me, &contacts, &named, &m.identity),
+                name,
                 role: "taken out".into(),
                 you: m.identity == me
             })
         });
     }
+    order_members(&mut out);
     Ok(api::GroupMembersReply {
         group: g.id,
         members: out,
@@ -1705,6 +2969,33 @@ pub fn members(d: &Daemon, group: Ref<'_>) -> anyhow::Result<api::GroupMembersRe
         more: false,
         next: None,
     })
+}
+
+/// The order `group-members` gives, the same from run to run: those in
+/// the group before whoever was taken out; of each, this person first,
+/// then by the name this person sees, ignoring case, then by id.
+fn order_members(members: &mut [api::Member]) {
+    members.sort_by_cached_key(|m| {
+        (
+            m.taken_out == Some(true),
+            !m.you,
+            m.name.to_lowercase(),
+            m.name.clone(),
+            m.id,
+        )
+    });
+}
+
+/// The same-name warning of a member, by what this person sees for them
+/// and the name the group gives them (D141).
+fn member_same_name(
+    index: &crate::core::NameIndex,
+    who: &[u8; 32],
+    name: &str,
+    shown: Option<&str>,
+) -> Option<Vec<api::SameName>> {
+    let names: Vec<&str> = std::iter::once(name).chain(shown).collect();
+    crate::names::warning_for(index, who, &names)
 }
 
 /// A *member* as `group-members` gives one, without how they are reached.
@@ -1739,6 +3030,11 @@ fn member_of(
         reach: None,
         reaches_you: None,
         through: None,
+        same_name: None,
+        untrusted: None,
+        public_name: None,
+        contested: None,
+        frozen: None,
     }
 }
 
@@ -1757,6 +3053,7 @@ fn known_as_contact(
         m.suggested = c.suggested.clone();
         m.picture = crate::names::picture(d, c);
         m.name = name_of(me, contacts, members, &c.identity);
+        m.public_name = c.public_name.clone();
     }
     m
 }
@@ -1859,7 +3156,24 @@ pub async fn say(
     Ok(())
 }
 
+/// Why nothing but what the owner of a group took down is put back.
+pub(crate) const NOT_PUT_BACK: &str =
+    "only what the owner of a group removed can be put back, and only by them";
+
+/// A message of a group that is shown: one its owner took down has nothing
+/// to answer, react to, change or save.
 fn message_in(d: &Daemon, space: &SpaceId, id: Ref<'_>) -> anyhow::Result<relationship::Message> {
+    let m = any_message_in(d, space, id)?;
+    anyhow::ensure!(!m.taken_down, "the group's owner removed that message");
+    Ok(m)
+}
+
+/// A message of a group, one its owner took down among them, emptied.
+fn any_message_in(
+    d: &Daemon,
+    space: &SpaceId,
+    id: Ref<'_>,
+) -> anyhow::Result<relationship::Message> {
     let id = contacts::message_id(id).ok_or_else(|| anyhow::anyhow!("that is not a message"))?;
     let core = d.core();
     let sp = core.spaces.get(space).and_then(|h| h.space.as_ref());
@@ -1898,10 +3212,19 @@ pub fn messages(
         read_by.insert(*m, relationship::read_by(sp, m, &all));
     }
     let contacts = core.contacts();
-    let upto = contacts::upto(sp, &all, before)?;
-    let messages: Vec<api::Message> = all
+    // what keys since removed wrote, set aside: shown marked (D212), in
+    // place (D230)
+    let aside = crate::review::set_aside(sp);
+    let named_aside = crate::review::aside_named(&aside, before);
+    let upto = match named_aside {
+        Some(_) => all.len(),
+        None => contacts::upto(sp, &all, before)?,
+    };
+    let order = crate::review::in_place(sp, &all, 0, &aside);
+    let cut = crate::review::shown_before(&order, named_aside, upto);
+    let carried = core.carried_unchecked(&g.id);
+    let mut counted: Vec<Option<api::Message>> = all
         .into_iter()
-        .take(upto)
         .enumerate()
         .map(|(i, m)| {
             let mine = m.author == me;
@@ -1915,20 +3238,60 @@ pub fn messages(
             } else {
                 "sent"
             };
-            api::Message {
+            Some(api::Message {
+                copy: crate::sent_copies::shown(&core, &g.id, &m),
                 picture,
                 id: m.id,
                 mine,
                 from: Some(name_of(&me, &contacts, &named, &m.author)),
+                // who wrote it, by id, so that two shown by one name are
+                // told apart (D283)
+                author: (!mine).then(|| api::short_id(&m.author)),
                 state: mine.then_some(state.into()),
                 read_by: mine.then_some(read as u64),
                 reply_to: m.reply_to,
                 attachments: contacts::attachments_of(&m),
                 edited: m.edited,
                 reactions: contacts::reactions_of(&m, Some(me)),
+                carried: carried_mark(carried.as_ref(), &m.id),
                 text: m.text,
                 time: m.time,
-            }
+                unconfirmed: None,
+                not_theirs: None,
+                taken_down: m.taken_down.then_some(true),
+            })
+        })
+        .collect();
+    let mut set_aside: Vec<Option<api::Message>> = Vec::with_capacity(aside.len());
+    for (m, not_theirs) in aside {
+        let mut shown = api::Message {
+            picture: None,
+            id: m.id,
+            mine: m.author == me,
+            from: Some(name_of(&me, &contacts, &named, &m.author)),
+            author: (m.author != me).then(|| api::short_id(&m.author)),
+            state: None,
+            read_by: None,
+            reply_to: m.reply_to,
+            attachments: contacts::attachments_of(&m),
+            edited: false,
+            reactions: Vec::new(),
+            carried: None,
+            text: m.text,
+            time: m.time,
+            unconfirmed: None,
+            not_theirs: None,
+            taken_down: m.taken_down.then_some(true),
+            copy: None,
+        };
+        crate::review::marked(&mut shown, not_theirs);
+        set_aside.push(Some(shown));
+    }
+    let messages: Vec<api::Message> = order[..cut]
+        .iter()
+        .filter_map(|s| match *s {
+            crate::review::Shown::Counts(i) => counted[i].take(),
+            crate::review::Shown::Aside(j) => set_aside[j].take(),
         })
         .collect();
     Ok(api::MessagesReply {
@@ -1938,6 +3301,7 @@ pub fn messages(
         // the page says
         more: false,
         next: None,
+        parts: None,
     })
 }
 
@@ -2016,13 +3380,64 @@ pub fn edit_message(
     Ok(())
 }
 
-/// Takes back a message of this person's in a group.
-pub fn delete_message(d: &Arc<Daemon>, group: Ref<'_>, id: Ref<'_>) -> anyhow::Result<()> {
+/// Takes back a message of this person's in a group; or, where they own
+/// the group, takes down somebody else's for everyone, or with `back` puts
+/// it back (`state.md#what-the-owner-takes-down`, D335).
+pub fn delete_message(
+    d: &Arc<Daemon>,
+    group: Ref<'_>,
+    id: Ref<'_>,
+    back: bool,
+) -> anyhow::Result<()> {
     let g = joined_ref(d, group)?;
     may_write_in(d, &g)?;
-    let m = own_message(d, &g.id, id)?;
-    d.write_and_push(&g.id, vec![SpaceOp::delete(m.id)])?;
+    let m = any_message_in(d, &g.id, id)?;
+    let ops = delete_ops(d, &g.id, &m, back)?;
+    d.write_and_push(&g.id, ops)?;
     Ok(())
+}
+
+/// What [`delete_message`] writes. What the owner takes down goes with the
+/// copies its writer's software put in the group's folder, which are
+/// deleted as any file is, and come back with it.
+fn delete_ops(
+    d: &Daemon,
+    space: &SpaceId,
+    m: &relationship::Message,
+    back: bool,
+) -> anyhow::Result<Vec<SpaceOp>> {
+    let me = identity(d)?;
+    if m.author == me {
+        anyhow::ensure!(!back, NOT_PUT_BACK);
+        return Ok(vec![SpaceOp::delete(m.id)]);
+    }
+    let core = d.core();
+    let sp = core.spaces.get(space).and_then(|h| h.space.as_ref());
+    let sp = sp.ok_or_else(|| anyhow::anyhow!("that group is not open yet"))?;
+    if sp.owner() != Some(me) {
+        anyhow::ensure!(!back, NOT_PUT_BACK);
+        anyhow::bail!("only what you wrote can be changed");
+    }
+    match back {
+        true => anyhow::ensure!(m.taken_down, "that message is not removed"),
+        false => anyhow::ensure!(!m.taken_down, "you removed that message already"),
+    }
+    let mut ops = vec![match back {
+        true => SpaceOp::restore(m.id),
+        false => SpaceOp::delete(m.id),
+    }];
+    // a copy whoever else deleted stays deleted
+    let mine = |n: &cardinal_space::Node| {
+        let by = sp.state().deleted_in(n).and_then(|x| sp.entry(&x));
+        by.is_none_or(|e| e.author() == me)
+    };
+    let copies = relationship::folder_copies(sp, &m.id).into_iter();
+    ops.extend(copies.filter_map(|n| match (back, n.deleted) {
+        (true, true) if mine(n) => Some(SpaceOp::restore(n.id)),
+        (false, false) => Some(SpaceOp::delete(n.id)),
+        _ => None,
+    }));
+    Ok(ops)
 }
 
 /// Reacts to a message in a group, replacing this person's reaction, or
@@ -2110,6 +3525,33 @@ pub fn set(
     Ok(())
 }
 
+/// Says whether this person's software, as an admin or owner of a group,
+/// makes the introductions its members ask for without asking them
+/// (`profiles.md#group`, D167): field 7 of the group's space node in their
+/// account, synced to their devices and never seen by the group:
+/// `group-set` field 5 (D182).
+pub(crate) fn set_introduce_unasked(
+    d: &Arc<Daemon>,
+    group: Ref<'_>,
+    unasked: bool,
+) -> anyhow::Result<()> {
+    let g = joined_ref(d, group)?;
+    let (account, ops) = {
+        let core = d.core();
+        let account = core
+            .account_id()
+            .ok_or_else(|| anyhow::anyhow!("the account space is not here yet"))?;
+        let acc = core.account().and_then(|h| h.space.as_ref());
+        let acc = acc.ok_or_else(|| anyhow::anyhow!("the account space is not open yet"))?;
+        let ops =
+            cardinal_space::account::introduce_unasked_ops(acc.state(), &g.id, &g.name, unasked);
+        (account, ops)
+    };
+    d.write_and_push(&account, ops)?;
+    d.bump();
+    Ok(())
+}
+
 /// Why a group was not renamed.
 #[derive(Debug)]
 pub enum NotAdmin {
@@ -2152,6 +3594,9 @@ pub fn set_member(
     shown: Option<&str>,
     introduce: Option<bool>,
 ) -> anyhow::Result<()> {
+    if let Some(n) = shown {
+        crate::names::travels(n.trim())?;
+    }
     let g = joined_ref(d, group)?;
     let me = identity(d)?;
     let ops = {
@@ -2269,7 +3714,7 @@ pub(crate) fn to_ring(
 }
 
 /// Where a `ring` in `space`, a group this person has been offered and has
-/// not accepted, rings (`profiles.md#calls-guidance`, "Someone only offered
+/// not accepted, rings (`calls.md#someone-only-offered-the-group`, "Someone only offered
 /// the group"): `from` is a contact, not refused, who wrote an offer of it
 /// in the relationship the two share, and whose entry added this person in
 /// the space that offer names; `space` is that space, or the successor of
@@ -2309,7 +3754,7 @@ pub(crate) fn offered_ring(d: &Daemon, space: &SpaceId, from: &[u8; 32]) -> Opti
 /// Whether `space` could still become a group whose ring from `from` rings
 /// here: it is not one this person declined, or joined, or holds open as
 /// something else, or holds as one that has ended. A ring for it is kept a
-/// while (`profiles.md#calls-guidance`).
+/// while (`calls.md#someone-only-offered-the-group`).
 pub(crate) fn may_be_offered(d: &Daemon, space: &SpaceId, from: &[u8; 32]) -> bool {
     let core = d.core();
     let contact = core
@@ -2330,13 +3775,14 @@ pub(crate) fn may_be_offered(d: &Daemon, space: &SpaceId, from: &[u8; 32]) -> bo
 
 /// Whether `space` is a group held here that this person has not joined.
 pub(crate) fn only_offered(d: &Daemon, space: &SpaceId) -> bool {
+    is_group(d, space) && !d.core().is_joined(space)
+}
+
+/// Whether `space` is a group held and open here, joined or not.
+pub(crate) fn is_group(d: &Daemon, space: &SpaceId) -> bool {
     let core = d.core();
-    let group = core
-        .spaces
-        .get(space)
-        .and_then(|h| h.space.as_ref())
-        .is_some_and(|sp| sp.profile() == group::GROUP);
-    group && !core.is_joined(space)
+    let sp = core.spaces.get(space).and_then(|h| h.space.as_ref());
+    sp.is_some_and(|sp| sp.profile() == group::GROUP)
 }
 
 /// The sessions with the devices of a group's members: the other members',
@@ -2355,6 +3801,9 @@ pub(crate) fn member_sessions(d: &Daemon, space: &SpaceId) -> Vec<cardinal_link:
         // what the person started before a recovery, which nobody is in
         // here until it stands again
         members.extend(core.own_fallen_with(space));
+        // and one that waits for the `keep` of its genesis (D334)
+        let named = core.waits_for_keep(space).into_iter();
+        members.extend(named.filter(|m| Some(*m) != me));
         members
     };
     if members.is_empty() {
@@ -2383,59 +3832,331 @@ pub fn not_joined(d: &Daemon, space: &SpaceId) -> bool {
 
 /// Fetches each group offered to this person that is not here yet from
 /// whoever offered it, whenever something changes: the offer and the group
-/// arrive separately, in either order.
+/// arrive separately, in either order. What does not come is asked for
+/// again, whether or not anything changes meanwhile.
 pub fn start(d: Arc<Daemon>) {
-    let fetched: Arc<Mutex<HashMap<SpaceId, Instant>>> = Default::default();
     tokio::spawn(async move {
         let mut changed = d.changed.subscribe();
+        let mut asked = HashMap::new();
         loop {
-            if changed.changed().await.is_err() {
-                return;
+            let again = asked.values().map(|a: &Asked| a.again).min();
+            let due = async {
+                match again {
+                    Some(t) => tokio::time::sleep_until(t.into()).await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                c = changed.changed() => if c.is_err() { return },
+                _ = due => {}
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
-            let wanted: Vec<(SpaceId, [u8; 32])> = {
-                let core = d.core();
-                let contacts = core.contacts();
-                let mut v = Vec::new();
-                for c in contacts.iter().filter(|c| !c.refused) {
-                    for o in core.offers_from(&c.identity) {
-                        let open = core.spaces.get(&o.space).is_some_and(|h| h.space.is_some());
-                        if !open {
-                            v.push((o.space, c.identity));
-                        }
-                    }
-                    // and the logs of everyone it names that are not here:
-                    // without the owner's, the group cannot be judged, nor
-                    // the offer shown (`spaces.md#holding-a-space`)
-                    for w in core.offer_logs(&c.identity) {
-                        if !core.others.contains_key(&w) {
-                            v.push((cardinal_sync::identity_log_label(&w), c.identity));
-                        }
-                    }
-                }
-                v
-            };
-            for (space, from) in wanted {
-                {
-                    let mut f = lock(&fetched);
-                    if f.get(&space).is_some_and(|t| t.elapsed() < FETCH_GAP) {
-                        continue;
-                    }
-                    f.insert(space, Instant::now());
-                }
-                for s in d.sessions_of(&from) {
-                    if let Err(e) = crate::net::reconcile(&d, &s, space).await {
-                        tracing::debug!("fetching an offered group: {e:#}");
-                    }
-                }
-            }
+            fetch_offered(&d, &mut asked).await;
         }
     });
 }
 
+/// When a space offered to this person is asked for again.
+struct Asked {
+    again: Instant,
+    gap: Duration,
+}
+
+/// Asks whoever offered them for the groups offered and not here, and for
+/// the identity logs those need, each no sooner than its time in `asked`.
+/// What nobody in touch could be asked for is not put there: whoever offered
+/// it comes into touch with a change.
+async fn fetch_offered(d: &Arc<Daemon>, asked: &mut HashMap<SpaceId, Asked>) {
+    let wanted: Vec<(SpaceId, [u8; 32])> = {
+        let core = d.core();
+        let contacts = core.contacts();
+        let mut v = Vec::new();
+        for c in contacts.iter().filter(|c| !c.refused) {
+            for o in core.offers_from(&c.identity) {
+                let open = core.spaces.get(&o.space).is_some_and(|h| h.space.is_some());
+                if !open {
+                    v.push((o.space, c.identity));
+                }
+            }
+            // and the logs of everyone it names that are not here:
+            // without the owner's, the group cannot be judged, nor
+            // the offer shown (`spaces.md#holding-a-space`)
+            for w in core.offer_logs(&c.identity) {
+                if !core.others.contains_key(&w) {
+                    v.push((cardinal_sync::identity_log_label(&w), c.identity));
+                }
+            }
+        }
+        v
+    };
+    asked.retain(|space, _| wanted.iter().any(|(w, _)| w == space));
+    let now = Instant::now();
+    let mut done: Vec<SpaceId> = Vec::new();
+    for (space, from) in wanted {
+        if !done.contains(&space) && asked.get(&space).is_some_and(|a| now < a.again) {
+            continue;
+        }
+        let sessions = d.sessions_of(&from);
+        if sessions.is_empty() {
+            // nobody to ask: nothing to wait for but their coming
+            if !done.contains(&space) {
+                asked.remove(&space);
+            }
+            continue;
+        }
+        if !done.contains(&space) {
+            let gap = asked
+                .get(&space)
+                .map_or(FETCH_GAP, |a| (a.gap * 2).min(FETCH_GAP_MOST));
+            asked.insert(
+                space,
+                Asked {
+                    again: Instant::now() + gap,
+                    gap,
+                },
+            );
+            done.push(space);
+        }
+        for s in sessions {
+            if let Err(e) = crate::net::reconcile(d, &s, space).await {
+                tracing::debug!("fetching an offered group: {e:#}");
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+
+    /// `group-members` gives one order from run to run, whatever order the
+    /// ids fall in: this person first, then by the name this person sees,
+    /// ignoring case; whoever was taken out last (the GTK round saw "Cy,
+    /// You, Bo" and "You, Cy, Bo").
+    #[test]
+    fn group_members_come_in_one_order() {
+        let m = |name: &str, id: u8, you: bool, out: bool| api::Member {
+            taken_out: out.then_some(true),
+            ..cardinal_interface::new!(api::Member {
+                contact: true,
+                id: [id; 8],
+                introduce: true,
+                left: false,
+                name: name.into(),
+                role: "member".into(),
+                you
+            })
+        };
+        let want = ["You", "bo", "Cy", "Dee", "Al"];
+        let mut all = vec![
+            m("Al", 1, false, true),
+            m("Cy", 2, false, false),
+            m("Dee", 3, false, false),
+            m("You", 9, true, false),
+            m("bo", 5, false, false),
+        ];
+        for turn in 0..all.len() {
+            all.rotate_left(1);
+            let mut these = all.clone();
+            order_members(&mut these);
+            let names: Vec<&str> = these.iter().map(|m| m.name.as_str()).collect();
+            assert_eq!(names, want, "turn {turn}");
+        }
+    }
     use super::*;
+
+    /// D170 #6 (`spaces.md#holding-a-space`): joining a space whose key
+    /// has not arrived writes the join entry when it opens. Bo's account
+    /// records that he joined Family, as another of his devices that
+    /// could not open it yet did; when the group next brings this device
+    /// something, it writes his joining there.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_join_recorded_before_the_group_opened_is_written_once_it_has() {
+        let dir = tempfile::tempdir().unwrap();
+        let running = |name: &'static str| {
+            let (paths, config) = crate::testing::set_up(&dir.path().join(name));
+            async move {
+                let d = Daemon::start(paths, config).await.unwrap();
+                tokio::spawn(d.clone().run());
+                crate::names::me(&d, Some(name)).unwrap();
+                d
+            }
+        };
+        let until = |what: &'static str, now: &dyn Fn() -> bool| {
+            for _ in 0..300 {
+                if now() {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            panic!("{what} did not happen");
+        };
+        let ana = running("Ana").await;
+        let bo = running("Bo").await;
+        let code = contacts::invite(&bo, None, Some("Bo"), Default::default(), None)
+            .unwrap()
+            .code;
+        let met = cardinal_space::account::Met {
+            how: cardinal_space::account::MET_THEIR_INVITATION,
+            ..Default::default()
+        };
+        contacts::accept(&ana, &code, Some("Bo"), Default::default(), met, false)
+            .await
+            .unwrap();
+        let bo_ref = [api::typed::Reference::Typed("Bo".into())];
+        let g = create(&ana, "Family", &bo_ref, false).unwrap().group;
+        let me = identity(&bo).unwrap();
+        let open = || bo.core().spaces.get(&g).is_some_and(|h| h.space.is_some());
+        until("the group opens on Bo's device", &open);
+        let joined = || {
+            let core = bo.core();
+            let sp = core.spaces.get(&g).and_then(|h| h.space.as_ref());
+            sp.is_some_and(|sp| sp.accepted_by(&me))
+        };
+        assert!(!joined(), "only offered yet");
+        let account = bo.core().account_id().unwrap();
+        // In one hold of the core: whatever the group brings after it, the
+        // rest of its making included, may have his joining written.
+        let entries = {
+            let mut core = bo.core();
+            let ops = core.joining_ops(&g, "Family");
+            let written = core.write(&account, ops).unwrap();
+            let sp = core.spaces[&g].space.as_ref().unwrap();
+            assert!(core.is_joined(&g) && !sp.accepted_by(&me));
+            written.into_iter().map(|(_, b)| b).collect()
+        };
+        bo.push(&account, entries);
+        bo.bump();
+        let gref = hex::encode(g);
+        say(&ana, Ref::Typed(&gref), "hello", None, &[])
+            .await
+            .unwrap();
+        until("Bo's joining is written", &joined);
+    }
+
+    /// D283: people named by id where a window acts on them. Ana calls Bo
+    /// "Sam", and Cy calls himself "Sam": in Porch, which she makes with
+    /// both, their messages are both from "Sam", told apart by `author`,
+    /// the start of each writer's identity as `group-members` gives `id`;
+    /// her own carries none, and the group's last message says its writer
+    /// too. On Bo's device Cy is no contact, yet his member row says the
+    /// name he gave himself, as `names` does. And Ana, coming back to
+    /// Porch after leaving it, is warned of whoever else goes by the name
+    /// the group gives her, as `group-create` warns.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn two_members_shown_by_one_name_are_told_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        let running = |name: &'static str| {
+            let (paths, config) = crate::testing::set_up(&dir.path().join(name));
+            async move {
+                let d = Daemon::start(paths, config).await.unwrap();
+                tokio::spawn(d.clone().run());
+                crate::names::me(&d, Some(name)).unwrap();
+                d
+            }
+        };
+        let until = |what: &'static str, now: &dyn Fn() -> bool| {
+            for _ in 0..300 {
+                if now() {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            panic!("{what} did not happen");
+        };
+        let ana = running("Ana").await;
+        let bo = running("Bo").await;
+        let cy = running("Sam").await;
+        let met = || cardinal_space::account::Met {
+            how: cardinal_space::account::MET_THEIR_INVITATION,
+            ..Default::default()
+        };
+        for (them, theirs, name) in [(&bo, "Bo", Some("Sam")), (&cy, "Sam", None)] {
+            let code = contacts::invite(them, None, Some(theirs), Default::default(), None)
+                .unwrap()
+                .code;
+            contacts::accept(&ana, &code, name, Default::default(), met(), false)
+                .await
+                .unwrap();
+        }
+        let (bo_id, cy_id) = (identity(&bo).unwrap(), identity(&cy).unwrap());
+        let short = api::short_id;
+        let by_id = |id: &[u8; 32]| api::typed::Reference::Id(short(id).to_vec());
+        let g = create(&ana, "Porch", &[by_id(&bo_id), by_id(&cy_id)], false)
+            .unwrap()
+            .group;
+        let gref = hex::encode(g);
+        for (d, text) in [(&bo, "from bo"), (&cy, "from cy")] {
+            let open = || d.core().spaces.get(&g).is_some_and(|h| h.space.is_some());
+            until("the group opens", &open);
+            join(d, Ref::Typed(&gref), Some(false)).await.unwrap();
+            say(d, Ref::Typed(&gref), text, None, &[]).await.unwrap();
+        }
+        let read = || messages(&ana, Ref::Typed(&gref), None).unwrap().messages;
+        until("ana reads both", &|| read().len() >= 2);
+        say(&ana, Ref::Typed(&gref), "from ana", None, &[])
+            .await
+            .unwrap();
+        let said: Vec<(String, Option<String>, Option<[u8; 8]>)> = read()
+            .into_iter()
+            .map(|m| (m.text, m.from, m.author))
+            .collect();
+        let sam = || Some("Sam".to_owned());
+        assert!(
+            said.contains(&("from bo".into(), sam(), Some(short(&bo_id)))),
+            "{said:?}"
+        );
+        assert!(
+            said.contains(&("from cy".into(), sam(), Some(short(&cy_id)))),
+            "{said:?}"
+        );
+        assert!(
+            said.contains(&("from ana".into(), Some("You".into()), None)),
+            "{said:?}"
+        );
+        // the last message: Ana's own, with no author; then Cy's
+        let last = |d: &Daemon| {
+            let groups = list(d).groups;
+            groups
+                .into_iter()
+                .find(|x| x.group == g)
+                .unwrap()
+                .last
+                .unwrap()
+        };
+        assert_eq!(last(&ana).author, None);
+        let open = || cy.core().spaces.get(&g).is_some_and(|h| h.space.is_some());
+        until("cy holds the group", &open);
+        until("cy reads ana's", &|| last(&cy).text == "from ana");
+        let l = last(&cy);
+        assert_eq!(l.author, Some(short(&identity(&ana).unwrap())), "{l:?}");
+
+        // On Bo's device, Cy is no contact; the name he gave himself is told
+        bo.core()
+            .saw_self_name(&cy_id, "Sam himself", crate::core::Heard::Hello);
+        let rows = members(&bo, Ref::Typed(&gref)).unwrap().members;
+        let row = rows.iter().find(|m| m.id == short(&cy_id)).unwrap();
+        assert!(!row.contact, "{row:?}");
+        assert_eq!(row.suggested.as_deref(), Some("Sam himself"), "{row:?}");
+        let cy_ref = by_id(&cy_id);
+        let named = crate::names::names(&bo, cy_ref.as_ref(), Some(Ref::Typed(&gref))).unwrap();
+        assert_eq!(named.self_given.as_deref(), Some("Sam himself"));
+
+        // Ana leaves and comes back: warned of whoever goes by her name
+        // there ("Ana"), here Bo, who once called himself that
+        ana.core()
+            .saw_self_name(&bo_id, "Ana", crate::core::Heard::Hello);
+        leave(&ana, Ref::Typed(&gref), &[by_id(&bo_id)], true).unwrap();
+        let back = rejoin(&ana, &api::typed::Reference::Typed(gref.clone()))
+            .await
+            .unwrap();
+        let warned: Vec<([u8; 8], String)> = back
+            .same_name
+            .unwrap_or_default()
+            .into_iter()
+            .map(|w| (w.identity, w.name))
+            .collect();
+        assert_eq!(warned, [(short(&bo_id), "Ana".to_owned())]);
+    }
 
     /// P12. A group's id is nobody's to choose, and its name is its
     /// admins'. So a group found by its id is that group, whatever another
@@ -2561,11 +4282,7 @@ fn find_among_by_name(d: &Daemon, group: &str, in_it: bool) -> anyhow::Result<Fo
             was.push((*id, core.current(id)));
             continue;
         }
-        all.push(Found {
-            id: *id,
-            name: group::name(sp),
-            joined: core.is_joined(id),
-        });
+        all.push(found(&core, id, sp));
     }
     all.retain(|g| g.joined || !in_it);
     // given as bytes: the group whose id it is, or the one in its place
@@ -2736,10 +4453,17 @@ pub fn messages_by_name(d: &Daemon, group: &str, before: Option<&str>) -> anyhow
         read_by.insert(*m, relationship::read_by(sp, m, &all));
     }
     let contacts = core.contacts();
-    let upto = contacts::upto_by_name(sp, &all, before)?;
-    let said: Vec<Json> = all
+    let aside = crate::review::set_aside(sp);
+    let named_aside = crate::review::aside_named(&aside, before.map(crate::api::reference));
+    let upto = match named_aside {
+        Some(_) => all.len(),
+        None => contacts::upto_by_name(sp, &all, before)?,
+    };
+    let order = crate::review::in_place(sp, &all, 0, &aside);
+    let cut = crate::review::shown_before(&order, named_aside, upto);
+    let carried = core.carried_unchecked(&g.id);
+    let counted: Vec<Json> = all
         .iter()
-        .take(upto)
         .enumerate()
         .map(|(i, m)| {
             let mine = m.author == me;
@@ -2749,10 +4473,12 @@ pub fn messages_by_name(d: &Daemon, group: &str, before: Option<&str>) -> anyhow
                 .find(|c| c.identity == m.author && !c.refused && !mine)
                 .and_then(|c| crate::names::shown_by_name(d, c).remove("picture"));
             json!({
+                "copy": crate::sent_copies::shown_by_name(&core, &g.id, m),
                 "picture": picture,
                 "id": hex::encode(m.id),
                 "mine": mine,
                 "from": name_of(&me, &contacts, &named, &m.author),
+                "author": (!mine).then(|| hex::encode(&m.author[..8])),
                 "text": m.text,
                 "time": m.time,
                 "state": mine.then_some(if read == others.len() && !others.is_empty() { "read" } else { "sent" }),
@@ -2765,7 +4491,30 @@ pub fn messages_by_name(d: &Daemon, group: &str, before: Option<&str>) -> anyhow
                 })).collect::<Vec<_>>(),
                 "edited": m.edited,
                 "reactions": contacts::reactions_of_by_name(m, Some(me)),
+                "carried": carried_mark(carried.as_ref(), &m.id),
+                "taken_down": m.taken_down.then_some(true),
             })
+        })
+        .collect();
+    let marked: Vec<Json> = aside
+        .iter()
+        .map(|(m, not_theirs)| {
+            let from = name_of(&me, &contacts, &named, &m.author);
+            let mut j = crate::review::aside_by_name(m, m.author == me, Some(from), *not_theirs);
+            if m.author != me {
+                j["author"] = json!(hex::encode(&m.author[..8]));
+            }
+            if m.taken_down {
+                j["taken_down"] = json!(true);
+            }
+            j
+        })
+        .collect();
+    let said: Vec<Json> = order[..cut]
+        .iter()
+        .map(|s| match *s {
+            crate::review::Shown::Counts(i) => counted[i].clone(),
+            crate::review::Shown::Aside(j) => marked[j].clone(),
         })
         .collect();
     Ok(json!({"group": hex::encode(g.id), "name": g.name, "messages": said}))
@@ -2829,10 +4578,8 @@ pub fn create_by_name(
     anyhow::ensure!(!name.is_empty(), "a group needs a name");
     let theirs = people_by_name(d, who)?;
     let me_as = crate::names::my_name(d);
-    let members: Vec<([u8; 32], String)> = theirs
-        .iter()
-        .map(|c| (c.identity, offered_as(c).to_owned()))
-        .collect();
+    let members: Vec<([u8; 32], String)> =
+        theirs.iter().map(|c| (c.identity, offered_as(c))).collect();
     let id = d
         .core()
         .create_group_with(name, &me_as, &members, for_call)?;
@@ -2846,7 +4593,9 @@ pub fn create_by_name(
         d.push(&id, vec![g]);
     }
     d.bump();
-    Ok(json!({"group": hex::encode(id), "name": name}))
+    let same_name = crate::names::warning_by_name(added_same_name(d, &members));
+    // the suite this service chooses (D206)
+    Ok(json!({"group": hex::encode(id), "name": name, "same_name": same_name, "suite": 1}))
 }
 
 /// `add` as main had it, by name.
@@ -2874,15 +4623,16 @@ pub fn add_by_name(
     let members: Vec<([u8; 32], String)> = theirs
         .iter()
         .map(|c| {
-            let name = shown.filter(|_| theirs.len() == 1).unwrap_or(offered_as(c));
-            (c.identity, name.to_owned())
+            let name = shown.filter(|_| theirs.len() == 1).map(str::to_owned);
+            (c.identity, name.unwrap_or_else(|| offered_as(c)))
         })
         .collect();
     let bytes = d.core().add_to_group(&g.id, &members)?;
     d.push(&g.id, vec![bytes]);
     offer(d, &g.id, &g.name, &theirs)?;
     d.bump();
-    Ok(json!({}))
+    let same_name = crate::names::warning_by_name(added_same_name(d, &members));
+    Ok(json!({"same_name": same_name}))
 }
 
 /// `member_named` as main had it, by name.
@@ -3056,21 +4806,32 @@ pub fn leave_by_name(
         let left = Leaving::of(&core, &g.id, sp, &me);
         if left.choose_admin && made.is_empty() {
             let others: Vec<String> = left.others.iter().map(|(_, n)| n.clone()).collect();
-            anyhow::bail!(
+            let why = format!(
                 "Who looks after {name}? You own it, and once you leave nobody in it can add \
-                 anyone, you included. Choose one or more of {who} to be its admins: \
-                 cardinal group leave {name} --admin <member>",
+                 anyone, you included. Choose one or more of {who} to be its admins as you \
+                 leave.",
                 name = g.name,
                 who = others.join(", "),
             );
+            let choose_admins = left.others.iter().map(someone).collect();
+            return Err(LeaveAsks {
+                why,
+                choose_admins,
+                relayed_for: Vec::new(),
+            }
+            .into());
         }
         if !left.relayed_for.is_empty() && !anyway {
-            anyhow::bail!(
-                "{} Introduce them first (cardinal introduce <who> <to>), or leave {} anyway: \
-                 --anyway",
+            let why = format!(
+                "{} Introduce them to each other first, or leave anyway.",
                 relayed_warning(&left.relayed_for, &g.name),
-                g.name
             );
+            return Err(LeaveAsks {
+                why,
+                choose_admins: Vec::new(),
+                relayed_for: relayed_for_shown(&left.relayed_for),
+            }
+            .into());
         }
         (made, names)
     };
@@ -3128,7 +4889,7 @@ fn left_any_by_name(core: &Core, me: &[u8; 32], group: &str) -> bool {
 /// `rejoin` as main had it, by name.
 #[cfg(any(test, debug_assertions, feature = "by-name"))]
 #[allow(dead_code, clippy::all)]
-pub fn rejoin_by_name(d: &Arc<Daemon>, group: &str) -> anyhow::Result<Json> {
+pub async fn rejoin_by_name(d: &Arc<Daemon>, group: &str) -> anyhow::Result<Json> {
     let me = identity(d)?;
     let (found, left_some) = {
         let core = d.core();
@@ -3156,26 +4917,23 @@ pub fn rejoin_by_name(d: &Arc<Daemon>, group: &str) -> anyhow::Result<Json> {
         sp.ok_or_else(|| anyhow::anyhow!("that group is not open yet"))?;
     }
     d.write_and_push(&g.id, vec![SpaceOp::add_member(me, group::ADMIN)])?;
+    share_again(d, &g.id, &me).await;
+    unasked_again(d, &g.id, &g.name);
     d.bump();
-    Ok(json!({"group": hex::encode(g.id), "name": g.name}))
-}
+    let suite = d.core().space_suite_number_of(&g.id);
+    let mine = d
+        .core()
+        .spaces
+        .get(&g.id)
+        .and_then(|h| h.space.as_ref())
+        .and_then(|sp| group::members(sp).into_iter().find(|m| m.identity == me))
+        .and_then(|m| m.name);
+    let same_name =
+        crate::names::warning_by_name(mine.and_then(|n| added_same_name(d, &[(me, n)])));
 
-/// `question` as main had it, by name.
-#[cfg(any(test, debug_assertions, feature = "by-name"))]
-#[allow(dead_code, clippy::all)]
-fn question_by_name(reach: &Json, name: &str) -> String {
-    let list = |v: &Json| -> Vec<String> {
-        let all = v.as_array().into_iter().flatten();
-        all.filter_map(|x| x.as_str().map(str::to_owned)).collect()
-    };
-    let who = list(&reach["who"]);
-    let what = list(&reach["what"]).join(", ");
-    format!(
-        "{} in {name} {} not a contact of yours, and would learn where your host is ({what}), \
-         as would anyone added later. Say whether to share it there: with it they can leave you messages while you \
-         are away, and without it they reach you only through someone in touch with both",
-        who.join(", "),
-        if who.len() == 1 { "is" } else { "are" },
+    Ok(
+        json!({"group": hex::encode(g.id), "name": g.name, "same_name": same_name,
+              "suite": suite}),
     )
 }
 
@@ -3206,11 +4964,7 @@ pub(crate) async fn join_exact_by_name(
         let sp = sp.filter(|sp| sp.profile() == group::GROUP && !sp.has_left(&me));
         let sp = sp.filter(|_| !core.is_superseded(id));
         let sp = sp.ok_or_else(|| anyhow::anyhow!("that group is not here to join"))?;
-        Found {
-            id: *id,
-            name: group::name(sp),
-            joined: core.is_joined(id),
-        }
+        found(&core, id, sp)
     };
     join_found_by_name(d, g, reach).await
 }
@@ -3227,26 +4981,20 @@ async fn join_found_by_name(
         return Ok(json!({}));
     }
     let me = identity(d)?;
-    let (t, telling) = {
-        let core = d.core();
-        (core.telling(&g.id), telling_json_by_name(&core, &g.id, &me))
-    };
-    anyhow::ensure!(
-        !t.ask() || reach.is_some(),
-        "{}",
-        question_by_name(&telling, &g.name)
-    );
+    take_up_own(d, &g.id, &g.name)?;
+    let t = d.core().telling(&g.id);
+    // no answer is a no (D166)
     let share = t.joins_sharing(reach);
-    // A no is the person's to say: with no host and nothing said, there is
-    // nothing to say, and joining leaves the list unset (D75).
-    let no = !share && (t.hosted || reach == Some(false));
+    let no = !share && (t.has_hosts() || reach == Some(false));
     let shared = match share || no {
         true => crate::mailbox::say_reach(d, &g.id, share).await?,
         false => false,
     };
+    // Joining always writes an entry (D162).
+    accept_with_an_entry(d, &g.id, &me)?;
     if !d.core().is_joined(&g.id) {
-        // With nothing to say in the group, nothing is written there: the
-        // joining is kept in the account, as a node for the space (D75).
+        // The joining is kept in the account too, as a node for the space
+        // (D75).
         let account = d
             .core()
             .account_id()
@@ -3317,11 +5065,12 @@ pub fn decline_by_name(d: &Arc<Daemon>, group: &str) -> anyhow::Result<Json> {
         .account_id()
         .ok_or_else(|| anyhow::anyhow!("the account space is not here yet"))?;
     let op = cardinal_space::account::create_declined(&g.id, &g.name);
-    d.write_and_push(&account, vec![op])?;
     // A call there that rings stops: a ring in a declined group does not
-    // ring (`profiles.md#calls-guidance`). The person's other devices stop
-    // once the decline reaches them.
+    // ring (`calls.md#someone-only-offered-the-group`). The person's other devices stop
+    // once the decline reaches them. Before it is written, or what looks at
+    // every change could find it first, and take it for another device's.
     crate::calls::stop_ringing_in(d, &g.id, true);
+    d.write_and_push(&account, vec![op])?;
     d.bump();
     Ok(json!({}))
 }
@@ -3467,6 +5216,19 @@ fn message_in_by_name(
     space: &SpaceId,
     id: &str,
 ) -> anyhow::Result<relationship::Message> {
+    let m = any_message_in_by_name(d, space, id)?;
+    anyhow::ensure!(!m.taken_down, "the group's owner removed that message");
+    Ok(m)
+}
+
+/// `any_message_in`, by name.
+#[cfg(any(test, debug_assertions, feature = "by-name"))]
+#[allow(dead_code, clippy::all)]
+fn any_message_in_by_name(
+    d: &Daemon,
+    space: &SpaceId,
+    id: &str,
+) -> anyhow::Result<relationship::Message> {
     let id = hex::decode(api::id_hex(id)).ok();
     let id = id.and_then(|b| <[u8; 16]>::try_from(b.as_slice()).ok());
     let id = id.ok_or_else(|| anyhow::anyhow!("that is not a message"))?;
@@ -3564,11 +5326,17 @@ pub fn edit_message_by_name(
 /// `delete_message` as main had it, by name.
 #[cfg(any(test, debug_assertions, feature = "by-name"))]
 #[allow(dead_code, clippy::all)]
-pub fn delete_message_by_name(d: &Arc<Daemon>, group: &str, id: &str) -> anyhow::Result<Json> {
+pub fn delete_message_by_name(
+    d: &Arc<Daemon>,
+    group: &str,
+    id: &str,
+    back: bool,
+) -> anyhow::Result<Json> {
     let g = joined_by_name(d, group)?;
     may_write_in(d, &g)?;
-    let m = own_message_by_name(d, &g.id, id)?;
-    d.write_and_push(&g.id, vec![SpaceOp::delete(m.id)])?;
+    let m = any_message_in_by_name(d, &g.id, id)?;
+    let ops = delete_ops(d, &g.id, &m, back)?;
+    d.write_and_push(&g.id, ops)?;
     Ok(json!({}))
 }
 
@@ -3625,6 +5393,9 @@ pub fn members_by_name(d: &Daemon, group: &str) -> anyhow::Result<Json> {
     let members = group::members(sp);
     let contacts = core.contacts();
     let seen = Seen::of(&core, sp, &me);
+    let index = core.name_index();
+    let seen_people = core.seen();
+    let gave = |who: &[u8; 32]| crate::core::last_self_given(&seen_people, who);
     let out: Vec<Json> = members
         .iter()
         .map(|m| {
@@ -3645,7 +5416,25 @@ pub fn members_by_name(d: &Daemon, group: &str) -> anyhow::Result<Json> {
                 v["through"] = json!(through);
                 v["reaches_you"] = json!(seen.reaches_me(&m.identity));
             }
-            shown_as_contact_by_name(d, &me, &contacts, &members, known, &m.identity, v)
+            let mut v =
+                shown_as_contact_by_name(d, &me, &contacts, &members, known, &m.identity, v);
+            if v["suggested"].is_null() && m.identity != me {
+                v["suggested"] = json!(gave(&m.identity));
+            }
+            let name = v["name"].as_str().unwrap_or_default().to_owned();
+            let shown = v["shown"].as_str().map(str::to_owned);
+            let same = member_same_name(&index, &m.identity, &name, shown.as_deref());
+            v["same_name"] = crate::names::warning_by_name(same);
+            if m.identity != me {
+                let untrust = crate::names::untrust(&core, &m.identity, &name);
+                v["untrusted"] = json!(untrust.text);
+                v["contested"] = json!(untrust.contested);
+                v["frozen"] = json!(untrust.frozen);
+            }
+            if let Some(c) = known {
+                v["public_name"] = json!(c.public_name);
+            }
+            v
         })
         .collect();
     // and whoever was taken out when it moved, marked: by the name the
@@ -3653,8 +5442,17 @@ pub fn members_by_name(d: &Daemon, group: &str) -> anyhow::Result<Json> {
     let named = named_in(sp);
     let mut out = out;
     for m in group::taken_out(sp) {
+        let name = name_of(&me, &contacts, &named, &m.identity);
+        let same = member_same_name(&index, &m.identity, &name, m.name.as_deref());
+        let suggested = contacts
+            .iter()
+            .find(|c| c.identity == m.identity && !c.refused)
+            .and_then(|c| c.suggested.clone())
+            .or_else(|| (m.identity != me).then(|| gave(&m.identity)).flatten());
         out.push(json!({
-            "name": name_of(&me, &contacts, &named, &m.identity),
+            "same_name": crate::names::warning_by_name(same),
+            "suggested": suggested,
+            "name": name,
             "shown": m.name,
             "id": hex::encode(&m.identity[..8]),
             "you": m.identity == me,
@@ -3665,6 +5463,17 @@ pub fn members_by_name(d: &Daemon, group: &str) -> anyhow::Result<Json> {
             "left": false,
         }));
     }
+    // in the order the typed reply gives (`order_members`)
+    out.sort_by_cached_key(|v| {
+        let name = v["name"].as_str().unwrap_or_default().to_owned();
+        (
+            v["taken_out"].as_bool() == Some(true),
+            v["you"].as_bool() != Some(true),
+            name.to_lowercase(),
+            name,
+            v["id"].as_str().unwrap_or_default().to_owned(),
+        )
+    });
     Ok(json!({"group": hex::encode(g.id), "name": g.name, "members": out}))
 }
 
@@ -3729,8 +5538,25 @@ pub fn list_of_by_name(core: &Core) -> Json {
         let how_many = members.iter().filter(|m| !m.left).count();
         let name = group::name(sp);
         if !core.is_joined(id) {
+            let back = core.own_offered_back(id);
+            if let Some(o) = back.filter(|_| !in_it) {
+                // one they started themselves, with a device since lost
+                offered.push(json!({
+                    "group": hex::encode(id),
+                    "name": o.name,
+                    "from": name_of(&me, &contacts, &members, &o.from),
+                    "members": core.own_fallen_with(id).len() + 1,
+                    "reach": telling_json_by_name(core, id, &me),
+                    "for_call": group::for_call(sp),
+                    "last_call": core.last_call(id),
+                    "handed_on": Json::Null,
+                    "was": Json::Null,
+                }));
+                continue;
+            }
             if in_it && !declined.contains(id) {
                 let from = sp.added_by(&me).unwrap_or(sp.creator());
+                let handed = handed_on(core, &me, &contacts, &members, id);
                 offered.push(json!({
                     "group": hex::encode(id),
                     "name": name,
@@ -3739,6 +5565,8 @@ pub fn list_of_by_name(core: &Core) -> Json {
                     "reach": telling_json_by_name(core, id, &me),
                     "for_call": group::for_call(sp),
                     "last_call": core.last_call(id),
+                    "handed_on": handed.as_ref().map(|(text, _)| text.clone()),
+                    "was": handed.as_ref().map(|(_, was)| hex::encode(was)),
                 }));
             }
             continue;
@@ -3751,10 +5579,11 @@ pub fn list_of_by_name(core: &Core) -> Json {
         let unread = said
             .iter()
             .zip(read)
-            .filter(|(m, read)| m.author != me && !read)
+            .filter(|(m, read)| m.author != me && !read && !m.taken_down)
             .count();
-        let last = said.last().cloned();
+        let last = said.iter().rfind(|m| !m.taken_down).cloned();
         let when = last.as_ref().and_then(|m| m.time).map(|t| t.min(now_ms()));
+        let since = core.group_since(id);
         let (ended, mut lost) = core.succession_news(id);
         // what did not stand is noted in the space it would have succeeded
         if let Some(o) = sp.succeeds() {
@@ -3772,23 +5601,40 @@ pub fn list_of_by_name(core: &Core) -> Json {
         let confirm: Vec<Json> = to_confirm.iter().map(|c| c["group"].clone()).collect();
         let told = fresh && !notes.is_some_and(|n| n.moved_seen);
         let moved = (sp.succeeds().is_some() && (told || !confirm.is_empty())).then(|| {
-            let mut c = change_json(core, &me, &contacts, &named, id);
-            c["by"] = json!(name_of(&me, &contacts, &named, &sp.creator()));
+            let c = moved_of(core, &me, &contacts, &named, id, sp);
+            let mut c = group_change_json(&c);
             c["at"] = json!(at);
             c["seen"] = json!(seen);
             c["device"] = json!(core.moved_by_device(id));
             c
         });
+        let fell = fell_here(core, id, sp.succeeds());
         let lost_ids: Vec<String> = lost.iter().map(hex::encode).collect();
         let lost: Vec<Json> = lost
             .iter()
-            .map(|l| {
-                let mut c = change_json(core, &me, &contacts, &named, l);
-                c["group"] = json!(hex::encode(l));
-                c
-            })
+            .map(|l| group_change_json(&did_not_stand(core, &me, &contacts, &named, &fell, l)))
             .collect();
+        let not_added = core.not_added(id);
+        let asked = core.asked_take_on(id);
+        let names = |v: &[[u8; 32]]| -> Option<Vec<String>> {
+            (!v.is_empty()).then(|| {
+                v.iter()
+                    .map(|w| name_of(&me, &contacts, &named, w))
+                    .collect()
+            })
+        };
+        let ids = |v: &[[u8; 32]]| -> Option<Vec<String>> {
+            (!v.is_empty()).then(|| v.iter().map(|w| hex::encode(&w[..8])).collect())
+        };
         let group = json!({
+            "not_added": names(&not_added),
+            "not_added_ids": ids(&not_added),
+            "take_on": core
+                .take_on_asked(id)
+                .and_then(|_| sp.owner())
+                .map(|o| name_of(&me, &contacts, &named, &o)),
+            "asked_take_on": names(&asked),
+            "asked_take_on_ids": ids(&asked),
             "ended": ended,
             "moved": moved,
             "confirm": confirm,
@@ -3807,15 +5653,36 @@ pub fn list_of_by_name(core: &Core) -> Json {
             "introductions": group::introductions(sp),
             "for_call": group::for_call(sp),
             "last_call": core.last_call(id),
+            "frozen": frozen_shown(core, &me, &contacts, &members, id).map(|all| {
+                all.into_iter()
+                    .map(|f| json!({
+                        "added": f.added,
+                        "id": hex::encode(f.id),
+                        "name": f.name,
+                        "owner": f.owner,
+                    }))
+                    .collect::<Vec<Json>>()
+            }),
+            "refused": refused_count(core, id),
+            "refused_added": core.spaces.get(id).and_then(|h| h.notes().refused_added),
+            "introduce_unasked": may_manage(sp, &me).then(|| core.introduces_unasked(id)),
+            "suite": cardinal_identity::suites::space_suite_number(&sp.space_suite()),
+            "move_to": (sp.role_of(&me) == Some(group::OWNER))
+                .then(|| core.move_to(id))
+                .flatten(),
+            "moved_by_frozen": core.moved_by_frozen(id).then_some(true),
+            "carried_by": carried_by(core, &me, &contacts, &members, id),
+            "since": since,
             "unread": unread,
             "last": last.map(|m| json!({
                 "mine": m.author == me,
                 "from": name_of(&me, &contacts, &named, &m.author),
+                "author": (m.author != me).then(|| hex::encode(&m.author[..8])),
                 "text": m.text,
                 "time": m.time,
             })),
         });
-        groups.push((when, group));
+        groups.push((when.max(since), group));
     }
     groups.sort_by_key(|(when, _)| std::cmp::Reverse(*when));
     let groups: Vec<Json> = groups.into_iter().map(|(_, g)| g).collect();
@@ -3833,21 +5700,8 @@ fn to_confirm_json_by_name(
     named: &[Member],
     id: &SpaceId,
 ) -> Vec<Json> {
-    core.moves_to_confirm(id)
-        .iter()
-        .filter_map(|(old, new)| {
-            let new = *new;
-            let sp = core.spaces.get(&new)?.space.as_ref()?;
-            let mut c = change_json(core, me, contacts, named, &new);
-            c["group"] = json!(hex::encode(old));
-            c["to"] = json!(hex::encode(new));
-            c["by"] = json!(name_of(me, contacts, named, &sp.creator()));
-            c["at"] = json!(sp.entry(&new).and_then(|g| g.time()));
-            c["seen"] = json!(core.spaces.get(&new).and_then(|h| h.notes().first_seen_ms));
-            c["device"] = json!(core.moved_by_device(&new));
-            Some(c)
-        })
-        .collect()
+    let all = to_confirm_of(core, me, contacts, named, id);
+    all.iter().map(group_change_json).collect()
 }
 
 /// `rejoinable_json` as main had it, by name.
@@ -3869,7 +5723,16 @@ fn rejoinable_json_by_name(core: &Core, me: &[u8; 32]) -> Vec<Json> {
 #[allow(dead_code, clippy::all)]
 pub fn post_again_by_name(d: &Arc<Daemon>, group: &str) -> anyhow::Result<Json> {
     let g = joined_by_name(d, group)?;
-    let held = d.core().held_back(&g.id);
+    let (held, cannot) = {
+        let core = d.core();
+        (core.held_back(&g.id), core.not_sendable(&g.id))
+    };
+    anyhow::ensure!(
+        held > 0 || cannot == 0,
+        "what you wrote cannot be sent again in {}: you may not write there, or it changed \
+         something of somebody else's that is not there",
+        g.name
+    );
     anyhow::ensure!(held > 0, "nothing of yours was left out of {}", g.name);
     let n = crate::following::post_held_back(d, &g.id)?;
     Ok(json!({"posted": n}))
@@ -3952,6 +5815,7 @@ pub fn confirm_move_by_name(
     for (space, bytes) in written {
         d.push(&space, vec![bytes]);
     }
+    crate::following::follow(d);
     d.bump();
     Ok(json!({ "kept": kept }))
 }

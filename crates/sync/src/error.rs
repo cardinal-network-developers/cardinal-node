@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-/// Why a sync message or bundle was rejected.
+/// Why a sync message was rejected.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SyncError {
     /// The bytes are not one canonical value.
@@ -15,11 +15,6 @@ pub enum SyncError {
     /// A message of an exchange that breaks a rule of
     /// `sync.md#malformed-exchanges`: its stream is reset.
     Malformed(&'static str),
-    /// A bundle could not be opened or holds something other than objects
-    /// messages.
-    Bundle(&'static str),
-    /// A sealed bundle did not open with the given key.
-    Crypto(cardinal_crypto::Error),
 }
 
 impl fmt::Display for SyncError {
@@ -29,8 +24,6 @@ impl fmt::Display for SyncError {
             SyncError::Schema(e) => write!(f, "sync message: {e}"),
             SyncError::UnknownOp(op) => write!(f, "unknown sync op {op}"),
             SyncError::Malformed(why) => write!(f, "malformed exchange: {why}"),
-            SyncError::Bundle(why) => write!(f, "bundle: {why}"),
-            SyncError::Crypto(e) => write!(f, "bundle: {e}"),
         }
     }
 }
@@ -55,11 +48,5 @@ impl From<cardinal_encoding::Error> for SyncError {
             cardinal_encoding::Error::Decode(d) => SyncError::Decode(d),
             cardinal_encoding::Error::Schema(s) => SyncError::Schema(s),
         }
-    }
-}
-
-impl From<cardinal_crypto::Error> for SyncError {
-    fn from(e: cardinal_crypto::Error) -> SyncError {
-        SyncError::Crypto(e)
     }
 }

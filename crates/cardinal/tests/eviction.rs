@@ -1,5 +1,5 @@
-//! A device over its on-demand budget drops a file's pieces only once a
-//! device that keeps everything produces them, and says what it could not
+//! A device over its on-demand budget drops a file's pieces only once
+//! another keeper proves it holds them, and says what it could not
 //! free (`blobs.md#dropping-a-chunk`, core D54).
 
 mod common;
@@ -33,7 +33,7 @@ fn a_device_over_its_budget_keeps_what_no_full_holder_has() {
     )
     .unwrap();
     b.env
-        .push(("CARDINAL_TEST_FREE_MIN_AGE_MS".into(), "0".into()));
+        .push(("CARDINAL2_TEST_FREE_MIN_AGE_MS".into(), "0".into()));
     a.start();
     a.cli(&["init", "--yes", "--name", "alpha"]);
     a.wait_mounted();
@@ -52,7 +52,7 @@ fn a_device_over_its_budget_keeps_what_no_full_holder_has() {
     let blobs = b.home.join("blobs");
     let held = dir_size(&blobs);
     let out = b.cli(&["free-space", "--yes"]);
-    assert!(out.contains("cannot be reached now"), "{out}");
+    assert!(out.contains("can be reached now"), "{out}");
     assert!(dir_size(&blobs) >= held, "nothing of it was dropped");
     assert_eq!(b.status()["old"]["unchecked"], true);
 

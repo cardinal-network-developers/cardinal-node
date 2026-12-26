@@ -151,9 +151,9 @@ fn carrier(from: &Dev, name: &str) -> String {
 
 fn put_behind(d: &mut Dev, nat: &Nat) {
     d.stop();
-    d.env.retain(|(k, _)| k != "CARDINAL_TEST_UDP_GATEWAY");
+    d.env.retain(|(k, _)| k != "CARDINAL2_TEST_UDP_GATEWAY");
     d.env
-        .push(("CARDINAL_TEST_UDP_GATEWAY".into(), nat.gateway.to_string()));
+        .push(("CARDINAL2_TEST_UDP_GATEWAY".into(), nat.gateway.to_string()));
     d.start();
     d.wait_mounted();
 }
@@ -227,6 +227,56 @@ fn two_devices_behind_nats_reach_each_other_directly() {
     wait("x has it", 15, || {
         std::fs::read(x.p("from-y.txt")).is_ok_and(|b| b == b"y\n")
     });
+}
+
+/// D312 (`contact.md#pairing`): an admin device that is unplugged, behind a
+/// router that lets nothing in, as a phone behind its carrier's, adds a
+/// device that cannot dial it. As soon as the pairing session closes the
+/// admin device opens a session to the new one itself, whatever its
+/// conditions, and does not wait for its next round: the new device is in
+/// touch with it, and has its files, within seconds.
+#[test]
+fn an_unplugged_admin_device_reaches_a_new_device_at_once() {
+    if !fuse_available() {
+        eprintln!("skipping: /dev/fuse or fusermount3 is not available");
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    // on battery, as the power supplies it reads say: a window's word
+    // would last only as long as its connection (D291)
+    let supplies = root.path().join("power");
+    std::fs::create_dir_all(supplies.join("BAT0")).unwrap();
+    std::fs::write(supplies.join("BAT0/type"), "Battery\n").unwrap();
+    std::fs::write(supplies.join("BAT0/status"), "Discharging\n").unwrap();
+    let mut phone = Dev::new(root.path(), "phone", free_port());
+    phone
+        .env
+        .retain(|(k, _)| k != "CARDINAL2_TEST_POWER_SUPPLIES");
+    phone.env.push((
+        "CARDINAL2_TEST_POWER_SUPPLIES".into(),
+        supplies.to_string_lossy().into_owned(),
+    ));
+    phone.start();
+    phone.cli(&["init", "--yes", "--name", "phone"]);
+    phone.wait_mounted();
+    std::fs::write(phone.p("from-phone.txt"), "p\n").unwrap();
+    phone.cli(&["flush"]);
+    let nat = Nat::new(Kind::PortRestricted);
+    put_behind(&mut phone, &nat);
+    // so it does not help others, and dials on its slow rounds
+    assert_eq!(ask(&phone, json!({"cmd": "conditions"}))["helps"], false);
+    let mut laptop = Dev::new(root.path(), "laptop", free_port());
+    laptop.start();
+    let started = std::time::Instant::now();
+    pair(&phone, &laptop);
+    wait("the new device is in touch with the phone", 15, || {
+        !carrier(&laptop, "phone").is_empty()
+    });
+    wait("and has its files", 15, || {
+        std::fs::read(laptop.p("from-phone.txt")).is_ok_and(|b| b == b"p\n")
+    });
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(40), "{took:?}");
 }
 
 #[test]
@@ -507,6 +557,45 @@ fn a_contact_behind_a_nat_is_reached_through_their_host() {
     wait("it ends for ana", 10, || standing(&ana).is_null());
 }
 
+/// What Ana's host relays for Bo's token counts against the quota it sets
+/// itself (`hosts.md#relay`, `#a-persons-own-host`), which its settings say
+/// for a contact who may reach her directly: with nothing left of
+/// the day's relay bytes, it relays nothing and says it is full.
+#[test]
+fn a_hosts_relay_for_a_token_counts_against_its_quota() {
+    if !fuse_available() {
+        eprintln!("skipping: /dev/fuse or fusermount3 is not available");
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let (mut host, mut ana, mut bo) = two_people(root.path());
+    host.stop();
+    let settings = host.home.join("config.toml");
+    let text = std::fs::read_to_string(&settings).unwrap();
+    let nothing = text.replace("relay_mb_a_day = 5000", "relay_mb_a_day = 0");
+    assert_ne!(text, nothing, "{text}");
+    std::fs::write(&settings, nothing).unwrap();
+    host.start();
+    host.wait_mounted();
+    let (na, nb) = (Nat::new(Kind::Symmetric), Nat::new(Kind::Symmetric));
+    put_behind(&mut ana, &na);
+    // Ana's laptop may be relayed to Bo first, at its own asking, which
+    // counts against no token (help between a person's own devices), and
+    // then Bo asks for nothing: Bo comes back until he asks.
+    let refused = |host: &Dev| host.log().contains("no relay bytes left today");
+    for _ in 0..6 {
+        put_behind(&mut bo, &nb);
+        let until = std::time::Instant::now() + Duration::from_secs(30);
+        while !refused(&host) && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        if refused(&host) {
+            return;
+        }
+    }
+    panic!("bo's token was never refused a relay");
+}
+
 /// Ordinary NATs on both sides: the host introduces them, and the session is
 /// direct.
 #[test]
@@ -664,8 +753,11 @@ fn the_hosts_reply_time_says_nothing_of_who_is_there() {
     std::thread::sleep(Duration::from_secs(3));
     let absent = measure(&rt);
     eprintln!("present: {present:?}\nabsent: {absent:?}");
+    // Her laptop's own answer takes 80 ms more. A busy machine alone sets
+    // the two apart by a fraction of a millisecond.
+    let noise = Duration::from_millis(20);
     assert!(
-        present[0] <= absent[absent.len() - 1],
+        present[0] <= absent[absent.len() - 1] + noise,
         "the reply time tells whether ana's laptop is present"
     );
 }
@@ -687,7 +779,7 @@ fn a_file_comes_through_the_session_an_invitation_opened() {
     let nat = Nat::new(Kind::Symmetric);
     let mut bo = Dev::new(root.path(), "bo", free_port());
     bo.env
-        .push(("CARDINAL_TEST_UDP_GATEWAY".into(), nat.gateway.to_string()));
+        .push(("CARDINAL2_TEST_UDP_GATEWAY".into(), nat.gateway.to_string()));
     bo.start();
     bo.cli(&["init", "--yes", "--name", "bo"]);
     bo.wait_mounted();
@@ -723,7 +815,7 @@ fn a_file_comes_through_the_session_an_invitation_opened() {
 
 /// How long a contact stays in use in these tests, so that they can see what a
 /// device does once nobody is turning to anyone.
-const BRIEFLY: (&str, &str) = ("CARDINAL_TEST_IN_USE_SECS", "4");
+const BRIEFLY: (&str, &str) = ("CARDINAL2_TEST_IN_USE_SECS", "4");
 
 /// Ends a daemon without a word, as a phone that leaves a network does to
 /// the sessions it had there, and starts it again behind `nat`.
@@ -732,9 +824,9 @@ fn moves_behind(d: &mut Dev, nat: &Nat) {
         let _ = c.kill();
         let _ = c.wait();
     }
-    d.env.retain(|(k, _)| k != "CARDINAL_TEST_UDP_GATEWAY");
+    d.env.retain(|(k, _)| k != "CARDINAL2_TEST_UDP_GATEWAY");
     d.env
-        .push(("CARDINAL_TEST_UDP_GATEWAY".into(), nat.gateway.to_string()));
+        .push(("CARDINAL2_TEST_UDP_GATEWAY".into(), nat.gateway.to_string()));
     d.start();
     d.wait_mounted();
 }
@@ -786,7 +878,7 @@ fn a_contact_with_no_host_is_found_through_this_persons_own_device() {
 /// Ana's laptop leaves a network without a word while Bo, with no host,
 /// still has a session with it there. When Bo rings, the session that looks
 /// open does not answer, and Bo finds the laptop where it is now, through her
-/// host, without waiting for that session to end (`profiles.md#calls-guidance`).
+/// host, without waiting for that session to end (`calls.md#ringing`).
 #[test]
 fn a_ring_finds_a_device_that_moved_while_its_old_session_looks_open() {
     if !fuse_available() {
@@ -1144,4 +1236,71 @@ fn a_family_group_hears_each_other_through_its_neighbours() {
             || pings_neighbours(d, "Ana", json!(120)),
         );
     }
+}
+
+/// Node round 1219g (android2-7): a device just added to its person's
+/// account, and not started again since, turns to a contact of theirs whom
+/// only the older device is in touch with. It asks that device where they
+/// are and reaches them, and the session stands: it does not reject their
+/// device proof. Before, the account space that came in its catch-up was
+/// not taken for the account when it first arrived, so the device never
+/// learned that the contact's devices may reach it.
+#[test]
+fn a_device_just_added_reaches_a_contact_through_the_older_one() {
+    if !fuse_available() {
+        eprintln!("skipping: /dev/fuse or fusermount3 is not available");
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let mut phone = Dev::new(root.path(), "phone", free_port());
+    let mut sam = Dev::new(root.path(), "sam", free_port());
+    phone.start();
+    phone.cli(&["init", "--yes", "--name", "Ana"]);
+    phone.wait_mounted();
+    sam.start();
+    sam.cli(&["init", "--yes", "--name", "sam"]);
+    sam.wait_mounted();
+    let at = format!("127.0.0.1:{}", phone.port);
+    let code = phone.cli(&["invite", "--address", &at, "--name", "Sam"]);
+    sam.cli(&["accept", code.trim(), "--name", "Ana"]);
+    wait("each lists the other", 30, || {
+        the_contact(&phone)["name"] == "sam" && the_contact(&sam)["name"] == "Ana"
+    });
+    // Sam can reach the phone, and nothing can reach Sam.
+    let ns = Nat::new(Kind::Symmetric);
+    put_behind(&mut sam, &ns);
+    sam.cli(&["say", "Ana", "still here"]);
+    wait("sam and the phone are in touch", 40, || {
+        connected(&phone) && connected(&sam)
+    });
+
+    // The laptop joins Ana, and goes on running.
+    let mut laptop = Dev::new(root.path(), "laptop", free_port());
+    laptop.start();
+    pair(&phone, &laptop);
+    wait("the laptop lists sam", 30, || {
+        the_contact(&laptop)["name"] == "sam"
+    });
+    let from = (laptop.log().len(), sam.log().len());
+    laptop.cli(&["say", "sam", "from the new laptop"]);
+    wait("sam reads it", 30, || {
+        sam.cli(&["messages", "Ana"])
+            .contains("from the new laptop")
+    });
+    let rejected = |d: &Dev, from: usize| {
+        let log = d.log();
+        log.get(from..)
+            .unwrap_or_default()
+            .contains("device proof rejected")
+    };
+    wait("the laptop reaches sam", 60, || {
+        assert!(!rejected(&laptop, from.0), "{}", laptop.log());
+        assert!(!rejected(&sam, from.1), "{}", sam.log());
+        connected(&laptop)
+    });
+    // and it stands
+    std::thread::sleep(Duration::from_secs(5));
+    assert!(connected(&laptop));
+    assert!(!rejected(&laptop, from.0), "{}", laptop.log());
+    assert!(!rejected(&sam, from.1), "{}", sam.log());
 }

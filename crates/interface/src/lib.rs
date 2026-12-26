@@ -93,23 +93,53 @@ pub mod __private {
 /// An invitation used by someone already a contact reaches them again
 /// (D109): `accept` says `again`, and `watch` tells `reached`. An
 /// invitation may say whom it is meant for (D110): `invite`'s `meant_for`,
-/// shown in `invitations`, offered as the petname, and told beside the
-/// name they suggest in `watch`'s `new contact`. Reconciliation is D113's,
+/// shown in `invitations`, recorded as the petname when it is used, and
+/// told beside the name they suggest in `watch`'s `new contact`. Reconciliation is D113's,
 /// which software from before it does not speak: `devices` says
 /// `old_software` of a device seen running it.
-pub const VERSION: u64 = 4;
+/// 5: an introduction carries each
+/// name with who claims it (D143): `introductions` gives `self_given`
+/// beside `name`, now the introducer's claim; `introduce` takes `name`;
+/// and `contact` sets a `public_name`, which `contacts` lists. The
+/// same-name warning (D141) comes as `same_name` in `accept`, `contact` and
+/// `new contact`; a petname is refused only where it is another of the
+/// person's own. `introductions` lists the requests to introduce their
+/// asker (`requests`), each with whom the asker means beside this person's
+/// own name for whom it names. The same-name warning comes too in
+/// `introduction-accept`, `group-create`, `group-add` (now a reply of its
+/// own rather than `done`), `reached`, and each row of
+/// `contacts`, `group-members` and `introductions`; and `watch` tells
+/// `renamed` of a contact renamed through their folder. What the service
+/// knew and no window could show (the interface round of 2026-12-09):
+/// `names`, every name of someone with its source (D141); `untrusted` of
+/// a contact, a conversation and a member, with `contested` and `frozen`
+/// of a contact; a group's `frozen` members, how many people the person
+/// refuses are in it (`refused`), `moved_by_frozen` and `carried_by`, with
+/// `carried` of its messages and files; an offer's `handed_on` and `was`;
+/// a member's `public_name`; `remove-device`'s `keys_added` and
+/// `members_added`; and `watch`'s `invitation refused`. Everyone seen
+/// (D148): `contacts`' `seen`. A member locked out of an epoch (D144,
+/// D145): `locked-out`, `refresh`, and events 4 and 5. And this
+/// implementation's own `starts-at-boot` (17, D147). A service that lacks
+/// them leaves them out, and answers `names` as a request it does not
+/// know; one that says 4 ignores `contact`'s `public_name`, `introduce`'s
+/// `name` and `contacts`' `seen`, so a client sends them, and asks
+/// `names`, `locked-out` and `refresh`, only of a service that says 5 or
+/// more (`interface.md`, Numbers are only added).
+pub const VERSION: u64 = 5;
 
 /// The most a message may be, either way (`interface.md`, The local interface).
 pub const MAX_MESSAGE: usize = 256 * 1024;
 
-/// The oldest service a client of this interface works with, as `hello`'s
-/// `version` gives it: every field it has always sent since is held to be
-/// always sent ([`new_enough`]).
-pub const MIN_SERVICE: &str = "0.1.27";
+/// The oldest service a client of this interface works with: the 2 line's
+/// first (D194); nothing of the 1 line is read. As `hello`'s `version`
+/// gives it: every field it has always sent since is held to be always
+/// sent ([`new_enough`]).
+pub const MIN_SERVICE: &str = "0.2.0";
 
 /// Whether `version`, as `hello` gives it, is of a service this interface
 /// works with: [`MIN_SERVICE`] or later. The service gives its version as
-/// its package's, three numbers, `0.1.27`. A version is read strictly:
+/// its package's, `0.2.0`, or a trial's, `0.2.5-trial.5`. A version is read strictly:
 /// three decimal numbers separated by dots, nothing before them (no `v`),
 /// with no leading zeros, then nothing, or a pre-release (`-` and dot-
 /// separated parts of letters, digits and `-`, as semver writes one), which
@@ -166,6 +196,9 @@ pub mod status {
     pub const NEEDS_WORDS: u64 = 5;
     /// A recovery invitation that a guardian accepts needs `for`.
     pub const NEEDS_FOR: u64 = 6;
+    /// None of the devices of whoever made the invitation is on now: ask
+    /// again in a while (D348).
+    pub const NOBODY_ON: u64 = 7;
 
     /// Every status, in order.
     pub const ALL: &[u64] = &[
@@ -176,6 +209,7 @@ pub mod status {
         TOO_LARGE,
         NEEDS_WORDS,
         NEEDS_FOR,
+        NOBODY_ON,
     ];
 
     /// What a refusal of a status that has no name here is called, where
@@ -192,6 +226,7 @@ pub mod status {
             TOO_LARGE => "too large",
             NEEDS_WORDS => "needs words",
             NEEDS_FOR => "needs for",
+            NOBODY_ON => "nobody on",
             _ => return None,
         })
     }
@@ -325,16 +360,18 @@ pub fn shown(s: &str) -> &str {
 impl Ref<'_> {
     /// Whether this is `id` given as bytes: the id whole, or its first
     /// eight bytes, as the service gives the ids of people and devices
-    /// (`identity`, `key`, `id`). Text is never an id here.
+    /// (`identity`, `key`, `id`), or its first sixteen, as `app-window`
+    /// gives those of spaces and people. Text is never an id here.
     pub fn is_id(&self, id: &[u8]) -> bool {
         match self {
             Ref::Typed(_) => false,
             Ref::Id(IdGiven::Bytes(b)) => {
-                *b == id || (b.len() == 8 && id.len() > 8 && id.starts_with(b))
+                *b == id || (matches!(b.len(), 8 | 16) && id.len() > b.len() && id.starts_with(b))
             }
             Ref::Id(IdGiven::Hex(h)) => {
                 let full = hex(id);
-                *h == full || (h.len() == 16 && id.len() > 8 && full.starts_with(h))
+                *h == full
+                    || (matches!(h.len(), 16 | 32) && full.len() > h.len() && full.starts_with(h))
             }
         }
     }
@@ -515,7 +552,7 @@ pub fn page_room(spec: &Request) -> usize {
 
 /// An error reply.
 pub fn error_reply(status: u64, why: &str) -> Vec<u8> {
-    typed::error_message(status, why, &ErrorMore { at: None, id: None })
+    typed::error_message(status, why, &ErrorMore::new())
 }
 
 /// A `watch` event: something changed, and this is the count of changes.

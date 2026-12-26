@@ -1,8 +1,8 @@
 //! A device asks its router for a port (PCP, RFC 6887), and says what it
 //! got, on a network its person said is theirs (D76), and nowhere else.
 //! The router here is a stand-in on loopback, named by
-//! CARDINAL_TEST_GATEWAY with its hardware address in
-//! CARDINAL_TEST_ROUTER_MAC, so no real router is asked.
+//! CARDINAL2_TEST_GATEWAY with its hardware address in
+//! CARDINAL2_TEST_ROUTER_MAC, so no real router is asked.
 
 mod common;
 
@@ -50,9 +50,9 @@ fn a_device_asks_its_router_for_a_port_and_says_what_it_got() {
     let (at, asked) = router();
     let mut d = Dev::new(root.path(), "ana", free_port());
     d.env
-        .push(("CARDINAL_TEST_GATEWAY".into(), format!("127.0.0.1:{at}")));
+        .push(("CARDINAL2_TEST_GATEWAY".into(), format!("127.0.0.1:{at}")));
     d.env
-        .push(("CARDINAL_TEST_ROUTER_MAC".into(), ROUTER_MAC.into()));
+        .push(("CARDINAL2_TEST_ROUTER_MAC".into(), ROUTER_MAC.into()));
     let log = std::fs::File::create(d.home.join("daemon.log")).unwrap();
     // On every interface, as a device is: on loopback alone no router is asked.
     let mut child = d
@@ -132,12 +132,12 @@ fn a_router_that_speaks_only_upnp_gives_a_port_too() {
     let silent = UdpSocket::bind("127.0.0.1:0").unwrap();
     let mut d = Dev::new(root.path(), "ana", free_port());
     d.env.push((
-        "CARDINAL_TEST_GATEWAY".into(),
+        "CARDINAL2_TEST_GATEWAY".into(),
         silent.local_addr().unwrap().to_string(),
     ));
     d.env
-        .push(("CARDINAL_TEST_ROUTER_MAC".into(), ROUTER_MAC.into()));
-    d.env.push(("CARDINAL_TEST_UPNP".into(), upnp_router()));
+        .push(("CARDINAL2_TEST_ROUTER_MAC".into(), ROUTER_MAC.into()));
+    d.env.push(("CARDINAL2_TEST_UPNP".into(), upnp_router()));
     let log = std::fs::File::create(d.home.join("daemon.log")).unwrap();
     let mut child = d
         .cmd()
@@ -168,10 +168,10 @@ fn a_router_that_speaks_only_upnp_gives_a_port_too() {
 fn a_device_that_cannot_name_its_gateway_finds_a_upnp_router() {
     let root = tempfile::tempdir().unwrap();
     let mut d = Dev::new(root.path(), "ana", free_port());
-    d.env.push(("CARDINAL_TEST_GATEWAY".into(), "none".into()));
+    d.env.push(("CARDINAL2_TEST_GATEWAY".into(), "none".into()));
     d.env
-        .push(("CARDINAL_TEST_ROUTER_MAC".into(), ROUTER_MAC.into()));
-    d.env.push(("CARDINAL_TEST_UPNP".into(), upnp_router()));
+        .push(("CARDINAL2_TEST_ROUTER_MAC".into(), ROUTER_MAC.into()));
+    d.env.push(("CARDINAL2_TEST_UPNP".into(), upnp_router()));
     let log = std::fs::File::create(d.home.join("daemon.log")).unwrap();
     let mut child = d
         .cmd()
@@ -203,10 +203,10 @@ fn a_router_on_a_network_not_marked_as_the_persons_is_not_asked() {
     let (at, asked) = router();
     let mut d = Dev::new(root.path(), "ana", free_port());
     d.env
-        .push(("CARDINAL_TEST_GATEWAY".into(), format!("127.0.0.1:{at}")));
+        .push(("CARDINAL2_TEST_GATEWAY".into(), format!("127.0.0.1:{at}")));
     d.env
-        .push(("CARDINAL_TEST_ROUTER_MAC".into(), ROUTER_MAC.into()));
-    d.env.push(("CARDINAL_TEST_HOLD_SECS".into(), "1".into()));
+        .push(("CARDINAL2_TEST_ROUTER_MAC".into(), ROUTER_MAC.into()));
+    d.env.push(("CARDINAL2_TEST_HOLD_SECS".into(), "1".into()));
     let log = std::fs::File::create(d.home.join("daemon.log")).unwrap();
     let mut child = d
         .cmd()

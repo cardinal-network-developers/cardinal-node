@@ -62,7 +62,7 @@ fn path_of(d: &Dev, who: &str) -> Value {
 
 /// How long a contact stays in use here, so that nobody looks for anyone
 /// unasked.
-const BRIEFLY: (&str, &str) = ("CARDINAL_TEST_IN_USE_SECS", "4");
+const BRIEFLY: (&str, &str) = ("CARDINAL2_TEST_IN_USE_SECS", "4");
 
 /// Ana and Bo, each on loopback with no host, meet by an invitation and
 /// have each other's presence secret.
@@ -103,6 +103,26 @@ fn forget_addresses(dir: &std::path::Path) {
             let _ = std::fs::remove_file(&p);
         }
     }
+}
+
+/// What Ana wrote while Bo was in touch is with him, and noted so: she does
+/// not look for him once he goes, as for someone it never reached.
+#[test]
+fn what_was_written_in_touch_is_not_brought_again() {
+    let root = tempfile::tempdir().unwrap();
+    let (ana, mut bo) = two(root.path(), &[]);
+    wait("they are in touch", 30, || online(&ana, "Bo"));
+    let group = json!({"cmd": "group-create", "name": "Chess", "people": ["Bo"]});
+    ask(&ana, group);
+    // Long enough to make sure of it, and that neither turns to the other
+    // any more.
+    std::thread::sleep(Duration::from_secs(8));
+    let from = ana.log().len();
+    stop(&mut bo);
+    std::thread::sleep(Duration::from_secs(4));
+    let log = ana.log();
+    assert!(log[from..].contains("disconnected"), "{log}");
+    assert!(!log[from..].contains("looking for"), "{log}");
 }
 
 /// Bo's device comes back on the same network at another address, as a
@@ -151,7 +171,7 @@ fn a_probe_of_the_subnet_finds_a_contact_where_multicast_does_not_carry() {
 #[test]
 fn an_absent_device_is_checked_ever_less_often() {
     let root = tempfile::tempdir().unwrap();
-    let (mut ana, mut bo) = two(root.path(), &[("CARDINAL_TEST_PATH_CHECK_SECS", "1")]);
+    let (mut ana, mut bo) = two(root.path(), &[("CARDINAL2_TEST_PATH_CHECK_SECS", "1")]);
     wait("they are in touch", 30, || online(&ana, "Bo"));
     wait("a confirmed path", 20, || {
         path_of(&ana, "Bo")["confirmed_s_ago"].is_u64()

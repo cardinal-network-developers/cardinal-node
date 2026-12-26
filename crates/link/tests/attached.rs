@@ -4,7 +4,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use cardinal_crypto::{HybridKeyPair, SigningKey};
+use cardinal_crypto::HybridKeyPair;
 use cardinal_link::{
     Bind, CarrierKind, Endpoint, EndpointConfig, LocalIdentity, MemoryDirectory, Priority, Service,
     Target,
@@ -21,7 +21,7 @@ fn device(n: u8, identity: u8) -> Device {
         key: Arc::new(HybridKeyPair::from_seed(&[n; 32])),
         id: LocalIdentity {
             identity: [identity; 32],
-            signing_key: Arc::new(SigningKey::from_seed(&[n; 32])),
+            signing_key: [n; 32],
         },
     }
 }
@@ -40,11 +40,7 @@ async fn a_session_over_an_attached_stream_tries_every_key_at_once() {
     let (a, b, other) = (device(1, 0xaa), device(2, 0xbb), device(3, 0xbb));
     let dir = MemoryDirectory::new();
     for d in [&a, &b, &other] {
-        dir.add_device(
-            d.id.identity,
-            d.id.signing_key.public_key(),
-            d.key.public_key().clone(),
-        );
+        dir.add_device(d.id.identity, d.id.signing_key, d.key.public_key().clone());
     }
     let ea = endpoint(&a, dir.clone()).await;
     let eb = endpoint(&b, dir).await;
@@ -122,11 +118,7 @@ async fn a_session_over_ip_replaces_one_over_bluetooth_and_not_the_other_way() {
     let (a, b) = (device(1, 0xaa), device(2, 0xbb));
     let dir = MemoryDirectory::new();
     for d in [&a, &b] {
-        dir.add_device(
-            d.id.identity,
-            d.id.signing_key.public_key(),
-            d.key.public_key().clone(),
-        );
+        dir.add_device(d.id.identity, d.id.signing_key, d.key.public_key().clone());
     }
     let ea = on_tcp(&a, dir.clone()).await;
     let eb = on_tcp(&b, dir).await;

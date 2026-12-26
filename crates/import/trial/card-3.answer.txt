@@ -1,0 +1,53 @@
+```
+[cardinal: Recipes]
+[page: 1]
+[recipe]
+name: Oat Flapjacks (Grandad)
+[unsure: Minutes and serves left out. The card gives 25 mins for the baking only, not the whole time, and 16 pieces, not a number of servings.]
+from: Grandad
+[ingredient]
+what: butter
+amount: 8 oz
+[ingredient]
+what: demerara sugar
+amount: 6 oz
+[ingredient]
+what: golden syrup
+amount: 3 big spoons
+[ingredient]
+what: porridge oats
+amount: 1 lb
+[ingredient]
+what: salt
+amount: pinch
+[crossed out: 4 oz raisins is crossed out on the card, so left out. Beside it the card says: leave out, Ben won't eat them]
+[step]
+words: Melt butter, sugar + syrup in the big pan, don't let it bubble
+[step]
+words: Oats + salt in, stir till they are all wet
+[step]
+words: Press into a lined tin (the blue one, 8 x 12)
+[step]
+words: Gas 4 / 180°C, 25 mins, edges brown but middle still soft
+[step]
+words: Mark into 16 while hot. Leave in tin till COLD.
+[recipe]
+name: Lemonade
+[unsure: Minutes, serves, about, course and photo are left out. The card says nothing about them.]
+[ingredient]
+what: lemons
+amount: 6
+[ingredient]
+what: sugar
+amount: 1 c
+[ingredient]
+what: water
+amount: 2 pt
+[step]
+words: Heat half the water with sugar till clear
+[step]
+words: add juice + rest of water
+[step]
+words: Chill.
+[end]
+```

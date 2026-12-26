@@ -1,0 +1,191 @@
+{
+  "description": "Ana's journal ([profiles.md](../spec/profiles.md#journal)): a node of each of its five kinds, as her admin device writes them, in two entries; then a take-on declined, and settings not of their shape, read as not written (D311), in two more. Every node has the empty name.",
+  "sections": [
+    {
+      "heading": "Inputs",
+      "text": "A space of the journal profile (6), made by Ana's admin device as the account in account.json is, naming her as owner, its epoch key `fixed(\"journal epoch key\")` wrapped as `journal wrap ana`. Ben is succession.json's.",
+      "values": [
+        {
+          "hex": "7d8648f88d1b9423fb1995c1561704a6880fcef64c673bd6ca41d98e58df439a",
+          "name": "journal",
+          "what": "the journal's space id"
+        },
+        {
+          "hex": "e04b0b37754e782fc37859d56039ec9c203cf873707a00b32346bac18019da25",
+          "name": "ben",
+          "what": "Ben's identity id"
+        },
+        {
+          "hex": "3b72663d76fcf4f9f08b8cd05c279b3bcaca463606e35143e5efa2c311cd48ba",
+          "label": "journal group",
+          "name": "group",
+          "what": "a group Ben was seen in"
+        },
+        {
+          "hex": "34fa7e200f58b0646fc9cafe911d4fd8",
+          "label": "journal message read",
+          "name": "message",
+          "what": "a message node, read"
+        },
+        {
+          "hex": "b5af975bf5212036d7d0478a0c236208b2094ed47dc3d9cc732d45806a51def2",
+          "label": "journal moved relationship space",
+          "name": "moved relationship",
+          "what": "a relationship space moved from"
+        },
+        {
+          "hex": "c23e048727f98c148f69f3fa3b307135",
+          "label": "journal introduction request",
+          "name": "introduction request",
+          "what": "an introduction request's node"
+        },
+        {
+          "name": "dismissed name",
+          "string": "introductions: dismissed c23e048727f98c148f69f3fa3b307135",
+          "what": "the setting's name"
+        },
+        {
+          "hex": "ba899c192b0a0b93366198caa9540b175e9be23123ba0102131ed222aba57dec",
+          "label": "journal take on ask",
+          "name": "take on ask",
+          "what": "the entry that set the ask to take a group on"
+        },
+        {
+          "name": "declined name",
+          "string": "take on: declined ba899c192b0a0b93366198caa9540b175e9be23123ba0102131ed222aba57dec",
+          "what": "the take-on setting's name"
+        }
+      ]
+    },
+    {
+      "heading": "Someone seen, and more",
+      "text": "One entry, time 1765000001000 ms. Ben seen: a person seen node (kind 1), first and last seen 1765000001000; under it, by index 0, the name he gave himself in the hello of a session (kind 2, how 1), and the group he was seen in, added by Ana (kind 3). A read position (kind 4) at a message of the group, and one with no field 2 for a relationship moved from: all of it shown is read. The setting (kind 5) `recovery steps`, `{1: begun, 2: false, 3: the admin device, 4: [6], 5: [the phone], 6: [the admin device]}`, written as `recovering.rs` writes it; and `introductions: dismissed <id>` = true.",
+      "values": [
+        {
+          "hex": "2d0080020108028201000000000000000000000000000000000303041d018202e04b0b37754e782fc37859d56039ec9c203cf873707a00b32346bac18019da2502c0ded68cf99a0303c0ded68cf99a03",
+          "name": "person seen",
+          "text": "{0: 32, 1: 1, 2: h'00000000000000000000000000000000', 3: \"\", 4: {1: h'e04b0b37754e782fc37859d56039ec9c203cf873707a00b32346bac18019da25', 2: 1765000001000, 3: 1765000001000}}",
+          "what": "kind 1"
+        },
+        {
+          "hex": "2d008002011002000303041d011b42656e02c0ded68cf99a030308",
+          "name": "seen as",
+          "text": "{0: 32, 1: 2, 2: 0, 3: \"\", 4: {1: \"Ben\", 2: 1765000001000, 3: 1}}",
+          "what": "kind 2, under index 0"
+        },
+        {
+          "hex": "2d008002011802000303041d0182023b72663d76fcf4f9f08b8cd05c279b3bcaca463606e35143e5efa2c311cd48ba02820281443de9848e7b923e6c200f79ee270c0680ee991044e56fe83a4e77e39f6a4003c0ded68cf99a03",
+          "name": "seen in",
+          "text": "{0: 32, 1: 3, 2: 0, 3: \"\", 4: {1: h'3b72663d76fcf4f9f08b8cd05c279b3bcaca463606e35143e5efa2c311cd48ba', 2: h'81443de9848e7b923e6c200f79ee270c0680ee991044e56fe83a4e77e39f6a40', 3: 1765000001000}}",
+          "what": "kind 3, under index 0"
+        },
+        {
+          "hex": "2d008002012002820100000000000000000000000000000000030304150182023b72663d76fcf4f9f08b8cd05c279b3bcaca463606e35143e5efa2c311cd48ba02820134fa7e200f58b0646fc9cafe911d4fd8",
+          "name": "read position",
+          "text": "{0: 32, 1: 4, 2: h'00000000000000000000000000000000', 3: \"\", 4: {1: h'3b72663d76fcf4f9f08b8cd05c279b3bcaca463606e35143e5efa2c311cd48ba', 2: h'34fa7e200f58b0646fc9cafe911d4fd8'}}",
+          "what": "kind 4"
+        },
+        {
+          "hex": "2d0080020120028201000000000000000000000000000000000303040d018202b5af975bf5212036d7d0478a0c236208b2094ed47dc3d9cc732d45806a51def2",
+          "name": "read position, all read",
+          "text": "{0: 32, 1: 4, 2: h'00000000000000000000000000000000', 3: \"\", 4: {1: h'b5af975bf5212036d7d0478a0c236208b2094ed47dc3d9cc732d45806a51def2'}}",
+          "what": "kind 4, no field 2"
+        },
+        {
+          "hex": "2d0080020128028201000000000000000000000000000000000303041501737265636f76657279207374657073023501c0ded68cf99a03020003820285142b18a282c6ac3a89a426c7644c3825eb191de584d4fccecb3b70f9761fe3040c30050c820284eeab34b0d605a6d87af2314fae079d789caf28749f5b169a42997b1efc02c3060c820285142b18a282c6ac3a89a426c7644c3825eb191de584d4fccecb3b70f9761fe3",
+          "name": "recovery steps",
+          "text": "{0: 32, 1: 5, 2: h'00000000000000000000000000000000', 3: \"\", 4: {1: \"recovery steps\", 2: {1: 1765000001000, 2: 0, 3: h'85142b18a282c6ac3a89a426c7644c3825eb191de584d4fccecb3b70f9761fe3', 4: [6], 5: [h'84eeab34b0d605a6d87af2314fae079d789caf28749f5b169a42997b1efc02c3'], 6: [h'85142b18a282c6ac3a89a426c7644c3825eb191de584d4fccecb3b70f9761fe3']}}}",
+          "what": "kind 5"
+        },
+        {
+          "hex": "2d0080020128028201000000000000000000000000000000000303041501cb03696e74726f64756374696f6e733a206469736d69737365642063323365303438373237663938633134386636396633666133623330373133350208",
+          "name": "introduction dismissed",
+          "text": "{0: 32, 1: 5, 2: h'00000000000000000000000000000000', 3: \"\", 4: {1: \"introductions: dismissed c23e048727f98c148f69f3fa3b307135\", 2: 1}}",
+          "what": "kind 5"
+        },
+        {
+          "hex": "726ab27f36fc213a7801041d18f31e476bc95d0e4999c4bcaac7d109155e47a1",
+          "name": "entry id",
+          "what": "the id of the entry that holds them"
+        }
+      ]
+    },
+    {
+      "heading": "Seen again",
+      "text": "One entry, time 1765086402000 ms, more than 24 hours on: Ben seen again, a `set` of last seen (field 3) on his node, and a name he gave in an invitation, under his node by its id (how 2).",
+      "values": [
+        {
+          "hex": "2500880201820125c2b745abc1fecd26654b69c33fe75c02180380dda2d6fb9a03",
+          "name": "last seen",
+          "text": "{0: 33, 1: h'25c2b745abc1fecd26654b69c33fe75c', 2: 3, 3: 1765086402000}",
+          "what": "a `set` of field 3"
+        },
+        {
+          "hex": "2d008002011002820125c2b745abc1fecd26654b69c33fe75c0303041d014342656e6a616d696e0280dda2d6fb9a030310",
+          "name": "seen as, by an invitation",
+          "text": "{0: 32, 1: 2, 2: h'25c2b745abc1fecd26654b69c33fe75c', 3: \"\", 4: {1: \"Benjamin\", 2: 1765086402000, 3: 2}}",
+          "what": "kind 2"
+        },
+        {
+          "hex": "dc87bcb1ed9d8ca5d8ec154d353383be5c582a491c3e76e02b31e4be288a61e9",
+          "name": "entry id",
+          "what": "the id of the entry that holds them"
+        }
+      ]
+    },
+    {
+      "heading": "A take-on declined",
+      "text": "One entry, time 1765086403000 ms: the setting (kind 5) `take on: declined <id>` = true, `<id>` the ask's entry id in lower-case hex ([profiles.md](../spec/profiles.md#journal-settings), D311): Ana said no to taking a group on, and none of her devices asks again.",
+      "values": [
+        {
+          "hex": "2d0080020128028201000000000000000000000000000000000303041501930574616b65206f6e3a206465636c696e656420626138393963313932623061306239333336363139386361613935343062313735653962653233313233626130313032313331656432323261626135376465630208",
+          "name": "take on declined",
+          "text": "{0: 32, 1: 5, 2: h'00000000000000000000000000000000', 3: \"\", 4: {1: \"take on: declined ba899c192b0a0b93366198caa9540b175e9be23123ba0102131ed222aba57dec\", 2: 1}}",
+          "what": "kind 5"
+        },
+        {
+          "hex": "eba5cc45e3d3eeac0498331b95e73ffc5bd78de7f91c1ede4696fe52e1397aea",
+          "name": "entry id",
+          "what": "the id of the entry that holds them"
+        }
+      ]
+    },
+    {
+      "heading": "Settings not of their shape",
+      "text": "One entry, time 1765086404000 ms: four settings not of their setting's shape, each malformed, and counted as not written ([profiles.md](../spec/profiles.md#journal-settings), D311): `take on: declined` with its id in upper case (`fixed(\"journal take on ask, again\")`); `introductions: dismissed <id>` (`fixed(\"journal introduction request, again\", 16)`) = 2, not a boolean; `recovery steps` begun later than the first, with step 8 set aside; and `recovery steps` `{2: true}`, with no begun. Read, the journal holds one take-on declined, one introduction dismissed, and the recovery steps of the first entry.",
+      "values": [
+        {
+          "hex": "2d0080020128028201000000000000000000000000000000000303041501930574616b65206f6e3a206465636c696e656420313041313333423932323846344443374144383936324330373734363237374142454136314231303337423030414133434638394539313535424545394236360208",
+          "name": "take on declined, in upper case",
+          "text": "{0: 32, 1: 5, 2: h'00000000000000000000000000000000', 3: \"\", 4: {1: \"take on: declined 10A133B9228F4DC7AD8962C07746277ABEA61B1037B00AA3CF89E9155BEE9B66\", 2: 1}}",
+          "what": "kind 5"
+        },
+        {
+          "hex": "2d0080020128028201000000000000000000000000000000000303041501cb03696e74726f64756374696f6e733a206469736d69737365642031316634383639366561653563303462303834313131386338383564393965390210",
+          "name": "introduction dismissed, not a boolean",
+          "text": "{0: 32, 1: 5, 2: h'00000000000000000000000000000000', 3: \"\", 4: {1: \"introductions: dismissed 11f48696eae5c04b0841118c885d99e9\", 2: 2}}",
+          "what": "kind 5"
+        },
+        {
+          "hex": "2d0080020128028201000000000000000000000000000000000303041501737265636f76657279207374657073022d01c09ba3d6fb9a030200040c4005040604",
+          "name": "recovery steps, a step outside 5 to 7",
+          "text": "{0: 32, 1: 5, 2: h'00000000000000000000000000000000', 3: \"\", 4: {1: \"recovery steps\", 2: {1: 1765086403000, 2: 0, 4: [8], 5: [], 6: []}}}",
+          "what": "kind 5"
+        },
+        {
+          "hex": "2d0080020128028201000000000000000000000000000000000303041501737265636f76657279207374657073020d0208",
+          "name": "recovery steps, no begun",
+          "text": "{0: 32, 1: 5, 2: h'00000000000000000000000000000000', 3: \"\", 4: {1: \"recovery steps\", 2: {2: 1}}}",
+          "what": "kind 5"
+        },
+        {
+          "hex": "d9b47a129e5ab4ec18c69bdfbae24fe757ab7143ef50edc421b2883e41523322",
+          "name": "entry id",
+          "what": "the id of the entry that holds them"
+        }
+      ]
+    }
+  ],
+  "status": "Draft. Computed by the reference service, node branch `fresh-start`, and checked there by its own readers (`crates/cardinald/tests/base_vectors.rs`); not yet checked by a second implementation. See README.md for how the inputs are made.",
+  "title": "the journal's nodes"
+}

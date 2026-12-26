@@ -1,5 +1,5 @@
-//! The command line's JSON output (`cardinal status --json`, `cardinal
-//! speedtest --json`, `cardinal contact-status NAME --json`): a format for
+//! The command line's JSON output (`cardinal2 status --json`, `cardinal
+//! speedtest --json`, `cardinal2 contact-status NAME --json`): a format for
 //! parsers, kept as it always was. A typed reply is written as the tree the
 //! reply by name was: each field by its name in the tables, keys sorted,
 //! bytes as lower-case hex, an id given as bytes in a `ref` as NUL then its

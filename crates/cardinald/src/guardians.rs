@@ -1,6 +1,6 @@
 //! Guardians (`identity.md#guardians`): recovery through people you trust.
 //!
-//! **The person.** `cardinal guardians set NAME... --threshold N` names
+//! **The person.** `cardinal2 guardians set NAME... --threshold N` names
 //! guardians from trusted contacts: a `set_recovery` with a hidden
 //! commitment and a sealed record for each, and a guardian key whose shares
 //! the records carry. The first guardians, under a policy naming none, are
@@ -10,12 +10,12 @@
 //!
 //! **A guardian.** Every guardian holds the person's log, as a contact, and
 //! finds its own record by opening the sealed ones: that is how it is
-//! told. `cardinal guarding` lists whom this person guards and the one
+//! told. `cardinal2 guarding` lists whom this person guards and the one
 //! recovery of each it shows at a time. The person's new device makes a
 //! recovery helper, an identity of its own (`helper.rs`), and meets each
 //! guardian through an ordinary invitation naming, in field 9, whom it
 //! recovers (`contact.md#invitations`): usually one the guardian makes
-//! (`cardinal guarding invite NAME`), or one the new device makes, which
+//! (`cardinal2 guarding invite NAME`), or one the new device makes, which
 //! only a guardian's person can answer. That gives a relationship of its
 //! own with each guardian, shown as "recovery for" the person and never as a
 //! contact. Through it the guardian's device proposes the `recover`
@@ -60,10 +60,10 @@ use crate::net;
 /// and again before they confirm (`identity.md#how-guardians-act`, step 2).
 pub fn caution(name: &str) -> String {
     format!(
-        "Before you go on: this gives whoever holds that new device {name}'s whole identity. \
-         It is safest done in person. Over the phone or a video call, go ahead only when you \
-         are sure of the voice and the face, and after asking something only {name} would \
-         know. Someone hurrying you is a reason to wait."
+        "Before you go on: this lets whoever holds that new device act as {name}, with \
+         everything of theirs. It is safest done in person. Over the phone or a video call, \
+         go ahead only when you are sure of the voice and the face, and after asking \
+         something only {name} would know. Someone hurrying you is a reason to wait."
     )
 }
 
@@ -116,6 +116,105 @@ struct Seen {
 /// One at a time: what is seen is read, added to, and written back.
 static SEEN: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// Whom the person guards, as their personas were when a device of theirs
+/// was lost (D247): kept here, by the persona's identity (hex), until each
+/// persona is burned, as a change of guardians that names the person again
+/// burns it.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct Loss {
+    personas: Vec<String>,
+}
+
+fn loss_file(d: &Daemon) -> std::path::PathBuf {
+    d.paths.lost_guardian_keys()
+}
+
+/// After a recovery by guardians or the removal of a lost device (D247,
+/// `identity.md#what-recovery-cannot-do`): notes whom the person guards,
+/// from the guardian personas in their account not burned, so that
+/// `guarding` tells them the lost device held their guardian keys for
+/// each. Nothing is sent.
+pub fn note_loss(d: &Daemon) {
+    let Some(acc) = d.core().account_id() else {
+        return;
+    };
+    let mut loss: Loss = std::fs::read(loss_file(d))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    let now: Vec<String> = {
+        let core = d.core();
+        let Some(st) = core.spaces.get(&acc).and_then(|h| h.space.as_ref()) else {
+            return;
+        };
+        account::personas(st.state())
+            .into_iter()
+            .filter(|p| p.purpose == account::GUARDIAN_PURPOSE && !p.burned)
+            .map(|p| hex::encode(p.identity))
+            .collect()
+    };
+    for p in now {
+        if !loss.personas.contains(&p) {
+            loss.personas.push(p);
+        }
+    }
+    let bytes = serde_json::to_vec(&loss).unwrap_or_default();
+    if let Err(e) = crate::paths::write_private(&loss_file(d), &bytes, 0o600) {
+        tracing::warn!("cannot keep whom a lost device held guardian keys for: {e}");
+    }
+}
+
+/// Whom a lost device held the person's guardian keys for, by what the
+/// person calls them, of the personas noted at the loss ([`note_loss`])
+/// that are not burned yet; and what a window says of it (D247).
+fn loss_shown(d: &Daemon) -> (Vec<String>, Option<String>) {
+    let loss: Loss = std::fs::read(loss_file(d))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    if loss.personas.is_empty() {
+        return (Vec::new(), None);
+    }
+    let core = d.core();
+    let Some(st) = core
+        .account_id()
+        .and_then(|a| core.spaces.get(&a))
+        .and_then(|h| h.space.as_ref())
+    else {
+        return (Vec::new(), None);
+    };
+    let contacts = core.contacts();
+    let mut names: Vec<String> = account::personas(st.state())
+        .into_iter()
+        .filter(|p| p.purpose == account::GUARDIAN_PURPOSE && !p.burned)
+        .filter(|p| loss.personas.contains(&hex::encode(p.identity)))
+        .filter_map(|p| p.for_identity)
+        .map(|who| {
+            contacts
+                .iter()
+                .find(|c| c.identity == who && c.recovery_of.is_none())
+                .map(|c| c.petname.clone())
+                .unwrap_or_else(|| account::short_key(&who))
+        })
+        .collect();
+    if names.is_empty() {
+        return (names, None);
+    }
+    // in the order the person reads names, alphabetical: a persona node
+    // has no name to sort by (D264), and its node id is no order to show
+    names.sort_by_key(|n| n.to_lowercase());
+    let whom = match names.as_slice() {
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+        [] => unreachable!(),
+    };
+    let words = format!(
+        "Your lost device held what you need to guard {whom}. Tell them, so they can make \
+         you their guardian again."
+    );
+    (names, Some(words))
+}
+
 fn load_seen(d: &Daemon) -> Seen {
     std::fs::read(d.paths.guarding())
         .ok()
@@ -142,41 +241,67 @@ pub fn delay_text(secs: u64) -> String {
 
 // ---- The person ----------------------------------------------------------
 
-/// `cardinal guardians`: who guards this person, as their own devices know
+/// The lists `guardians` gives of people, each by what this person calls
+/// them and by the start of their identity, in one order (D283).
+struct Lists {
+    /// Asked, and not ready yet.
+    asked: Vec<(String, [u8; 8])>,
+    /// Accepted, through a persona that has reached this person.
+    ready: Vec<(String, [u8; 8])>,
+    /// This person's guardians, by name, ignoring case.
+    names: Vec<(String, [u8; 8])>,
+}
+
+fn lists(d: &Daemon) -> Lists {
+    let contacts: Vec<account::ContactRecord> = d.core().contacts();
+    let mut asked = Vec::new();
+    let mut ready = Vec::new();
+    for c in contacts
+        .iter()
+        .filter(|c| c.recovery_of.is_none() && !c.refused)
+    {
+        let id = crate::api::short_id(&c.identity);
+        if persona_of(&d.core(), c).is_some() {
+            ready.push((c.petname.clone(), id));
+        } else if asked_already(d, c) {
+            asked.push((c.petname.clone(), id));
+        }
+    }
+    let mut names: Vec<(String, [u8; 8])> = contacts
+        .iter()
+        .filter(|c| c.guardian)
+        .map(|c| (c.petname.clone(), crate::api::short_id(&c.identity)))
+        .collect();
+    names.sort_by_key(|(n, _)| n.to_lowercase());
+    Lists {
+        asked,
+        ready,
+        names,
+    }
+}
+
+/// A list of people as `guardians` and `guarding` give it: the names, and
+/// beside them the ids, in the same order.
+fn apart(all: Vec<(String, [u8; 8])>) -> (Vec<String>, Vec<[u8; 8]>) {
+    all.into_iter().unzip()
+}
+
+/// `cardinal2 guardians`: who guards this person, as their own devices know
 /// it from the account space, and the policy as everyone sees it.
 pub fn show(d: &Daemon) -> anyhow::Result<crate::api::GuardiansReply> {
-    // whom this person asked, and who accepted, ready to be named
-    let (asked, ready) = {
-        let contacts: Vec<account::ContactRecord> = d
-            .core()
-            .contacts()
-            .into_iter()
-            .filter(|c| c.recovery_of.is_none() && !c.refused)
-            .collect();
-        let mut asked = Vec::new();
-        let mut ready = Vec::new();
-        for c in contacts {
-            if persona_of(&d.core(), &c).is_some() {
-                ready.push(c.petname.clone());
-            } else if asked_already(d, &c) {
-                asked.push(c.petname.clone());
-            }
-        }
-        (asked, ready)
-    };
+    // whom this person asked, who accepted, ready to be named, and who
+    // guards them, each by name and by id (D283)
+    let Lists {
+        asked,
+        ready,
+        names,
+    } = lists(d);
     let core = d.core();
     let ident = core
         .identity
         .as_ref()
         .ok_or_else(|| anyhow::anyhow!("this device does not belong to anyone"))?;
     let policy = ident.log.current_policy();
-    let mut names: Vec<String> = core
-        .contacts()
-        .into_iter()
-        .filter(|c| c.guardian)
-        .map(|c| c.petname)
-        .collect();
-    names.sort_by_key(|n| n.to_lowercase());
     let st = ident.state();
     let others: Vec<&IdentityLog> = core.others.values().map(|o| &o.log).collect();
     let recoveries: Vec<crate::api::RecoveryShown> = ident
@@ -185,11 +310,13 @@ pub fn show(d: &Daemon) -> anyhow::Result<crate::api::GuardiansReply> {
         .into_iter()
         .filter_map(|r| {
             let p = ident.log.policy(&r.policy)?;
+            let endorsed = ident.log.endorsed_by(&r.entry, &p, &others).len() as u64;
+            let in_effect = st.in_effect.contains(&r.entry);
             Some(crate::api::RecoveryShown {
                 fingerprint: r.fingerprint(),
-                endorsed: ident.log.endorsed_by(&r.entry, &p, &others).len() as u64,
+                endorsed,
                 confirmed: ident.log.confirmed_by(&r.entry, &p, &others).len() as u64,
-                in_effect: st.in_effect.contains(&r.entry),
+                in_effect,
                 objected: objected(&ident.log, &r.entry),
                 id: Some(r.entry),
                 caution: None,
@@ -197,7 +324,9 @@ pub fn show(d: &Daemon) -> anyhow::Result<crate::api::GuardiansReply> {
                 confirmed_by_me: None,
                 endorsed_by_me: None,
                 keeps_keys: None,
-                pending: None,
+                // what a window shows on each of the person's devices until
+                // it is in effect: a threshold endorsed it (D292)
+                pending: Some(!in_effect && endorsed >= p.threshold),
             })
         })
         .collect();
@@ -258,6 +387,7 @@ pub fn show(d: &Daemon) -> anyhow::Result<crate::api::GuardiansReply> {
                         confirmed_by_me: None,
                         in_effect: None,
                         never: None,
+                        device: written_on(&core, &ident.log, &id),
                     }
                 })
                 .collect()
@@ -279,6 +409,9 @@ pub fn show(d: &Daemon) -> anyhow::Result<crate::api::GuardiansReply> {
         })
         .map(|c| c.petname)
         .collect();
+    let (asked, asked_ids) = apart(asked);
+    let (ready, ready_ids) = apart(ready);
+    let (names, ids) = apart(names);
     Ok(crate::api::GuardiansReply {
         asked,
         ready,
@@ -292,10 +425,45 @@ pub fn show(d: &Daemon) -> anyhow::Result<crate::api::GuardiansReply> {
         names,
         recoveries,
         frozen: st.frozen,
+        asked_ids: Some(asked_ids),
+        ready_ids: Some(ready_ids),
+        ids: Some(ids),
     })
 }
 
-/// `cardinal guardians set NAME... --threshold N [--delay SECONDS]`.
+/// The `set_recovery` that drops every guardian
+/// (`identity.md#how-guardians-act`): it changes the policy in effect, and
+/// names in field 8 the root that will control the policy afterwards, the
+/// current root. Under a policy that names guardians it is a decision they
+/// confirm, signed by any key of the person's. Refused where no guardians
+/// are named, and while the identity is contested or frozen: dropping its
+/// guardians would leave nobody to settle it
+/// (`identity.md#contested-identities`), and guardian software refuses to
+/// confirm it then anyway.
+fn no_guardians_op(log: &IdentityLog) -> anyhow::Result<IdentityOp> {
+    let st = log.state();
+    anyhow::ensure!(
+        !st.is_ambiguous(),
+        "you are contested: your guardians are the ones to settle it, so they cannot be \
+         dropped now"
+    );
+    let cur = log
+        .current_policy()
+        .ok_or_else(|| anyhow::anyhow!("your identity has no recovery policy in effect"))?;
+    anyhow::ensure!(cur.guarded(), "you have no guardians to drop");
+    let mut roots = st.roots.keys();
+    let (Some(root), None) = (roots.next(), roots.next()) else {
+        anyhow::bail!("your identity has no single root in effect to control it afterwards");
+    };
+    Ok(IdentityOp::set_recovery_unguarded(
+        Some(cur.entry),
+        Some(*root),
+    ))
+}
+
+/// `cardinal2 guardians set NAME... --threshold N [--delay SECONDS]`; with
+/// no name, `cardinal2 guardians set --none`, a change back to naming no
+/// guardians ([`drop_guardians`]).
 pub fn set(
     d: &Arc<Daemon>,
     who: &[crate::api::typed::Reference],
@@ -303,7 +471,6 @@ pub fn set(
     delay: Option<u64>,
     words: Option<&str>,
 ) -> anyhow::Result<crate::api::GuardiansSetReply> {
-    anyhow::ensure!(!who.is_empty(), "name at least one guardian");
     // One change at a time: a change under way takes effect, or the person
     // gives it up by objecting to it, before another is made.
     {
@@ -325,6 +492,10 @@ pub fn set(
                 );
             }
         }
+    }
+    // None named: a change back to naming no guardians.
+    if who.is_empty() {
+        return drop_guardians(d);
     }
     let mut chosen = Vec::new();
     for w in who {
@@ -420,7 +591,10 @@ pub fn set(
             .enc
             .first()
             .map(|k| HybridKeyPair::from_secret_bytes(&k.secret_bytes()));
-        let author = root.as_ref().unwrap_or(&d.keys.device.signing);
+        let author: &dyn cardinal_crypto::IdentitySigner = match &root {
+            Some(r) => r,
+            None => &d.keys.device.signing,
+        };
         let e1 = ident
             .log
             .set_guardians(author, &named, threshold, delay, true, current.as_ref())
@@ -432,20 +606,23 @@ pub fn set(
         let ident = core.identity.as_mut().expect("identity");
         ident.record_own(&e1)?;
         let mut entries = vec![e1.encode()];
-        if let Some(root) = &root {
+        // While the identity is contested or frozen its encryption key
+        // stays the one from before the cut (`identity.md#contested-identities`):
+        // a new one would not count, and would be wrapped to every root in
+        // effect. Only the policy is written.
+        let ambiguous = ident.log.state().is_ambiguous();
+        if let Some(root) = root.as_ref().filter(|_| !ambiguous) {
             // After a change of guardians, a fresh encryption key, wrapped to
             // the new guardian key (`identity.md#the-identity-encryption-key`).
             // A change waits for its guardians: [`tend_person`] does it then.
             let mine = ident.state().power(&d.keys.key());
-            let signer = if mine >= Some(Power::Admin) {
+            let signer: &dyn cardinal_crypto::IdentitySigner = if mine >= Some(Power::Admin) {
                 &d.keys.device.signing
             } else {
                 root
             };
             let fresh = HybridKeyPair::generate();
-            let e2 = ident
-                .log
-                .set_encryption_key(signer, &fresh, current.as_ref())?;
+            let e2 = ident.log.set_encryption_key(signer, &fresh, &ident.enc)?;
             ident.record_own(&e2)?;
             entries.push(e2.encode());
         }
@@ -468,8 +645,47 @@ pub fn set(
     })
 }
 
-/// The account setting by which a person's devices say a policy's
-/// guardians were marked and given the account, and the key rotated.
+/// A change back to naming no guardians ([`no_guardians_op`]), for the
+/// guardians in office to confirm. The guardians node for it, naming
+/// nobody, is written in the account first, as for any change, so that
+/// once it is in effect the person's devices take the account back from
+/// the guardians it drops ([`tend_person`]).
+fn drop_guardians(d: &Arc<Daemon>) -> anyhow::Result<crate::api::GuardiansSetReply> {
+    let acc = d
+        .core()
+        .account_id()
+        .ok_or_else(|| anyhow::anyhow!("the account space is not here yet"))?;
+    let (entry, written) = {
+        let mut core = d.core();
+        let ident = core
+            .identity
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("this device does not belong to anyone"))?;
+        let op = no_guardians_op(&ident.log)?;
+        let e = ident.log.append(&d.keys.device.signing, vec![op])?;
+        // whom it names, nobody, kept in the account before the entry
+        // itself, as `set` keeps it
+        let written = core.write(&acc, vec![account::create_guardians(&e.id(), &[])])?;
+        let ident = core.identity.as_mut().expect("identity");
+        ident.record_own(&e)?;
+        (e, written)
+    };
+    d.push(&acc, written.into_iter().map(|(_, b)| b).collect());
+    d.identity_changed();
+    d.push_identity(vec![entry.encode()]);
+    Ok(crate::api::GuardiansSetReply {
+        names: Vec::new(),
+        threshold: 0,
+        delay: 0,
+        delay_text: delay_text(0),
+        pending: true,
+    })
+}
+
+/// The journal setting by which a person's devices say a policy's
+/// guardians were marked and given the account, and the key rotated: a
+/// note of this software's, sparing the person's other devices redoing
+/// it, harmlessly (`profiles.md#journal-settings`, D301).
 pub const APPLIED_SETTING: &str = "guardians: applied ";
 
 /// The policies this person named, by entry, with the contact and persona
@@ -488,13 +704,19 @@ pub(crate) fn named_policies(core: &crate::core::Core) -> Vec<(EntryId, Vec<(Ent
 /// effect, marks its guardians in the account, gives them the account,
 /// takes it back from the others, and sets a fresh encryption key wrapped
 /// to the new guardian key (`identity.md#the-identity-encryption-key`).
+///
+/// One at a time: the round that tends personas and the request that names
+/// guardians both come here, and the second finds it done, instead of
+/// naming each copy, and setting a key, once more.
 fn tend_person(d: &Arc<Daemon>) {
-    let (current, named, applied, acc, admin, rotated_since) = {
+    let _one = d.guardians_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let (current, named, applied, acc, admin, rotated_since, ambiguous) = {
         let core = d.core();
         let Some(ident) = core.identity.as_ref() else {
             return;
         };
         let st = ident.state();
+        let ambiguous = st.is_ambiguous();
         let admin = st.power(&d.keys.key()) >= Some(Power::Admin);
         let Some(current) = ident.log.current_policy().map(|p| p.entry) else {
             return;
@@ -504,13 +726,9 @@ fn tend_person(d: &Arc<Daemon>) {
             .find(|(p, _)| *p == current)
             .map(|(_, v)| v);
         let applied = core
-            .account()
-            .and_then(|a| a.space.as_ref())
-            .is_some_and(|sp| {
-                account::settings(sp.state()).iter().any(|(n, _)| {
-                    n.strip_prefix(APPLIED_SETTING) == Some(hex::encode(current).as_str())
-                })
-            });
+            .journal_settings(APPLIED_SETTING)
+            .iter()
+            .any(|(n, _)| n.strip_prefix(APPLIED_SETTING) == Some(hex::encode(current).as_str()));
         // a fresh key after this policy already: never set twice
         let rotated_since = ident.log.entries().any(|e| {
             st.is_valid(&e.id())
@@ -526,12 +744,21 @@ fn tend_person(d: &Arc<Daemon>) {
             core.account_id(),
             admin,
             rotated_since,
+            ambiguous,
         )
     };
     // only an admin device, and once
-    let (Some(named), false, Some(acc), true) = (named, applied, acc, admin) else {
+    let (Some(named), false, Some(_), true) = (named, applied, acc, admin) else {
         return;
     };
+    // While the identity is contested or frozen, its encryption key stays
+    // the one from before the cut (`identity.md#contested-identities`): a
+    // fresh one would not count, and would be wrapped to every root in
+    // effect, a thief's among them. Nor would anything else written here
+    // count for the guardians. It waits until the identity is settled.
+    if ambiguous {
+        return;
+    }
     // each named contact whose relationship holds the persona they gave
     let chosen: Vec<account::ContactRecord> = {
         let core = d.core();
@@ -559,14 +786,10 @@ fn tend_person(d: &Arc<Daemon>) {
             let Some(ident) = core.identity.as_mut() else {
                 return;
             };
-            let current_key = ident
-                .enc
-                .first()
-                .map(|k| HybridKeyPair::from_secret_bytes(&k.secret_bytes()));
             let fresh = HybridKeyPair::generate();
             match ident
                 .log
-                .set_encryption_key(&d.keys.device.signing, &fresh, current_key.as_ref())
+                .set_encryption_key(&d.keys.device.signing, &fresh, &ident.enc)
                 .map_err(anyhow::Error::from)
                 .and_then(|e| ident.record_own(&e).map(|()| e))
             {
@@ -586,13 +809,13 @@ fn tend_person(d: &Arc<Daemon>) {
         tracing::warn!("giving the new guardians the account: {e:#}");
         return;
     }
-    let _ = d.write_and_push(
-        &acc,
-        vec![account::create_setting(
-            &format!("{APPLIED_SETTING}{}", hex::encode(current)),
-            true,
-        )],
-    );
+    // where the journal is not here yet, done again harmlessly once it is
+    let name = format!("{APPLIED_SETTING}{}", hex::encode(current));
+    if let Err(e) = crate::journal::write(d, |_| {
+        vec![cardinal_space::journal::create_setting(&name, true)]
+    }) {
+        tracing::debug!("noting the guardians in office: {e:#}");
+    }
     tracing::info!("the new guardians are in office");
 }
 
@@ -653,7 +876,7 @@ fn asked_already(d: &Daemon, c: &account::ContactRecord) -> bool {
         })
 }
 
-/// `cardinal guardians ask NAME`: asks a contact to guard this person, in
+/// `cardinal2 guardians ask NAME`: asks a contact to guard this person, in
 /// the relationship the two share. Their device shows it, and their
 /// `guarding accept` answers it with a fresh persona.
 pub fn ask(d: &Arc<Daemon>, who: Ref<'_>) -> anyhow::Result<crate::api::NameReply> {
@@ -881,7 +1104,7 @@ fn mark_guardians(d: &Arc<Daemon>, chosen: &[account::ContactRecord]) -> anyhow:
     Ok(())
 }
 
-/// `cardinal guardians object`: a device the person holds disagrees with a
+/// `cardinal2 guardians object`: a device the person holds disagrees with a
 /// recovery under way. It cancels nothing; it doubles the guardians' wait.
 pub fn object(d: &Arc<Daemon>, which: Option<&str>) -> anyhow::Result<crate::api::Done> {
     let entry = {
@@ -928,7 +1151,7 @@ pub fn object(d: &Arc<Daemon>, which: Option<&str>) -> anyhow::Result<crate::api
     Ok(crate::api::Done {})
 }
 
-fn objected(log: &IdentityLog, decision: &EntryId) -> bool {
+pub(crate) fn objected(log: &IdentityLog, decision: &EntryId) -> bool {
     let st = log.state();
     log.entries().any(|e| {
         st.is_valid(&e.id())
@@ -979,8 +1202,46 @@ fn service(d: &Daemon, id: &EntryId) -> Option<Arc<Helper>> {
         .cloned()
 }
 
-/// The persona's log: as its service here holds it, or else as this person
-/// wrote it in the relationship with whom it guards.
+/// The service of `g`'s persona on this device. Every device of this
+/// person runs it once it holds the persona's log (`personas.rs`).
+fn running(d: &Daemon, g: &Guarded) -> anyhow::Result<Arc<Helper>> {
+    service(d, &g.persona.identity).ok_or_else(|| {
+        anyhow::anyhow!(
+            "your persona for {} does not run on this device yet: it starts once this device \
+             holds its log, from your other devices or from your relationship with {}",
+            g.name,
+            g.name
+        )
+    })
+}
+
+/// The log of persona `id` as its service on this device holds it now, as
+/// the entries a guardian persona node carries, if it runs here.
+pub(crate) fn persona_log_held(d: &Daemon, id: &EntryId) -> Option<Vec<Vec<u8>>> {
+    let h = service(d, id)?;
+    let pc = h.d.core();
+    pc.identity.as_ref().map(|i| crate::core::log_bytes(&i.log))
+}
+
+/// Whether the guardian policy in effect for this person names `who`.
+pub(crate) fn policy_names(core: &crate::core::Core, who: &EntryId) -> bool {
+    let Some(current) = core
+        .identity
+        .as_ref()
+        .and_then(|i| i.log.current_policy())
+        .map(|p| p.entry)
+    else {
+        return false;
+    };
+    named_policies(core)
+        .into_iter()
+        .find(|(p, _)| *p == current)
+        .is_some_and(|(_, named)| named.iter().any(|(id, _)| id == who))
+}
+
+/// The persona's log: as its service here holds it, or else as this
+/// person's own devices carried it here and as this person wrote it in the
+/// relationship with whom it guards (`personas.rs`).
 fn persona_log(d: &Daemon, p: &account::PersonaRecord) -> Option<IdentityLog> {
     if let Some(h) = service(d, &p.identity) {
         let bytes = {
@@ -991,6 +1252,12 @@ fn persona_log(d: &Daemon, p: &account::PersonaRecord) -> Option<IdentityLog> {
             return log_from(&bytes, &p.identity);
         }
     }
+    log_from(&crate::personas::known_entries(d, p), &p.identity)
+}
+
+/// The persona's log as this person wrote it in the relationship with whom
+/// it guards: its guardian persona node.
+pub(crate) fn persona_node_log(d: &Daemon, p: &account::PersonaRecord) -> Option<Vec<Vec<u8>>> {
     let core = d.core();
     let me = core.me()?;
     let who = p.for_identity?;
@@ -1002,7 +1269,7 @@ fn persona_log(d: &Daemon, p: &account::PersonaRecord) -> Option<IdentityLog> {
     let node = relationship::guardian_personas(sp)
         .into_iter()
         .find(|n| n.author == me && n.persona == p.identity)?;
-    log_from(&node.log, &p.identity)
+    Some(node.log)
 }
 
 /// The persona's encryption keys, opened with its root's entropy.
@@ -1085,7 +1352,7 @@ pub(crate) fn guards(d: &Daemon, who: &EntryId) -> bool {
 pub(crate) fn may_answer(d: &Daemon, who: &EntryId) -> anyhow::Result<()> {
     anyhow::ensure!(
         guards(d, who),
-        "that is an invitation to help someone recover their identity, and you are not one \
+        "that is an invitation to help someone recover, and you are not one \
          of their guardians (or this device does not know you are yet). Nothing was sent \
          back. If someone asked you to use it, they may be trying to find out who guards \
          that person."
@@ -1105,7 +1372,7 @@ pub(crate) fn helper_petname(d: &Daemon, who: &EntryId) -> String {
     format!("recovery for {name}")
 }
 
-/// `cardinal guarding accept NAME`: accepts being NAME's guardian. Makes a
+/// `cardinal2 guarding accept NAME`: accepts being NAME's guardian. Makes a
 /// persona for guarding them alone (D79), keeps it in the account, writes
 /// its id and log in the relationship the two share, and runs it here.
 pub async fn accept_role(
@@ -1242,9 +1509,18 @@ pub(crate) fn changes_of(log: &IdentityLog, policy: &EntryId) -> Vec<(EntryId, P
         .collect()
 }
 
+/// The name of the person's device that wrote the change of guardians
+/// `id` in their own `log` (D305), so that their other devices alert them
+/// of it: as *group change* `device` names one, none where this device
+/// wrote it, or where no device of theirs did.
+fn written_on(core: &crate::core::Core, log: &IdentityLog, id: &EntryId) -> Option<String> {
+    let key = log.get(id)?.signer();
+    crate::groups::device_called(core, &key)
+}
+
 /// The five-word fingerprint of a change of guardians, read to the
-/// guardians as a recovery's is: of its entry id and its commitments. Not
-/// in the specification, which has a fingerprint for `recover` only.
+/// guardians as a recovery's is: of its entry id and each of its
+/// commitments, in order (`identity.md#how-guardians-act`).
 pub fn change_fingerprint(p: &Policy) -> String {
     let mut h = blake3::Hasher::new();
     h.update(b"cardinal change fingerprint");
@@ -1295,13 +1571,27 @@ fn changes(d: &Daemon, g: &Guarded) -> Vec<Change> {
 /// What a guardian is told before confirming a change of guardians.
 pub fn change_caution(name: &str) -> String {
     format!(
-        "Before you go on: this changes who can give {name}'s identity back. Check with \
-         {name}, in person if you can, that they asked for it. Someone hurrying you is a \
-         reason to wait."
+        "Before you go on: this changes who can give {name} back what is theirs, should \
+         they lose it all. Check with {name}, in person if you can, that they asked for it. \
+         Someone hurrying you is a reason to wait."
     )
 }
 
-/// `cardinal guarding confirm-change NAME`: after the wait from when this
+/// Whether a guardian may confirm `change`, a change of `log`'s policy,
+/// as far as the identity's state goes: while this device's view of the
+/// identity is contested (or frozen), guardian software MUST NOT confirm a
+/// change to a policy that names no guardians, which would leave the
+/// contest with no one to settle it (`identity.md#contested-identities`).
+fn may_confirm_while(log: &IdentityLog, change: &Policy, name: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        change.guarded() || !log.state().is_ambiguous(),
+        "{name} is contested, and this change names no guardians: it would leave \
+         nobody to settle the contest, so it cannot be confirmed"
+    );
+    Ok(())
+}
+
+/// `cardinal2 guarding confirm-change NAME`: after the wait from when this
 /// device saw it, and checking with the person, confirms the change of
 /// their guardians under way (the first this device saw).
 pub async fn confirm_change(
@@ -1327,7 +1617,7 @@ pub async fn confirm_change(
         "{} (Ask again saying you understood.)",
         change_caution(&g.name)
     );
-    sync_own_log(d).await;
+    sync_own_log(d, &g.persona).await;
     observe(d);
     let seen = load_seen(d);
     let never = nevers(d);
@@ -1353,18 +1643,11 @@ pub async fn confirm_change(
             g.name
         ),
     };
-    // Never two changes under one policy (DEVIATIONS.md): once this
-    // guardian confirmed one not in effect, it confirms no other.
-    if let Some(other) = changes(d, &g)
-        .iter()
-        .find(|x| x.entry != ch.entry && !x.in_effect && x.confirmed.contains(&g.persona.identity))
     {
-        anyhow::bail!(
-            "you confirmed another change of {}'s guardians ({}), not in effect: you confirm no \
-             other under this policy",
-            g.name,
-            change_fingerprint(&other.policy)
-        );
+        let core = d.core();
+        if let Some(other) = core.others.get(&g.identity) {
+            may_confirm_while(&other.log, &ch.policy, &g.name)?;
+        }
     }
     if ch.confirmed.contains(&g.persona.identity) {
         return Ok(list(d));
@@ -1385,11 +1668,12 @@ pub async fn confirm_change(
         "the wait is not over: you can confirm in {}",
         delay_text(from.saturating_sub(now).div_ceil(1000))
     );
-    // the chain rule, as for a recovery: and, more strictly, never a second
-    // change under the same policy (DEVIATIONS.md)
+    // the chain rule, as for a recovery: a change this guardian confirmed
+    // before is in this one's past and dead
     let r = Recovery {
         entry: ch.entry,
         root: [0; 32],
+        root_public: Vec::new(),
         keep: Vec::new(),
         link_key: None,
         policy: g.policy.entry,
@@ -1550,7 +1834,7 @@ fn helpers_of(pd: &Daemon, who: &EntryId) -> Vec<account::ContactRecord> {
     v
 }
 
-/// `cardinal guarding`: whom this person guards, and the recovery of each
+/// `cardinal2 guarding`: whom this person guards, and the recovery of each
 /// shown, with any others that wait behind it; and those this person
 /// accepted to guard who have not named them yet.
 pub fn list(d: &Daemon) -> crate::api::GuardingReply {
@@ -1585,15 +1869,11 @@ pub fn list(d: &Daemon) -> crate::api::GuardingReply {
             let helpers =
                 service(d, &g.persona.identity).map_or(0, |h| helpers_of(&h.d, &g.identity).len());
             // where the persona's own service listens, for an invitation
-            // to name (`guarding-invite` `at`): null if it does not run here
+            // to name (`guarding-invite` `at`): null if it does not run here,
+            // or has no address an invitation may name (D316)
             let persona_at = service(d, &g.persona.identity).and_then(|h| {
                 let a = h.d.endpoint.udp_addr().or(h.d.endpoint.tcp_addr())?;
-                let ip = if a.ip().is_unspecified() {
-                    crate::daemon::local_ips().into_iter().next()?
-                } else {
-                    a.ip()
-                };
-                Some(std::net::SocketAddr::new(ip, a.port()).to_string())
+                crate::addresses::for_invitation(&h.d, Some(a)).map(|a| a.to_string())
             });
             let account_copy = {
                 let core = d.core();
@@ -1617,6 +1897,8 @@ pub fn list(d: &Daemon) -> crate::api::GuardingReply {
                 persona_at,
                 account_copy,
                 changes: changes_shown(d, &seen, g),
+                persona_devices: persona_log(d, &g.persona)
+                    .map(|l| crate::personas::device_count(&l)),
             }
         })
         .collect();
@@ -1644,13 +1926,19 @@ pub fn list(d: &Daemon) -> crate::api::GuardingReply {
         }
         (accepted, in_change)
     };
+    // after a loss: whom the lost device held guardian keys for (D247)
+    let (lost_held, lost_held_words) = loss_shown(d);
+    let (asked, asked_ids) = apart(asked(d));
     crate::api::GuardingReply {
+        lost_held: (!lost_held.is_empty()).then_some(lost_held),
+        lost_held_words,
         guarding: people,
         accepted,
         named_in_change: in_change,
         no_longer_needed: no_longer_shown(d, &seen),
-        asked: asked(d),
+        asked,
         now_ms: crate::control::clock::now_ms(),
+        asked_ids: Some(asked_ids),
     }
 }
 
@@ -1689,7 +1977,7 @@ fn changes_shown(d: &Daemon, seen: &Seen, g: &Guarded) -> Vec<crate::api::Guardi
                 .delay
                 .saturating_mul(if ch.objected { 2 } else { 1 });
             crate::api::GuardianChange {
-                id: bytes::Bytes::copy_from_slice(&ch.entry[..8]),
+                id: bytes::Bytes::copy_from_slice(&ch.entry),
                 fingerprint: change_fingerprint(&ch.policy),
                 never: Some(nevers(d).contains(&ch.entry)),
                 guardians: ch.policy.commitments.len() as u64,
@@ -1707,6 +1995,7 @@ fn changes_shown(d: &Daemon, seen: &Seen, g: &Guarded) -> Vec<crate::api::Guardi
                 names: None,
                 needed: None,
                 waits_until_ms: None,
+                device: None,
             }
         })
         .collect()
@@ -1715,7 +2004,9 @@ fn changes_shown(d: &Daemon, seen: &Seen, g: &Guarded) -> Vec<crate::api::Guardi
 /// Those who asked this person to guard them, and have no answer yet: a
 /// guardian request in the relationship newer than this person's last
 /// guardian persona node there.
-fn asked(d: &Daemon) -> Vec<String> {
+/// Those who asked this person to guard them and have not been answered,
+/// by name and by id (D283).
+fn asked(d: &Daemon) -> Vec<(String, [u8; 8])> {
     let core = d.core();
     let me = core.me();
     core.contacts()
@@ -1733,7 +2024,7 @@ fn asked(d: &Daemon) -> Vec<String> {
             let answered = me.and_then(|me| relationship::guardian_persona_at(sp, &me));
             matches!(asked, Some(a) if a > answered)
         })
-        .map(|c| c.petname)
+        .map(|c| (c.petname, crate::api::short_id(&c.identity)))
         .collect()
 }
 
@@ -1846,7 +2137,7 @@ pub fn caution_for(d: &Daemon, who: Ref<'_>) -> anyhow::Result<crate::api::Guard
     })
 }
 
-/// `cardinal guarding endorse NAME FINGERPRINT`: after checking with the
+/// `cardinal2 guarding endorse NAME FINGERPRINT`: after checking with the
 /// person by whatever means they trust, says a recovery is wanted.
 pub async fn endorse(
     d: &Arc<Daemon>,
@@ -1870,7 +2161,7 @@ pub async fn endorse(
     Ok(list(d))
 }
 
-/// `cardinal guarding confirm NAME FINGERPRINT`: after the wait, and after
+/// `cardinal2 guarding confirm NAME FINGERPRINT`: after the wait, and after
 /// checking the fingerprint again with the person, confirms the recovery,
 /// with this guardian's share sealed to the new device.
 pub async fn confirm(
@@ -1883,7 +2174,7 @@ pub async fn confirm(
     heeded(&g, understood)?;
     // Own devices first, so this person's phone and laptop do not confirm
     // opposite decisions unawares, nor one said never to on the other.
-    sync_own_log(d).await;
+    sync_own_log(d, &g.persona).await;
     observe(d);
     let w = find_wanted(d, &g, fingerprint)?;
     if w.confirmed.contains(&g.persona.identity) {
@@ -1928,7 +2219,7 @@ pub async fn confirm(
     Ok(list(d))
 }
 
-/// `cardinal guarding never NAME FINGERPRINT`: the person asked that a
+/// `cardinal2 guarding never NAME FINGERPRINT`: the person asked that a
 /// recovery be started over (their new device was lost before it took
 /// effect), so this guardian never endorses or confirms the old one, on
 /// any of their devices (`identity.md#how-guardians-act`).
@@ -1969,24 +2260,31 @@ pub fn never(
 
 /// The chain rule (`identity.md#guardian-decisions`): every decision under
 /// the policy this guardian's persona confirmed before is in the new one's
-/// past.
+/// past, and each of them that is a change of the policy is dead.
 fn check_chain(d: &Daemon, g: &Guarded, recovery: &Recovery) -> anyhow::Result<()> {
     let plog = persona_log(d, &g.persona)
         .ok_or_else(|| anyhow::anyhow!("your persona for {} is not here", g.name))?;
     let core = d.core();
     let other = core.others.get(&g.identity).expect("guarded");
-    chain_allows(&plog, &other.log, &g.salt, recovery, &g.name)
+    chain_allows(&plog, &other.log, &g.salt, &g.policy, recovery, &g.name)
 }
 
 /// The chain rule, on this guardian's persona's log `mine` and the guarded
-/// log `theirs`. A confirmation is under this policy if it carries this
-/// guardian's salt for it, which is never used for another; one whose
-/// decision is not held here is refused too, since it cannot be shown to
-/// be in the new decision's past.
+/// log `theirs`, under `policy`. A confirmation is under this policy if it
+/// carries this guardian's salt for it, which is never used for another;
+/// one whose decision is not held here is refused too, since it cannot be
+/// shown to be in the new decision's past. A change of the policy this
+/// guardian confirmed must also be **dead**, as far as the other
+/// guardians' confirmations held here show: more than n − t of them
+/// confirmed decisions under the policy concurrent with it, so that it can
+/// no longer reach its threshold. That is how a guardian moves on from a
+/// split vote: once each side is dead, to a decision that descends from
+/// both.
 fn chain_allows(
     mine: &IdentityLog,
     theirs: &IdentityLog,
     salt: &[u8; 32],
+    policy: &cardinal_identity::guardians::Policy,
     recovery: &Recovery,
     name: &str,
 ) -> anyhow::Result<()> {
@@ -2011,14 +2309,37 @@ fn chain_allows(
                 "you confirmed another decision about {name} that this recovery does not know \
                  of; confirming both would freeze their identity"
             );
+            let is_change = theirs.get(decision).is_some_and(|e| {
+                e.ops().iter().any(|o| {
+                    matches!(o.body(), OpBody::SetRecovery { changes: Some(c), .. } if *c == policy.entry)
+                })
+            });
+            anyhow::ensure!(
+                !is_change || theirs.is_dead(decision, policy, &[mine]),
+                "you confirmed a change of {name}'s guardians that could still take effect; \
+                 confirming this too could freeze their identity, so wait until enough of the \
+                 other guardians have confirmed something else"
+            );
         }
     }
     Ok(())
 }
 
 /// Reconciles this person's own log, and their account, with their devices
+/// in touch; and the log of their persona `persona`, which is the
+/// guardian's own log the chain rule means, with their devices in touch,
+/// and its log and account with the persona's devices in touch
+/// (`identity.md#guardian-decisions`, `personas.rs`).
+async fn sync_own_log(d: &Arc<Daemon>, persona: &account::PersonaRecord) {
+    sync_main(d).await;
+    if let Some(h) = service(d, &persona.identity) {
+        crate::personas::sync_before_confirming(d, persona, &h).await;
+    }
+}
+
+/// Reconciles this person's own log, and their account, with their devices
 /// in touch.
-async fn sync_own_log(d: &Arc<Daemon>) {
+async fn sync_main(d: &Arc<Daemon>) {
     let labels: Vec<[u8; 32]> = {
         let core = d.core();
         core.identity_label()
@@ -2037,7 +2358,8 @@ async fn sync_own_log(d: &Arc<Daemon>) {
     }
 }
 
-/// Writes `op` in the persona's log, through its service, and delivers that
+/// Writes `op` in the persona's log, through its service, signed by the
+/// persona's root (D186), and delivers that
 /// log up to it to the guarded person's devices and hosts, under the
 /// person's label, and to every recovery helper of that recovery.
 async fn act(
@@ -2046,14 +2368,12 @@ async fn act(
     decision: EntryId,
     op: IdentityOp,
 ) -> anyhow::Result<()> {
-    let h = service(d, &g.persona.identity).ok_or_else(|| {
-        anyhow::anyhow!(
-            "your persona for {} acts from the device on which you accepted being their \
-             guardian; use that one",
-            g.name
-        )
-    })?;
+    let h = running(d, g)?;
     let confirms = matches!(op.body(), OpBody::Confirm { .. });
+    // signed by the persona's root, which every device of this person
+    // holds through the persona node in the account (D186): signed by a
+    // device key, it would count for nothing
+    let root = cardinal_crypto::RecoveryPhrase::from_entropy(&g.persona.entropy).root_signing_key();
     let log: Vec<Vec<u8>> = h
         .on(move |pd| async move {
             let (entry, log) = {
@@ -2062,7 +2382,7 @@ async fn act(
                     .identity
                     .as_mut()
                     .ok_or_else(|| anyhow::anyhow!("the persona has no identity"))?;
-                let e = ident.log.append(&pd.keys.device.signing, vec![op])?;
+                let e = ident.log.append(&root, vec![op])?;
                 ident.record_own(&e)?;
                 let past = ident.log.dag().ancestors(&e.id());
                 let log: Vec<Vec<u8>> = ident
@@ -2081,6 +2401,7 @@ async fn act(
     // Held here under their label too, so that whoever syncs it with this
     // device gets it.
     d.core().ingest_other(g.identity, &log)?;
+    d.take_late();
     for (c, r) in helpers_with_recover(&h.d, &g.identity) {
         if r != Some(decision) {
             continue;
@@ -2100,6 +2421,7 @@ async fn act(
     }
     deliver(d, &g.identity, log).await;
     observe(d);
+    alert_soon(d, g.identity);
     retire_moot(d);
     Ok(())
 }
@@ -2122,6 +2444,174 @@ pub(crate) async fn deliver(d: &Arc<Daemon>, guarded: &EntryId, objects: Vec<Vec
         if !matches!(sent, Ok(Ok(()))) {
             tracing::debug!("delivering to {}", short(&s.peer_static()));
         }
+    }
+}
+
+// ---- Alerting the person ------------------------------------------------
+
+/// What each guardian here last alerted each person they guard to, by
+/// (guardian, person): the decisions, so that the person's devices are
+/// dialled once for each (D292).
+type Alerted = BTreeMap<(Option<EntryId>, EntryId), BTreeSet<EntryId>>;
+static ALERTED: std::sync::Mutex<Alerted> = std::sync::Mutex::new(BTreeMap::new());
+
+/// The person's log entries that make a recovery of `who` pending, or a
+/// change of their policy under way, as this device holds them, with the
+/// guardians' endorsements and confirmations of each
+/// ([`IdentityLog::decision_evidence`]); and the decisions.
+fn alert_objects(d: &Daemon, who: &EntryId) -> (Vec<Vec<u8>>, BTreeSet<EntryId>) {
+    let gs: Vec<Guarded> = guarded(d)
+        .into_iter()
+        .filter(|g| g.identity == *who)
+        .collect();
+    let mut decisions = BTreeSet::new();
+    for g in &gs {
+        for w in wanted(d, g) {
+            if !w.in_effect && w.endorsed.len() as u64 >= g.policy.threshold {
+                decisions.insert(w.recovery.entry);
+            }
+        }
+        for c in changes(d, g) {
+            if !c.in_effect {
+                decisions.insert(c.entry);
+            }
+        }
+    }
+    if decisions.is_empty() {
+        return (Vec::new(), decisions);
+    }
+    let plogs: Vec<IdentityLog> = gs
+        .iter()
+        .filter_map(|g| persona_log(d, &g.persona))
+        .collect();
+    let mine: Vec<&IdentityLog> = plogs.iter().collect();
+    let core = d.core();
+    let Some(other) = core.others.get(who) else {
+        return (Vec::new(), BTreeSet::new());
+    };
+    let ids: Vec<EntryId> = decisions.iter().copied().collect();
+    let objects = other
+        .log
+        .decision_evidence(&ids, &mine)
+        .iter()
+        .map(IdentityEntry::encode)
+        .collect();
+    (objects, decisions)
+}
+
+/// Alerts the devices of `who`, whom this person guards, to a recovery of
+/// them that is pending or a change of their policy under way
+/// (`identity.md#how-guardians-act`, D292): the signed entries that show
+/// it, over the ordinary sync of their identity log, to each of their
+/// devices in touch, and once for each decision their devices are dialled.
+/// Called when their log changes here, when this person acts, and when a
+/// device of theirs is reached, so that it reaches each as it comes.
+pub(crate) fn alert_soon(d: &Arc<Daemon>, who: EntryId) {
+    let d2 = d.clone();
+    d.rt.spawn(async move {
+        let (objects, decisions) = alert_objects(&d2, &who);
+        let key = (d2.core().me(), who);
+        let new = {
+            let mut a = ALERTED.lock().unwrap_or_else(|e| e.into_inner());
+            if decisions.is_empty() {
+                a.remove(&key);
+                return;
+            }
+            a.insert(key, decisions.clone()).as_ref() != Some(&decisions)
+        };
+        let theirs = d2.sessions_of(&who);
+        if new {
+            tracing::info!(
+                "alerting a person this device guards to {} decision(s) of their guardians",
+                decisions.len()
+            );
+            if theirs.is_empty() {
+                // each of their devices, once reached, is alerted then
+                d2.turned_to(std::iter::once(who).collect()).await;
+            }
+        }
+        let label = identity_log_label(&who);
+        let theirs = d2.sessions_of(&who);
+        for s in &theirs {
+            let sent = tokio::time::timeout(
+                Duration::from_secs(10),
+                net::send_objects(s, label, objects.clone()),
+            )
+            .await;
+            if !matches!(sent, Ok(Ok(()))) {
+                tracing::debug!("alerting {}", short(&s.peer_static()));
+            }
+        }
+        // none reached directly: the same entries go in the relationship
+        // the two share, through the person's hosts and mailbox (D298)
+        if theirs.is_empty() {
+            carry_alert(&d2, &who, &objects);
+        }
+    });
+}
+
+/// Carries an alert to `who`'s devices as carried entry nodes (kind 17)
+/// in the relationship this person shares with them, where none of their
+/// devices is reached directly (`identity.md#how-guardians-act`, step 3,
+/// D298): each entry once, as [`carry`] writes them. From this person's
+/// own identity only, whose relationship with them it is: a persona has
+/// none with the person it guards.
+fn carry_alert(d: &Arc<Daemon>, who: &EntryId, objects: &[Vec<u8>]) {
+    if objects.is_empty() {
+        return;
+    }
+    let rel = d
+        .core()
+        .contacts()
+        .into_iter()
+        .find(|c| c.identity == *who && c.recovery_of.is_none() && !c.refused);
+    let Some(c) = rel else {
+        return;
+    };
+    match carry(d, &c.space, who, objects) {
+        Ok(0) => {}
+        Ok(n) => tracing::info!(
+            "carrying an alert to {}'s devices through the relationship: {n} entries",
+            c.petname
+        ),
+        Err(e) => tracing::debug!("carrying an alert through the relationship: {e:#}"),
+    }
+}
+
+/// What a contact carried in the relationship space `space` of this
+/// person's own log, an alert of a guardian's (D298): taken as entries of
+/// the person's own log, as one delivered over a session is. The entries
+/// are signed, so nothing carried can be forged; what the log does not
+/// take is left.
+pub fn take_alert(d: &Arc<Daemon>, space: &SpaceId) {
+    let (label, entries) = {
+        let core = d.core();
+        let (Some(me), Some(label)) = (core.me(), core.identity_label()) else {
+            return;
+        };
+        let rel = core
+            .contacts()
+            .into_iter()
+            .find(|c| c.space == *space && c.recovery_of.is_none());
+        let Some(c) = rel else {
+            return;
+        };
+        let Some(sp) = core.spaces.get(space).and_then(|h| h.space.as_ref()) else {
+            return;
+        };
+        let entries: Vec<Vec<u8>> = relationship::carried(sp)
+            .into_iter()
+            .filter(|x| x.author == c.identity && x.identity == me)
+            .filter(|x| IdentityEntry::decode(&x.entry).is_ok_and(|e| !core.has(&label, &e.id())))
+            .map(|x| x.entry)
+            .collect();
+        (label, entries)
+    };
+    if entries.is_empty() {
+        return;
+    }
+    if let Err(e) = d.ingest(label, entries, net::Access::Full) {
+        tracing::debug!("taking what a contact carried of this person's log: {e:#}");
     }
 }
 
@@ -2182,7 +2672,7 @@ pub(crate) fn carry(
     Ok(n)
 }
 
-/// `cardinal guarding invite NAME [--address ADDR]`: an invitation for
+/// `cardinal2 guarding invite NAME [--address ADDR]`: an invitation for
 /// NAME's new device, made by this person's persona for NAME and naming
 /// NAME in field 9, so that it meets the persona in a relationship of its
 /// own. It is the persona's: neither side learns the other's identity.
@@ -2192,13 +2682,7 @@ pub async fn invite(
     at: Option<&str>,
 ) -> anyhow::Result<crate::api::GuardingInviteReply> {
     let g = find_guarded_ref(d, who)?;
-    let h = service(d, &g.persona.identity).ok_or_else(|| {
-        anyhow::anyhow!(
-            "your persona for {} acts from the device on which you accepted being their \
-             guardian; use that one",
-            g.name
-        )
-    })?;
+    let h = running(d, &g)?;
     let (at, recovered) = (at.map(str::to_owned), g.identity);
     let code = h
         .on(move |pd| async move {
@@ -2229,13 +2713,7 @@ async fn accept_recovery_now(
         .into_iter()
         .find(|g| g.identity == *who)
         .ok_or_else(|| anyhow::anyhow!("you do not guard them"))?;
-    let h = service(d, &g.persona.identity).ok_or_else(|| {
-        anyhow::anyhow!(
-            "your persona for {} acts from the device on which you accepted being their \
-             guardian; use that one",
-            g.name
-        )
-    })?;
+    let h = running(d, &g)?;
     let code = code.to_owned();
     let met = account::Met {
         how: account::MET_THEIR_INVITATION,
@@ -2259,6 +2737,9 @@ async fn accept_recovery_now(
         again: None,
         name: helper_petname(d, who),
         recovery_of: Some(*who),
+        own: None,
+        suggested: None,
+        same_name: None,
     })
 }
 
@@ -2284,12 +2765,38 @@ fn proposal(d: &Daemon, g: &Guarded) -> anyhow::Result<SpaceOp> {
     ))
 }
 
+/// Whether the persona's device here is the one that met the helper whose
+/// relationship is `space`: it wrote the helper's contact node in the
+/// persona's account. Only that device proposes there, so that the
+/// persona proposes once, though its other devices hold the relationship
+/// too (`profiles.md`, kind 16, "the persona, once, on meeting the
+/// helper"; D274).
+fn met_here(pd: &Daemon, space: &SpaceId) -> bool {
+    let core = pd.core();
+    let Some(acc) = core.account() else {
+        return false;
+    };
+    let (Some(sp), Some(mine)) = (acc.space.as_ref(), core.my_signer_in(&acc.id)) else {
+        return false;
+    };
+    core.contacts()
+        .into_iter()
+        .filter(|c| c.space == *space)
+        .filter_map(|c| sp.state().node(&c.node).map(|n| n.created_in))
+        .filter_map(|e| sp.entry(&e))
+        .any(|e| e.signer() == mine)
+}
+
 /// After the persona met a recovery helper of `g`'s person: proposes the
-/// recovery in that relationship, unless it proposed one there already,
-/// and carries the person's log, which the new device signs against and
-/// takes the identity up from.
+/// recovery in that relationship, unless it proposed one there already
+/// or another of the persona's devices met the helper, and carries the
+/// person's log, which the new device signs against and takes the
+/// identity up from.
 async fn met_helper(d: &Arc<Daemon>, h: &Arc<Helper>, space: SpaceId, g: &Guarded) {
     let who = g.identity;
+    // Tests: a device that met the helper and proposes nothing.
+    let quiet = cfg!(debug_assertions) && std::env::var_os("CARDINAL2_TEST_NO_PROPOSAL").is_some();
+    let proposes = !quiet && met_here(&h.d, &space);
     let proposed = {
         let pc = h.d.core();
         let me = pc.me();
@@ -2302,7 +2809,7 @@ async fn met_helper(d: &Arc<Daemon>, h: &Arc<Helper>, space: SpaceId, g: &Guarde
                     .any(|p| Some(p.author) == me && p.identity == who)
             })
     };
-    if !proposed {
+    if proposes && !proposed {
         match proposal(d, g) {
             Ok(op) => {
                 let r = h
@@ -2440,6 +2947,7 @@ async fn take(d: &Arc<Daemon>, h: &Arc<Helper>, c: &account::ContactRecord, g: &
     if taken.is_empty() {
         return;
     }
+    d.take_late();
     for b in &taken {
         if let Some(r) = IdentityEntry::decode(b)
             .ok()
@@ -2456,14 +2964,8 @@ async fn take(d: &Arc<Daemon>, h: &Arc<Helper>, c: &account::ContactRecord, g: &
     observe(d);
     // the person's devices as the log now names them: a new device after a
     // recovery is let in, as when the log comes by sync
-    {
-        let core = d.core();
-        let states = core.connectable_states();
-        let own = core.identity.as_ref().map(|i| i.state());
-        drop(core);
-        d.directory.update(own.as_deref(), &states);
-        d.endpoint.recheck_peers();
-    }
+    d.refresh_directory();
+    d.endpoint.recheck_peers();
     d.bump();
     deliver(d, &who, taken).await;
 }
@@ -2523,7 +3025,7 @@ async fn give_held(d: &Arc<Daemon>, h: &Arc<Helper>, g: &Guarded) {
         };
         // Tests: a guardian who gives back no account.
         let none =
-            cfg!(debug_assertions) && std::env::var_os("CARDINAL_TEST_GIVE_NO_ACCOUNT").is_some();
+            cfg!(debug_assertions) && std::env::var_os("CARDINAL2_TEST_GIVE_NO_ACCOUNT").is_some();
         let account = core
             .held_taken(&g.identity)
             .into_iter()
@@ -2878,7 +3380,9 @@ pub fn start_personas(d: &Arc<Daemon>) {
     let d = d.clone();
     tokio::spawn(async move {
         loop {
-            for p in my_personas(&d) {
+            let personas = my_personas(&d);
+            crate::personas::tend(&d, &personas).await;
+            for p in personas {
                 let here =
                     crate::core::has_identity(&crate::helper::persona_paths(&d.paths, &p.identity));
                 if here && service(&d, &p.identity).is_none() {
@@ -2931,6 +3435,7 @@ fn recovery_of_entry(e: &IdentityEntry) -> Option<Recovery> {
     };
     let OpBody::Recover {
         root,
+        root_public,
         keep,
         link_key,
         policy,
@@ -2942,6 +3447,7 @@ fn recovery_of_entry(e: &IdentityEntry) -> Option<Recovery> {
     (e.signer() == *root).then(|| Recovery {
         entry: e.id(),
         root: *root,
+        root_public: root_public.clone(),
         keep: keep.clone(),
         link_key: link_key.clone(),
         policy: *policy,
@@ -2957,6 +3463,219 @@ mod tests {
     use super::*;
     use cardinal_crypto::RecoveryPhrase;
     use cardinal_identity::{Created, DeviceKeys};
+
+    /// D146 (`identity.md#contested-identities`): while the person's
+    /// identity is contested its encryption key stays the one from before
+    /// the cut. Guardians who come into office then are not given the
+    /// fresh key a change brings: it would not count, and would be wrapped
+    /// to every root in effect, the thief's among them. Where this device
+    /// holds a newer key than the one in effect, writing it failed; where
+    /// it does not, as here, it was written.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn guardians_in_office_during_a_contest_take_no_fresh_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let (paths, config, words) = crate::testing::set_up_words(dir.path());
+        let d = Daemon::start(paths, config).await.unwrap();
+        // not run: nothing tends the guardians but this test
+        let root = RecoveryPhrase::parse(&words).unwrap().root_signing_key();
+        let acc = d.core().account_id().unwrap();
+        // guardians named, without the key a change brings yet
+        let policy = {
+            let mut core = d.core();
+            let ident = core.identity.as_mut().unwrap();
+            let enc = ident
+                .enc
+                .first()
+                .map(|k| HybridKeyPair::from_secret_bytes(&k.secret_bytes()));
+            let named: Vec<([u8; 32], cardinal_crypto::HybridPublicKey)> = (0..2)
+                .map(|_| {
+                    let k = HybridKeyPair::generate();
+                    (cardinal_crypto::random_bytes(), k.public_key().clone())
+                })
+                .collect();
+            let e = ident
+                .log
+                .set_guardians(&root, &named, 2, 0, true, enc.as_ref())
+                .unwrap();
+            ident.record_own(&e).unwrap();
+            core.identity_updated();
+            let pairs: Vec<([u8; 32], [u8; 32])> = named
+                .iter()
+                .map(|(p, _)| (cardinal_crypto::random_bytes(), *p))
+                .collect();
+            core.write(&acc, vec![account::create_guardians(&e.id(), &pairs)])
+                .unwrap();
+            e.id()
+        };
+        // a thief with the words replaces the root; the person answers apart
+        {
+            let mut core = d.core();
+            // the thief's, written elsewhere: this device holds no key of it
+            let theirs = RecoveryPhrase::from_entropy(&[65; 32]);
+            let ident = core.identity.as_mut().unwrap();
+            let e = ident.log.replace_root(&root, &theirs, None).unwrap();
+            ident.record_own(&e).unwrap();
+            let hostile = e.id();
+            let mine = RecoveryPhrase::from_entropy(&[66; 32]);
+            core.replace_root(&root, &mine, Some(&hostile)).unwrap();
+            let st = core.identity.as_ref().unwrap().state();
+            assert!(st.contested);
+            assert_eq!(
+                core.identity
+                    .as_ref()
+                    .unwrap()
+                    .log
+                    .current_policy()
+                    .unwrap()
+                    .entry,
+                policy
+            );
+        }
+        let key_entry = |d: &Daemon| {
+            let core = d.core();
+            let st = core.identity.as_ref().unwrap().state();
+            st.encryption_key.as_ref().unwrap().entry
+        };
+        let before = key_entry(&d);
+        let entries = d.core().identity.as_ref().unwrap().all_entries().len();
+        tend_person(&d);
+        assert_eq!(key_entry(&d), before, "the key from before the cut");
+        let now = d.core().identity.as_ref().unwrap().all_entries().len();
+        assert_eq!(now, entries, "no fresh key written");
+    }
+
+    /// D301 (`profiles.md#journal-settings`): once the guardians the
+    /// person named are in office, the note that spares their other
+    /// devices doing it again, `guardians: applied <entry>`, is kept in
+    /// the journal, a note of this software's, and never in the account;
+    /// read from there, nothing is done twice.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_note_that_guardians_are_in_office_is_kept_in_the_journal() {
+        let dir = tempfile::tempdir().unwrap();
+        let (paths, config, words) = crate::testing::set_up_words(dir.path());
+        let d = Daemon::start(paths, config).await.unwrap();
+        // not run: nothing tends the guardians but this test
+        let root = RecoveryPhrase::parse(&words).unwrap().root_signing_key();
+        let acc = d.core().account_id().unwrap();
+        let policy = {
+            let mut core = d.core();
+            let ident = core.identity.as_mut().unwrap();
+            let enc = ident
+                .enc
+                .first()
+                .map(|k| HybridKeyPair::from_secret_bytes(&k.secret_bytes()));
+            let named: Vec<([u8; 32], cardinal_crypto::HybridPublicKey)> = (0..2)
+                .map(|_| {
+                    let k = HybridKeyPair::generate();
+                    (cardinal_crypto::random_bytes(), k.public_key().clone())
+                })
+                .collect();
+            let e = ident
+                .log
+                .set_guardians(&root, &named, 2, 0, true, enc.as_ref())
+                .unwrap();
+            ident.record_own(&e).unwrap();
+            core.identity_updated();
+            let pairs: Vec<([u8; 32], [u8; 32])> = named
+                .iter()
+                .map(|(p, _)| (cardinal_crypto::random_bytes(), *p))
+                .collect();
+            core.write(&acc, vec![account::create_guardians(&e.id(), &pairs)])
+                .unwrap();
+            e.id()
+        };
+        tend_person(&d);
+        let name = format!("guardians: applied {}", hex::encode(policy));
+        assert_eq!(
+            crate::testing::journal_settings(&d, "guardians: applied "),
+            [(name, cardinal_encoding::Value::from(true))]
+        );
+        assert!(crate::testing::account_settings(&d, "guardians: applied ").is_empty());
+        // done once: another look writes nothing
+        let entries = d.core().identity.as_ref().unwrap().all_entries().len();
+        let j = d.core().journal_id().unwrap();
+        let held = d.core().spaces[&j].set_len();
+        tend_person(&d);
+        assert_eq!(
+            d.core().identity.as_ref().unwrap().all_entries().len(),
+            entries
+        );
+        assert_eq!(d.core().spaces[&j].set_len(), held);
+        let _ = d.stopping.send(true);
+    }
+
+    /// D305 (*guardian change* 19 `device`): a change of guardians the
+    /// person's phone wrote is shown on their other device with the
+    /// phone's name, typed and by name, so that it alerts them; one this
+    /// device wrote names none, as *group change* `device` does not.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_change_of_guardians_names_the_device_that_wrote_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (paths, config, words) = crate::testing::set_up_words(dir.path());
+        let d = Daemon::start(paths, config).await.unwrap();
+        let root = RecoveryPhrase::parse(&words).unwrap().root_signing_key();
+        let acc = d.core().account_id().unwrap();
+        let phone = DeviceKeys::generate();
+        let named: Vec<([u8; 32], cardinal_crypto::HybridPublicKey)> = (0..3)
+            .map(|_| {
+                let k = HybridKeyPair::generate();
+                (cardinal_crypto::random_bytes(), k.public_key().clone())
+            })
+            .collect();
+        {
+            let mut core = d.core();
+            let ident = core.identity.as_mut().unwrap();
+            let id = ident.id();
+            let enc = ident
+                .enc
+                .first()
+                .map(|k| HybridKeyPair::from_secret_bytes(&k.secret_bytes()));
+            let e = ident
+                .log
+                .set_guardians(&root, &named, 2, 0, true, enc.as_ref())
+                .unwrap();
+            ident.record_own(&e).unwrap();
+            let req = phone
+                .request(&id, cardinal_identity::Power::Device)
+                .unwrap();
+            let added = ident
+                .log
+                .add_key(&d.keys.device.signing, &req, enc.as_ref())
+                .unwrap();
+            ident.record_own(&added).unwrap();
+            // the phone asks for a change: one guardian
+            let change = ident
+                .log
+                .set_guardians(&phone.signing, &named[..1], 1, 0, true, None)
+                .unwrap();
+            ident.record_own(&change).unwrap();
+            core.identity_updated();
+            let named = account::create_device(&phone.key(), "phone", false, false);
+            core.write(&acc, vec![named]).unwrap();
+        }
+        let shown = show(&d).unwrap();
+        assert_eq!(shown.changes.len(), 1, "{:?}", shown.changes);
+        assert_eq!(shown.changes[0].device.as_deref(), Some("phone"));
+        let by_name = show_by_name(&d).unwrap();
+        assert_eq!(by_name["changes"][0]["device"], "phone", "{by_name}");
+        // one this device writes names no device
+        {
+            let mut core = d.core();
+            let ident = core.identity.as_mut().unwrap();
+            let change = ident
+                .log
+                .set_guardians(&d.keys.device.signing, &named[1..2], 1, 0, true, None)
+                .unwrap();
+            ident.record_own(&change).unwrap();
+            core.identity_updated();
+        }
+        let shown = show(&d).unwrap();
+        assert_eq!(shown.changes.len(), 2, "{:?}", shown.changes);
+        let devices: Vec<Option<String>> = shown.changes.iter().map(|c| c.device.clone()).collect();
+        assert!(devices.contains(&None), "{devices:?}");
+        assert!(devices.contains(&Some("phone".to_owned())), "{devices:?}");
+        let _ = d.stopping.send(true);
+    }
 
     /// A helper carries two `recover`s in one relationship: the first is
     /// the one the relationship is for, and the second is never taken.
@@ -3031,6 +3750,7 @@ mod tests {
         let mut r = Recovery {
             entry: [1; 32],
             root: [2; 32],
+            root_public: Vec::new(),
             keep: Vec::new(),
             link_key: None,
             policy: [3; 32],
@@ -3069,6 +3789,71 @@ mod tests {
         (log, d)
     }
 
+    /// `identity.md#contested-identities`: guardian software MUST NOT
+    /// confirm a change to a policy that names no guardians while the
+    /// identity is contested. Another implementation may write one; this
+    /// one is found as `confirm-change` finds changes, and refused while
+    /// contested only. A change that names guardians is not.
+    #[test]
+    fn a_change_to_no_guardians_is_not_confirmed_while_contested() {
+        let (mut p, dev) = log(3);
+        let root = RecoveryPhrase::from_entropy(&[3; 32]).root_signing_key();
+        let named: Vec<(EntryId, cardinal_crypto::HybridPublicKey)> = (0..3)
+            .map(|_| {
+                let k = HybridKeyPair::generate();
+                (cardinal_crypto::random_bytes(), k.public_key().clone())
+            })
+            .collect();
+        let policy = p
+            .set_guardians(&root, &named, 2, 0, false, None)
+            .unwrap()
+            .id();
+        let none = p
+            .append(
+                &dev.signing,
+                vec![IdentityOp::set_recovery_unguarded(
+                    Some(policy),
+                    Some(root.fingerprint()),
+                )],
+            )
+            .unwrap()
+            .id();
+        // and one that names guardians, which a device proposes too
+        let other = p
+            .set_guardians(&dev.signing, &named[..1], 1, 0, false, None)
+            .unwrap()
+            .id();
+        let change = |p: &IdentityLog, id: &EntryId| {
+            changes_of(p, &policy)
+                .into_iter()
+                .find(|(e, _)| e == id)
+                .map(|(_, c)| c)
+                .expect("a change under way")
+        };
+        let unguarded = change(&p, &none);
+        assert!(!unguarded.guarded());
+        assert!(
+            may_confirm_while(&p, &unguarded, "Ana").is_ok(),
+            "not contested"
+        );
+        // a theft, answered apart: contested
+        let theirs = p
+            .replace_root(&root, &RecoveryPhrase::from_entropy(&[40; 32]), None)
+            .unwrap();
+        p.replace_root(
+            &root,
+            &RecoveryPhrase::from_entropy(&[41; 32]),
+            Some(&theirs.id()),
+        )
+        .unwrap();
+        assert!(p.state().contested);
+        let e = may_confirm_while(&p, &change(&p, &none), "Ana").unwrap_err();
+        assert!(e.to_string().contains("contested"), "{e}");
+        let guarded = change(&p, &other);
+        assert!(guarded.guarded());
+        assert!(may_confirm_while(&p, &guarded, "Ana").is_ok());
+    }
+
     #[test]
     fn a_confirmation_of_a_decision_not_held_stops_the_chain() {
         let (theirs, _) = log(1);
@@ -3077,27 +3862,150 @@ mod tests {
         let recovery = Recovery {
             entry: [1; 32],
             root: [2; 32],
+            root_public: Vec::new(),
             keep: Vec::new(),
             link_key: None,
             policy: theirs.id(),
         };
+        let none = theirs.policy(&theirs.id()).unwrap();
         // nothing confirmed yet
-        assert!(chain_allows(&mine, &theirs, &salt, &recovery, "Ana").is_ok());
+        assert!(chain_allows(&mine, &theirs, &salt, &none, &recovery, "Ana").is_ok());
         // a confirmation under another salt is another policy's
         mine.append(
             &me.signing,
             vec![IdentityOp::confirm([9; 32], 1, [8; 32], None)],
         )
         .unwrap();
-        assert!(chain_allows(&mine, &theirs, &salt, &recovery, "Ana").is_ok());
+        assert!(chain_allows(&mine, &theirs, &salt, &none, &recovery, "Ana").is_ok());
         // one under this policy, of a decision this device does not hold
         mine.append(
             &me.signing,
             vec![IdentityOp::confirm([9; 32], 1, salt, None)],
         )
         .unwrap();
-        let e = chain_allows(&mine, &theirs, &salt, &recovery, "Ana").unwrap_err();
+        let e = chain_allows(&mine, &theirs, &salt, &none, &recovery, "Ana").unwrap_err();
         assert!(e.to_string().contains("does not hold"), "{e}");
+    }
+
+    /// `identity.md#guardian-decisions`, the chain rule's "dead" part: a
+    /// change this guardian confirmed must be dead before it confirms a
+    /// decision descending from it. With nobody else's confirmation held,
+    /// the change could still take effect, and a recovery after it is
+    /// refused; once more than n − t guardians have confirmed decisions
+    /// concurrent with it (`IdentityLog::is_dead`, tested with real
+    /// guardians in the identity crate), it is allowed.
+    #[test]
+    fn a_change_confirmed_must_be_dead_before_the_chain_goes_on() {
+        let (mut theirs, dev) = log(4);
+        let (mut mine, me) = log(5);
+        let root = RecoveryPhrase::from_entropy(&[4; 32]).root_signing_key();
+        let named: Vec<(EntryId, cardinal_crypto::HybridPublicKey)> = (0..3)
+            .map(|_| {
+                let k = HybridKeyPair::generate();
+                (cardinal_crypto::random_bytes(), k.public_key().clone())
+            })
+            .collect();
+        let first = theirs
+            .set_guardians(&root, &named, 2, 0, false, None)
+            .unwrap()
+            .id();
+        let policy = theirs.policy(&first).unwrap();
+        let change = theirs
+            .set_guardians(&dev.signing, &named[..2], 2, 0, false, None)
+            .unwrap()
+            .id();
+        let after = theirs
+            .append(&dev.signing, vec![IdentityOp::wrap(&[])])
+            .unwrap()
+            .id();
+        let salt = [7; 32];
+        mine.append(
+            &me.signing,
+            vec![IdentityOp::confirm(change, 1, salt, None)],
+        )
+        .unwrap();
+        let recovery = Recovery {
+            entry: after,
+            root: [2; 32],
+            root_public: Vec::new(),
+            keep: Vec::new(),
+            link_key: None,
+            policy: first,
+        };
+        let e = chain_allows(&mine, &theirs, &salt, &policy, &recovery, "Ana").unwrap_err();
+        assert!(e.to_string().contains("could still take effect"), "{e}");
+        // a policy whose threshold leaves no room (n − t = 0): one
+        // concurrent confirmation would do, and none is held, so still no
+        let all = cardinal_identity::guardians::Policy {
+            threshold: 3,
+            ..policy.clone()
+        };
+        assert!(chain_allows(&mine, &theirs, &salt, &all, &recovery, "Ana").is_err());
+        // a decision of another kind confirmed before is not held to it
+        let (mut mine2, me2) = log(6);
+        mine2
+            .append(
+                &me2.signing,
+                vec![IdentityOp::confirm(first, 1, salt, None)],
+            )
+            .unwrap();
+        assert!(chain_allows(&mine2, &theirs, &salt, &policy, &recovery, "Ana").is_ok());
+    }
+
+    /// `identity.md#how-guardians-act`: a change that drops every guardian
+    /// names, in field 8, the root that will control the policy
+    /// afterwards: the current root. It changes the policy in effect, and
+    /// is a decision the guardians in office confirm. With no guardians
+    /// named there is nothing to drop; while the identity is contested it
+    /// is refused, since it would leave the contest with nobody to settle
+    /// it (`identity.md#contested-identities`).
+    #[test]
+    fn a_change_back_to_no_guardians_names_the_current_root() {
+        let (mut p, dev) = log(7);
+        let root = RecoveryPhrase::from_entropy(&[7; 32]).root_signing_key();
+        let e = no_guardians_op(&p).unwrap_err();
+        assert!(e.to_string().contains("no guardians"), "{e}");
+        let named: Vec<(EntryId, cardinal_crypto::HybridPublicKey)> = (0..3)
+            .map(|_| {
+                let k = HybridKeyPair::generate();
+                (cardinal_crypto::random_bytes(), k.public_key().clone())
+            })
+            .collect();
+        let policy = p
+            .set_guardians(&root, &named, 2, 0, false, None)
+            .unwrap()
+            .id();
+        let op = no_guardians_op(&p).unwrap();
+        let written = p.append(&dev.signing, vec![op]).unwrap().id();
+        let change = p.policy(&written).unwrap();
+        assert!(!change.guarded());
+        assert_eq!(change.changes, Some(policy));
+        let controller = p
+            .get(&written)
+            .unwrap()
+            .ops()
+            .iter()
+            .find_map(|o| match o.body() {
+                OpBody::SetRecovery { controller, .. } => *controller,
+                _ => None,
+            });
+        assert_eq!(controller, Some(root.fingerprint()));
+        // a decision under way, for the guardians in office to confirm
+        assert!(changes_of(&p, &policy).iter().any(|(e, _)| *e == written));
+        assert!(!p.state().in_effect.contains(&written));
+        // contested: refused
+        let theirs = p
+            .replace_root(&root, &RecoveryPhrase::from_entropy(&[70; 32]), None)
+            .unwrap();
+        p.replace_root(
+            &root,
+            &RecoveryPhrase::from_entropy(&[71; 32]),
+            Some(&theirs.id()),
+        )
+        .unwrap();
+        assert!(p.state().contested);
+        let e = no_guardians_op(&p).unwrap_err();
+        assert!(e.to_string().contains("contested"), "{e}");
     }
 }
 
@@ -3129,13 +4037,7 @@ async fn accept_recovery_now_by_name(
         .into_iter()
         .find(|g| g.identity == *who)
         .ok_or_else(|| anyhow::anyhow!("you do not guard them"))?;
-    let h = service(d, &g.persona.identity).ok_or_else(|| {
-        anyhow::anyhow!(
-            "your persona for {} acts from the device on which you accepted being their \
-             guardian; use that one",
-            g.name
-        )
-    })?;
+    let h = running(d, &g)?;
     let code = code.to_owned();
     let met = account::Met {
         how: account::MET_THEIR_INVITATION,
@@ -3168,38 +4070,19 @@ async fn accept_recovery_now_by_name(
 #[cfg(any(test, debug_assertions, feature = "by-name"))]
 #[allow(dead_code, clippy::all)]
 pub fn show_by_name(d: &Daemon) -> anyhow::Result<Json> {
-    // whom this person asked, and who accepted, ready to be named
-    let (asked, ready) = {
-        let contacts: Vec<account::ContactRecord> = d
-            .core()
-            .contacts()
-            .into_iter()
-            .filter(|c| c.recovery_of.is_none() && !c.refused)
-            .collect();
-        let mut asked = Vec::new();
-        let mut ready = Vec::new();
-        for c in contacts {
-            if persona_of(&d.core(), &c).is_some() {
-                ready.push(c.petname.clone());
-            } else if asked_already(d, &c) {
-                asked.push(c.petname.clone());
-            }
-        }
-        (asked, ready)
-    };
+    // whom this person asked, who accepted, ready to be named, and who
+    // guards them, each by name and by id (D283)
+    let Lists {
+        asked,
+        ready,
+        names,
+    } = lists(d);
     let core = d.core();
     let ident = core
         .identity
         .as_ref()
         .ok_or_else(|| anyhow::anyhow!("this device does not belong to anyone"))?;
     let policy = ident.log.current_policy();
-    let mut names: Vec<String> = core
-        .contacts()
-        .into_iter()
-        .filter(|c| c.guardian)
-        .map(|c| c.petname)
-        .collect();
-    names.sort_by_key(|n| n.to_lowercase());
     let st = ident.state();
     let others: Vec<&IdentityLog> = core.others.values().map(|o| &o.log).collect();
     let recoveries: Vec<Json> = ident
@@ -3208,13 +4091,16 @@ pub fn show_by_name(d: &Daemon) -> anyhow::Result<Json> {
         .into_iter()
         .filter_map(|r| {
             let p = ident.log.policy(&r.policy)?;
+            let endorsed = ident.log.endorsed_by(&r.entry, &p, &others).len();
+            let in_effect = st.in_effect.contains(&r.entry);
             Some(json!({
                 "fingerprint": r.fingerprint(),
-                "endorsed": ident.log.endorsed_by(&r.entry, &p, &others).len(),
+                "endorsed": endorsed,
                 "confirmed": ident.log.confirmed_by(&r.entry, &p, &others).len(),
-                "in_effect": st.in_effect.contains(&r.entry),
+                "in_effect": in_effect,
                 "objected": objected(&ident.log, &r.entry),
                 "id": hex::encode(r.entry),
+                "pending": !in_effect && endorsed as u64 >= p.threshold,
             }))
         })
         .collect();
@@ -3270,6 +4156,7 @@ pub fn show_by_name(d: &Daemon) -> anyhow::Result<Json> {
                         "waits_until_ms": since.map(|t| t.saturating_add(wait.saturating_mul(1000))),
                         "objected": objected,
                         "id": hex::encode(id),
+                        "device": written_on(&core, &ident.log, &id),
                     })
                 })
                 .collect()
@@ -3291,9 +4178,16 @@ pub fn show_by_name(d: &Daemon) -> anyhow::Result<Json> {
         })
         .map(|c| c.petname)
         .collect();
+    let hexed = |all: &[[u8; 8]]| all.iter().map(hex::encode).collect::<Vec<_>>();
+    let (asked, asked_ids) = apart(asked);
+    let (ready, ready_ids) = apart(ready);
+    let (names, ids) = apart(names);
     Ok(json!({
         "asked": asked,
+        "asked_ids": hexed(&asked_ids),
         "ready": ready,
+        "ready_ids": hexed(&ready_ids),
+        "ids": hexed(&ids),
         "copy_full": full,
         "changes": changes,
         "guardians": policy.as_ref().map_or(0, |p| p.commitments.len()),
@@ -3317,7 +4211,6 @@ pub fn set_by_name(
     delay: Option<u64>,
     words: Option<&str>,
 ) -> anyhow::Result<Json> {
-    anyhow::ensure!(!who.is_empty(), "name at least one guardian");
     // One change at a time: a change under way takes effect, or the person
     // gives it up by objecting to it, before another is made.
     {
@@ -3339,6 +4232,18 @@ pub fn set_by_name(
                 );
             }
         }
+    }
+    // None named: a change back to naming no guardians, as the typed
+    // request answers it (round 1216e).
+    if who.is_empty() {
+        let r = drop_guardians(d)?;
+        return Ok(json!({
+            "names": r.names,
+            "threshold": r.threshold,
+            "delay": r.delay,
+            "delay_text": r.delay_text,
+            "pending": r.pending,
+        }));
     }
     let mut chosen = Vec::new();
     for w in who {
@@ -3434,7 +4339,10 @@ pub fn set_by_name(
             .enc
             .first()
             .map(|k| HybridKeyPair::from_secret_bytes(&k.secret_bytes()));
-        let author = root.as_ref().unwrap_or(&d.keys.device.signing);
+        let author: &dyn cardinal_crypto::IdentitySigner = match &root {
+            Some(r) => r,
+            None => &d.keys.device.signing,
+        };
         let e1 = ident
             .log
             .set_guardians(author, &named, threshold, delay, true, current.as_ref())
@@ -3446,20 +4354,23 @@ pub fn set_by_name(
         let ident = core.identity.as_mut().expect("identity");
         ident.record_own(&e1)?;
         let mut entries = vec![e1.encode()];
-        if let Some(root) = &root {
+        // While the identity is contested or frozen its encryption key
+        // stays the one from before the cut (`identity.md#contested-identities`):
+        // a new one would not count, and would be wrapped to every root in
+        // effect. Only the policy is written.
+        let ambiguous = ident.log.state().is_ambiguous();
+        if let Some(root) = root.as_ref().filter(|_| !ambiguous) {
             // After a change of guardians, a fresh encryption key, wrapped to
             // the new guardian key (`identity.md#the-identity-encryption-key`).
             // A change waits for its guardians: [`tend_person`] does it then.
             let mine = ident.state().power(&d.keys.key());
-            let signer = if mine >= Some(Power::Admin) {
+            let signer: &dyn cardinal_crypto::IdentitySigner = if mine >= Some(Power::Admin) {
                 &d.keys.device.signing
             } else {
                 root
             };
             let fresh = HybridKeyPair::generate();
-            let e2 = ident
-                .log
-                .set_encryption_key(signer, &fresh, current.as_ref())?;
+            let e2 = ident.log.set_encryption_key(signer, &fresh, &ident.enc)?;
             ident.record_own(&e2)?;
             entries.push(e2.encode());
         }
@@ -3643,7 +4554,7 @@ pub async fn confirm_change_by_name(
         "{} (Ask again saying you understood.)",
         change_caution(&g.name)
     );
-    sync_own_log(d).await;
+    sync_own_log(d, &g.persona).await;
     observe(d);
     let seen = load_seen(d);
     let never = nevers(d);
@@ -3669,18 +4580,11 @@ pub async fn confirm_change_by_name(
             g.name
         ),
     };
-    // Never two changes under one policy (DEVIATIONS.md): once this
-    // guardian confirmed one not in effect, it confirms no other.
-    if let Some(other) = changes(d, &g)
-        .iter()
-        .find(|x| x.entry != ch.entry && !x.in_effect && x.confirmed.contains(&g.persona.identity))
     {
-        anyhow::bail!(
-            "you confirmed another change of {}'s guardians ({}), not in effect: you confirm no \
-             other under this policy",
-            g.name,
-            change_fingerprint(&other.policy)
-        );
+        let core = d.core();
+        if let Some(other) = core.others.get(&g.identity) {
+            may_confirm_while(&other.log, &ch.policy, &g.name)?;
+        }
     }
     if ch.confirmed.contains(&g.persona.identity) {
         return Ok(list_by_name(d));
@@ -3701,11 +4605,12 @@ pub async fn confirm_change_by_name(
         "the wait is not over: you can confirm in {}",
         delay_text(from.saturating_sub(now).div_ceil(1000))
     );
-    // the chain rule, as for a recovery: and, more strictly, never a second
-    // change under the same policy (DEVIATIONS.md)
+    // the chain rule, as for a recovery: a change this guardian confirmed
+    // before is in this one's past and dead
     let r = Recovery {
         entry: ch.entry,
         root: [0; 32],
+        root_public: Vec::new(),
         keep: Vec::new(),
         link_key: None,
         policy: g.policy.entry,
@@ -3757,15 +4662,11 @@ pub fn list_by_name(d: &Daemon) -> Json {
             let helpers = service(d, &g.persona.identity)
                 .map_or(0, |h| helpers_of(&h.d, &g.identity).len());
             // where the persona's own service listens, for an invitation
-            // to name (`guarding-invite` `at`): null if it does not run here
+            // to name (`guarding-invite` `at`): null if it does not run here,
+            // or has no address an invitation may name (D316)
             let persona_at = service(d, &g.persona.identity).and_then(|h| {
                 let a = h.d.endpoint.udp_addr().or(h.d.endpoint.tcp_addr())?;
-                let ip = if a.ip().is_unspecified() {
-                    crate::daemon::local_ips().into_iter().next()?
-                } else {
-                    a.ip()
-                };
-                Some(std::net::SocketAddr::new(ip, a.port()).to_string())
+                crate::addresses::for_invitation(&h.d, Some(a)).map(|a| a.to_string())
             });
             let account_copy = {
                 let core = d.core();
@@ -3789,6 +4690,8 @@ pub fn list_by_name(d: &Daemon) -> Json {
                 "persona_at": persona_at,
                 "account_copy": account_copy,
                 "changes": changes_json_by_name(d, &seen, g),
+                "persona_devices": persona_log(d, &g.persona)
+                    .map(|l| crate::personas::device_count(&l)),
             })
         })
         .collect();
@@ -3816,13 +4719,18 @@ pub fn list_by_name(d: &Daemon) -> Json {
         }
         (accepted, in_change)
     };
+    let (lost_held, lost_held_words) = loss_shown(d);
+    let (asked, asked_ids) = apart(asked(d));
     json!({
+        "asked_ids": asked_ids.iter().map(hex::encode).collect::<Vec<_>>(),
         "guarding": people,
         "accepted": accepted,
         "named_in_change": in_change,
         "no_longer_needed": no_longer_json_by_name(d, &seen),
-        "asked": asked(d),
+        "asked": asked,
         "now_ms": crate::control::clock::now_ms(),
+        "lost_held": (!lost_held.is_empty()).then_some(lost_held),
+        "lost_held_words": lost_held_words,
     })
 }
 
@@ -3839,7 +4747,7 @@ fn changes_json_by_name(d: &Daemon, seen: &Seen, g: &Guarded) -> Vec<Json> {
                 .delay
                 .saturating_mul(if ch.objected { 2 } else { 1 });
             json!({
-                "id": hex::encode(&ch.entry[..8]),
+                "id": hex::encode(ch.entry),
                 "fingerprint": change_fingerprint(&ch.policy),
                 "never": nevers(d).contains(&ch.entry),
                 "guardians": ch.policy.commitments.len(),
@@ -3905,7 +4813,7 @@ pub async fn confirm_by_name(
     heeded(&g, understood)?;
     // Own devices first, so this person's phone and laptop do not confirm
     // opposite decisions unawares, nor one said never to on the other.
-    sync_own_log(d).await;
+    sync_own_log(d, &g.persona).await;
     observe(d);
     let w = find_wanted(d, &g, fingerprint)?;
     if w.confirmed.contains(&g.persona.identity) {
@@ -3989,13 +4897,7 @@ pub fn never_by_name(d: &Arc<Daemon>, who: &str, fingerprint: &str) -> anyhow::R
 #[allow(dead_code, clippy::all)]
 pub async fn invite_by_name(d: &Arc<Daemon>, who: &str, at: Option<&str>) -> anyhow::Result<Json> {
     let g = find_guarded(d, who)?;
-    let h = service(d, &g.persona.identity).ok_or_else(|| {
-        anyhow::anyhow!(
-            "your persona for {} acts from the device on which you accepted being their \
-             guardian; use that one",
-            g.name
-        )
-    })?;
+    let h = running(d, &g)?;
     let (at, recovered) = (at.map(str::to_owned), g.identity);
     let code = h
         .on(move |pd| async move {

@@ -10,7 +10,7 @@ use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use cardinal_crypto::{kem::KemSecretKey, random_bytes, verify, HybridPublicKey, KemPublicKey};
+use cardinal_crypto::{kem::KemSecretKey, random_bytes, HybridPublicKey, KemPublicKey};
 use tokio::sync::{mpsc, Notify};
 use zeroize::Zeroizing;
 
@@ -19,13 +19,12 @@ use crate::cc::{Acked, Class, Controller};
 use crate::directory::{ExpectedPeer, LocalIdentity, PeerDirectory, PeerIdentity};
 use crate::frame::{
     decode_frames, encode_stream_frame, encode_stream_frame_parts, stream_frame_overhead, AckRange,
-    DeviceProof, Frame, Priority, Service, StreamFrame, DEVICE_PROOF_DOMAIN,
+    DeviceClaim, Frame, Priority, Service, StreamFrame,
 };
 use crate::handshake::{self, Keys};
 use crate::keys::{DirKey, RangeSet, ReplayWindow};
-use crate::packet::{
-    self, DATA_HEADER_LEN, DATA_MAX_LEN_REKEY, DATA_MIN_LEN, MAX_PLAINTEXT, TAG_LEN,
-};
+use crate::packet::{self, DATA_HEADER_LEN, DATA_MAX_LEN, DATA_MIN_LEN, MAX_PLAINTEXT, TAG_LEN};
+use crate::LinkError;
 
 /// Initial per-stream window (`link.md#streams`).
 pub const STREAM_WINDOW: u64 = 256 * 1024;
@@ -82,8 +81,15 @@ const PREV_KEY_LIFETIME: Duration = Duration::from_secs(5);
 const MAX_ACK_DELAY: Duration = Duration::from_millis(10);
 /// Ranges kept for acknowledgements.
 const MAX_ACK_RANGES: usize = 32;
-/// Limit on streams the peer may have open at once.
+/// The most streams of the peer's own that may be open at once: with one
+/// more, the session closes. A stream refused instead would still have to be
+/// kept until the peer ends it, and a peer that ends none would be kept
+/// without end.
 const MAX_INCOMING_STREAMS: usize = 4096;
+/// The most streams of this side's own it has open at once. Well under what
+/// the peer closes the session at, since it may still count streams whose
+/// end this side knows of and it does not yet.
+pub(crate) const MAX_LOCAL_STREAMS: usize = 1024;
 /// Timeouts in a row that mean the path has stopped working.
 const PERSISTENT_PTOS: u32 = 3;
 /// How often a session asks again while nothing it sent has been answered.
@@ -92,6 +98,23 @@ const ASK_AGAIN: Duration = Duration::from_secs(1);
 const MAX_DATAGRAM_QUEUE: usize = 1024;
 /// Queued incoming datagrams per channel before new ones drop.
 pub(crate) const CHANNEL_QUEUE: usize = 1024;
+/// Paths a session keeps to its peer, the one traffic goes on included
+/// (`link.md#paths-and-roaming` names three kinds: LAN, internet, relay).
+const MAX_PATHS: usize = 4;
+/// How often each validated path is checked again, while there are several
+/// and the session is in use: the round trips compared are this fresh.
+const PATH_CHECK_INTERVAL: Duration = Duration::from_secs(5);
+/// A path challenge unanswered this long is sent again, three times in all.
+const CHALLENGE_RETRY: Duration = Duration::from_secs(1);
+/// Challenges sent before a path is given up.
+const CHALLENGE_TRIES: u32 = 3;
+/// Probe timeouts in a row after which the current path is checked at
+/// once, when there are others to move to.
+const PATH_SUSPECT_PTOS: u32 = 2;
+/// How long a session whose direct path stopped working stays on a relay
+/// before it goes to a direct path again: one that comes and goes is left
+/// alone until it has held for this long beside the relay.
+const RELAY_HOLD: Duration = Duration::from_secs(30);
 
 /// Which side of the handshake this device was.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -123,9 +146,13 @@ pub struct SessionConfig {
     /// How long the handshake, proofs, and first rekey may take.
     pub establish_timeout: Duration,
     /// The software and its version, said in a `close` frame for a
-    /// protocol violation (`; cardinal 0.1.19`), so a peer that sent what
+    /// protocol violation (`; cardinal2 0.2.0`), so a peer that sent what
     /// this one cannot read can say which release it speaks to.
     pub software: Option<String>,
+    /// Send each packet that carries real-time traffic on the two
+    /// validated paths with the lowest round trips, when there are two
+    /// (`link.md#paths-and-roaming`: it MAY be duplicated).
+    pub duplicate_real_time: bool,
 }
 
 impl Default for SessionConfig {
@@ -138,6 +165,7 @@ impl Default for SessionConfig {
             answer_timeout: Duration::from_secs(10),
             establish_timeout: Duration::from_secs(15),
             software: None,
+            duplicate_real_time: true,
         }
     }
 }
@@ -177,6 +205,8 @@ pub struct SessionStats {
     pub rekeys: u64,
     /// Packets declared lost (unreliable carriers only).
     pub packets_lost: u64,
+    /// Packets of real-time traffic also sent on a second path.
+    pub packets_duplicated: u64,
     /// The current key phase (0 or 1).
     pub key_phase: u8,
     /// Smoothed round-trip time, unreliable carriers only.
@@ -213,6 +243,18 @@ pub enum CloseReason {
     EndpointClosed,
 }
 
+impl CloseReason {
+    /// Whether a newer session with the same peer took this one's place,
+    /// whichever end closed it for that.
+    pub fn is_replaced(&self) -> bool {
+        match self {
+            CloseReason::Replaced => true,
+            CloseReason::Remote(why) => *why == CloseReason::Replaced.to_string(),
+            _ => false,
+        }
+    }
+}
+
 impl std::fmt::Display for CloseReason {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -233,12 +275,17 @@ impl std::fmt::Display for CloseReason {
 #[derive(Debug)]
 pub(crate) enum ConnEvent {
     /// The responder saw its first authenticated data packet: the
-    /// initiation's counter is now confirmed.
-    Confirmed { counter: u64 },
+    /// initiator has its answer, and a use of the secret it came with
+    /// counts.
+    Confirmed,
     /// Both proofs verified and the first rekey completed.
     Established,
     /// The session closed.
     Closed(CloseReason),
+    /// The peer reset a stream this side opened saying it does not know
+    /// the stream's service (reason 1) or its message (reason 2)
+    /// (`link.md#streams`, D158).
+    NotKnown { service: Service, reason: u64 },
 }
 
 /// Wakeups shared between the core and its handles.
@@ -283,6 +330,20 @@ struct SentPacket {
     bytes: u64,
     /// Carrying only background traffic.
     background: bool,
+}
+
+/// A `reset`'s field 2, the reason (`link.md#streams`, D158). A reason
+/// not known is read as [`NONE`](reset::NONE).
+pub mod reset {
+    /// No reason given: refused, or ended by its sender.
+    pub const NONE: u64 = 0;
+    /// The stream named a service the device does not know.
+    pub const SERVICE_NOT_KNOWN: u64 = 1;
+    /// An op or kind the device does not know, on a service whose messages
+    /// have no error reply of their own.
+    pub const MESSAGE_NOT_KNOWN: u64 = 2;
+    /// Malformed.
+    pub const MALFORMED: u64 = 3;
 }
 
 #[derive(Default)]
@@ -360,11 +421,43 @@ impl StreamState {
     }
 }
 
+/// A path challenge waiting for its response.
 struct Challenge {
-    path: Path,
     data: [u8; 8],
+    /// When it was last sent; `None` while it waits to go (again).
     sent_at: Option<Instant>,
+    /// When it was first sent: the round trip is measured from here, so a
+    /// path that lost a challenge does not look faster than it is.
+    first_sent: Option<Instant>,
     tries: u32,
+}
+
+impl Challenge {
+    fn new() -> Challenge {
+        Challenge {
+            data: random_bytes::<8>(),
+            sent_at: None,
+            first_sent: None,
+            tries: 0,
+        }
+    }
+}
+
+/// A path to the peer (`link.md#paths-and-roaming`): the one traffic goes
+/// on, one being validated, or a validated one kept beside it.
+struct PathState {
+    path: Path,
+    /// Answered a path challenge, and has not since stopped answering.
+    validated: bool,
+    /// The peer sent more than probes on it before it was validated: it
+    /// has moved there, and the session goes with it once it validates.
+    peer_moved: bool,
+    /// The smoothed round trip of the challenges answered on it. Every path
+    /// is measured the same way, so the round trips compare.
+    srtt: Option<Duration>,
+    challenge: Option<Challenge>,
+    /// When it last answered (or was added).
+    checked_at: Instant,
 }
 
 /// Parameters for a new session core.
@@ -375,6 +468,9 @@ pub(crate) struct ConnParams {
     pub keys: Keys,
     pub peer_static: [u8; 32],
     pub peer_link_key: Option<HybridPublicKey>,
+    /// Whether the handshake encapsulated to the ML-KEM half of
+    /// `peer_link_key` (D191).
+    pub encapsulated: bool,
     pub local_identity: Option<LocalIdentity>,
     pub directory: Arc<dyn PeerDirectory>,
     pub admission: Admission,
@@ -391,7 +487,10 @@ pub(crate) struct Conn {
     remote_index: u32,
     pub peer_static: [u8; 32],
     pub peer_link_key: Option<HybridPublicKey>,
+    encapsulated: bool,
     pub handshake_hash: [u8; 32],
+    /// [`handshake::restore_binding`] of the mandatory rekey, once made.
+    restore_binding: Option<[u8; 32]>,
     pub admission: Admission,
     pub initiation_counter: u64,
     ck: Zeroizing<[u8; 32]>,
@@ -415,9 +514,13 @@ pub(crate) struct Conn {
 
     // Identity.
     local_identity: Option<LocalIdentity>,
-    own_proof_sent: bool,
+    own_claim_sent: bool,
     peer_proof_done: bool,
     pub peer_identity: Option<PeerIdentity>,
+    /// The peer's claim names a key its identity's log, as this device
+    /// holds it, removed (D287): the session is for sending it the
+    /// removal, and nothing else.
+    pub peer_removed: bool,
     confirmed: bool,
     initial_rekey_done: bool,
     pub established: bool,
@@ -472,8 +575,14 @@ pub(crate) struct Conn {
 
     // Paths.
     pub path: Path,
-    challenge: Option<Challenge>,
+    /// Every path the session has to the peer, the current one included.
+    paths: Vec<PathState>,
+    /// Until when the session stays on the relay it fell back to
+    /// ([`RELAY_HOLD`]).
+    relay_until: Option<Instant>,
     path_responses: Vec<(Path, [u8; 8])>,
+    /// A copy of the last packet of real-time traffic, for the second path.
+    duplicate: Option<(Path, Bytes)>,
     pub observed_by_peer: Option<std::net::SocketAddr>,
 
     // Lifecycle.
@@ -481,6 +590,10 @@ pub(crate) struct Conn {
     close_frame: Option<String>,
     last_recv: Instant,
     last_send: Instant,
+    /// When something more than acks and path checks was last sent or
+    /// received: the paths are checked again only while the session is in
+    /// use.
+    last_activity: Instant,
     /// When the peer's last two pings came, the latest first.
     pinged: [Option<Instant>; 2],
     /// Since when something sent has wanted an answer, with none come.
@@ -520,7 +633,9 @@ impl Conn {
             remote_index: p.remote_index,
             peer_static: p.peer_static,
             peer_link_key: p.peer_link_key,
+            encapsulated: p.encapsulated,
             handshake_hash: p.keys.h,
+            restore_binding: None,
             admission: p.admission,
             initiation_counter: p.initiation_counter,
             ck: p.keys.ck.clone(),
@@ -540,9 +655,10 @@ impl Conn {
             activity_since_rekey: false,
             packets_since_rekey: 0,
             local_identity: p.local_identity,
-            own_proof_sent: false,
+            own_claim_sent: false,
             peer_proof_done: false,
             peer_identity: None,
+            peer_removed: false,
             confirmed: p.role == Role::Initiator,
             initial_rekey_done: false,
             established: false,
@@ -579,13 +695,23 @@ impl Conn {
             stream_window: STREAM_WINDOW,
             channels: HashMap::new(),
             dgram_out: Default::default(),
+            paths: vec![PathState {
+                path: p.path.clone(),
+                validated: true,
+                peer_moved: false,
+                srtt: None,
+                challenge: None,
+                checked_at: now,
+            }],
+            relay_until: None,
             path: p.path,
-            challenge: None,
             path_responses: Vec::new(),
+            duplicate: None,
             observed_by_peer: None,
             close: None,
             close_frame: None,
             last_recv: now,
+            last_activity: now,
             pinged: [None, None],
             last_send: now,
             unanswered: None,
@@ -596,23 +722,27 @@ impl Conn {
         };
         if c.role == Role::Initiator {
             // Device proof first, then the mandatory post-quantum rekey.
-            let proof = c.own_proof();
+            let proof = c.own_claim();
             c.control.push_back(proof);
             c.start_rekey(now);
         }
         c
     }
 
-    fn own_proof(&self) -> Frame {
-        Frame::DeviceProof(self.local_identity.as_ref().map(|id| {
-            let mut msg = DEVICE_PROOF_DOMAIN.to_vec();
-            msg.extend_from_slice(&self.handshake_hash);
-            DeviceProof {
-                identity: id.identity,
-                signing_key: id.signing_key.public_key(),
-                signature: id.signing_key.sign(&msg),
-            }
+    fn own_claim(&self) -> Frame {
+        Frame::DeviceClaim(self.local_identity.as_ref().map(|id| DeviceClaim {
+            identity: id.identity,
+            key: id.signing_key,
         }))
+    }
+
+    /// The ML-KEM half of the peer's link key this session's handshake
+    /// encapsulated to, if it encapsulated to one (D191).
+    fn peer_kem(&self) -> Option<&KemPublicKey> {
+        self.peer_link_key
+            .as_ref()
+            .filter(|_| self.encapsulated)
+            .map(|k| k.kem())
     }
 
     fn start_rekey(&mut self, now: Instant) {
@@ -707,7 +837,7 @@ impl Conn {
         if self.established
             || self.close.is_some()
             || !self.peer_proof_done
-            || !self.own_proof_sent
+            || !self.own_claim_sent
             || !self.initial_rekey_done
         {
             return;
@@ -731,7 +861,7 @@ impl Conn {
             return false;
         }
         if pkt.len() < DATA_MIN_LEN
-            || pkt.len() > DATA_MAX_LEN_REKEY
+            || pkt.len() > DATA_MAX_LEN
             || pkt[0] != packet::TYPE_DATA
             || pkt[1] > 1
             || pkt[2..4] != [0, 0]
@@ -798,14 +928,11 @@ impl Conn {
         }
 
         if !self.confirmed {
-            // The first authenticated data packet proves the initiator
-            // holds its private key: confirm its counter, then answer with
-            // our own device proof.
+            // The first authenticated data packet shows the initiator has
+            // the response: answer with our own device proof.
             self.confirmed = true;
-            self.events.push(ConnEvent::Confirmed {
-                counter: self.initiation_counter,
-            });
-            let proof = self.own_proof();
+            self.events.push(ConnEvent::Confirmed);
+            let proof = self.own_claim();
             self.control.push_front(proof);
         }
 
@@ -816,8 +943,32 @@ impl Conn {
                 return true;
             }
         };
+        // A packet of nothing but path challenges and responses only checks
+        // a path: it does not move the session. Nor, with acks, is it use
+        // that calls for checking the paths again.
+        let probing = frames.iter().all(|f| {
+            matches!(
+                f,
+                Frame::PathChallenge(_) | Frame::PathResponse(_) | Frame::Padding(_)
+            )
+        });
+        if frames.iter().any(|f| {
+            !matches!(
+                f,
+                Frame::PathChallenge(_)
+                    | Frame::PathResponse(_)
+                    | Frame::Padding(_)
+                    | Frame::Ack { .. }
+            )
+        }) {
+            self.last_activity = now;
+        }
         self.maybe_establish(now);
-        if !self.established && frames.iter().any(|f| !f.allowed_before_proofs()) {
+        // Both claims are checked once this side's is sent and the peer's has
+        // held: the peer may then send anything, though the first rekey, which
+        // this side waits for before it sends more, is not done yet.
+        let claims_done = self.peer_proof_done && self.own_claim_sent;
+        if !claims_done && frames.iter().any(|f| !f.allowed_before_proofs()) {
             // Data that overtook a device proof on an unreliable carrier.
             // Not acknowledged, so it will be resent.
             if self.reliable {
@@ -834,7 +985,7 @@ impl Conn {
                 f,
                 Frame::Rekey(_)
                     | Frame::RekeyReply(_)
-                    | Frame::DeviceProof(_)
+                    | Frame::DeviceClaim(_)
                     | Frame::PathChallenge(_)
                     | Frame::Ping
             ) {
@@ -864,14 +1015,9 @@ impl Conn {
             }
         }
 
-        // A packet from a new address: validate the path before moving.
-        if !path.same(&self.path) && self.challenge.as_ref().is_none_or(|c| !c.path.same(path)) {
-            self.challenge = Some(Challenge {
-                path: path.clone(),
-                data: random_bytes::<8>(),
-                sent_at: None,
-                tries: 0,
-            });
+        // A packet from a new address: validate the path before using it.
+        if !path.same(&self.path) {
+            self.saw_path(path, !probing, now);
         }
         self.maybe_establish(now);
         // Wake the driver only when there is something for it: an ack due
@@ -881,7 +1027,7 @@ impl Conn {
             || !self.control.is_empty()
             || !self.pending_window.is_empty()
             || !self.path_responses.is_empty()
-            || self.challenge.as_ref().is_some_and(|c| c.sent_at.is_none())
+            || self.challenge_to_send()
             || !self.sent.is_empty()
             || self.has_stream_work()
         {
@@ -926,32 +1072,278 @@ impl Conn {
                 }
             }
             Frame::PathChallenge(d) => self.path_responses.push((path.clone(), d)),
-            Frame::PathResponse(d) => {
-                if let Some(c) = &self.challenge {
-                    if c.data == d && c.path.same(path) {
-                        let c = self.challenge.take().expect("challenge");
-                        self.path = c.path;
-                        // Nothing learned of the old path holds on this one.
-                        self.cc = Controller::new(now);
-                        self.srtt = None;
-                        if let Some(addr) = self.path.remote_addr() {
-                            self.control.push_back(Frame::ObservedAddress(addr));
-                        }
-                    }
-                }
-            }
+            Frame::PathResponse(d) => self.on_path_response(d, path, now),
             Frame::ObservedAddress(a) => self.observed_by_peer = Some(a),
             Frame::Rekey(pk) => self.on_rekey(pk),
             Frame::RekeyReply(ct) => self.on_rekey_reply(&ct, now),
             Frame::Close(reason) => {
                 self.close_silently(CloseReason::Remote(reason));
             }
-            Frame::DeviceProof(p) => self.on_device_proof(p),
+            Frame::DeviceClaim(p) => self.on_device_claim(p),
         }
     }
 
-    fn on_device_proof(&mut self, p: Option<DeviceProof>) {
+    // ------------------------------------------------------------------
+    // Paths (`link.md#paths-and-roaming`).
+
+    fn active_path(&self) -> Option<usize> {
+        self.paths.iter().position(|p| p.path.same(&self.path))
+    }
+
+    pub fn validated_paths(&self) -> usize {
+        self.paths.iter().filter(|p| p.validated).count()
+    }
+
+    /// Every path the session has, to close when it ends.
+    pub fn all_paths(&self) -> Vec<Path> {
+        self.paths.iter().map(|p| p.path.clone()).collect()
+    }
+
+    fn challenge_to_send(&self) -> bool {
+        self.paths
+            .iter()
+            .any(|p| p.challenge.as_ref().is_some_and(|c| c.sent_at.is_none()))
+    }
+
+    /// An authenticated packet came on `path`, which traffic does not go
+    /// on. A new path is challenged; `moved` says the packet carried more
+    /// than probes, so the peer has moved there.
+    fn saw_path(&mut self, path: &Path, moved: bool, now: Instant) {
+        if let Some(p) = self.paths.iter_mut().find(|p| p.path.same(path)) {
+            if moved && !p.validated {
+                p.peer_moved = true;
+            }
+            return;
+        }
+        self.add_path(path.clone(), moved, now);
+    }
+
+    /// Adds a path to be validated, making room if the session has as many
+    /// as it keeps: a path not validated goes first, then the oldest.
+    fn add_path(&mut self, path: Path, moved: bool, now: Instant) {
+        if self.paths.len() >= MAX_PATHS {
+            let active = self.active_path();
+            let spare = |i: &usize| Some(*i) != active;
+            let drop = (0..self.paths.len())
+                .filter(spare)
+                .find(|&i| !self.paths[i].validated)
+                .or_else(|| (0..self.paths.len()).find(spare));
+            match drop {
+                Some(i) => {
+                    self.paths.remove(i);
+                }
+                None => return,
+            }
+        }
+        self.paths.push(PathState {
+            path,
+            validated: false,
+            peer_moved: moved,
+            srtt: None,
+            challenge: Some(Challenge::new()),
+            checked_at: now,
+        });
+        self.signals.driver.notify_one();
+    }
+
+    /// Validates another path to the peer, which this device found on its
+    /// own (a relay through a host, a LAN address): it is kept beside the
+    /// current path, and traffic moves to it only if it is direct and the
+    /// current one a relay, or of the same kind with a lower round trip.
+    /// Returns false for the current path.
+    pub fn probe_path(&mut self, path: Path, now: Instant) -> bool {
+        if path.same(&self.path)
+            || self.close.is_some()
+            || path.is_reliable() != self.path.is_reliable()
+        {
+            return false;
+        }
+        match self.paths.iter_mut().find(|p| p.path.same(&path)) {
+            Some(p) => {
+                if p.challenge.is_none() {
+                    p.challenge = Some(Challenge::new());
+                    self.signals.driver.notify_one();
+                }
+            }
+            None => self.add_path(path, false, now),
+        }
+        true
+    }
+
+    fn on_path_response(&mut self, data: [u8; 8], from: &Path, now: Instant) {
+        let Some(i) = self.paths.iter().position(|p| {
+            p.path.same(from) && p.challenge.as_ref().is_some_and(|c| c.data == data)
+        }) else {
+            return;
+        };
+        let p = &mut self.paths[i];
+        let c = p.challenge.take().expect("challenge");
+        let sample = now.saturating_duration_since(c.first_sent.unwrap_or(now));
+        p.srtt = Some(p.srtt.map_or(sample, |s| (s * 7 + sample) / 8));
+        let peer_moved = !p.validated && p.peer_moved;
+        let direct = self.path.is_relayed() && !p.path.is_relayed();
+        let moved = match direct {
+            true => !self.held(now),
+            false => peer_moved,
+        };
+        let moved = moved || self.path.is_closed();
+        let p = &mut self.paths[i];
+        p.validated = true;
+        p.peer_moved = false;
+        p.checked_at = now;
+        if moved {
+            // The peer is there now (a laptop that left one network for
+            // another), or this one needs no relay: the session moves at
+            // once.
+            self.switch_path(i, now);
+            return;
+        }
+        // Measure the current path the same way before comparing.
+        if let Some(a) = self.active_path() {
+            let cur = &mut self.paths[a];
+            if cur.srtt.is_none() {
+                if cur.challenge.is_none() {
+                    cur.challenge = Some(Challenge::new());
+                }
+                return;
+            }
+        }
+        self.choose_path(now);
+    }
+
+    /// How good a path is, the best first: a direct one before a relay,
+    /// which takes from what a host has to give (D363), and then the lowest
+    /// smoothed round trip.
+    fn rank(&self, i: usize) -> (bool, Duration) {
+        let p = &self.paths[i];
+        (p.path.is_relayed(), p.srtt.unwrap_or(Duration::MAX))
+    }
+
+    /// Whether the session stays on its relay for now, its direct path
+    /// having stopped working a moment ago.
+    fn held(&self, now: Instant) -> bool {
+        self.path.is_relayed() && self.relay_until.is_some_and(|t| now < t)
+    }
+
+    /// Traffic goes on the best validated path ([`rank`](Self::rank)).
+    fn choose_path(&mut self, now: Instant) {
+        let Some(a) = self.active_path() else {
+            return;
+        };
+        let best = (0..self.paths.len())
+            .filter(|&i| self.paths[i].validated && self.paths[i].srtt.is_some())
+            .filter(|&i| self.paths[i].path.is_relayed() || !self.held(now))
+            .min_by_key(|&i| self.rank(i));
+        if let Some(b) = best {
+            if b != a && self.rank(b) < self.rank(a) {
+                self.switch_path(b, now);
+            }
+        }
+    }
+
+    /// The best validated path other than the current one.
+    fn best_other_path(&self) -> Option<usize> {
+        let active = self.active_path();
+        (0..self.paths.len())
+            .filter(|&i| Some(i) != active)
+            .filter(|&i| self.paths[i].validated && !self.paths[i].path.is_closed())
+            .min_by_key(|&i| self.rank(i))
+    }
+
+    fn switch_path(&mut self, i: usize, now: Instant) {
+        let p = &self.paths[i];
+        if p.path.is_relayed() && !self.path.is_relayed() {
+            self.relay_until = Some(now + RELAY_HOLD);
+        }
+        self.path = p.path.clone();
+        // Nothing learned of the old path's queue holds on this one; its
+        // challenges give a first round trip.
+        self.cc = Controller::new(now);
+        self.srtt = p.srtt;
+        self.rttvar = p.srtt.map_or(Duration::from_millis(50), |s| s / 2);
+        self.pto_count = 0;
+        if let Some(addr) = self.path.remote_addr() {
+            self.control.push_back(Frame::ObservedAddress(addr));
+        }
+        self.signals.driver.notify_one();
+    }
+
+    /// Whether the paths need checking again: there is more than one
+    /// validated path to choose from, and the session is in use.
+    fn path_check_due(&self, p: &PathState) -> Option<Instant> {
+        let several = self.paths.iter().filter(|p| p.validated).count() > 1;
+        (several && p.validated && p.challenge.is_none() && self.last_activity > p.checked_at)
+            .then_some(p.checked_at + PATH_CHECK_INTERVAL)
+    }
+
+    /// Path timers: challenges sent again or given up, and validated paths
+    /// checked again so their round trips stay current.
+    fn check_paths(&mut self, now: Instant) {
+        // A path whose carrier closed is gone, unless traffic is on it.
+        let current = self.path.clone();
+        self.paths
+            .retain(|p| !p.path.is_closed() || p.path.same(&current));
+        // The time on the relay is over: a direct path kept beside it takes
+        // over with its next answer.
+        if self.relay_until.is_some_and(|t| now >= t) {
+            self.relay_until = None;
+            if self.path.is_relayed() {
+                for p in &mut self.paths {
+                    if p.validated && !p.path.is_relayed() && p.challenge.is_none() {
+                        p.challenge = Some(Challenge::new());
+                    }
+                }
+            }
+        }
+        let mut failed = Vec::new();
+        for i in 0..self.paths.len() {
+            if let Some(due) = self.path_check_due(&self.paths[i]) {
+                if now >= due {
+                    self.paths[i].challenge = Some(Challenge::new());
+                }
+            }
+            let p = &mut self.paths[i];
+            if let Some(c) = &mut p.challenge {
+                if c.sent_at.is_some_and(|s| now >= s + CHALLENGE_RETRY) {
+                    if c.tries >= CHALLENGE_TRIES {
+                        failed.push(i);
+                    } else {
+                        c.sent_at = None;
+                    }
+                }
+            }
+        }
+        let active = self.active_path();
+        let mut current_failed = false;
+        for &i in failed.iter().rev() {
+            if Some(i) == active {
+                current_failed = true;
+                let p = &mut self.paths[i];
+                p.challenge = None;
+                p.checked_at = now;
+            } else {
+                self.paths.remove(i);
+            }
+        }
+        if current_failed {
+            // The current path stopped working: traffic moves to the best
+            // path left, and the dead one is given up. Alone, it stays.
+            if let Some(b) = self.best_other_path() {
+                let dead = self.path.clone();
+                self.switch_path(b, now);
+                self.paths.retain(|p| !p.path.same(&dead));
+            }
+        }
+    }
+
+    fn on_device_claim(&mut self, p: Option<DeviceClaim>) {
         if self.peer_proof_done {
+            // A peer that left its proof out has none in this session: a
+            // proof it sends later is a protocol error (D156). The same
+            // empty proof again, or a proof again, is a resend.
+            if p.is_some() && self.peer_identity.is_none() {
+                self.close_local(CloseReason::Protocol("device proof after none".into()));
+            }
             return;
         }
         let expected = match &self.admission {
@@ -964,29 +1356,43 @@ impl Conn {
             // in a session opened with a secret that did not name one.
             None => expected.as_ref().is_some_and(|e| e.identity.is_none()),
             Some(p) => {
-                let mut msg = DEVICE_PROOF_DOMAIN.to_vec();
-                msg.extend_from_slice(&self.handshake_hash);
-                if verify(&p.signing_key, &msg, &p.signature).is_err() {
-                    false
-                } else if self.directory.verify_device(
+                if self.directory.verify_device(
                     &p.identity,
-                    &p.signing_key,
+                    &p.key,
                     &self.peer_static,
+                    self.peer_kem(),
                 ) {
                     self.peer_identity = Some(PeerIdentity {
                         identity: p.identity,
-                        signing_key: p.signing_key,
+                        signing_key: p.key,
                         verified_by_log: true,
                     });
+                    true
+                } else if expected.is_none()
+                    && self.directory.removed_device(
+                        &p.identity,
+                        &p.key,
+                        &self.peer_static,
+                        self.peer_kem(),
+                    )
+                {
+                    // A removed device: told of its removal before the
+                    // session closes (`link.md#identity-binding`, D287).
+                    self.peer_identity = Some(PeerIdentity {
+                        identity: p.identity,
+                        signing_key: p.key,
+                        verified_by_log: false,
+                    });
+                    self.peer_removed = true;
                     true
                 } else if let Some(e) = expected {
                     let ok = !e.no_identity
                         && e.identity.is_none_or(|i| i == p.identity)
-                        && e.signing_key.is_none_or(|k| k == p.signing_key);
+                        && e.signing_key.is_none_or(|k| k == p.key);
                     if ok {
                         self.peer_identity = Some(PeerIdentity {
                             identity: p.identity,
-                            signing_key: p.signing_key,
+                            signing_key: p.key,
                             verified_by_log: false,
                         });
                     }
@@ -1009,9 +1415,12 @@ impl Conn {
         let Some(pi) = self.peer_identity else {
             return true;
         };
-        let ok = self
-            .directory
-            .verify_device(&pi.identity, &pi.signing_key, &self.peer_static);
+        let ok = self.directory.verify_device(
+            &pi.identity,
+            &pi.signing_key,
+            &self.peer_static,
+            self.peer_kem(),
+        );
         if ok {
             if let Some(p) = &mut self.peer_identity {
                 p.verified_by_log = true;
@@ -1021,6 +1430,20 @@ impl Conn {
             return false;
         }
         true
+    }
+
+    /// Takes the chaining key a rekey made; the first gives the binding a
+    /// restore `prove` signs, which later rekeys do not change.
+    fn set_ck(&mut self, ck: Zeroizing<[u8; 32]>) {
+        self.restore_binding
+            .get_or_insert_with(|| handshake::restore_binding(&ck));
+        self.ck = ck;
+    }
+
+    /// What a restore `prove` signs in this session; none until the
+    /// mandatory rekey has completed.
+    pub fn restore_binding(&self) -> Option<[u8; 32]> {
+        self.restore_binding.filter(|_| self.initial_rekey_done)
     }
 
     fn on_rekey(&mut self, pk: Vec<u8>) {
@@ -1045,7 +1468,7 @@ impl Conn {
         };
         let (ct, ss) = kem.encapsulate();
         let (i2r, r2i, ck) = handshake::rekey(&self.ck, &ss);
-        self.ck = ck;
+        self.set_ck(ck);
         self.recv_next = Some(DirKey::new(&i2r, self.recv_cur.phase ^ 1));
         self.send_next_key = Some(DirKey::new(&r2i, self.send_key.phase ^ 1));
         self.rekey = RekeyState::Replied {
@@ -1064,7 +1487,7 @@ impl Conn {
             return;
         };
         let (i2r, r2i, ck) = handshake::rekey(&self.ck, &ss);
-        self.ck = ck;
+        self.set_ck(ck);
         let phase = self.send_key.phase ^ 1;
         self.send_key = DirKey::new(&i2r, phase);
         let old = std::mem::replace(&mut self.recv_cur, DirKey::new(&r2i, phase));
@@ -1203,6 +1626,15 @@ impl Conn {
             .is_some_and(|p| p.time + pto <= now);
         if any_pto {
             self.pto_count += 1;
+            // Nothing acknowledged for a while: if there are other paths,
+            // check this one now rather than at its turn.
+            if self.pto_count >= PATH_SUSPECT_PTOS && self.validated_paths() > 1 {
+                if let Some(a) = self.active_path() {
+                    if self.paths[a].challenge.is_none() {
+                        self.paths[a].challenge = Some(Challenge::new());
+                    }
+                }
+            }
             if self.pto_count == PERSISTENT_PTOS {
                 self.cc.on_timeout(now);
             }
@@ -1307,6 +1739,12 @@ impl Conn {
         if id == 0 {
             return Err("stream id 0");
         }
+        // a reason not known is read as 0 (`link.md#streams`)
+        let reason = if reason <= reset::MALFORMED {
+            reason
+        } else {
+            reset::NONE
+        };
         if !self.streams.contains_key(&id) {
             // Ours and gone, or the peer's and ended: counted already.
             if self.is_local_stream(id) || !self.opens_peer_stream(id)? {
@@ -1345,6 +1783,13 @@ impl Conn {
         s.recv_highest = final_size;
         s.recv_fin = Some(final_size);
         s.reset_remote = Some(reason);
+        // Hearing "not known" of a stream this side opened: its person is
+        // told what it knows (D158).
+        if s.local && matches!(reason, reset::SERVICE_NOT_KNOWN | reset::MESSAGE_NOT_KNOWN) {
+            if let Some(service) = s.service {
+                self.events.push(ConnEvent::NotKnown { service, reason });
+            }
+        }
         if !s.local && !s.announced {
             // Its first frame, which names its service, will not come now:
             // nobody is told of it, and it goes once done.
@@ -1394,27 +1839,8 @@ impl Conn {
             if is_local || !self.opens_peer_stream(f.id)? {
                 return Ok(()); // A stream that has ended.
             }
-            let open = self.streams.values().filter(|s| !s.local).count();
-            if open >= MAX_INCOMING_STREAMS {
-                // Refused, having sent nothing on it.
-                self.control.push_back(Frame::Reset {
-                    id: f.id,
-                    reason: 1,
-                    final_size: 0,
-                });
-                // Kept as reset, to count its data against the window
-                // until the peer says how much it sent.
-                self.streams.insert(
-                    f.id,
-                    StreamState {
-                        recv_max: STREAM_WINDOW,
-                        reset_local: true,
-                        handle_dropped: true,
-                        announced: true,
-                        ..Default::default()
-                    },
-                );
-                return self.on_stream_frame(f);
+            if self.streams.len() - self.open_local_streams() >= MAX_INCOMING_STREAMS {
+                return Err("too many streams open");
             }
             self.streams.insert(
                 f.id,
@@ -1655,9 +2081,17 @@ impl Conn {
     // ------------------------------------------------------------------
     // Application side.
 
-    pub fn open_stream(&mut self, service: Service, priority: Priority) -> Option<u64> {
+    /// Streams of this side's own that have not ended.
+    fn open_local_streams(&self) -> usize {
+        self.streams.values().filter(|s| s.local).count()
+    }
+
+    pub fn open_stream(&mut self, service: Service, priority: Priority) -> Result<u64, LinkError> {
         if !self.established || self.close.is_some() {
-            return None;
+            return Err(LinkError::NotEstablished);
+        }
+        if self.open_local_streams() >= MAX_LOCAL_STREAMS {
+            return Err(LinkError::TooManyStreams);
         }
         let id = self.next_local_stream;
         self.next_local_stream += 2;
@@ -1673,7 +2107,7 @@ impl Conn {
                 ..Default::default()
             },
         );
-        Some(id)
+        Ok(id)
     }
 
     pub fn accept_stream(&mut self) -> Option<(u64, Service, Priority)> {
@@ -1958,11 +2392,13 @@ impl Conn {
         if !self.reliable && (0..3).any(|class| self.has_work_in(class)) {
             t.extend(self.cc.next_paced());
         }
-        if let Some(c) = &self.challenge {
-            if let Some(s) = c.sent_at {
-                t.push(s + Duration::from_secs(1));
+        for p in &self.paths {
+            if let Some(s) = p.challenge.as_ref().and_then(|c| c.sent_at) {
+                t.push(s + CHALLENGE_RETRY);
             }
+            t.extend(self.path_check_due(p));
         }
+        t.extend(self.relay_until);
         t.into_iter().min()
     }
 
@@ -1994,9 +2430,17 @@ impl Conn {
                 self.control.push_back(Frame::Ping);
             }
         }
-        if self.path.is_closed() && self.challenge.is_none() {
-            self.close_silently(CloseReason::Carrier);
-            return;
+        if self.path.is_closed() {
+            // Another validated path takes over; one still being validated
+            // is waited for.
+            match self.best_other_path() {
+                Some(i) => self.switch_path(i, now),
+                None if self.paths.len() <= 1 => {
+                    self.close_silently(CloseReason::Carrier);
+                    return;
+                }
+                None => {}
+            }
         }
         if let Some(k) = self.config.keepalive {
             if self.established && now >= self.last_send + k {
@@ -2011,15 +2455,7 @@ impl Conn {
         {
             self.start_rekey(now);
         }
-        if let Some(c) = &mut self.challenge {
-            if c.sent_at.is_some_and(|s| now >= s + Duration::from_secs(1)) {
-                if c.tries >= 3 {
-                    self.challenge = None;
-                } else {
-                    c.sent_at = None;
-                }
-            }
-        }
+        self.check_paths(now);
         self.detect_lost(now);
     }
 
@@ -2085,15 +2521,22 @@ impl Conn {
         if self.close.is_some() {
             return None;
         }
-        // Path validation goes to the new path.
-        if let Some(c) = &mut self.challenge {
-            if c.sent_at.is_none() {
-                c.sent_at = Some(now);
-                c.tries += 1;
-                let frame = Frame::PathChallenge(c.data);
-                let path = c.path.clone();
-                return Some((path, self.seal_frames(&[frame], now)));
-            }
+        if let Some(copy) = self.duplicate.take() {
+            return Some(copy);
+        }
+        // Path challenges go on the path they check.
+        if let Some(p) = self
+            .paths
+            .iter_mut()
+            .find(|p| p.challenge.as_ref().is_some_and(|c| c.sent_at.is_none()))
+        {
+            let c = p.challenge.as_mut().expect("challenge");
+            c.sent_at = Some(now);
+            c.first_sent.get_or_insert(now);
+            c.tries += 1;
+            let frame = Frame::PathChallenge(c.data);
+            let path = p.path.clone();
+            return Some((path, self.seal_frames(&[frame], now)));
         }
         if let Some((path, d)) = self.path_responses.pop() {
             return Some((path, self.seal_frames(&[Frame::PathResponse(d)], now)));
@@ -2111,13 +2554,17 @@ impl Conn {
         let mut buf = std::mem::take(&mut self.scratch);
         buf.clear();
         buf.resize(DATA_HEADER_LEN, 0);
-        let mut budget = MAX_PLAINTEXT;
+        let budget = MAX_PLAINTEXT;
         let mut retx: Vec<Retx> = Vec::new();
         let mut eliciting = false;
         let mut top_class = None;
 
+        // A `rekey` frame (1190 bytes) fills a packet on its own (D135):
+        // when it is next, the acknowledgement waits for the packet after.
+        let rekey_now = matches!(self.control.front(), Some(Frame::Rekey(_)));
+
         // Acknowledgement, whenever there is something to acknowledge.
-        if self.unacked_eliciting > 0 || ack_wanted {
+        if !rekey_now && (self.unacked_eliciting > 0 || ack_wanted) {
             if let Some(f) = self.ack_frame(now) {
                 f.encode_into(&mut buf);
                 self.unacked_eliciting = 0;
@@ -2132,17 +2579,6 @@ impl Conn {
             }
             let len = f.encoded_len();
             let used = buf.len() - DATA_HEADER_LEN;
-            if matches!(f, Frame::Rekey(_)) && used + len > budget {
-                // The rekey frame does not fit in an ordinary packet; it
-                // travels alone in a packet of up to 1224 bytes.
-                if used == 0
-                    || (used + len <= DATA_MAX_LEN_REKEY - DATA_MIN_LEN && self.only_ack(&buf))
-                {
-                    budget = DATA_MAX_LEN_REKEY - DATA_MIN_LEN;
-                } else {
-                    break;
-                }
-            }
             if used + len > budget {
                 break;
             }
@@ -2151,8 +2587,8 @@ impl Conn {
             if f.is_ack_eliciting() {
                 eliciting = true;
             }
-            if matches!(f, Frame::DeviceProof(_)) {
-                self.own_proof_sent = true;
+            if matches!(f, Frame::DeviceClaim(_)) {
+                self.own_claim_sent = true;
             }
             match &f {
                 Frame::Ping
@@ -2161,12 +2597,9 @@ impl Conn {
                 | Frame::Close(_) => {}
                 _ => retx.push(Retx::Control(f)),
             }
-            if budget > MAX_PLAINTEXT {
-                break;
-            }
         }
 
-        if self.established && budget == MAX_PLAINTEXT {
+        if self.established {
             // Window updates.
             let ids: Vec<u64> = if classes > 1 {
                 self.pending_window.iter().copied().collect()
@@ -2235,6 +2668,7 @@ impl Conn {
             );
         }
         if eliciting {
+            self.last_activity = now;
             self.packets_since_rekey += 1;
             self.activity_since_rekey = true;
             if self.unanswered.is_none() {
@@ -2244,11 +2678,17 @@ impl Conn {
             }
         }
         self.maybe_establish(now);
+        // Real-time traffic goes on a second path too: the peer takes the
+        // first copy to arrive and drops the other as a replay. The copy
+        // is not counted against congestion control, as real-time traffic
+        // never waits for it.
+        if top_class == Some(0) && self.config.duplicate_real_time {
+            if let Some(b) = self.best_other_path() {
+                self.duplicate = Some((self.paths[b].path.clone(), pkt.clone()));
+                self.stats.packets_duplicated += 1;
+            }
+        }
         Some((self.path.clone(), pkt))
-    }
-
-    fn only_ack(&self, buf: &[u8]) -> bool {
-        buf.len() - DATA_HEADER_LEN <= 64
     }
 
     fn fill_streams(

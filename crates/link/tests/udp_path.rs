@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use cardinal_crypto::{HybridKeyPair, SigningKey};
+use cardinal_crypto::HybridKeyPair;
 use cardinal_link::{
     Bind, CarrierKind, Endpoint, EndpointConfig, LocalIdentity, MemoryDirectory, Priority, Service,
     Session, Target,
@@ -102,13 +102,9 @@ async fn across(link: Link) -> Pair {
         let key = Arc::new(HybridKeyPair::from_seed(&[n; 32]));
         let id = LocalIdentity {
             identity: [0xaa; 32],
-            signing_key: Arc::new(SigningKey::from_seed(&[n; 32])),
+            signing_key: [n; 32],
         };
-        dir.add_device(
-            id.identity,
-            id.signing_key.public_key(),
-            key.public_key().clone(),
-        );
+        dir.add_device(id.identity, id.signing_key, key.public_key().clone());
         (key, id)
     };
     let (ka, ia) = device(1);
@@ -301,13 +297,9 @@ async fn measure_raw_speed() {
             let key = Arc::new(HybridKeyPair::from_seed(&[n; 32]));
             let id = LocalIdentity {
                 identity: [0xaa; 32],
-                signing_key: Arc::new(SigningKey::from_seed(&[n; 32])),
+                signing_key: [n; 32],
             };
-            dir.add_device(
-                id.identity,
-                id.signing_key.public_key(),
-                key.public_key().clone(),
-            );
+            dir.add_device(id.identity, id.signing_key, key.public_key().clone());
             (key, id)
         };
         let (ka, ia) = device(1);
@@ -349,4 +341,48 @@ async fn measure_raw_speed() {
             p.client.stats().srtt,
         );
     }
+}
+
+/// A session through a slow path that finds a direct one adds it, and its
+/// traffic moves to it for the lower round trip; the slow path is kept
+/// beside it (`link.md#paths-and-roaming`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_faster_path_added_to_a_session_takes_its_traffic() {
+    let p = across(Link {
+        rate: 50.0 * MBIT,
+        rtt: Duration::from_millis(80),
+        queue: 256 * 1024,
+        lose_one_in: 0,
+    })
+    .await;
+    let (ea, eb) = &p._keep;
+    let server = eb.udp_addr().unwrap();
+    let client = ea.udp_addr().unwrap();
+    assert_ne!(
+        p.client.remote_addr(),
+        Some(server),
+        "starts through the pipe"
+    );
+    assert!(ea.add_path(&p.client, server, None).unwrap());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while (p.client.remote_addr() != Some(server) || p.server.remote_addr() != Some(client))
+        && Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        p.client.remote_addr(),
+        Some(server),
+        "client on the direct path"
+    );
+    assert_eq!(
+        p.server.remote_addr(),
+        Some(client),
+        "server on the direct path"
+    );
+    assert_eq!(p.client.validated_paths(), 2);
+    assert_eq!(p.server.validated_paths(), 2);
+    let data = pattern(256 * 1024);
+    let (got, _) = transfer(&p, &data, Priority::Interactive).await;
+    assert_eq!(got, data);
 }

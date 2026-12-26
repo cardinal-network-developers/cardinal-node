@@ -3,27 +3,30 @@
     {
       "entropy": "0000000000000000000000000000000000000000000000000000000000000000",
       "phrase": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art",
-      "recovery_public_key_fingerprint": "c5f4cda27fe63eaa4e06a13abba6de6dd2b24134d44f60d8e4662553f5a02373",
-      "recovery_seed": "ebf56f70f33c068dad7c8af50a35cb913ecd45951fcc836345e1fa6154868a4c",
-      "root_public_key": "ed2a98f07bb97c96c24bf6a74b9ef26f28694ac55c2e48b1a1495255cf8b0132",
-      "root_seed": "744c6cf4fa55c46a4b82985a2aa05a10c2754f263b9d92e9094bd7ca5016ce75"
+      "recovery_public_key_fingerprint": "e5671802d12385c863b675d1b1f0d151bd1685827074cf20e547892552c18202",
+      "recovery_seed": "0e5b3a5c64b4b9a9d05857b5e1fd333c6a09f0a771b1792d49bf3427a9ccbc50",
+      "root_fingerprint": "a7056178eb48e8276f58f4284bcde0b2ba5b833f4de8397ee055c3a1f17e5ba1",
+      "root_material": "500f4fbbd26864efd1fdaa22381b181e958bec30db05b416b8a30b74c8d89c66f493caeedd8f202de86c6dde2a3a691db97117429278e13dab57f1b24a77379c0f9135b113850d40406f768303e4a61f",
+      "root_public_key": "f493caeedd8f202de86c6dde2a3a691d4db1cfb751f12b51b1b7beb851efbca8e05bbf614385b628c1f1253f2cd3fbb58e04bd3ee3f4a1cc08d8654544030f90"
     },
     {
       "entropy": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
       "phrase": "zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo vote",
-      "recovery_public_key_fingerprint": "022278eaf0f5aed88a12b8bcbbe3679053d74566c1fd610fbd995b8d6aa2408f",
-      "recovery_seed": "0e61640af50ea82c39335a2bfba6827001a7721e0b6e15d25826271fa63c6be4",
-      "root_public_key": "1619e5a3bbddb7286aae6e1a39f8edb66fba4ad3e9d99fd0bf6ea259a15fde91",
-      "root_seed": "a21efbdb52004cf392d0d6c99d1999e2260106fc17a562a67ec83adc8a0f4f14"
+      "recovery_public_key_fingerprint": "34b91612d92242122afd8943b3031a42ac152bb5f0ccd8ea6f95bddc36451d10",
+      "recovery_seed": "d9c4f2c1932cb5168b9012c2d26b9c8e1e151ede793a0bf2bfb300949c52e1c3",
+      "root_fingerprint": "10b4dfa258f52949c3764de1c40362f2ffc0f88be6433a9c251c3f0e633f0a67",
+      "root_material": "3ea91a33aeb0738bf8dc9778c9d699a92e74b1bc0ca915a3aee54c98553f7a39661e98ac258ced0f696e6f93eb3594661ce2fdc361ab85371436f70f2c0260bedd7aa09a77e3ac0fb32b02e6e2262c86",
+      "root_public_key": "661e98ac258ced0f696e6f93eb35946674704d5338eec877d0d4c366297e795704f0eff32fd1f24833ebf1063ee013c49740b49d5078f0c0e51e630a7c11a831"
     },
     {
       "entropy": "ebb689a7e66b44e1924d1f48a38f27ded3a878573d29cd722199979a82241142",
       "phrase": "two reform hazard smoke reform ignore empty physical emerge broccoli size sad dentist destroy friend pioneer sniff much grid connect popular bamboo eagle extra",
-      "recovery_public_key_fingerprint": "26082013c2f7d92d280f26eb5a2992a828f1dd5f970d1b4dbe4ee1433e1741f1",
-      "recovery_seed": "654f8fcec3c6b53671d6e29340b70e59b5c1b5f8e4bde6236bdbcbe88d4af0c1",
-      "root_public_key": "145c64a3af046185ac9ebcfe4a4e55ae197d2e2a34e062a6eff48bc015ee1482",
-      "root_seed": "4c24d44552a2ac7fb22133b62d8e1326d8813c7f08af238045fb4b9c7bf61e63"
+      "recovery_public_key_fingerprint": "7bcf24b7f7d43af45559d5110ffff4fc383917e66a1efbc5631e913e1658a9c2",
+      "recovery_seed": "d8592d31934668ab45ee9eea09bc9f2c153faf799075ea63a45127baf378ad9a",
+      "root_fingerprint": "184f82c755742526f5f6c38a9ad99aa3340595435e8300cf40ad4bd949b00e89",
+      "root_material": "24b63dc7dcc0b3a4785640091eaa5690f63689e4f7a6acbc8656a35cc8b8b5451e94bdc76fe7e821d4d6dfc73eb16731cfb2695c983f13b49551e01cab9ea22bba2f511635e2501f57fe2809207aab1b",
+      "root_public_key": "1e94bdc76fe7e821d4d6dfc73eb167315eff1a60fe450283f0d7278b718025225435a13cfada9528bc633af499138e40f666efffadd94455449998ceb1795d00"
     }
   ],
-  "description": "Recovery phrase (identity.md#recovery-phrase): 256 bits of entropy as 24 BIP-39 English words with BIP-39's checksum; no PBKDF2. root_seed = derive(\"root key\", entropy) is the RFC 8032 secret of the root Ed25519 key. recovery_seed = derive(\"recovery key\", entropy) seeds the recovery hybrid key pair (see hybrid.json)."
+  "description": "Recovery phrase (identity.md#recovery-phrase): 256 bits of entropy as 24 BIP-39 English words with BIP-39's checksum; no PBKDF2. root_material = 80 bytes of derive(\"root key\", entropy): SK.seed, SK.prf and PK.seed of slh_keygen_internal (16 bytes each), then the RFC 8032 secret of the root's Ed25519 half (algorithms/root-1.md). root_public_key is the SLH-DSA-SHAKE-128s public key then the Ed25519 public key; root_fingerprint = BLAKE3(BLAKE3(\"cardinal draft algorithm: root 1\") || root_public_key). recovery_seed = derive(\"recovery key\", entropy) seeds the recovery hybrid key pair (see hybrid.json)."
 }

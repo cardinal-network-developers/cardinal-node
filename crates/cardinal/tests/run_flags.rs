@@ -30,3 +30,16 @@ fn no_mount_lasts_one_run() {
     d.start();
     d.wait_mounted();
 }
+
+/// A Cardinal in a directory of its own is not the installed service, and
+/// `log` never shows the service's log as if it were.
+#[test]
+fn another_homes_log_is_not_the_services() {
+    let root = tempfile::tempdir().unwrap();
+    let d = Dev::new(root.path(), "alpha", free_port());
+    let o = d.try_cli(&["log"]);
+    assert!(!o.status.success());
+    assert!(o.stdout.is_empty(), "{o:?}");
+    let told = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert!(told.contains("is not the installed service"), "{told}");
+}

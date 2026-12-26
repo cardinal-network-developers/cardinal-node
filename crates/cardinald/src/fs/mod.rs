@@ -3,8 +3,11 @@
 
 pub mod commit;
 pub mod local;
+pub mod staging;
 pub mod tree;
 
+#[cfg(feature = "mount")]
+mod bare;
 #[cfg(feature = "mount")]
 mod fuse;
 #[cfg(feature = "mount")]

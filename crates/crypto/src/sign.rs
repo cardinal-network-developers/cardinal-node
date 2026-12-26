@@ -1,5 +1,7 @@
 //! Ed25519 signing (RFC 8032) and ZIP-215 verification
-//! (`crypto.md#signature-verification`).
+//! (`crypto.md#signature-verification`): space suite 1's signatures, a
+//! root's Ed25519 half, and call keys. A signed object signed here is
+//! space suite 1's, over `"cardinal sig 1" || id` (`suites/space-1.md`).
 //!
 //! Both use `ed25519-zebra` (Zcash Foundation), whose verification
 //! implements exactly the ZIP-215 rules the specification requires: `S`
@@ -48,9 +50,19 @@ impl SigningKey {
         ed25519_zebra::VerificationKeyBytes::from(&self.0).into()
     }
 
-    /// Signs `msg` (pure Ed25519).
+    /// Signs `msg` (pure Ed25519). The signature is verified against the
+    /// public key before it is given back (`crypto.md#verify-before-release`,
+    /// D195): one that fails, from a fault while signing, is discarded and
+    /// made again; a second that fails ends the signing, giving nothing.
     pub fn sign(&self, msg: &[u8]) -> [u8; 64] {
-        self.0.sign(msg).into()
+        let public = self.public_key();
+        for _ in 0..2 {
+            let signature: [u8; 64] = self.0.sign(msg).into();
+            if verify(&public, msg, &signature).is_ok() {
+                return signature;
+            }
+        }
+        panic!("an Ed25519 signature failed its check twice: a fault, and nothing is released")
     }
 
     /// Signs `msg` with a nonce drawn from `salt` instead of the one RFC
@@ -102,9 +114,14 @@ impl SigningKey {
 /// cannot be added later without the others signing again.
 pub fn sign_object(obj: &mut SignedObject, keys: &[&SigningKey]) {
     let public: Vec<[u8; 32]> = keys.iter().map(|k| k.public_key()).collect();
-    obj.sign_with(&public, |key, message| {
+    obj.sign_with(&public, |key, id| {
         let signer = keys.iter().find(|k| k.public_key() == *key);
-        signer.expect("one of the keys given").sign(message)
+        let message = cardinal_encoding::signing_message(id);
+        // verified before release by `sign` (D195)
+        signer
+            .expect("one of the keys given")
+            .sign(&message)
+            .to_vec()
     });
 }
 
@@ -152,15 +169,26 @@ pub fn verify(public_key: &[u8; 32], msg: &[u8], signature: &[u8; 64]) -> Result
 
 /// Verifies one signature of a signed object.
 pub fn verify_object_signature(obj: &SignedObject, sig: &ObjectSignature) -> Result<(), Error> {
-    verify(&sig.key, &obj.signing_message(), &sig.signature)
+    verify_signature_of(&obj.id(), sig)
+}
+
+/// [`verify_object_signature`] of the object whose id is `id`, for a caller
+/// that has worked it out.
+pub fn verify_signature_of(id: &[u8; 32], sig: &ObjectSignature) -> Result<(), Error> {
+    let signature: &[u8; 64] = sig
+        .signature
+        .as_slice()
+        .try_into()
+        .map_err(|_| Error::BadSignature)?;
+    verify(&sig.key, &cardinal_encoding::signing_message(id), signature)
 }
 
 /// Verifies every signature of a signed object. An object with no
 /// signatures passes; whether its signers suffice is for the caller.
 pub fn verify_object(obj: &SignedObject) -> Result<(), Error> {
-    let msg = obj.signing_message();
+    let id = obj.id();
     for s in obj.signatures() {
-        verify(&s.key, &msg, &s.signature)?;
+        verify_signature_of(&id, s)?;
     }
     Ok(())
 }
@@ -265,7 +293,7 @@ mod tests {
         // have is one its author never signed.
         let mut joined = alone.clone();
         let theirs = b.sign(&joined.signing_message());
-        joined.add_signature(ObjectSignature::new(b.public_key(), theirs));
+        joined.add_signature(ObjectSignature::new(b.public_key(), theirs.to_vec()));
         assert_ne!(joined.id(), alone.id());
         assert_eq!(verify_object(&joined), Err(Error::BadSignature));
         // Signed again by its one signer, it is the same object.

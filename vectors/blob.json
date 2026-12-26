@@ -2,220 +2,228 @@
   "chunking": {
     "avg": 65536,
     "gear_first": [
-      "f8c2cf09b62aca0f",
-      "2d73792e9f507c13",
-      "6abc744f5c535417",
-      "63415112bcf3c812"
+      "f1a0c1e514974f01",
+      "3b7bc5d5893ef797",
+      "8b7ea8158f0aed0e",
+      "6f8e6750f6f32b7e"
     ],
-    "gear_last": "da221286978eeca7",
-    "gear_table_blake3": "c6d09883bef92d042adca8190a935a47b3155513b121add8d8e458c42fe14288",
+    "gear_last": "8e89564842eabc9c",
+    "gear_table_blake3": "ea82a3d99f0851829af092b336ceac8a8d28fa61b28761b2bee74fa2628cb16e",
     "mask_easy": "fffc000000000000",
     "mask_hard": "ffffc00000000000",
     "max": 262144,
     "min": 16384
   },
-  "convergence_secret": "d311886d2c147e1f20d052870a9aec70670b0d0e6bd9276490f6027960928b43",
-  "description": "Blobs (blobs.md). gear[i] = first 8 bytes LE of BLAKE3(\"cardinal 1 gear\" || byte(i)) for i in 0..=255; gear_table_blake3 is BLAKE3 of the 256 entries as consecutive 8-byte little-endian words. Inputs are BLAKE3(\"cardinal test vector \" || label) extended to the given length. convergence secret = derive(\"convergence\", epoch key); key = BLAKE3.keyed_hash(secret, plaintext); ciphertext = ChaCha20-Poly1305(key, zero nonce, empty aad); id = BLAKE3(ciphertext). Index entry length for an index is the blob bytes it covers; an index naming level-L indexes has level L+1.",
-  "empty_blob_reference": "25018202ccb8d81ed1f86fd59b066dec7b882e9211505dfaaca14b4b44066a0e19be46c4028202c1922be811b67ed236616f12f06efc30e9f547c3f3479cf1e8b335c1dea67bbc03000400",
+  "convergence_secret": "6d98cd4ac67663d764b7250acfd5c44bcd55113b157340de9575b05bb0f6bb2b",
+  "description": "Blobs (blobs.md). gear[i] = first 8 bytes LE of BLAKE3(\"cardinal 2 gear\" || byte(i)) for i in 0..=255; gear_table_blake3 is BLAKE3 of the 256 entries as consecutive 8-byte little-endian words. Inputs are BLAKE3(\"cardinal test vector \" || label) extended to the given length. convergence secret = derive(\"convergence\", epoch key); key = BLAKE3.keyed_hash(secret, plaintext); ciphertext = ChaCha20-Poly1305(key, zero nonce, empty aad); id = BLAKE3(ciphertext). Index entry length for an index is the blob bytes it covers; an index naming level-L indexes has level L+1. single_chunk.plaintext is the UTF-8 of \"hello, cardinal\".",
+  "empty_blob_reference": "25018202fa8a11e05ff13af9434f1924ec812a3024952e6d47b5fd4fdce5e516b73d0425028202be904464492ea0308ed72111bda4680d4b1f65e59ff7ff4e1d6e391d33d1660803000400",
+  "empty_blob_reference_text": "{1: h'fa8a11e05ff13af9434f1924ec812a3024952e6d47b5fd4fdce5e516b73d0425', 2: h'be904464492ea0308ed72111bda4680d4b1f65e59ff7ff4e1d6e391d33d16608', 3: 0, 4: 0}",
   "epoch_key": "cfa3698a3a37ccc7564397f79e4ff5754676f611b8c64d7a0c257daead2750ea",
   "pseudorandom": {
     "boundaries": [
-      40922,
-      147184,
-      216434,
-      293081,
-      374488,
-      467441,
-      560884,
-      653374,
-      764987,
-      831361,
-      906997,
-      981610,
-      1068163,
-      1206962,
-      1288695,
-      1352734,
-      1405327,
-      1485564,
+      81612,
+      193221,
+      258884,
+      328137,
+      413300,
+      481550,
+      551392,
+      635158,
+      723539,
+      803240,
+      874546,
+      949933,
+      1016294,
+      1112447,
+      1195680,
+      1299187,
+      1372791,
+      1395348,
+      1499423,
       1500000
     ],
     "chunks": [
       {
-        "id": "2577671230ce638fa96abb985990e6bbefbf02b7673d1368a027100a8401aacb",
-        "key": "1c0e08b154692bb4588792a64c62f1c219c63a10918d867dcf383bf4477418fa",
-        "length": 40922,
+        "id": "5ecea209331e8d72a29e3a7a7852384df1fc092ed7c0b3fde28dd20b920132d4",
+        "key": "d6d25efdb47258fa0b2f00b7e0a25c8360df40cd80bca751eb60133032e8bfeb",
+        "length": 81612,
         "offset": 0,
-        "plaintext_blake3": "eae11c11993fb0d28167680ce583a371e88da3e00abe7dbc63c7b11b6babd80a"
+        "plaintext_blake3": "f09cb1fcbc7f354151b28666b94bf76a697e0fba08ef490026c18e96e82ad1ee"
       },
       {
-        "id": "d2e0bb10a4afb993fc6c8c6d68ef87fec9fa6ddbdd2b716b5914b62b706e1d8d",
-        "key": "d610b83af74fab50ccf2778272c5a98ff9cb885bdaa9469e192a3a5cb9f1859e",
-        "length": 106262,
-        "offset": 40922,
-        "plaintext_blake3": "5d07bae403347e31e7b409211ac1cf7e3e8cbfdcddd47c54e9e02367c82a9e13"
+        "id": "c34259f1f49dcf518fce3f8608148d94e270e3713d27922d340f42aaa5e176e6",
+        "key": "b9e23542cfc7e5561438428129d96e54db06e31745542e1ef89358b06c4ecd91",
+        "length": 111609,
+        "offset": 81612,
+        "plaintext_blake3": "c32f7b0e89f0c245529c66b1cdf53a02c5504e7df2a147917e950c91f53d09f1"
       },
       {
-        "id": "c59de3a22b8d42bfc58b3f7736b3e7ce9846de86b2ad14848fd5eb853d6ca4ee",
-        "key": "a3e96a3f92e1f8a8f5024e256b1d4b3af53b2ec49cc81be6f36eed3195171bc0",
-        "length": 69250,
-        "offset": 147184,
-        "plaintext_blake3": "01ecee3e6b31bfe424ecbbf75f00c3a75288903956ffe8a6c22c6fbf92eb6a28"
+        "id": "f791ee04431db4febf8f227553bfe890e281ae0764d2a38cdb4d95be0756fc85",
+        "key": "2ff974e6f5fee53246b7fad8d472390c3d283f645c5652fe20f143f4a614f750",
+        "length": 65663,
+        "offset": 193221,
+        "plaintext_blake3": "4738c42044b63bd5306c82053381a6055064151d1794ea18b0e78b07361fe6f2"
       },
       {
-        "id": "7e22d109d06cf02370cfb6f9f99f43826059502918300bb68d0595160f0b856d",
-        "key": "dff69d7430037c7d47a5733fbe77221c0eeb307387923f741b2ffadd5a4b4714",
-        "length": 76647,
-        "offset": 216434,
-        "plaintext_blake3": "91f76101ba5d69ded6963c7555e87dfc67d7614ecd716204595890c93344cc10"
+        "id": "4091fcbbd0ccd9cc8fd2984d325c35ff0c2824b753b588844b1772bc3acc5a42",
+        "key": "8e2623f485b9c3ee70133efe1ae11d76040694c93e95745f74a406b4e10297a2",
+        "length": 69253,
+        "offset": 258884,
+        "plaintext_blake3": "37158eb5cc80e2f6685675cadfde59b4c0c8185538740e3eeb8ae1661cc0c13e"
       },
       {
-        "id": "5efe3b93e6b208568b3133060af294b0100842a869c78b445c2c6d4eee7b8286",
-        "key": "1987d8d068696c721d00af2adb50356bff7c2e2f129e0abd1ee536d19433ee93",
-        "length": 81407,
-        "offset": 293081,
-        "plaintext_blake3": "3db980dd0ad749fdddb047007f8cd09a5f8dc750e2f6d8ecb4a927bf0e7495c4"
+        "id": "48a536edc34a873c50cd7d2f96fa7723296ebc88d5cfd27dbbb63c6e38ac8a16",
+        "key": "b379c14799f31be83bdc5e6eb904c2b1bec29aeb4bf37d6a230ae321cbb6799e",
+        "length": 85163,
+        "offset": 328137,
+        "plaintext_blake3": "0ef2242f4133b08b643944517fbea488b45faf47fbd76337beb978521637a139"
       },
       {
-        "id": "12c3a37cd46a9b29f8fadb69a4c8aae271f5913151442852d27b12685f92755e",
-        "key": "cfa8b96d4607ae24cee9a204fee8ea8aa16bb8347e0367cbc90bb0be0628cad9",
-        "length": 92953,
-        "offset": 374488,
-        "plaintext_blake3": "123c87578c1b4390094876f8afbb9cb9a5a102ae056c9f10013919adae531392"
+        "id": "2fefcb761d7aa62d12af277e3580934b06f260e148674946541e0a7ffe0cc903",
+        "key": "f4d0130d797fee473f90de0cd4136b36f3ca45ffd058306a58c1671ff4546527",
+        "length": 68250,
+        "offset": 413300,
+        "plaintext_blake3": "680eff1ce29bc2d14f974e4fe2ad03409ea74ff1afe8df62fb14423884c77b7e"
       },
       {
-        "id": "767c24cbfd46d9ad3de17ae802fd6b915db328c9031e595315eef37c2762bf6f",
-        "key": "5353de9269c8074ebcc40d2f2edc94d90cb12ca1f9f9df94eb5cac20bf175f32",
-        "length": 93443,
-        "offset": 467441,
-        "plaintext_blake3": "10010e5f59453662d6d319a5d056a6ba03beabdf3862bdfad507c24c07c1f190"
+        "id": "e77aeb6fbc4c30500fffbad286a447729d0c31871d1cb9dd99f4a15bc3df723a",
+        "key": "82e91a81ed3378881dd9b96e5b2f0047b6da7a4e695c446317d5a6793c05a9f0",
+        "length": 69842,
+        "offset": 481550,
+        "plaintext_blake3": "e231b21bb0c6c3ae64678f1bea3997e1fc184162404baa12ef706185b42eeee6"
       },
       {
-        "id": "0ddbfc9411130c73ce4092638726c28a79c444ef53e8630bf8c94714be203136",
-        "key": "d8bbfa1717f9ca1725d62f3680c02b352ffe1d221017202635860335443b3a66",
-        "length": 92490,
-        "offset": 560884,
-        "plaintext_blake3": "223129ef430944cb4cc1cbf301e791acbbad08c054f36208799b6e280e75b588"
+        "id": "5855e9a9ef17dc7be3675ca7ca407a0494eb785ae69f77aa8fddd101f1330adf",
+        "key": "86050e496fa13dddc3bba4c2c74a89d5504bcfa20d4ba58c2e6c474e7497a634",
+        "length": 83766,
+        "offset": 551392,
+        "plaintext_blake3": "8bc5b03c5b53ddf737fa643b4ef00d401825627fc96c27d613a3d2d74264ce05"
       },
       {
-        "id": "6431fa651e2120e4690bba2910a3bfd60ba3d2143cccc8a7bdc691ec95e6d36f",
-        "key": "71ebad71e281e01ea74b42447eaa047d6d89ed008d7c90c1a024736464126826",
-        "length": 111613,
-        "offset": 653374,
-        "plaintext_blake3": "7081ec7dd1951eb5fb3c5ea2ef2ba51b621e0633c07466c8dc9a0098ba491df7"
+        "id": "6e2aac43d4c75f5b89b5d819a7e79b1ce8296234c695fb9b81785c538de2fe74",
+        "key": "1526e81c86ea5f0142fc0e57bf81bfbe2affc6d0b39decf47a5db9696cf37c33",
+        "length": 88381,
+        "offset": 635158,
+        "plaintext_blake3": "71034e5e06cbbcc3ee7605e57a9d44a8b84836b7dfdffab5c10ca389050156a3"
       },
       {
-        "id": "9ac9a6d1b8a67efea389b86355b29362238520198f4b10fecd72273dbaeb65d0",
-        "key": "71e1563fef7439ea28d692acbede09696ebaddc57e6b89dba763f8b454704e44",
-        "length": 66374,
-        "offset": 764987,
-        "plaintext_blake3": "e82f8954d0c2e105f7a1c8baf2ffed38fe9d365ee587bf35f25272941349e396"
+        "id": "e9970efb79c976f6661a65974392107213a8d097061e6f88c6bf83d92b93d9ee",
+        "key": "ddf8fa16d6576e08e99c4fedd4476c82ae838117cca350a0ffe3aeca75a83200",
+        "length": 79701,
+        "offset": 723539,
+        "plaintext_blake3": "6f2589cb3aa4cdbbfa4357328edc664b2963a24f7731ff59e0e399e76810ef1e"
       },
       {
-        "id": "74316d248809866f7d4985efa2b6b7a00c1a3339451d4fdd6fe879fbabc5154c",
-        "key": "eecad0c400eafcfa4fa75b89710b1b19385ee191910d9a853515ea97f999ba08",
-        "length": 75636,
-        "offset": 831361,
-        "plaintext_blake3": "be14b1c6d329ce40c31ba311edc4cc154a8244121391f8ec646a166f5d94f84b"
+        "id": "8a164abe1cb1bc558e300ea91e2e2d1179fc039ac513f3f9588d70fa46ad789d",
+        "key": "717abfb23c58b71996abaf1c4fd1ba6e7b9f562ff9ad429c305663dbfe021130",
+        "length": 71306,
+        "offset": 803240,
+        "plaintext_blake3": "c14c50374865725485ec3ea5f6e9d8669e0519ec3c38b5ad7b16f178a5a59324"
       },
       {
-        "id": "ed077b021f43f7fa3352414bb760f4062eb45337738fc6cc5c11e6f5fee921b7",
-        "key": "fdb847f4e00cfc175ea80d75f392b519bef13efd2c7fba446b14be9c9a15ebf9",
-        "length": 74613,
-        "offset": 906997,
-        "plaintext_blake3": "3a944d0e82b898730eeacf44469af293cba2d3adf7a6cb354668875ec69adcbe"
+        "id": "9eb2c9858daa0475579f0b8478aae6a3e067f72185af10334d644f0c61fa9f63",
+        "key": "0b3ef8772df673f73e46f9bc9793f4b1ea6bb186e0553edb10084a910adcaa12",
+        "length": 75387,
+        "offset": 874546,
+        "plaintext_blake3": "0a98dc16258a4982b6f6c0f82e5992d50bf688ebe27105e3f37be53b38dd7678"
       },
       {
-        "id": "66a301a67de78a16b3e0ee1329a5f7a7982dc0610cde0980a698fe5888dabcf6",
-        "key": "9ca9103a2b3ffe72eb9c3fb8fdcdd673be5a12b09e09ae6aabedbf8fe3945f3e",
-        "length": 86553,
-        "offset": 981610,
-        "plaintext_blake3": "5063cbe10b7a93497f0915ce7d9e0dbf22466f3092e17cb0861b9ef69da4f781"
+        "id": "3ff7b41a4a02823cdccaed1e8efc099144e9af3330c5d41fc953d13d3da36d70",
+        "key": "224b24650a099e360826a40afa19e0c568f31d343436d321da4d8e1ba4a3689b",
+        "length": 66361,
+        "offset": 949933,
+        "plaintext_blake3": "4bdc17ec7b4ce4e64b804d1647c81fc75bd08d70fee8b454625cbc1c5704507f"
       },
       {
-        "id": "87337fa2308ed5e85b1c2268f930dbb79c0829fe71caee8c65675eb1987e4691",
-        "key": "18b2e851e318d66b4d9eb148e69513b6b44aca4fbf2875abd79780bf59b5a22d",
-        "length": 138799,
-        "offset": 1068163,
-        "plaintext_blake3": "7b27496f09d7d96423dc0be993a685c109792aef8b8a6534f34652e959227e2a"
+        "id": "3c8765dd7e31466c6b7cbdce954fdbe44f431328c43816ca8c3c956732bb2b00",
+        "key": "b2201d2d0b271d0972ae49362e80296ca593ae2ca1b27f03824fed62ba2535c6",
+        "length": 96153,
+        "offset": 1016294,
+        "plaintext_blake3": "bb6f0aa3ae7744caf68b928331dee80fa34ac04fbd948fe0d4e26fc8acbc3af6"
       },
       {
-        "id": "6bee89103edda81b3f8eccfbd4401ec5037930ea0625a2b9a504c2ed89925bac",
-        "key": "7922aa3ef962e61502f4a45cd2585c0c370b140161424b1f37503c2244514a9b",
-        "length": 81733,
-        "offset": 1206962,
-        "plaintext_blake3": "7a7be6ed5208b952f7b4210b688777dfbe1aecda14c5bc2f4591164415a84920"
+        "id": "c2a9c0535cc9b49c90d87fde27327dd3c02893020963667e757d976dff5e5070",
+        "key": "7ed3ab2ebd3b0c1dbeeaf7eebbb70e22d83bb5d64a1e28a732551a32623c1011",
+        "length": 83233,
+        "offset": 1112447,
+        "plaintext_blake3": "a3a1c7b5ecad5f7686d0b58e3510e5e3d82b2c2350adea550aa85e68e5e11993"
       },
       {
-        "id": "81b1550e8855b49c4f75bf59cf4f95dfb4b382724db3e346efd085d4375c2723",
-        "key": "8d38515200819fda571a5782105533f8d3f5c130f06ba7ca6528d58f6f41f069",
-        "length": 64039,
-        "offset": 1288695,
-        "plaintext_blake3": "0f13f1b1d03e4ac4edfda7434cf3e9caaa00300b4bcfc3da41ca57b0abaf5b2b"
+        "id": "d3e2bed9a22120e55fb3ed20654b5193700a802dac1a7087b72671f11120f757",
+        "key": "6aa0b82d53d3b01af91fa7523021eca4054095eca475a6804ce38b71fba78410",
+        "length": 103507,
+        "offset": 1195680,
+        "plaintext_blake3": "63cfca269c8754ac1defca02ef535d5ca6145036e7072f0523893742954c0824"
       },
       {
-        "id": "7c72175e1ea1cd5250e7219a41ae98635187153bc3695d9c8f27da2163aee5de",
-        "key": "934eaa462b93b74b02e1f4ef446de447f950bcfcbd00617e2f780a41be457e9d",
-        "length": 52593,
-        "offset": 1352734,
-        "plaintext_blake3": "bccec72c5e1d699009e448faca83efe317f37f15499c5b750c07cc84e84c879e"
+        "id": "a3498caffd264181c2381c1c5bfdf9cc95744a1e222e832da534ae35a632f991",
+        "key": "5fbd1dac64ab69331ebc9640b7136d740c8a8152789fc3d34135363f7fbc456b",
+        "length": 73604,
+        "offset": 1299187,
+        "plaintext_blake3": "56b8777ae158cef90327769cfa16fab21e5edc77b7dc053807e7727445609bdf"
       },
       {
-        "id": "eac39b84cd5b8d6860466b026e4061d99d98160a3c5b38267a10bc901ec5e638",
-        "key": "02303f58afb979cea2052f7d9d6a20a21deae03b8cb6287dc153e0f4d696347a",
-        "length": 80237,
-        "offset": 1405327,
-        "plaintext_blake3": "c4514fe0bdead2ad0c39dbf2008321bfb0262db2b647a126bafea6c581857eff"
+        "id": "ce9b301bee65b93cfb68b0f75e7b7c6ed46672e0b1de33cb4d0800380517b809",
+        "key": "34f78e9d06c797ecb002025c7b2bd5b117e95bc63ffc7d08a3239c7975426978",
+        "length": 22557,
+        "offset": 1372791,
+        "plaintext_blake3": "c2b60e4dbc95676a0fb15866c1eec00378affc2c15c494f8037ee28f9c75f7d6"
       },
       {
-        "id": "f75da3700a30a92ee1cf0c245d17f498a909a244dfc67493162bee9de9fab6c7",
-        "key": "689ee97191d5e74a67428241d7af0d11587b2331c2470decab21a8817febec69",
-        "length": 14436,
-        "offset": 1485564,
-        "plaintext_blake3": "842c09370f867d074f5092f72916730e87bee23a22506f605cc7abddeed869c1"
+        "id": "ccb0c8724f0234c286c43be6cee3f8799d12ce3f04225b0b8775ed146cf3da21",
+        "key": "0ebf90c7b1616c71ecb9d3c59a80b1ab1a4cc2550a4da5a87b885fcae28819f6",
+        "length": 104075,
+        "offset": 1395348,
+        "plaintext_blake3": "767a415f0444f06cee39a5f4487ed84d45cddb91ea40b78c2b19f25d89334bf0"
+      },
+      {
+        "id": "f0b2824cc90b260c3a80747ae7e81dc7016153bb47b5297ce18f9d721a26926d",
+        "key": "a789263e51fb034bcab62fbb0031a895db9191c0e41c9ddc93ed16bf15073120",
+        "length": 577,
+        "offset": 1499423,
+        "plaintext_blake3": "a6ac5330f4e8ff3229129fea347d36eaa4451c5d8f83fc6aba00466da3bd4ca6"
       }
     ],
-    "index_plaintext_blake3": "e9577050535e3fd34b804378b5cc3a3a4a4055f72240d62c4734ab9202eb5351",
-    "index_plaintext_length": 1433,
+    "index_plaintext_blake3": "87bd306816df500078c13f0ead7508294cd07764a2b83087ea022347664ceeb3",
+    "index_plaintext_length": 1507,
     "label": "blob input",
     "length": 1500000,
     "reference": {
-      "encoding": "2501820272d232d034024097f5daf2fd230cce606f887e0b8c16ae6662594805b6cf80b10282028b0b394119c78fda8ec69bc352ede13cfa61e162312ce7330bb140cec6a532870380b6dc050408",
-      "id": "72d232d034024097f5daf2fd230cce606f887e0b8c16ae6662594805b6cf80b1",
-      "key": "8b0b394119c78fda8ec69bc352ede13cfa61e162312ce7330bb140cec6a53287",
+      "encoding": "25018202a7e6c06b934ef34a61575fb2e0d130b49529f67811b3799461455361d97ffc6002820285a16c25b3e7073e0c4d969b79a72c8ca4f7800f60b2579cd16b9a7a35626a450380b6dc050408",
+      "encoding_text": "{1: h'a7e6c06b934ef34a61575fb2e0d130b49529f67811b3799461455361d97ffc60', 2: h'85a16c25b3e7073e0c4d969b79a72c8ca4f7800f60b2579cd16b9a7a35626a45', 3: 1500000, 4: 1}",
+      "id": "a7e6c06b934ef34a61575fb2e0d130b49529f67811b3799461455361d97ffc60",
+      "key": "85a16c25b3e7073e0c4d969b79a72c8ca4f7800f60b2579cd16b9a7a35626a45",
       "levels": 1,
       "size": 1500000
     }
   },
   "single_chunk": {
-    "ciphertext": "94f0611ccbb02c1ac554b50c9c28d119b6e904f6852fac7f9f365477bb11ca",
-    "id": "f1a8a74624f94aa26ade2449daac1982520cff5ad2301e8ee4a9f1389a69f0bb",
-    "key": "89338db6210c286d6043b87d28cac953022e918383cd64196febb91f6ea4778a",
-    "plaintext": "hello, cardinal",
-    "public_id": "e12d8ccd200c50f2f08625c80d45652cf5370bcdfe05158e702a929455642f00",
-    "public_key": "853386c29386aba3d4c44533808ebdc80a534bb948a56797494d8b9de1ead7e8"
+    "ciphertext": "73ebdd0860379608719f679f6e2a991916ae56d5b7473989f3b05b01b89254",
+    "id": "1f21f4aaa61b54e4062a38f0d838453f0c7f09fbfc1eacc562799385fc1dc41e",
+    "key": "ae175917bfef5f2457b7a68b33efe1272f2da1db627010b7627bfd034921fe10",
+    "plaintext": "68656c6c6f2c2063617264696e616c"
   },
   "synthetic_tree": {
     "description": "3,001 entries; chunk i has id fixed(\"synthetic chunk id {i}\"), key fixed(\"synthetic chunk key {i}\"), length 65536 + i. Indexes listed in the order they complete.",
     "indexes": [
       {
         "ciphertext_length": 225025,
-        "id": "33288f33faf10442f24f4e8f2b64b237f24aceaf27dc7d8fbd27a77b4df1e97e",
-        "key": "d6d18956934541e26dac133ceb3357d59230e7d6c48a5231049f21d8e3b69d62"
+        "id": "db6616a590e42fc46073ddc093a23baea94f5521fce5928303b18baeaeba4552",
+        "key": "0e807d5637c77bd3ad39309ccfd661de6591d937a5d3b8b6a40d83bf2f426db5"
       },
       {
         "ciphertext_length": 98,
-        "id": "a8a03bb219c667611cef0eb23d00afa79a86efad471af05743b06c34246190c6",
-        "key": "3257c750b78b7e5b1d3257dd6ab92671948279033f44ab62beb99d633ca3cc51"
+        "id": "5892a513514a15f29ad7d0664995e3de53039000e7c220faec63bdcdda805128",
+        "key": "80fbaf17de6ddb572e86c55570542a74b532ca39cc5fb6c9ac1a47d2f7abc22b"
       },
       {
         "ciphertext_length": 175,
-        "id": "1c02aee7c9b414c3096e08b10f069cb3b09411a51db5649f07e8671510d2190d",
-        "key": "3bf563064d15bcfcbc6a454220e05557f1790e497563b6363f7bf9b02169f44d"
+        "id": "e482e3c62811254a2d4adce25116260d7048d2dd922ed5fa699d5654b6c0bf52",
+        "key": "ae1931ca9079b794c2fe89fce74bdcf1125dc07969f17ff72176860b324eff6a"
       }
     ],
     "levels": 2,
-    "reference": "250182021c02aee7c9b414c3096e08b10f069cb3b09411a51db5649f07e8671510d2190d0282023bf563064d15bcfcbc6a454220e05557f1790e497563b6363f7bf9b02169f44d03e0ffb5ff050410"
+    "reference": "25018202e482e3c62811254a2d4adce25116260d7048d2dd922ed5fa699d5654b6c0bf52028202ae1931ca9079b794c2fe89fce74bdcf1125dc07969f17ff72176860b324eff6a03e0ffb5ff050410"
   },
   "zeros": {
     "boundaries": [

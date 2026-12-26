@@ -22,11 +22,6 @@ impl ConvergenceSecret {
         ConvergenceSecret(derive(Purpose::Convergence, epoch_key))
     }
 
-    /// The convergence secret of public spaces: 32 zero bytes.
-    pub fn public() -> ConvergenceSecret {
-        ConvergenceSecret(Zeroizing::new([0u8; 32]))
-    }
-
     /// A secret given directly.
     pub fn from_bytes(bytes: [u8; 32]) -> ConvergenceSecret {
         ConvergenceSecret(Zeroizing::new(bytes))

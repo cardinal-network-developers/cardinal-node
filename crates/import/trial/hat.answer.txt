@@ -1,0 +1,129 @@
+```
+[cardinal: Patterns]
+[page: 1]
+[pattern]
+name: Ferry Hat
+photo: 1
+about: A plain, close-fitting hat worked from the brim up in the round, with a deep turned rib and a swirled crown.
+craft: Knitting
+size: M, to fit a head of 56 cm. Finished round the brim: 48 cm, unstretched.
+needles: 3.5 mm circular needle, 40 cm long, for the rib. 4 mm circular needle, 40 cm long, and 4 mm double-pointed needles for the crown.
+gauge: 20 sts and 28 rnds = 10 cm in stocking stitch on 4 mm needles.
+[part: Brim]
+[row]
+words: With 3.5 mm needle cast on 96 sts.
+[row]
+words: Join to work in the round, taking care not to twist, and place a marker for the start of the rnd.
+[row]
+name: Rnds 1 to 12
+words: *K2, p2; rep from * to end.
+[part: Body]
+[row]
+words: Change to 4 mm needle.
+[repeat until it measures 14 cm from the cast-on edge]
+[row]
+words: Knit every rnd.
+[end repeat]
+[page: 2]
+[part: Crown]
+[row]
+words: Change to double-pointed needles when there are too few stitches for the circular one.
+[row]
+words: Sizes M and L only: *K10, k2tog; rep from * to end.
+count: 88 sts
+[row]
+words: Knit 1 rnd.
+[row]
+name: Rnd 1
+words: *K9, k2tog; rep from * to end.
+count: 80 sts
+[row]
+name: Rnd 2
+words: Knit.
+[row]
+name: Rnd 3
+words: *K8, k2tog; rep from * to end.
+count: 72 sts
+[row]
+name: Rnd 4
+words: Knit.
+[row]
+name: Rnd 5
+words: *K7, k2tog; rep from * to end.
+count: 64 sts
+[row]
+name: Rnd 6
+words: Knit.
+[row]
+name: Rnd 7
+words: *K6, k2tog; rep from * to end.
+count: 56 sts
+[row]
+name: Rnd 8
+words: Knit.
+[row]
+name: Rnd 9
+words: *K5, k2tog; rep from * to end.
+count: 48 sts
+[row]
+name: Rnd 10
+words: Knit.
+[row]
+words: Now decrease on every rnd:
+[row]
+name: Rnd 11
+words: *K4, k2tog; rep from * to end.
+count: 40 sts
+[row]
+name: Rnd 12
+words: *K3, k2tog; rep from * to end.
+count: 32 sts
+[row]
+name: Rnd 13
+words: *K2, k2tog; rep from * to end.
+count: 24 sts
+[row]
+name: Rnd 14
+words: *K1, k2tog; rep from * to end.
+count: 16 sts
+[row]
+name: Rnd 15
+words: K2tog to end.
+count: 8 sts
+[part: Finishing]
+[row]
+words: Break yarn, thread through the remaining 8 sts and pull tight.
+[row]
+words: Weave in ends.
+[row]
+words: Wash, and dry flat over a plate.
+[page: 1]
+[material]
+what: DK wool
+amount: 2 balls of 50 g / 120 m
+[material]
+what: stitch markers
+amount: 8
+[stitch]
+short: k
+means: knit
+[stitch]
+short: p
+means: purl
+[stitch]
+short: k2tog
+means: knit 2 together
+[stitch]
+short: rnd(s)
+means: round(s)
+[stitch]
+short: pm
+means: place marker
+[stitch]
+short: st(s)
+means: stitch(es)
+[stitch]
+short: stocking stitch
+means: knit every round (not in the pattern)
+[end]
+```

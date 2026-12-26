@@ -9,7 +9,7 @@
 //!   the streams that have something to send (as the link schedules
 //!   streams of one priority); a unit is up to 16 packets, at most about a
 //!   millisecond of the link;
-//! - a packet carries up to `MAX_PLAINTEXT` (1168) bytes of frames: a
+//! - a packet carries up to `MAX_PLAINTEXT` (1192) bytes of frames: a
 //!   stream frame header, then stream bytes; each packet costs the data
 //!   header and tag (32 bytes) and, for the rate only, IPv4 and UDP (28);
 //! - a lost packet is sent again a round trip (plus the 10 ms ack delay)
@@ -93,7 +93,7 @@ pub const PROFILES: [Profile; 5] = [
 ];
 
 /// Plaintext per packet.
-const PLAINTEXT: usize = 1168;
+const PLAINTEXT: usize = 1192;
 /// A stream frame's header, about: type, id, offset, length.
 const FRAME_HEADER: usize = 14;
 /// Stream bytes per packet.

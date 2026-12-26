@@ -11,11 +11,12 @@ use std::sync::Arc;
 
 use cardinal_identity::EntryId;
 use cardinal_link::Priority;
-use cardinal_space::files::{self, Content, FileKind, Files, FILE_CONTENT};
-use cardinal_space::{account, group, NodeId, Space, SpaceOp, SpaceOpBody};
+use cardinal_space::files::{Content, FileKind, Files};
+use cardinal_space::{account, group, NodeId, Space, SpaceId, SpaceOp};
 #[cfg(any(test, debug_assertions, feature = "by-name"))]
 use serde_json::{json, Value as Json};
 
+use crate::core::Core;
 use crate::daemon::Daemon;
 use crate::fetch::{Fetcher, Others};
 use crate::onefolder::{self, At, Place};
@@ -35,37 +36,61 @@ pub struct Written {
 }
 
 /// The content versions of a node, oldest first: version `n` of `history`
-/// is the `n`th, from 1.
+/// is the `n`th, from 1. Each is there once, however often a save of
+/// another version wrote it again (D383).
 pub fn versions(sp: &Space, node: &NodeId) -> Vec<Written> {
-    let f = Files::new(sp);
+    let ever = Files::new(sp).ever(node).into_iter();
+    ever.map(|v| Written {
+        entry: v.entry,
+        time: v.time,
+        author: v.author,
+        device: v.device,
+        content: v.content,
+    })
+    .collect()
+}
+
+/// The content versions of a node in `space`, oldest first, as one: those
+/// of the history of each space it succeeds, the earliest first, then its
+/// own (`spaces.md#what-comes-across`, "History"). Node ids carry over, so
+/// the node is the same one there. A space's history is the causal past of
+/// the `succeed` that ended it: what arrived there outside it is not shown
+/// as history.
+pub fn versions_behind(core: &Core, space: &SpaceId, node: &NodeId) -> Vec<Written> {
+    let chain = core.chain(space);
     let mut out = Vec::new();
-    for h in f.history(node) {
-        let c = match &h.op {
-            SpaceOpBody::Create { fields, .. } => {
-                fields.get(FILE_CONTENT).and_then(Content::from_value)
-            }
-            SpaceOpBody::Set { key, value, .. } if *key == FILE_CONTENT => {
-                value.as_ref().and_then(Content::from_value)
-            }
-            _ => continue,
+    for i in (1..chain.len()).rev() {
+        let (old, next) = (&chain[i], &chain[i - 1]);
+        let Some(o) = core.spaces.get(old).and_then(|h| h.space.as_ref()) else {
+            continue;
         };
-        out.push(Written {
-            entry: h.entry,
-            time: h.time,
-            author: h.author,
-            device: h.device,
-            content: c,
-        });
+        let ends = o.succeeds_naming(next);
+        let history = o.dag().ancestors_of(&ends);
+        out.extend(
+            versions(o, node)
+                .into_iter()
+                .filter(|w| history.contains(&w.entry)),
+        );
+    }
+    if let Some(sp) = core.spaces.get(space).and_then(|h| h.space.as_ref()) {
+        out.extend(versions(sp, node));
     }
     out
 }
 
-/// Version `version` (from 1) of the node, or why there is none.
-pub fn version_of(sp: &Space, node: &NodeId, path: &str, version: u64) -> anyhow::Result<Content> {
-    let mut vs = versions(sp, node);
+/// Version `version` (from 1) of the node, as [`versions_behind`] numbers
+/// them, or why there is none.
+pub fn version_of(
+    core: &Core,
+    space: &SpaceId,
+    node: &NodeId,
+    path: &str,
+    version: u64,
+) -> anyhow::Result<Content> {
+    let mut vs = versions_behind(core, space, node);
     let n = vs.len();
     if version == 0 || version as usize > n {
-        anyhow::bail!("{path} has versions 1 to {n}; see `cardinal history {path}`");
+        anyhow::bail!("{path} has versions 1 to {n}: its history lists them");
     }
     vs.swap_remove(version as usize - 1)
         .content
@@ -107,7 +132,7 @@ pub fn history(d: &Daemon, path: &str) -> anyhow::Result<crate::api::HistoryRepl
         .iter()
         .map(|v| v.entry)
         .collect();
-    let versions = versions(sp, &at.node)
+    let versions = versions_behind(&core, &at.space, &at.node)
         .iter()
         .enumerate()
         .map(|(i, w)| crate::api::Version {
@@ -152,7 +177,8 @@ async fn flush_mount(d: &Arc<Daemon>) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Brings back an earlier version of a file: a `set` of the old value.
+/// Brings back an earlier version of a file: a save of the old value, over
+/// the version that `path` names.
 pub async fn restore(
     d: &Arc<Daemon>,
     path: &str,
@@ -163,7 +189,7 @@ pub async fn restore(
     anyhow::ensure!(at.kind == FileKind::File, "{path} is not a file");
     let content = {
         let core = d.core();
-        version_of(onefolder::open(&core, &at.space)?, &at.node, path, version)?
+        version_of(&core, &at.space, &at.node, path, version)?
     };
     // Its content may have been freed here (`cleanup.rs`): get all of it
     // first, or the restored file could not be read.
@@ -178,7 +204,10 @@ pub async fn restore(
             );
         }
     }
-    d.write_and_push(&at.space, vec![files::set_content(at.node, &content)])?;
+    d.write_and_push_with(&at.space, |core| {
+        let files = onefolder::files_of(core, &at.space)?;
+        Ok(Some(onefolder::save_ops(&files, &at, &content)))
+    })?;
     Ok(crate::api::RestoreReply {
         path: path.to_owned(),
         version,
@@ -227,7 +256,7 @@ pub fn deleted(d: &Daemon, path: &str, hidden: bool) -> anyhow::Result<crate::ap
             v.size = f.stat(&id).and_then(|s| s.size);
         }
         // when, and by whom: the entry whose delete took it
-        let by = n.deleted_in().and_then(|e| sp.entry(&e));
+        let by = sp.state().deleted_in(n).and_then(|e| sp.entry(&e));
         let time = by.and_then(|e| e.time());
         if let Some(e) = by {
             v.time = time;
@@ -235,9 +264,9 @@ pub fn deleted(d: &Daemon, path: &str, hidden: bool) -> anyhow::Result<crate::ap
             v.mine = Some(mine);
             v.by = Some(if mine {
                 names
-                    .get(&e.signer())
+                    .get(&sp.device_of(e))
                     .cloned()
-                    .unwrap_or_else(|| account::short_key(&e.signer()))
+                    .unwrap_or_else(|| account::short_key(&sp.device_of(e)))
             } else {
                 person(&core, sp, &at, &e.author())
             });
@@ -305,16 +334,16 @@ pub async fn undelete(
         match picked.as_slice() {
             [one] => *one,
             [] if id.is_some() => anyhow::bail!(
-                "no deleted {name} in {} has that id; see `cardinal deleted {parent}`",
+                "no deleted {name} in {} has that id: see what was deleted there",
                 shown_folder(&parent)
             ),
             [] => anyhow::bail!(
-                "nothing named {name} was deleted in {}; see `cardinal deleted {parent}`",
+                "nothing named {name} was deleted in {}: see what was deleted there",
                 shown_folder(&parent)
             ),
             more => anyhow::bail!(
-                "{} deleted items in {} were named {name}: say which by its id, as \
-                 `cardinal deleted {parent}` gives it",
+                "{} deleted items in {} were named {name}: say which by its id, as the list \
+                 of what was deleted there gives it",
                 more.len(),
                 shown_folder(&parent)
             ),
@@ -387,16 +416,16 @@ pub async fn undelete_by_name(
         match picked.as_slice() {
             [one] => *one,
             [] if id.is_some() => anyhow::bail!(
-                "no deleted {name} in {} has that id; see `cardinal deleted {parent}`",
+                "no deleted {name} in {} has that id: see what was deleted there",
                 shown_folder(&parent)
             ),
             [] => anyhow::bail!(
-                "nothing named {name} was deleted in {}; see `cardinal deleted {parent}`",
+                "nothing named {name} was deleted in {}: see what was deleted there",
                 shown_folder(&parent)
             ),
             more => anyhow::bail!(
-                "{} deleted items in {} were named {name}: say which by its id, as \
-                 `cardinal deleted {parent}` gives it",
+                "{} deleted items in {} were named {name}: say which by its id, as the list \
+                 of what was deleted there gives it",
                 more.len(),
                 shown_folder(&parent)
             ),
@@ -487,7 +516,7 @@ pub async fn restore_by_name(d: &Arc<Daemon>, path: &str, version: u64) -> anyho
     anyhow::ensure!(at.kind == FileKind::File, "{path} is not a file");
     let content = {
         let core = d.core();
-        version_of(onefolder::open(&core, &at.space)?, &at.node, path, version)?
+        version_of(&core, &at.space, &at.node, path, version)?
     };
     // Its content may have been freed here (`cleanup.rs`): get all of it
     // first, or the restored file could not be read.
@@ -502,7 +531,10 @@ pub async fn restore_by_name(d: &Arc<Daemon>, path: &str, version: u64) -> anyho
             );
         }
     }
-    d.write_and_push(&at.space, vec![files::set_content(at.node, &content)])?;
+    d.write_and_push_with(&at.space, |core| {
+        let files = onefolder::files_of(core, &at.space)?;
+        Ok(Some(onefolder::save_ops(&files, &at, &content)))
+    })?;
     Ok(json!({"path": path, "version": version}))
 }
 
@@ -520,7 +552,7 @@ pub fn history_by_name(d: &Daemon, path: &str) -> anyhow::Result<Json> {
         .iter()
         .map(|v| v.entry)
         .collect();
-    let list: Vec<Json> = versions(sp, &at.node)
+    let list: Vec<Json> = versions_behind(&core, &at.space, &at.node)
         .iter()
         .enumerate()
         .map(|(i, w)| {
@@ -575,7 +607,7 @@ pub fn deleted_by_name(d: &Daemon, path: &str, hidden: bool) -> anyhow::Result<J
             v["size"] = json!(f.stat(&id).and_then(|s| s.size));
         }
         // when, and by whom: the entry whose delete took it
-        let by = n.deleted_in().and_then(|e| sp.entry(&e));
+        let by = sp.state().deleted_in(n).and_then(|e| sp.entry(&e));
         let time = by.and_then(|e| e.time());
         if let Some(e) = by {
             v["time"] = json!(time);
@@ -583,9 +615,9 @@ pub fn deleted_by_name(d: &Daemon, path: &str, hidden: bool) -> anyhow::Result<J
             v["mine"] = json!(mine);
             v["by"] = json!(if mine {
                 names
-                    .get(&e.signer())
+                    .get(&sp.device_of(e))
                     .cloned()
-                    .unwrap_or_else(|| account::short_key(&e.signer()))
+                    .unwrap_or_else(|| account::short_key(&sp.device_of(e)))
             } else {
                 person(&core, sp, &at, &e.author())
             });

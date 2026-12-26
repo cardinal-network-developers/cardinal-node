@@ -23,14 +23,14 @@ pub const MASK_HARD: u64 = !0u64 << (64 - 18);
 pub const MASK_EASY: u64 = !0u64 << (64 - 14);
 
 /// The gear table: `gear[i]` is the first 8 bytes, little-endian, of
-/// `BLAKE3("cardinal 1 gear" || byte(i))`, for every byte value `i`.
+/// `BLAKE3("cardinal 2 gear" || byte(i))`, for every byte value `i`.
 pub fn gear() -> &'static [u64; 256] {
     static GEAR: OnceLock<[u64; 256]> = OnceLock::new();
     GEAR.get_or_init(|| {
         let mut t = [0u64; 256];
         for (i, slot) in t.iter_mut().enumerate() {
             let mut h = blake3::Hasher::new();
-            h.update(b"cardinal 1 gear");
+            h.update(b"cardinal 2 gear");
             h.update(&[i as u8]);
             let out = h.finalize();
             *slot = u64::from_le_bytes(out.as_bytes()[..8].try_into().unwrap());

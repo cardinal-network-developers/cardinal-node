@@ -31,6 +31,10 @@ pub enum Op {
         key: Sym,
         /// Its power.
         power: i64,
+        /// The algorithm field 7 names, for a device or admin key: `None`
+        /// for the base's, which every device has, and for a root, whose
+        /// algorithm is fixed (D183).
+        alg: Option<Sym>,
     },
     /// `remove_key`.
     Rem {
@@ -65,23 +69,41 @@ pub enum Op {
         /// The decision.
         decision: Sym,
     },
-    /// A guardian's `endorse` (not in the model; any power, no effect).
+    /// A guardian's `endorse` (the guardian persona's root, D186; no
+    /// effect).
     Endorse,
     /// `set_encryption_key`.
     Sek,
-    /// `wrap` (not in the model; admin or root, no effect).
+    /// `wrap` (admin or root; no effect).
     Wrap,
     /// `object` (advisory).
     Object,
     /// `set_protocol`: changes nothing these rules read, and needs admin
     /// power. There are no extensions (D104).
     Protocol,
+    /// `add_space_key` (D136): changes nothing these rules read; admin and
+    /// root keys may write it, and any key for itself. Alone in its entry.
+    SpaceKey {
+        /// The key it lists a space key for (field 1).
+        key: Sym,
+    },
     /// A malformed op (not in the model): no power may sign it.
     Invalid,
     /// `start`: genesis only.
     Start {
         /// The space this one succeeds, if it names one.
         succeeds: Option<Sym>,
+        /// Its cut: entries of the space it succeeds.
+        cut: Vec<Sym>,
+        /// Whether it is written as the model writes one: no old space and
+        /// no cut, or both (`("start",)` or `("start", OLD, CUT)`).
+        formed: bool,
+    },
+    /// The space suite a genesis names (protocol record field 3, D136):
+    /// genesis only, exactly once.
+    Suite {
+        /// The suite.
+        suite: Sym,
     },
     /// `add_member`.
     AddMember {
@@ -97,6 +119,8 @@ pub enum Op {
     Succeed {
         /// The successor.
         successor: Sym,
+        /// The new owner, where the space is handed on (field 5, D334).
+        new_owner: Option<Sym>,
     },
     /// `keep`.
     Keep {
@@ -104,6 +128,8 @@ pub enum Op {
         key: Sym,
         /// Entries listed.
         entries: Vec<Sym>,
+        /// The listed entries only, not what they build on (field 4, D338).
+        alone: bool,
     },
     /// Application data; writers and up.
     App,
@@ -125,8 +151,10 @@ impl Op {
             Op::Wrap => "wrap",
             Op::Object => "object",
             Op::Protocol => "protocol",
+            Op::SpaceKey { .. } => "spacekey",
             Op::Invalid => "invalid",
             Op::Start { .. } => "start",
+            Op::Suite { .. } => "suite",
             Op::AddMember { .. } => "add_member",
             Op::Leave => "leave",
             Op::Succeed { .. } => "succeed",
@@ -151,12 +179,13 @@ fn allowed(power: i64, name: &str) -> bool {
                 | "protocol"
                 | "wrap"
                 | "endorse"
+                | "spacekey"
         ),
+        // `endorse` and `confirm` only at root power (D186)
         2 => matches!(
             name,
-            "add" | "rem" | "sek" | "object" | "confirm" | "protocol" | "wrap" | "endorse"
+            "add" | "rem" | "sek" | "object" | "protocol" | "wrap" | "spacekey"
         ),
-        1 => matches!(name, "confirm" | "endorse"),
         _ => false,
     }
 }
@@ -195,12 +224,39 @@ pub struct Entry {
     pub head: Option<Sym>,
 }
 
-type CacheKey = (Sym, Vec<Sym>);
+type CacheKey = (Sym, Vec<Sym>, Option<Vec<Sym>>);
+
+/// The algorithms a device's software has, as the model names them
+/// (`algs` in `world.py`): `None` is a device that has every one named.
+/// The base's is had by every device, so an [`Op::Add`] whose `alg` is
+/// `None` is never of an algorithm it lacks.
+pub type Algs<'a> = Option<&'a BTreeSet<Sym>>;
+
+/// Whether a device with `algs` lacks the algorithm of the key `op` adds
+/// (`key_alg` in `world.py`): only a device or admin key names one.
+fn lacks(algs: Algs, op: &Op) -> bool {
+    match (algs, op) {
+        (
+            Some(has),
+            Op::Add {
+                power,
+                alg: Some(a),
+                ..
+            },
+        ) => *power < 3 && !has.contains(a),
+        _ => false,
+    }
+}
 
 /// A global set of entries across logs.
 pub struct World {
     symbols: Symbols,
     entries: HashMap<Sym, Entry>,
+    /// Entries whose protocol record names a base this software does not
+    /// know: a genesis's, or a `set_protocol`'s. The model itself has one
+    /// base; real logs mark these so that a guardian's log moved to another
+    /// base is held as of a confirmation ([`World::mark_unknown_base`]).
+    unknown_base: HashSet<Sym>,
     order: Vec<Sym>,
     none: Sym,
     cache: RefCell<HashMap<CacheKey, Rc<IdentityResult>>>,
@@ -226,6 +282,7 @@ impl World {
         World {
             symbols,
             entries: HashMap::new(),
+            unknown_base: HashSet::new(),
             order: Vec::new(),
             none,
             cache: RefCell::new(HashMap::new()),
@@ -257,6 +314,13 @@ impl World {
     /// The symbol standing for Python's `None`.
     pub fn none(&self) -> Sym {
         self.none
+    }
+
+    /// Marks entry `x` as one whose protocol record names a base this
+    /// software does not know (`evolution.md#a-base-a-device-does-not-know`).
+    /// Must be called before evaluation starts.
+    pub fn mark_unknown_base(&mut self, x: Sym) {
+        self.unknown_base.insert(x);
     }
 
     /// Adds an entry. Its parents, in the same log, and the decisions it
@@ -331,11 +395,17 @@ impl Default for World {
     }
 }
 
-/// Cross-log references: a confirmation names its decision.
+/// Cross-log references: a confirmation names its decision; a successor's
+/// genesis names the space it succeeds and its cut.
 fn refs(e: &Entry) -> impl Iterator<Item = Sym> + '_ {
-    e.ops.iter().filter_map(|op| match op {
-        Op::Confirm { decision } => Some(*decision),
-        _ => None,
+    e.ops.iter().flat_map(|op| match op {
+        Op::Confirm { decision } => vec![*decision],
+        Op::Start {
+            succeeds: Some(old),
+            cut,
+            ..
+        } => std::iter::once(*old).chain(cut.iter().copied()).collect(),
+        _ => Vec::new(),
     })
 }
 
@@ -476,7 +546,7 @@ fn graph_facts(
 
 /// The input facts of the `identity` program for log `ident` over `ids`
 /// (`identity_facts`), without `confirm_ok`.
-pub fn identity_facts(world: &World, ident: Sym, ids: &BTreeSet<Sym>) -> Facts {
+pub fn identity_facts(world: &World, ident: Sym, ids: &BTreeSet<Sym>, algs: Algs) -> Facts {
     let own: BTreeSet<Sym> = ids
         .iter()
         .copied()
@@ -511,9 +581,24 @@ pub fn identity_facts(world: &World, ident: Sym, ids: &BTreeSet<Sym>) -> Facts {
         "keeps",
         "bad_decision",
         "sek",
+        "unknown",
+        "unsigned",
         "confirm_ok",
+        "confirm_held",
     ] {
         f.declare(k);
+    }
+    // keys of an algorithm the device lacks, named by an add_key of this
+    // log (D211)
+    let mut unknown: HashSet<Sym> = HashSet::new();
+    for &x in &own {
+        for op in &world.entries[&x].ops {
+            if let Op::Add { key, .. } = op {
+                if lacks(algs, op) && unknown.insert(*key) {
+                    f.add("unknown", &[s(*key)]);
+                }
+            }
+        }
     }
     // keys each entry names: added, or a recovery's new root
     let names_of: HashMap<Sym, HashSet<Sym>> = own
@@ -533,22 +618,28 @@ pub fn identity_facts(world: &World, ident: Sym, ids: &BTreeSet<Sym>) -> Facts {
         .collect();
     for &x in &own {
         let e = &world.entries[&x];
-        f.add("signer", &[s(x), s(e.signer)]);
+        if unknown.contains(&e.signer) {
+            // a signature it cannot check
+            f.add("unsigned", &[s(x), s(e.signer)]);
+        } else {
+            f.add("signer", &[s(x), s(e.signer)]);
+        }
         let names: Vec<&str> = e.ops.iter().map(Op::name).collect();
         let named_before: HashSet<Sym> = anc[&x]
             .iter()
             .flat_map(|a| names_of[a].iter().copied())
             .collect();
-        let readd = e
-            .ops
-            .iter()
-            .any(|op| matches!(op, Op::Add { key, .. } if named_before.contains(key)));
+        // the device cannot check the proof of an earlier add_key of a key
+        // of an algorithm it lacks, so it never counts one as named again
+        let readd = e.ops.iter().any(|op| {
+            matches!(op, Op::Add { key, .. } if named_before.contains(key) && !unknown.contains(key))
+        });
         if readd {
             f.add("readd", &[s(x)]);
         }
         for op in &e.ops {
             match op {
-                Op::Add { key, power } => f.add("add", &[s(x), s(*key), Val::Int(*power)]),
+                Op::Add { key, power, .. } => f.add("add", &[s(x), s(*key), Val::Int(*power)]),
                 Op::Rem { key } => f.add("rem", &[s(x), s(*key)]),
                 Op::Policy {
                     changes,
@@ -571,7 +662,7 @@ pub fn identity_facts(world: &World, ident: Sym, ids: &BTreeSet<Sym>) -> Facts {
                         if changes.is_none() {
                             // genesis: its root controls
                             for o in &e.ops {
-                                if let Op::Add { key, power: 3 } = o {
+                                if let Op::Add { key, power: 3, .. } = o {
                                     f.add("ctrl", &[s(x), s(*key)]);
                                 }
                             }
@@ -635,8 +726,16 @@ pub fn identity_facts(world: &World, ident: Sym, ids: &BTreeSet<Sym>) -> Facts {
         // decisions are judged only as decisions, never as ordinary
         // entries; whether a removal targets a lower power is decided by
         // the rules
+        // add_space_key is alone in its entry (D136)
+        let lone = !names.contains(&"spacekey") || names.len() == 1;
         for p in 1..=3 {
-            let mut bad = decision || readd || names.iter().any(|n| !allowed(p, n));
+            let mut bad = decision
+                || readd
+                || !lone
+                || e.ops.iter().any(|op| {
+                    !allowed(p, op.name())
+                        && !matches!(op, Op::SpaceKey { key } if *key == e.signer)
+                });
             for op in &e.ops {
                 if let Op::Add { power, .. } = op {
                     if *power >= 3 || *power > p {
@@ -653,8 +752,9 @@ pub fn identity_facts(world: &World, ident: Sym, ids: &BTreeSet<Sym>) -> Facts {
 }
 
 /// `confirm_ok(G, D)`: a confirmation of D, judged in G's log as of its own
-/// causal past.
-fn confirm_facts(world: &World, ident: Sym, ids: &BTreeSet<Sym>, f: &mut Facts) {
+/// causal past; `confirm_held(G, D)`: one the device cannot judge, because
+/// it holds G's log unjudged as of the confirmation.
+fn confirm_facts(world: &World, ident: Sym, ids: &BTreeSet<Sym>, algs: Algs, f: &mut Facts) {
     let decisions: HashSet<Sym> = ids
         .iter()
         .copied()
@@ -669,8 +769,10 @@ fn confirm_facts(world: &World, ident: Sym, ids: &BTreeSet<Sym>, f: &mut Facts) 
             if let Op::Confirm { decision } = op {
                 if decisions.contains(decision) {
                     let past = world.closure([c]);
-                    let r = evaluate_identity(world, e.log, &past);
-                    if r.is_valid(c) && !r.frozen {
+                    let r = evaluate_identity_with(world, e.log, &past, algs);
+                    if r.unjudged || held_for_base(world, e.log, &past, &r) {
+                        f.add("confirm_held", &[s(e.log), s(*decision)]);
+                    } else if r.is_valid(c) && !r.frozen {
                         f.add("confirm_ok", &[s(e.log), s(*decision)]);
                     }
                 }
@@ -679,8 +781,27 @@ fn confirm_facts(world: &World, ident: Sym, ids: &BTreeSet<Sym>, f: &mut Facts) 
     }
 }
 
+/// Whether a device holds `log` unjudged over `past` for its base, as
+/// `held_base` in `log.rs` does a log of its own: a genesis, or an entry
+/// valid or in effect there, whose protocol record names a base this
+/// software does not know. This software knows one base, so two
+/// `set_protocol`s naming different bases always name one it does not
+/// know. A confirmation from such a log cannot be judged, and is
+/// `confirm_held` as for an algorithm the device lacks (D211): a
+/// confirmation counts only where the guardian's log can be judged
+/// (`identity.md#guardian-decisions`), and the guarded log is not judged
+/// in part (`evolution.md#a-base-a-device-does-not-know`).
+fn held_for_base(world: &World, log: Sym, past: &BTreeSet<Sym>, r: &IdentityResult) -> bool {
+    past.iter().any(|&x| {
+        let e = &world.entries[&x];
+        e.log == log
+            && world.unknown_base.contains(&x)
+            && (e.parents.is_empty() || r.is_valid(x) || r.has("in_effect", &[Val::Sym(x)]))
+    })
+}
+
 /// The relations an identity evaluation reports.
-pub const IDENTITY_RESULTS: [&str; 17] = [
+pub const IDENTITY_RESULTS: [&str; 19] = [
     "valid",
     "in_effect",
     "applied",
@@ -698,6 +819,8 @@ pub const IDENTITY_RESULTS: [&str; 17] = [
     "votes",
     "suspended",
     "kpow",
+    "cut",
+    "past_cut",
 ];
 
 /// The result of evaluating an identity log.
@@ -709,6 +832,9 @@ pub struct IdentityResult {
     pub frozen: bool,
     /// Whether the identity is contested.
     pub contested: bool,
+    /// Whether the device holds the log unjudged, relying on none of the
+    /// rest: a key of an algorithm it lacks could change the result (D211).
+    pub unjudged: bool,
 }
 
 impl IdentityResult {
@@ -739,18 +865,39 @@ impl IdentityResult {
 }
 
 /// Evaluates identity `ident` over the causally closed set `ids`
-/// (`evaluate_identity`).
+/// (`evaluate_identity`), as a device that has every algorithm.
 ///
 /// # Panics
 ///
 /// If an evaluation recurs, which hash links make impossible.
 pub fn evaluate_identity(world: &World, ident: Sym, ids: &BTreeSet<Sym>) -> Rc<IdentityResult> {
+    evaluate_identity_with(world, ident, ids, None)
+}
+
+/// Evaluates identity `ident` over the causally closed set `ids` as a
+/// device whose software has the algorithms `algs` (`evaluate_identity`
+/// with `algs`). With [`IdentityResult::unjudged`] the device holds the log
+/// and relies on none of the rest of the result.
+///
+/// # Panics
+///
+/// If an evaluation recurs, which hash links make impossible.
+pub fn evaluate_identity_with(
+    world: &World,
+    ident: Sym,
+    ids: &BTreeSet<Sym>,
+    algs: Algs,
+) -> Rc<IdentityResult> {
     let ids: BTreeSet<Sym> = ids
         .iter()
         .copied()
         .filter(|x| world.entries.contains_key(x))
         .collect();
-    let key: CacheKey = (ident, ids.iter().copied().collect());
+    let key: CacheKey = (
+        ident,
+        ids.iter().copied().collect(),
+        algs.map(|a| a.iter().copied().collect()),
+    );
     if let Some(r) = world.cache.borrow().get(&key) {
         return r.clone();
     }
@@ -760,14 +907,15 @@ pub fn evaluate_identity(world: &World, ident: Sym, ids: &BTreeSet<Sym>) -> Rc<I
         world.name(ident)
     );
     world.active.borrow_mut().push(key.clone());
-    let mut f = identity_facts(world, ident, &ids);
-    confirm_facts(world, ident, &ids, &mut f);
+    let mut f = identity_facts(world, ident, &ids, algs);
+    confirm_facts(world, ident, &ids, algs, &mut f);
     world.active.borrow_mut().pop();
     let rel = evaluate(identity_program(), &f, &world.symbols);
     let r = Rc::new(IdentityResult {
         rels: IDENTITY_RESULTS.iter().map(|&k| (k, rel.set(k))).collect(),
         frozen: rel.any("frozen"),
         contested: rel.any("contested"),
+        unjudged: rel.any("unjudged"),
     });
     world.cache.borrow_mut().insert(key, r.clone());
     r
@@ -808,24 +956,49 @@ pub fn genesis_shape(world: &World, e: &Entry) -> GenesisShape {
         .filter(|(m, _)| *m == author)
         .map(|(_, r)| *r)
         .collect();
-    let starts = e
+    let starts: Vec<&Op> = e
         .ops
         .iter()
         .filter(|op| matches!(op, Op::Start { .. }))
+        .collect();
+    // a successor's genesis names the old space and its cut together, and
+    // the cut is entries of the old space (fields 3, 4, 6 and 8 all or none)
+    let cut_ok = starts.iter().all(|op| match op {
+        Op::Start {
+            succeeds,
+            cut,
+            formed,
+        } => {
+            *formed
+                && succeeds.is_none_or(|old| {
+                    cut.iter()
+                        .all(|c| world.entries.get(c).is_some_and(|ce| ce.log == old))
+                })
+        }
+        _ => true,
+    });
+    let suites = e
+        .ops
+        .iter()
+        .filter(|op| matches!(op, Op::Suite { .. }))
         .count();
-    let ok = starts == 1
+    let ok = starts.len() == 1
+        && cut_ok
+        && suites == 1
         && !mine.is_empty()
         && owners.iter().all(|m| *m == author)
         && named.iter().filter(|(_, r)| *r == 3).count() <= 1
         && named.iter().all(|(_, r)| (0..=3).contains(r))
         && (owner.is_some() || named.iter().all(|(_, r)| *r < 2))
         && {
-            // besides `start` and `add_member`, only what the highest role it
-            // gives its author may perform; never a `succeed`
+            // besides `start`, `suite` and `add_member`, only what the
+            // highest role it gives its author may perform; never a `succeed`
             let top = mine.iter().copied().max().expect("its author is named");
             e.ops.iter().all(|op| {
-                matches!(op, Op::Start { .. } | Op::AddMember { .. })
-                    || (!matches!(op, Op::Succeed { .. }) && role_allows(top, op.name()))
+                matches!(
+                    op,
+                    Op::Start { .. } | Op::AddMember { .. } | Op::Suite { .. }
+                ) || (!matches!(op, Op::Succeed { .. }) && role_allows(top, op.name()))
             })
         };
     let mut first: Vec<Sym> = named.iter().map(|(m, _)| *m).collect();
@@ -838,8 +1011,28 @@ pub fn genesis_shape(world: &World, e: &Entry) -> GenesisShape {
     }
 }
 
+/// The space suite a genesis names (`genesis_suite`), if it names one.
+pub fn genesis_suite(e: &Entry) -> Option<Sym> {
+    e.ops.iter().find_map(|op| match op {
+        Op::Suite { suite } => Some(*suite),
+        _ => None,
+    })
+}
+
+/// The space a genesis succeeds, and its cut (`genesis_old`).
+pub fn genesis_old(e: &Entry) -> Option<(Sym, &[Sym])> {
+    e.ops.iter().find_map(|op| match op {
+        Op::Start {
+            succeeds: Some(old),
+            cut,
+            ..
+        } => Some((*old, cut.as_slice())),
+        _ => None,
+    })
+}
+
 /// The input facts of the `space` program (`space_facts`), without the
-/// facts from identity logs.
+/// facts from identity logs and from other spaces.
 pub fn space_facts(world: &World, space: Sym, ids: &BTreeSet<Sym>) -> (Facts, BTreeSet<Sym>) {
     let own: BTreeSet<Sym> = ids
         .iter()
@@ -855,15 +1048,20 @@ pub fn space_facts(world: &World, space: Sym, ids: &BTreeSet<Sym>) -> (Facts, BT
         "adds",
         "s_names",
         "s_keep",
-        "s_structural",
+        "s_keep_alone",
+        "s_handon",
         "s_badops",
         "s_badgenesis",
         "decider",
+        "s_suite",
     ] {
         f.declare(k);
     }
     if own.contains(&space) {
         let shape = genesis_shape(world, &world.entries[&space]);
+        if let Some(q) = genesis_suite(&world.entries[&space]) {
+            f.add("s_suite", &[s(q)]);
+        }
         // only the owner names a successor: a space with no owner never
         // ends (D106)
         if let Some(o) = shape.owner {
@@ -883,16 +1081,24 @@ pub fn space_facts(world: &World, space: Sym, ids: &BTreeSet<Sym>) -> (Facts, BT
                 Op::AddMember { member, role } => {
                     f.add("adds", &[s(x), s(*member), Val::Int(*role)])
                 }
-                Op::Succeed { successor } => {
+                // a hand-on says so itself (field 5)
+                Op::Succeed {
+                    successor,
+                    new_owner,
+                } => {
                     f.add("s_names", &[s(x), s(*successor)]);
-                    f.add("s_structural", &[s(x)]);
+                    if new_owner.is_some() {
+                        f.add("s_handon", &[s(x)]);
+                    }
                 }
-                Op::Start { succeeds: Some(_) } if e.parents.is_empty() => {
-                    f.add("s_structural", &[s(x)]);
-                }
-                Op::Keep { key, entries } => {
+                Op::Keep {
+                    key,
+                    entries,
+                    alone,
+                } => {
+                    let fact = if *alone { "s_keep_alone" } else { "s_keep" };
                     for t in entries {
-                        f.add("s_keep", &[s(x), s(*key), s(*t)]);
+                        f.add(fact, &[s(x), s(*key), s(*t)]);
                     }
                 }
                 _ => {}
@@ -922,7 +1128,7 @@ pub fn space_facts(world: &World, space: Sym, ids: &BTreeSet<Sym>) -> (Facts, BT
 }
 
 /// The relations a space evaluation reports.
-pub const SPACE_RESULTS: [&str; 7] = [
+pub const SPACE_RESULTS: [&str; 11] = [
     "valid",
     "member",
     "author_ok",
@@ -930,6 +1136,10 @@ pub const SPACE_RESULTS: [&str; 7] = [
     "closed",
     "candidate",
     "successor",
+    "root",
+    "move",
+    "ordinary",
+    "leads_to",
 ];
 
 /// The result of evaluating a space.
@@ -937,6 +1147,40 @@ pub const SPACE_RESULTS: [&str; 7] = [
 pub struct SpaceResult {
     /// Each relation of [`SPACE_RESULTS`].
     pub rels: BTreeMap<&'static str, HashSet<Box<[Val]>>>,
+    /// `leads`: a suite move descends from this space, by successions a
+    /// device follows on its own.
+    pub leads: bool,
+}
+
+/// What a verifier knows of space suites (`REPLACES` and `KNOWN` in
+/// `world.py`), by name, and whether the rules of suite moves apply.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Suites {
+    /// For each suite, the suites its document lists as replaced.
+    pub replaces: Vec<(String, Vec<String>)>,
+    /// The suites the verifier's software has.
+    pub known: BTreeSet<String>,
+    /// With `false`, nothing is learned of the spaces that succeed this
+    /// one, and the rules are exactly those before M1-M4 (`moves`).
+    pub moves: bool,
+}
+
+impl Suites {
+    /// The model's: suites 1, 2 and 3 known, each replacing those before
+    /// it, and a forger's document X, which no software has, listing 1.
+    pub fn model() -> Suites {
+        let v = |x: &[&str]| x.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        Suites {
+            replaces: vec![
+                ("1".into(), v(&[])),
+                ("2".into(), v(&["1"])),
+                ("3".into(), v(&["1", "2"])),
+                ("X".into(), v(&["1"])),
+            ],
+            known: ["1", "2", "3"].iter().map(|s| s.to_string()).collect(),
+            moves: true,
+        }
+    }
 }
 
 impl SpaceResult {
@@ -956,18 +1200,98 @@ impl SpaceResult {
     }
 }
 
-/// Evaluates space `space` over the closure of `ids` (`evaluate_space`).
-///
-/// Whether an author is frozen is not asked: a frozen member's entries are
-/// judged like anyone's.
+/// Evaluates space `space` over the closure of `ids` (`evaluate_space`),
+/// with the model's suites ([`Suites::model`]).
 pub fn evaluate_space(world: &World, space: Sym, ids: &BTreeSet<Sym>) -> SpaceResult {
+    evaluate_space_with(world, space, ids, &Suites::model())
+}
+
+/// Evaluates space `space` over the closure of `ids`, as a device whose
+/// software knows `suites` (`evaluate_space`).
+///
+/// Whether an author is contested or frozen enters only through the cut
+/// (D146): `id_past_cut`. The spaces whose genesis names this one are
+/// evaluated over all their entries in `world`, to learn whether each is a
+/// suite move and whether a move descends from it (D190); each names the
+/// one before it by a hash, so the recursion ends.
+///
+/// # Panics
+///
+/// If an evaluation recurs, which hash links make impossible.
+pub fn evaluate_space_with(
+    world: &World,
+    space: Sym,
+    ids: &BTreeSet<Sym>,
+    suites: &Suites,
+) -> SpaceResult {
     let ids = world.closure(ids.iter().copied());
     let (mut f, own) = space_facts(world, space, &ids);
+    for k in ["replaces", "known", "succ_genesis", "succ_owner", "s_leads"] {
+        f.declare(k);
+    }
+    for (q2, qs) in &suites.replaces {
+        let Some(q2) = world.get_sym(q2) else {
+            continue;
+        };
+        for q1 in qs {
+            if let Some(q1) = world.get_sym(q1) {
+                f.add("replaces", &[s(q2), s(q1)]);
+            }
+        }
+    }
+    for q in &suites.known {
+        if let Some(q) = world.get_sym(q) {
+            f.add("known", &[s(q)]);
+        }
+    }
+    if suites.moves {
+        let key: CacheKey = (space, vec![u32::MAX], None);
+        assert!(
+            !world.active.borrow().contains(&key),
+            "space evaluation of {} recurs",
+            world.name(space)
+        );
+        world.active.borrow_mut().push(key);
+        let mut later: Vec<Sym> = world
+            .order
+            .iter()
+            .copied()
+            .filter(|t| {
+                let e = &world.entries[t];
+                e.log == *t && genesis_old(e).is_some_and(|(old, _)| old == space)
+            })
+            .collect();
+        later.sort_by(|a, b| world.name(*a).cmp(world.name(*b)));
+        for t in later {
+            let e = &world.entries[&t];
+            let rt = evaluate_space_with(world, t, &world.log_ids(t), suites);
+            if rt.unary("root").contains(&t) {
+                if let Some(q) = genesis_suite(e) {
+                    f.add(
+                        "succ_genesis",
+                        &[s(t), s(e.author.unwrap_or(world.none)), s(q)],
+                    );
+                }
+                if let Some(o) = genesis_shape(world, e).owner {
+                    f.add("succ_owner", &[s(t), s(o)]);
+                }
+            }
+            if rt.leads {
+                f.add("s_leads", &[s(t)]);
+            }
+        }
+        world.active.borrow_mut().pop();
+    }
     let authors: BTreeSet<Sym> = own
         .iter()
         .map(|x| world.entries[x].author.unwrap_or(world.none))
         .collect();
-    for k in ["id_effective_at", "id_removed", "id_removed_at"] {
+    for k in [
+        "id_effective_at",
+        "id_removed",
+        "id_removed_at",
+        "id_past_cut",
+    ] {
         f.declare(k);
     }
     let everything = world.all();
@@ -984,9 +1308,13 @@ pub fn evaluate_space(world: &World, space: Sym, ids: &BTreeSet<Sym>) -> SpaceRe
         for t in r.rel("removed_at") {
             f.add("id_removed_at", &[s(a), t[0], t[1]]);
         }
+        for t in r.rel("past_cut") {
+            f.add("id_past_cut", &[s(a), t[0]]);
+        }
     }
     let rel = evaluate(space_program(), &f, &world.symbols);
     SpaceResult {
         rels: SPACE_RESULTS.iter().map(|&k| (k, rel.set(k))).collect(),
+        leads: rel.any("leads"),
     }
 }

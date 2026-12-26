@@ -16,13 +16,12 @@
 //! # What is implemented
 //!
 //! - Packets exactly as `link.md` lays them out: initiation (1216 bytes),
-//!   response (1180), data (32–1200, see below), relayed header; random
-//!   32-bit indexes; `mac1`, and `mac2` as 16 zero bytes (D103: no cookie
-//!   replies; a handshake packet with anything else there is dropped).
+//!   response (1164), data (32–1224, D135), relayed header; random
+//!   32-bit indexes; `mac1` (D103: no cookie replies).
 //! - The handshake key schedule (Noise IK with ML-KEM-768 and an optional
 //!   secret), the masked secret hint, the zero-ciphertext invitation case,
-//!   and the confirmed-counter rule (a counter is confirmed only by the
-//!   first authenticated data packet).
+//!   the proof that ends an initiation, before which nothing is answered,
+//!   and the counter taken with it (D336).
 //! - Transport keys, ChaCha20-Poly1305 data packets with the 16-byte header
 //!   as associated data, a 4096-counter replay window updated only after
 //!   authentication, key phases (the previous phase accepted for 5 s).
@@ -31,8 +30,10 @@
 //! - Frames 1–14, streams with per-stream and per-session flow control,
 //!   datagram channels, priority classes (real-time first, then
 //!   interactive, then background, in scheduling order), acknowledgements,
-//!   path challenge/response and roaming, observed address, keepalive and
-//!   idle timeout, simultaneous-session resolution.
+//!   path challenge/response and roaming, several validated paths per
+//!   session with traffic on the lowest round trip
+//!   ([`Endpoint::add_path`]), observed address, keepalive and idle
+//!   timeout, simultaneous-session resolution.
 //! - Carriers: TCP (length-prefixed packets, `link.md#carriers`) and UDP,
 //!   and streams another carrier opened ([`Endpoint::attach`]), such as a
 //!   Bluetooth L2CAP channel.
@@ -55,6 +56,7 @@ mod endpoint;
 pub mod frame;
 pub mod handshake;
 mod keys;
+pub mod line1;
 pub mod packet;
 mod session;
 #[cfg(test)]
@@ -62,7 +64,7 @@ mod vectors;
 
 pub use carrier::{CarrierKind, CarrierStream};
 pub use conn::{
-    Admission, CloseReason, Role, SessionConfig, SessionStats, SESSION_WINDOW, STREAM_WINDOW,
+    reset, Admission, CloseReason, Role, SessionConfig, SessionStats, SESSION_WINDOW, STREAM_WINDOW,
 };
 pub use directory::{ExpectedPeer, LocalIdentity, MemoryDirectory, PeerDirectory, PeerIdentity};
 pub use endpoint::{Attached, Bind, Endpoint, EndpointConfig, EndpointEvent, SecretEntry, Target};
@@ -79,6 +81,8 @@ pub enum LinkError {
     Closed(CloseReason),
     /// The session is not established yet.
     NotEstablished,
+    /// This side has as many streams open in the session as it may.
+    TooManyStreams,
     /// A datagram larger than [`MAX_DATAGRAM_PAYLOAD`].
     TooLarge,
     /// No answer in time (strangers get none).
@@ -96,6 +100,7 @@ impl std::fmt::Display for LinkError {
         match self {
             LinkError::Closed(r) => write!(f, "session closed: {r}"),
             LinkError::NotEstablished => f.write_str("session not established"),
+            LinkError::TooManyStreams => f.write_str("too many streams open in the session"),
             LinkError::TooLarge => f.write_str("datagram too large"),
             LinkError::Timeout => f.write_str("timed out"),
             LinkError::Rejected => f.write_str("handshake rejected"),

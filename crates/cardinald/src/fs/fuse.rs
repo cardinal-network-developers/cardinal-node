@@ -10,9 +10,10 @@ use std::sync::{Arc, Mutex};
 use cardinal_space::SpaceId;
 use fuser::MountOption;
 
+use super::bare::Bare;
 use super::commit;
 use super::onefs::{self, OneFs, Part, Parts};
-use super::tree::{Inval, Snapshot, Tree};
+use super::tree::{lock, Inval, Snapshot, Tree};
 use crate::daemon::Daemon;
 
 /// The one folder, mounted (`fs/onefs.rs`).
@@ -26,15 +27,11 @@ pub struct Mounted {
     pub path: PathBuf,
 }
 
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
-}
-
 impl Mounted {
     /// Commits what is pending now in every space shown (for `cardinal
     /// flush` and shutdown).
     pub fn flush(&self) -> anyhow::Result<usize> {
-        let parts: Vec<(Arc<Mutex<Tree>>, SpaceId)> = lock(&self.parts)
+        let parts: Vec<(Arc<Mutex<Tree>>, SpaceId)> = onefs::lock(&self.parts)
             .parts
             .values()
             .map(|p| (p.tree.clone(), p.space))
@@ -46,38 +43,46 @@ impl Mounted {
         Ok(n)
     }
 
-    /// Commits pending changes and unmounts.
-    pub fn unmount(mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        let schedulers: Vec<_> = {
-            let mut g = lock(&self.parts);
-            g.parts
-                .values_mut()
-                .filter_map(|p| {
-                    p.stop.store(true, Ordering::Relaxed);
-                    p.scheduler.take()
-                })
-                .collect()
-        };
-        for h in schedulers {
-            let _ = h.join();
-        }
-        // let files still open settle
-        for p in lock(&self.parts).parts.values() {
+    /// [`Self::flush`], with the files still being written too: for a person
+    /// who says "now". A program's close reaches the folder a moment after
+    /// the program goes on, so what it just wrote may still look open.
+    pub fn flush_now(&self) -> anyhow::Result<usize> {
+        for p in onefs::lock(&self.parts).parts.values() {
             let mut t = lock(&p.tree);
             for i in t.inodes.values_mut() {
                 i.last_write = None;
             }
         }
-        if let Err(e) = self.flush() {
+        self.flush()
+    }
+
+    /// Commits pending changes and unmounts.
+    pub fn unmount(mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        let schedulers: Vec<_> = {
+            let mut g = onefs::lock(&self.parts);
+            g.parts.values_mut().filter_map(Part::stop).collect()
+        };
+        for h in schedulers {
+            let _ = h.join();
+        }
+        if let Err(e) = self.flush_now() {
             tracing::error!("could not save the last changes: {e:#}");
         }
         // What is still not committed is kept for the next start, as a
-        // disk keeps what was written before an unmount.
-        for p in lock(&self.parts).parts.values() {
-            if let Err(e) = lock(&p.tree).journal_all_dirty() {
-                tracing::error!("could not keep the last changes for the next start: {e:#}");
+        // disk keeps what was written before an unmount. From here nothing
+        // more is taken.
+        let trees: Vec<Arc<Mutex<Tree>>> = {
+            let g = onefs::lock(&self.parts);
+            g.parts.values().map(|p| p.tree.clone()).collect()
+        };
+        for tree in trees {
+            commit::keep_waiting(&tree, true);
+            let mut t = lock(&tree);
+            if let Err(e) = t.say_places() {
+                tracing::warn!("cannot note where files not saved yet belong: {e}");
             }
+            t.close();
         }
         drop(self.session.take());
         tracing::info!("unmounted {}", self.path.display());
@@ -85,13 +90,13 @@ impl Mounted {
 
     /// The tree of the person's own files.
     pub fn tree(&self) -> Arc<Mutex<Tree>> {
-        lock(&self.parts).parts[&0].tree.clone()
+        onefs::lock(&self.parts).parts[&0].tree.clone()
     }
 
     /// How many changes are not saved because an entry was not accepted:
     /// what is kept on this device and waits, and what was undone.
     pub fn refused_count(&self) -> usize {
-        let parts = lock(&self.parts);
+        let parts = onefs::lock(&self.parts);
         let each = parts.parts.values().map(|p| lock(&p.tree).refused_count());
         each.sum()
     }
@@ -99,14 +104,21 @@ impl Mounted {
     /// How many of those were deletions or choices between two versions,
     /// which are undone: nothing of them is kept.
     pub fn undone_count(&self) -> usize {
-        let parts = lock(&self.parts);
+        let parts = onefs::lock(&self.parts);
         let each = parts.parts.values().map(|p| lock(&p.tree).undone);
+        each.sum()
+    }
+
+    /// How many files that a crash left were set aside at this start.
+    pub fn recovered_count(&self) -> usize {
+        let parts = onefs::lock(&self.parts);
+        let each = parts.parts.values().map(|p| lock(&p.tree).recovered);
         each.sum()
     }
 
     /// Whether any space shown has changes not yet committed.
     pub fn has_pending(&self) -> bool {
-        lock(&self.parts)
+        onefs::lock(&self.parts)
             .parts
             .values()
             .any(|p| lock(&p.tree).has_pending())
@@ -141,6 +153,19 @@ fn unmount_stale(path: &Path) {
     }
 }
 
+/// What a folder holds, by the first few names, or `None` if nothing.
+fn what_is_in(path: &Path) -> std::io::Result<Option<String>> {
+    let entries = std::fs::read_dir(path)?.collect::<Result<Vec<_>, _>>()?;
+    let mut names: Vec<_> = entries.iter().map(|e| e.file_name()).collect();
+    names.sort();
+    let shown: Vec<_> = names.iter().take(3).map(|n| format!("{n:?}")).collect();
+    let more = match names.len() - shown.len() {
+        0 => String::new(),
+        n => format!(" and {n} more"),
+    };
+    Ok((!shown.is_empty()).then(|| shown.join(", ") + &more))
+}
+
 /// Brings the tree up to date with the space and tells the kernel.
 pub fn refresh(
     d: &Daemon,
@@ -156,11 +181,12 @@ pub fn refresh(
         let Some(sp) = h.space.as_ref() else {
             return;
         };
-        let mut t = tree.lock().unwrap_or_else(|e| e.into_inner());
+        let mut t = lock(tree);
         // what the committer applied
         let mut invals = std::mem::take(&mut t.pending_inval);
-        if t.applied_version != h.version {
-            let snap = Snapshot::take_as(sp, h.version, &core.device_names(), core.me());
+        let names = core.device_names();
+        if t.applied_version != h.version || t.applied_names != names {
+            let snap = Snapshot::take_as(sp, h.version, &names, core.me());
             invals.extend(t.apply(&snap));
             // A `.cardinalignore` that changed elsewhere may no longer name
             // what is local here.
@@ -186,13 +212,17 @@ pub fn mount(d: Arc<Daemon>, space: SpaceId, path: &Path) -> anyhow::Result<Moun
     available().map_err(|e| anyhow::anyhow!(e))?;
     unmount_stale(path);
     std::fs::create_dir_all(path)?;
-    if std::fs::read_dir(path)?.next().is_some() {
+    if let Some(held) = what_is_in(path)? {
         anyhow::bail!(
-            "{} is not empty. Move its contents away, or choose another folder with \
-             `cardinal mount <folder>`.",
+            "{} holds something that is not in Cardinal: {held}. Move it somewhere else, or \
+             choose another folder for your files.",
             path.display()
         );
     }
+    let bare = Bare::open(path)?;
+    // from before the space is read: a change that arrives while mounting is
+    // shown too, not only once something else changes
+    let mut changed = d.changed.subscribe();
     let parts = Arc::new(Mutex::new(Parts::new(Part::open(&d, 0, space, None))));
     onefs::update(&d, &parts);
     let fs = OneFs::new(d.clone(), parts.clone());
@@ -204,8 +234,20 @@ pub fn mount(d: Arc<Daemon>, space: SpaceId, path: &Path) -> anyhow::Result<Moun
         MountOption::NoSuid,
         MountOption::RW,
     ];
-    let session =
-        fuser::Session::new(fs, path, &opts).map_err(|e| anyhow::anyhow!("mount failed: {e}"))?;
+    let session = match fuser::Session::new(fs, path, &opts) {
+        Ok(session) => session,
+        Err(e) => {
+            bare.leave();
+            anyhow::bail!("mount failed: {e}");
+        }
+    };
+    if let Err(e) = bare.close(&d.paths) {
+        tracing::warn!(
+            "{} cannot be made read-only for while your files are not shown there: {e}. What a \
+             program saves in it then stays on this computer, and is in the way of showing them",
+            path.display()
+        );
+    }
     let notifier = session.notifier();
     let bg = session.spawn()?;
     let stop = Arc::new(AtomicBool::new(false));
@@ -213,7 +255,6 @@ pub fn mount(d: Arc<Daemon>, space: SpaceId, path: &Path) -> anyhow::Result<Moun
     // relationships as they come and change.
     {
         let (d2, parts2, stop2) = (d.clone(), parts.clone(), stop.clone());
-        let mut changed = d.changed.subscribe();
         d.rt.spawn(async move {
             let notifier = Arc::new(notifier);
             loop {
@@ -223,7 +264,7 @@ pub fn mount(d: Arc<Daemon>, space: SpaceId, path: &Path) -> anyhow::Result<Moun
                 let (d3, p3, n3) = (d2.clone(), parts2.clone(), notifier.clone());
                 let _ = tokio::task::spawn_blocking(move || {
                     let invals = onefs::update(&d3, &p3);
-                    let each: Vec<(Arc<Mutex<Tree>>, SpaceId)> = lock(&p3)
+                    let each: Vec<(Arc<Mutex<Tree>>, SpaceId)> = onefs::lock(&p3)
                         .parts
                         .values()
                         .map(|p| (p.tree.clone(), p.space))

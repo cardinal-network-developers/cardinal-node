@@ -25,6 +25,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::watch;
 
 use crate::api;
+use crate::callkeys::{self, Consider, Keyring, OwnKeys, Statement};
 use crate::contacts;
 use crate::daemon::{Daemon, PeerKind};
 use crate::mesh::{self, Frame, LinkId, Tree, Voice, Word};
@@ -80,14 +81,35 @@ const PROBE_FOR: Duration = Duration::from_secs(8);
 const ANSWER_AGAIN: Duration = Duration::from_secs(5);
 
 /// The longest signal: a kind, a space, a call, a number and an identity.
+/// So too the longest message on the `ephemeral` service from a contact's
+/// device (D180, `spaces.md#ephemeral-messages`).
 pub const MAX_SIGNAL: usize = 192;
+/// The longest message on the `ephemeral` service from one of this
+/// person's own devices (D180); a longer one is malformed.
+pub const MAX_OWN_EPHEMERAL: usize = 64 * 1024;
+
+/// The longest message on the `ephemeral` service this device reads from a
+/// contact's device before it looks at it: a call key statement's `key`
+/// (`calls.md#call-keys`); every other signal is held to
+/// [`most_ephemeral`] once read.
+pub const MOST_READ_FROM_A_CONTACT: usize = callkeys::MOST_KEY_SIGNAL;
+
+/// The longest message on the `ephemeral` service this device takes from
+/// a device of this person's own, or from a contact's (D180), but a `key`.
+pub fn most_ephemeral(own: bool) -> usize {
+    if own {
+        MAX_OWN_EPHEMERAL
+    } else {
+        MAX_SIGNAL
+    }
+}
 /// How long a call rings before it stops.
 const RINGS_FOR: Duration = Duration::from_secs(45);
 
-/// [`RINGS_FOR`], or `CARDINAL_TEST_RINGS_SECS` in tests: so a test can
+/// [`RINGS_FOR`], or `CARDINAL2_TEST_RINGS_SECS` in tests: so a test can
 /// have a rung device run out of time before its caller does.
 fn rings_for() -> Duration {
-    std::env::var("CARDINAL_TEST_RINGS_SECS")
+    std::env::var("CARDINAL2_TEST_RINGS_SECS")
         .ok()
         .and_then(|s| s.parse().ok())
         .map_or(RINGS_FOR, Duration::from_secs)
@@ -109,11 +131,26 @@ const DECLINED_ELSEWHERE: u64 = 2;
 /// it was busy (on another call, or rung too often), not that its person
 /// said no: their other devices' ringing then ends as unanswered.
 const BUSY: u64 = 3;
+/// `3:` 4: this device takes none of the formats the ring offered, and
+/// cannot take the call (D180, `calls.md#formats`): the caller says so,
+/// and the person's other devices go on ringing.
+const CANNOT_TAKE: u64 = 4;
+
+/// The formats this software takes on a call between two people.
+fn known_formats() -> [Format; 2] {
+    [voice(), video()]
+}
+
+/// Whether a ring that names `offered` offers nothing this device takes.
+/// One that names none offers voice, as software from before formats.
+fn takes_none(offered: Option<&[Format]>) -> bool {
+    offered.is_some_and(|o| taking(o, Some(&known_formats())).is_empty())
+}
 
 /// A `3:` that is not a number: none of the numbers any signal names.
 const NOT_A_NUMBER: u64 = u64::MAX;
 /// On a `ring` in a group, `3:` 1: for the devices it is sent to and nobody
-/// else, never passed on (`profiles.md#calls-guidance`, Ringing some).
+/// else, never passed on (`calls.md#ringing-some`).
 const FOR_SOME: u64 = 1;
 
 /// What a `ring` in a group is, by its `3:`: `Some(false)` one for the
@@ -161,6 +198,41 @@ fn may_ring(d: &Daemon, who: &[u8; 32]) -> bool {
     true
 }
 
+/// The calls between two people and in groups that this device was told had
+/// ended, by who said so, with the `end`'s field 3 and when: the last 64.
+/// Every signal goes on a stream of its own, so an `end` can come before the
+/// `ring` it is about; such a ring rings nothing.
+pub type Ended = std::collections::VecDeque<([u8; 32], [u8; 16], Option<u64>, Instant)>;
+
+/// Notes that `who` said call `id` has ended. Taken, as [`had_ended`] is,
+/// under the lock on the call, so that no ring falls between the two.
+fn note_ended(d: &Daemon, who: &[u8; 32], id: &[u8; 16], why: Option<u64>) {
+    let mut ended = d.ended_calls.lock().unwrap_or_else(|e| e.into_inner());
+    ended.push_back((*who, *id, why, Instant::now()));
+    if ended.len() > 64 {
+        ended.pop_front();
+    }
+}
+
+/// How `who` said call `id` ended, if they did for as long as a call rings.
+fn had_ended(d: &Daemon, who: &[u8; 32], id: &[u8; 16]) -> Option<Ending> {
+    let ended = d.ended_calls.lock().unwrap_or_else(|e| e.into_inner());
+    ended
+        .iter()
+        .rev()
+        .find(|(w, i, _, at)| w == who && i == id && at.elapsed() < RINGS_FOR)
+        .map(|(_, _, why, _)| unanswered(*why))
+}
+
+/// How a call ringing here ended, by the field 3 of its caller's `end`.
+fn unanswered(why: Option<u64>) -> Ending {
+    match why {
+        Some(ANSWERED_ELSEWHERE) => Ending::AnsweredElsewhere,
+        Some(DECLINED_ELSEWHERE) => Ending::DeclinedElsewhere,
+        _ => Ending::Missed,
+    }
+}
+
 /// Where a call stands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Standing {
@@ -195,6 +267,12 @@ pub enum Ending {
     Busy,
     /// This person called, and hung up before anyone answered.
     Cancelled,
+    /// Someone called, and this software cannot take the call: it takes
+    /// none of the formats offered (D180).
+    CannotTake,
+    /// This person called, nobody answered, and a device that was rung
+    /// said it cannot take the call (D180).
+    TheyCannotTake,
 }
 
 impl Ending {
@@ -209,6 +287,8 @@ impl Ending {
             Ending::TheyDeclined => "they_declined",
             Ending::Busy => "busy",
             Ending::Cancelled => "cancelled",
+            Ending::CannotTake => "cannot_take",
+            Ending::TheyCannotTake => "they_cannot_take",
         }
     }
 }
@@ -249,6 +329,9 @@ pub struct Call {
     /// In a group, who rang this device: known only once a `ring` for the
     /// call came from one of the caller's own devices.
     caller: Option<[u8; 32]>,
+    /// Calling: a device rung said it cannot take the call (D180). The
+    /// others go on ringing; unanswered, the call ends saying so.
+    cannot_take: bool,
 }
 
 impl Call {
@@ -278,6 +361,7 @@ impl Call {
             camera: false,
             their_camera: None,
             caller: None,
+            cannot_take: false,
         }
     }
 
@@ -318,6 +402,12 @@ fn finished(d: &Daemon, call: &Call, how: Ending) {
     d.bump();
 }
 
+/// Whether the last call that ended here is `id`.
+fn last_ended(d: &Daemon, id: &[u8; 16]) -> bool {
+    let ended = d.call_ended.lock().unwrap_or_else(|e| e.into_inner());
+    ended.as_ref().is_some_and(|e| e.id == *id)
+}
+
 /// How a call that was ringing here ends when it gives way to one this
 /// person makes, or the like: unanswered, so missed.
 fn gave_way(call: &Call) -> Ending {
@@ -335,6 +425,9 @@ pub struct Group {
     /// The session of each link, and which time it was linked, so that a
     /// link's task that outlived it touches nothing.
     sessions: HashMap<LinkId, (Session, u64)>,
+    /// The voice of the device at the other end of each link, by its space
+    /// key as its log names it here, read when the link was made.
+    link_voices: HashMap<LinkId, Voice>,
     linked: u64,
     /// The signing keys of the group's devices, by voice, and when read.
     keys: HashMap<Voice, [u8; 32]>,
@@ -348,7 +441,7 @@ pub struct Group {
     waiting: bool,
     /// The devices this one rang for the call, by their link key, each
     /// with the session it was rung on: told when its person gives up
-    /// (`profiles.md#calls-guidance`, A caller who gives up).
+    /// (`calls.md#a-caller-who-gives-up`).
     rang: HashMap<[u8; 32], Session>,
     /// When each session was last asked to link, by handshake.
     asked: HashMap<[u8; 32], Instant>,
@@ -371,6 +464,10 @@ pub struct Group {
     picture_next: [u32; 2],
     /// The sizes its window was last told are asked of it.
     wanted: Option<Want>,
+    /// In a space whose suite signs frames with call keys
+    /// (`calls.md#call-keys`): the keys held, this device's own, and the
+    /// statements kept for a listing not held yet. `None` in space suite 1.
+    call_keys: Option<CallKeys>,
     /// Frames that came on its links, and how many of them were new.
     frames_in: u64,
     frames_new: u64,
@@ -689,7 +786,7 @@ pub async fn start(
     let contact = contacts::listed_ref(d, who)?;
     let mut theirs = d.sessions_of(&contact.identity);
     // A session that looks open may be one left on a network their device
-    // has since left (`profiles.md#calls-guidance`): each is asked for an
+    // has since left (`calls.md#ringing`): each is asked for an
     // answer, and one that gives none is looked past.
     let asked = Instant::now();
     for s in &theirs {
@@ -787,7 +884,7 @@ async fn ring_where_found(
 /// `group-join` does, with `reach` their answer about their hosts, and only
 /// with `join` true, their word that answering joins it: consent to join is
 /// said, not implied. Every condition that let the call ring there is
-/// looked at again first (`profiles.md#calls-guidance`, "Someone only
+/// looked at again first (`calls.md#someone-only-offered-the-group`, "Someone only
 /// offered the group"); where any no longer holds, or the group cannot be
 /// joined, as when the answer about hosts is needed and not given, nothing
 /// is written and nothing is joined. `reach` and `join` are refused for a
@@ -823,7 +920,7 @@ pub async fn answer(
         if crate::groups::only_offered(d, &space) {
             anyhow::ensure!(
                 join_too == Some(true),
-                "answering this call adds you to {name}: say so with `join`. Nothing was \
+                "answering this call adds you to {name}: say that you join it too. Nothing was \
                  written, and the call goes on ringing"
             );
             let still =
@@ -951,6 +1048,7 @@ async fn end_call(d: &Arc<Daemon>, may_carry: bool, timed_out: bool) -> anyhow::
     let how = match (call.standing, timed_out) {
         (Standing::Ringing, true) => Ending::Missed,
         (Standing::Ringing, false) => Ending::Declined,
+        (Standing::Calling, true) if call.cannot_take => Ending::TheyCannotTake,
         (Standing::Calling, true) => Ending::NotAnswered,
         (Standing::Calling, false) => Ending::Cancelled,
         (Standing::Live, _) => Ending::Over,
@@ -1029,12 +1127,37 @@ async fn declined_here(d: &Daemon, call: &Call) {
     }
 }
 
-/// One of this person's own devices said no to group call `id` in `space`:
-/// where it rings here, it stops, as declined on another device; a ring
-/// kept for it until it can ring is dropped; and it does not ring here
-/// again for the call, unless its caller rings this person again by name.
-fn declined_elsewhere(d: &Daemon, space: &SpaceId, id: &[u8; 16]) {
-    remember(&d.rung_calls, *id);
+/// Takes what another of this person's own devices says of a call in a group
+/// only offered to them: only that they answered there (`join`) or said no
+/// (`declined`), either of which stops the ringing here. Gives false where
+/// it is of no group held here.
+///
+/// It does not ask whether the group is joined. Answering joins it, and word
+/// of that comes beside this one: a group not joined when the signal came in
+/// may be by now, and the answer was then taken for nobody's, and this
+/// device rang on until it was said again, half a minute later.
+fn own_word(d: &Daemon, sig: &Signal) -> bool {
+    if !crate::groups::is_group(d, &sig.space) {
+        return false;
+    }
+    if sig.kind == DECLINED {
+        settled_elsewhere(d, &sig.space, &sig.id, Ending::DeclinedElsewhere);
+    } else if sig.kind == JOIN && sig.flag != Some(1) {
+        settled_elsewhere(d, &sig.space, &sig.id, Ending::AnsweredElsewhere);
+    }
+    true
+}
+
+/// Group call `id` in `space` was answered, or said no to, on another of
+/// this person's own devices, as `how` says: where it rings here, it stops;
+/// a ring kept for it until it can ring is dropped; and it does not ring
+/// here again for the call, unless its caller rings this person again by
+/// name. The ring may be yet to come: it is on its way from the caller, or
+/// from a member that passes it on, over another session than this word.
+fn settled_elsewhere(d: &Daemon, space: &SpaceId, id: &[u8; 16], how: Ending) {
+    if !remember(&d.rung_calls, *id) {
+        tracing::debug!("a group call was {how:?} before it rang here");
+    }
     {
         let mut after = d.after_call.lock().unwrap_or_else(|e| e.into_inner());
         if after
@@ -1053,13 +1176,13 @@ fn declined_elsewhere(d: &Daemon, space: &SpaceId, id: &[u8; 16]) {
         c.id == *id && c.space == *space && c.group && c.standing == Standing::Ringing
     });
     if ringing {
-        forget(d, id, Ending::DeclinedElsewhere);
+        forget(d, id, how);
     }
 }
 
 /// A caller who leaves group call `call` having heard nobody else on it
 /// tells each device it rang, with an `end` with no `3:`, so that they stop
-/// ringing (`profiles.md#calls-guidance`, A caller who gives up). Where
+/// ringing (`calls.md#a-caller-who-gives-up`). Where
 /// someone else was heard, leaving ends nothing for those still ringing.
 async fn gave_up(d: &Daemon, call: &Call) {
     let rang: Vec<Session> = {
@@ -1089,16 +1212,24 @@ fn caller_gave_up(d: &Daemon, from: &Session, them: &[u8; 32], space: &SpaceId, 
             kept.remove(them);
         }
     }
-    let theirs = lock(d).as_ref().is_some_and(|c| {
-        c.id == *id
-            && c.group
-            && c.space == *space
-            && c.standing == Standing::Ringing
-            && c.caller == Some(*them)
-    });
+    // On a call this device is on or carries, it is a link let go.
+    let held = groups(d).contains_key(id);
+    let theirs = {
+        let call = lock(d);
+        if !held {
+            note_ended(d, them, id, None);
+        }
+        call.as_ref().is_some_and(|c| {
+            c.id == *id
+                && c.group
+                && c.space == *space
+                && c.standing == Standing::Ringing
+                && c.caller == Some(*them)
+        })
+    };
     // A device that carries the call and hears others on it takes the
     // `end` as the caller leaving a call going on, which ends nothing.
-    let sender = from.peer_identity().map(|p| mesh::voice_of(&p.signing_key));
+    let sender = peer_voice(d, from, space);
     let others = groups(d).get(id).is_some_and(|g| match &sender {
         Some(v) => g.tree.others_but(v, Instant::now()) >= 1,
         None => g.tree.others(Instant::now()) >= 1,
@@ -1438,9 +1569,540 @@ pub fn carried(d: &Daemon) -> usize {
         .count()
 }
 
-/// This device's voice in group calls: who it is, without saying.
-fn origin_of(d: &Daemon) -> Voice {
-    mesh::voice_of(&d.keys.key())
+/// Refuses a group call in a space whose suite's frames this software
+/// cannot sign or check (`calls.md#call-keys`, "A device that cannot sign
+/// or check a call's frames as the space's suite does neither rings, links
+/// nor carries in that space"). Said as D132 says it: what this app knows.
+fn no_call_keys_here(d: &Daemon, space: &SpaceId, name: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        call_keys_in(d, space).is_some(),
+        "{name} can't have group calls in this app: its calls use a format this app doesn't \
+         speak"
+    );
+    Ok(())
+}
+
+/// How a space's group calls are signed, as its suite says: by each
+/// device's space key of space suite 1, or by call keys in space suite 2.
+/// `None` for a suite whose frames this software cannot sign or check.
+fn call_keys_in(d: &Daemon, space: &SpaceId) -> Option<bool> {
+    let core = d.core();
+    let suite = core
+        .spaces
+        .get(space)
+        .and_then(|h| h.space.as_ref())
+        .map(|sp| sp.space_suite())
+        .unwrap_or_else(cardinal_identity::suites::space_suite_1);
+    if suite == cardinal_identity::suites::space_suite_1() {
+        Some(false)
+    } else if suite == cardinal_identity::suites::space_suite_2()
+        && cardinal_identity::suites::reads_space_suite_2()
+    {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+/// This device's voice in group calls: who it is, without saying. In a
+/// space of space suite 2, `first8` of its suite 2 space key's fingerprint.
+fn origin_of(d: &Daemon, call_keys: bool) -> Voice {
+    if call_keys {
+        let fp = own_space_key_2(d).fingerprint();
+        fp[..8].try_into().expect("8 bytes")
+    } else {
+        mesh::voice_of(&d.keys.space_key())
+    }
+}
+
+/// This device's space key of space suite 2, which signs its call key
+/// statements.
+fn own_space_key_2(d: &Daemon) -> Arc<cardinal_crypto::space2::SpaceKey> {
+    cardinal_identity::suites::space_2_key_of(&d.keys.space)
+}
+
+/// The space key of space suite 1 of the device at the other end of `s`,
+/// by its device claim and its log as held here: what its group call
+/// frames are signed by (D187, `suites/space-1.md#group-calls`).
+fn peer_space_key(d: &Daemon, s: &Session) -> Option<[u8; 32]> {
+    let p = s.peer_identity()?;
+    d.core().space_key_of(&p.identity, &p.signing_key)
+}
+
+/// Its voice in `space`: `first8(BLAKE3(space key))`, of the space's suite.
+fn peer_voice(d: &Daemon, s: &Session, space: &SpaceId) -> Option<Voice> {
+    if call_keys_in(d, space) != Some(true) {
+        return peer_space_key(d, s).map(|k| mesh::voice_of(&k));
+    }
+    let p = s.peer_identity()?;
+    let core = d.core();
+    let st = match core.identity.as_ref() {
+        Some(i) if i.id() == p.identity => i.log.state(),
+        _ => core.others.get(&p.identity)?.log.state(),
+    };
+    let suite = cardinal_identity::suites::space_suite_2();
+    let k = st.space_key_of(&p.signing_key, &suite)?;
+    let fp = cardinal_crypto::space2::fingerprint(&k);
+    Some(fp[..8].try_into().expect("8 bytes"))
+}
+
+/// A group call's call keys (`calls.md#call-keys`).
+pub struct CallKeys {
+    /// The keys taken, by voice, this device's own among them.
+    ring: Keyring,
+    /// This device's own, while its person is on the call or was lately.
+    own: Option<OwnKeys>,
+    /// When this device last sent a statement of its own.
+    last_sent: Option<Instant>,
+    /// Statements whose listing is not held here yet, the last of each
+    /// voice and at most 16, with when each came and on which session.
+    kept: Vec<(Statement, Instant, LinkId)>,
+}
+
+impl CallKeys {
+    fn new() -> CallKeys {
+        CallKeys {
+            ring: Keyring::default(),
+            own: None,
+            last_sent: None,
+            kept: Vec::new(),
+        }
+    }
+}
+
+/// What a frame on a group call is, and so the text its signature names.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Kind {
+    Sound,
+    Viewport,
+    Camera,
+    Picture,
+}
+
+impl Kind {
+    fn text(self, call_keys: bool) -> &'static [u8] {
+        use cardinal_crypto::space2;
+        match (self, call_keys) {
+            (Kind::Sound, false) => mesh::FRAME,
+            (Kind::Viewport, false) => mesh::VIEWPORT,
+            (Kind::Camera, false) => mesh::CAMERA,
+            (Kind::Picture, false) => pictures::PICTURE,
+            (Kind::Sound, true) => space2::CALL_FRAME_CONTEXT,
+            (Kind::Viewport, true) => space2::CALL_VIEWPORT_CONTEXT,
+            (Kind::Camera, true) => space2::CALL_CAMERA_CONTEXT,
+            (Kind::Picture, true) => space2::CALL_PICTURE_CONTEXT,
+        }
+    }
+}
+
+/// A frame on a group call's channels, of either layout: space suite 1's,
+/// or with the call key's byte after the number (`calls.md#call-keys`).
+#[derive(Debug)]
+struct In<'a> {
+    voice: Voice,
+    n: u32,
+    key: Option<u8>,
+    signature: [u8; 64],
+    payload: &'a [u8],
+}
+
+impl<'a> In<'a> {
+    fn parse(call_keys: bool, b: &'a [u8]) -> Option<In<'a>> {
+        if call_keys {
+            let f = callkeys::Frame::parse(b)?;
+            Some(In {
+                voice: f.voice,
+                n: f.n,
+                key: Some(f.key),
+                signature: f.signature,
+                payload: f.payload,
+            })
+        } else {
+            let f = Frame::parse(b)?;
+            Some(In {
+                voice: f.voice,
+                n: f.n,
+                key: None,
+                signature: f.signature,
+                payload: f.payload,
+            })
+        }
+    }
+
+    /// The bytes before its payload.
+    fn header(&self) -> usize {
+        if self.key.is_some() {
+            callkeys::HEADER
+        } else {
+            mesh::HEADER
+        }
+    }
+
+    fn here(&self) -> bool {
+        self.payload.is_empty()
+    }
+
+    /// Whether it is signed, as a frame of `kind`, by `key`: the device's
+    /// space key in suite 1, the call key its byte names in suite 2.
+    /// In suite 1 the text names `space` too, since the space key is the
+    /// device's in every space (D350); a call key is one call's, in one
+    /// space, by its statement.
+    fn signed(&self, kind: Kind, space: &SpaceId, call: &[u8; 16], key: &[u8; 32]) -> bool {
+        let text = kind.text(self.key.is_some());
+        let mut m = Vec::with_capacity(text.len() + 32 + 16 + 13 + self.payload.len());
+        m.extend_from_slice(text);
+        if self.key.is_none() {
+            m.extend_from_slice(space);
+        }
+        m.extend_from_slice(call);
+        m.extend_from_slice(&self.voice);
+        m.extend_from_slice(&self.n.to_be_bytes());
+        if let Some(k) = self.key {
+            m.push(k);
+        }
+        m.extend_from_slice(self.payload);
+        cardinal_crypto::sign::verify(key, &m, &self.signature).is_ok()
+    }
+}
+
+/// Whether group call `id` signs with call keys: `None` if it is not held.
+fn keyed(d: &Daemon, id: &[u8; 16]) -> Option<bool> {
+    groups(d).get(id).map(|g| g.call_keys.is_some())
+}
+
+/// This device's frame of `kind` on group call `id`, signed: by its space
+/// key in suite 1, by the call key it signs with now in suite 2 (none
+/// while it has none).
+fn sign_own(
+    d: &Daemon,
+    g: &Group,
+    kind: Kind,
+    id: &[u8; 16],
+    own: &Voice,
+    n: u32,
+    payload: &[u8],
+) -> Option<Vec<u8>> {
+    match &g.call_keys {
+        None => Some(mesh::frame_of(
+            kind.text(false),
+            &d.keys.space,
+            (&g.space, id),
+            own,
+            n,
+            payload,
+        )),
+        Some(ck) => {
+            let (seq, key) = ck.own.as_ref()?.signing();
+            Some(callkeys::frame(
+                kind.text(true),
+                key,
+                seq as u8,
+                id,
+                own,
+                n,
+                payload,
+            ))
+        }
+    }
+}
+
+/// The key a new frame on group call `id` is checked against: in suite 1
+/// the space key of the member device whose voice it names; in suite 2 the
+/// call key held for its voice, window open, whose sequence is its key
+/// byte, where the voice is a member device's. With it the space the call
+/// is in. `None`: it goes nowhere.
+fn check_key(d: &Daemon, id: &[u8; 16], f: &In<'_>) -> Option<(SpaceId, [u8; 32])> {
+    let member = key_of(d, id, &f.voice)?;
+    let gs = groups(d);
+    let g = gs.get(id)?;
+    let key = match f.key {
+        None => member,
+        Some(byte) => {
+            let ring = &g.call_keys.as_ref()?.ring;
+            ring.key_for(&f.voice, byte, Instant::now())?
+        }
+    };
+    Some((g.space, key))
+}
+
+/// This device's statement of `(sequence, call key)` on group call `id` in
+/// `space`, signed by its space key of suite 2.
+fn own_statement(
+    d: &Daemon,
+    space: &SpaceId,
+    id: &[u8; 16],
+    (sequence, call_key): (u64, [u8; 32]),
+) -> Option<Statement> {
+    let me = contacts::identity(d).ok()?;
+    let sk = own_space_key_2(d);
+    match Statement::sign(me, &sk, space, id, sequence, call_key) {
+        Ok(s) => Some(s),
+        Err(e) => {
+            tracing::warn!("{e:#}");
+            None
+        }
+    }
+}
+
+/// Sends `statements`, in order, as `key` signals on each of `to`, each
+/// session on its own, so that one that cannot take them now holds up
+/// nothing else.
+fn send_statements(to: Vec<Session>, space: SpaceId, id: [u8; 16], statements: Vec<Statement>) {
+    if statements.is_empty() {
+        return;
+    }
+    for s in to {
+        let statements = statements.clone();
+        tokio::spawn(async move {
+            for st in &statements {
+                let sent =
+                    tokio::time::timeout(SIGNAL_WITHIN, send_key_signal(&s, &space, &id, st));
+                if let Ok(Err(e)) = sent.await {
+                    tracing::debug!("a call key statement: {e:#}");
+                }
+            }
+        });
+    }
+}
+
+async fn send_key_signal(
+    s: &Session,
+    space: &SpaceId,
+    id: &[u8; 16],
+    st: &Statement,
+) -> anyhow::Result<()> {
+    let mut stream = s.open_stream(Service::EPHEMERAL, Priority::RealTime)?;
+    let r = callkeys::key_record(space, id, st);
+    stream.send_message(&Value::Record(r)).await?;
+    stream.shutdown().await?;
+    Ok(())
+}
+
+/// Its person is on group call `id` (again): in a space of suite 2 this
+/// device makes its first call key, or keeps the one it had where its last
+/// statement went within 10 seconds, and sends its statement on every
+/// link. It signs with it at once.
+fn own_keys_start(d: &Daemon, id: &[u8; 16]) {
+    let now = Instant::now();
+    let (space, out) = {
+        let mut gs = groups(d);
+        let Some(g) = gs.get_mut(id) else { return };
+        let space = g.space;
+        let Some(ck) = g.call_keys.as_mut() else {
+            return;
+        };
+        let keep = ck.own.is_some()
+            && ck
+                .last_sent
+                .is_some_and(|t| now.duration_since(t) < callkeys::KEEP_WITHIN);
+        if !keep {
+            ck.own = Some(match &ck.own {
+                Some(old) => OwnKeys::after(old.last_sequence(), now),
+                None => OwnKeys::first(now),
+            });
+        }
+        let current = ck.own.as_ref().expect("made").current();
+        (space, current)
+    };
+    let Some(st) = own_statement(d, &space, id, out) else {
+        return;
+    };
+    send_own_statement(d, id, st, now);
+}
+
+/// Takes this device's own statement into its keyring, so that its own
+/// frames that come back are known as its own, and sends it on every link.
+fn send_own_statement(d: &Daemon, id: &[u8; 16], st: Statement, now: Instant) {
+    let (to, space) = {
+        let mut gs = groups(d);
+        let Some(g) = gs.get_mut(id) else { return };
+        let Some(ck) = g.call_keys.as_mut() else {
+            return;
+        };
+        ck.ring.take(&st, now);
+        ck.last_sent = Some(now);
+        let to: Vec<Session> = g.sessions.values().map(|(s, _)| s.clone()).collect();
+        (to, g.space)
+    };
+    send_statements(to, space, *id, vec![st]);
+}
+
+/// Who a statement is of (step 1 of "Taking").
+enum Whose {
+    /// Its field 1 is no member who has not left, or is contested or
+    /// frozen: ignored.
+    Nobody,
+    /// A member, whose listing of the key field 2 names is not held here.
+    NotListed,
+    /// The whole space key of suite 2 it names, listed for one of that
+    /// member's member devices.
+    Key(Vec<u8>),
+}
+
+fn whose(d: &Daemon, space: &SpaceId, st: &Statement) -> Whose {
+    let core = d.core();
+    let Some(sp) = core.spaces.get(space).and_then(|h| h.space.as_ref()) else {
+        return Whose::Nobody;
+    };
+    if !sp.present().contains(&st.identity) {
+        return Whose::Nobody;
+    }
+    let own = core
+        .identity
+        .as_ref()
+        .is_some_and(|i| i.id() == st.identity);
+    let state = match core.identity.as_ref() {
+        Some(i) if i.id() == st.identity => i.log.state(),
+        _ => match core.others.get(&st.identity) {
+            Some(o) => o.log.state(),
+            None => return Whose::NotListed,
+        },
+    };
+    if state.frozen || (state.contested && !own) {
+        return Whose::Nobody;
+    }
+    let suite = cardinal_identity::suites::space_suite_2();
+    for k in state.keys.values().filter(|k| k.link_key.is_some()) {
+        if let Some(sk) = state.space_key_of(&k.key, &suite) {
+            if cardinal_crypto::space2::fingerprint(&sk) == st.space_key {
+                return Whose::Key(sk);
+            }
+        }
+    }
+    Whose::NotListed
+}
+
+/// A `key` signal for group call `id` in `space`, from the session `from`
+/// (`calls.md#call-keys`, "Taking"): taken only for a call this device is
+/// on or carries in that space, link or not yet.
+fn statement_came(d: &Daemon, from: &Session, space: &SpaceId, id: &[u8; 16], st: Statement) {
+    let ours = groups(d)
+        .get(id)
+        .is_some_and(|g| g.space == *space && g.call_keys.is_some());
+    if !ours {
+        return;
+    }
+    take_statement(d, from.peer_static(), id, st, Instant::now());
+}
+
+/// Steps 1 to 6 of "Taking", for a statement that came on the session
+/// whose link id is `from`.
+fn take_statement(d: &Daemon, from: LinkId, id: &[u8; 16], st: Statement, came: Instant) {
+    let Some(space) = groups(d).get(id).map(|g| g.space) else {
+        return;
+    };
+    let public = match whose(d, &space, &st) {
+        Whose::Nobody => return,
+        Whose::NotListed => {
+            let mut gs = groups(d);
+            let Some(ck) = gs.get_mut(id).and_then(|g| g.call_keys.as_mut()) else {
+                return;
+            };
+            let voice = st.voice();
+            ck.kept.retain(|(k, _, _)| k.voice() != voice);
+            ck.kept.push((st, came, from));
+            if ck.kept.len() > callkeys::MOST_KEPT {
+                ck.kept.remove(0);
+            }
+            return;
+        }
+        Whose::Key(k) => k,
+    };
+    let now = Instant::now();
+    let voice = st.voice();
+    {
+        let gs = groups(d);
+        let Some(ck) = gs.get(id).and_then(|g| g.call_keys.as_ref()) else {
+            return;
+        };
+        if ck.ring.consider(&voice, st.sequence, now) != Consider::Check {
+            return;
+        }
+    }
+    if !st.verifies(&space, id, &public) {
+        // made up by the device that sent it: its link is let go
+        tracing::info!("a group call's link sent a call key statement it made up: letting it go");
+        let mut gs = groups(d);
+        if let Some(g) = gs.get_mut(id) {
+            g.tree.remove_link(&from);
+            g.pictures.remove_link(&from);
+            g.sessions.remove(&from);
+        }
+        return;
+    }
+    let to = {
+        let mut gs = groups(d);
+        let Some(g) = gs.get_mut(id) else { return };
+        let Some(ck) = g.call_keys.as_mut() else {
+            return;
+        };
+        // another link may have brought it while it was checked
+        if ck.ring.consider(&voice, st.sequence, now) != Consider::Check {
+            return;
+        }
+        ck.ring.take(&st, came);
+        g.sessions
+            .iter()
+            .filter(|(l, _)| **l != from)
+            .map(|(_, (s, _))| s.clone())
+            .collect::<Vec<Session>>()
+    };
+    send_statements(to, space, *id, vec![st]);
+}
+
+/// Statements kept for a listing not held yet, tried again now that logs
+/// may have come: those of 30 seconds dropped, those of nobody dropped.
+fn try_kept(d: &Daemon, id: &[u8; 16]) {
+    let now = Instant::now();
+    let (space, kept) = {
+        let mut gs = groups(d);
+        let Some(g) = gs.get_mut(id) else { return };
+        let space = g.space;
+        let Some(ck) = g.call_keys.as_mut() else {
+            return;
+        };
+        if ck.kept.is_empty() {
+            return;
+        }
+        ck.kept
+            .retain(|(_, t, _)| now.duration_since(*t) < callkeys::WINDOW);
+        (space, std::mem::take(&mut ck.kept))
+    };
+    for (st, came, from) in kept {
+        match whose(d, &space, &st) {
+            Whose::Nobody => {}
+            Whose::NotListed => {
+                if let Some(ck) = groups(d).get_mut(id).and_then(|g| g.call_keys.as_mut()) {
+                    ck.kept.push((st, came, from));
+                }
+            }
+            Whose::Key(_) => take_statement(d, from, id, st, came),
+        }
+    }
+}
+
+/// What a new link is sent before any frame: every statement held whose
+/// window is open, this device's own first, then those of voices heard in
+/// the last half second, then the rest.
+fn statements_for_new_link(g: &Group, now: Instant) -> Vec<Statement> {
+    let Some(ck) = g.call_keys.as_ref() else {
+        return Vec::new();
+    };
+    let mut voices = ck.ring.open_voices(now);
+    let own = g.tree.own();
+    voices.sort_by_key(|v| {
+        if Some(*v) == own {
+            0
+        } else if g.tree.heard_within(v, mesh::VOICE_FOR, now) {
+            1
+        } else {
+            2
+        }
+    });
+    voices
+        .iter()
+        .flat_map(|v| ck.ring.open_statements(v, now))
+        .collect()
 }
 
 /// Whether a group call has people on it, as a ring is answered: two heard
@@ -1462,7 +2124,7 @@ fn someone_on(g: &Group, now: Instant) -> bool {
 /// is going on in it already, that is the one this person joins.
 ///
 /// With `ring`, only those members are rung, with a `ring` for some that
-/// nobody passes on (`profiles.md#calls-guidance`, Ringing some): into the
+/// nobody passes on (`calls.md#ringing-some`): into the
 /// group's call where this person is on it already, and otherwise into the
 /// call this starts or joins. Each must be a member who has not left, not
 /// this person, and their contact; where any is not, nobody is rung.
@@ -1472,6 +2134,7 @@ pub async fn start_group(
     ring: Option<&[api::typed::Reference]>,
 ) -> anyhow::Result<()> {
     let (space, name) = crate::groups::joined_group_ref(d, group)?;
+    no_call_keys_here(d, &space, &name)?;
     let some = match ring {
         Some(named) => Some(crate::groups::to_ring(d, &space, named)?),
         None => None,
@@ -1580,7 +2243,7 @@ pub async fn start_group(
 
 /// Rings `named` into group call `id` with a `ring` for some, once to each
 /// of their devices for this asking, on one session however many it has
-/// with that device (`profiles.md#calls-guidance`, Ringing some). Nothing
+/// with that device (`calls.md#ringing-some`). Nothing
 /// waits on it: those with a session are rung at once, and each named who
 /// has none is looked for meanwhile, without holding the request. Before
 /// each ring goes out, the call is checked to be still this person's.
@@ -1669,26 +2332,42 @@ fn remember(list: &std::sync::Mutex<std::collections::VecDeque<[u8; 16]>>, id: [
 /// This device's person is on group call `id`: its voice goes out, and it
 /// hears the others. The call's routing starts if it was not going already.
 fn take_part(d: &Arc<Daemon>, id: [u8; 16], space: SpaceId, waiting: bool) {
-    let own = origin_of(d);
+    let keyed = call_keys_in(d, &space) == Some(true);
+    let own = origin_of(d, keyed);
     let mut gs = groups(d);
     if let Some(g) = gs.get_mut(&id) {
         g.tree.set_own(Some(own));
         g.waiting = waiting && !g.tree.any_person();
         g.thin_since = None;
         g.probe = None;
+        drop(gs);
+        own_keys_start(d, &id);
         return;
     }
-    gs.insert(id, new_group(space, Some(own), waiting));
+    let mut g = new_group(space, Some(own), waiting, keyed);
+    // its keys on this call, if it left it a moment ago
+    let left = d
+        .call_keys_left
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&id);
+    if let (Some(ck), Some((own, at))) = (g.call_keys.as_mut(), left) {
+        ck.own = Some(own);
+        ck.last_sent = Some(at);
+    }
+    gs.insert(id, g);
     let over = gs[&id].over.subscribe();
     drop(gs);
+    own_keys_start(d, &id);
     tokio::spawn(drive(d.clone(), id, over));
 }
 
-fn new_group(space: SpaceId, own: Option<Voice>, waiting: bool) -> Group {
+fn new_group(space: SpaceId, own: Option<Voice>, waiting: bool, call_keys: bool) -> Group {
     Group {
         space,
         tree: Tree::new(own),
         sessions: HashMap::new(),
+        link_voices: HashMap::new(),
         linked: 0,
         keys: HashMap::new(),
         keys_at: None,
@@ -1705,6 +2384,7 @@ fn new_group(space: SpaceId, own: Option<Voice>, waiting: bool) -> Group {
         pictures: Pictures::default(),
         picture_next: [mesh::first_number(); 2],
         wanted: None,
+        call_keys: call_keys.then(CallKeys::new),
         frames_in: 0,
         frames_new: 0,
         since: Instant::now(),
@@ -1720,6 +2400,10 @@ async fn maybe_carry(d: &Arc<Daemon>, id: [u8; 16], space: SpaceId) {
     if !d.conditions.helps() || groups(d).contains_key(&id) {
         return;
     }
+    // a device that cannot sign or check the suite's frames carries nothing
+    let Some(keyed) = call_keys_in(d, &space) else {
+        return;
+    };
     if crate::groups::member_sessions(d, &space).len() < 2 {
         return;
     }
@@ -1747,8 +2431,11 @@ async fn maybe_carry(d: &Arc<Daemon>, id: [u8; 16], space: SpaceId) {
         if stale.is_none() && carried >= MAX_CARRIED {
             return;
         }
-        let stale = stale.and_then(|s| gs.remove(&s).map(|g| (s, g)));
-        gs.insert(id, new_group(space, None, false));
+        let mut stale = stale.and_then(|s| gs.remove(&s).map(|g| (s, g)));
+        if let Some((s, g)) = stale.as_mut() {
+            keep_own_keys(d, s, g);
+        }
+        gs.insert(id, new_group(space, None, false, keyed));
         (gs[&id].over.subscribe(), stale)
     };
     if let Some((old, g)) = stale {
@@ -1763,11 +2450,27 @@ async fn maybe_carry(d: &Arc<Daemon>, id: [u8; 16], space: SpaceId) {
     d.bump();
 }
 
-/// Leaves group call `id`: tells its links, and stops carrying it.
-async fn leave(d: &Arc<Daemon>, id: &[u8; 16]) {
-    let Some(g) = groups(d).remove(id) else {
+/// Keeps this device's own call keys of a group call it no longer holds,
+/// for a while: taken up again within 10 seconds of its last statement, it
+/// keeps its key (`calls.md#call-keys`, "When keys change").
+fn keep_own_keys(d: &Daemon, id: &[u8; 16], g: &mut Group) {
+    let Some(ck) = g.call_keys.as_mut() else {
         return;
     };
+    let (Some(own), Some(at)) = (ck.own.take(), ck.last_sent) else {
+        return;
+    };
+    let mut left = d.call_keys_left.lock().unwrap_or_else(|e| e.into_inner());
+    left.retain(|_, (_, t)| t.elapsed() < callkeys::KEEP_WITHIN);
+    left.insert(*id, (own, at));
+}
+
+/// Leaves group call `id`: tells its links, and stops carrying it.
+async fn leave(d: &Arc<Daemon>, id: &[u8; 16]) {
+    let Some(mut g) = groups(d).remove(id) else {
+        return;
+    };
+    keep_own_keys(d, id, &mut g);
     g.over.send_replace(true);
     for (s, _) in g.sessions.values() {
         let _ = tokio::time::timeout(SIGNAL_WITHIN, tell(s, END, &g.space, id)).await;
@@ -1876,6 +2579,7 @@ async fn drive(d: Arc<Daemon>, id: [u8; 16], mut over: watch::Receiver<bool>) {
         let mut silent = Vec::new();
         let mut done = false;
         let mut rekey = false;
+        let mut next_key = None;
         {
             let mut gs = groups(&d);
             let Some(g) = gs.get_mut(&id) else { return };
@@ -1921,13 +2625,21 @@ async fn drive(d: Arc<Daemon>, id: [u8; 16], mut over: watch::Receiver<bool>) {
                     silent.push(s);
                 }
             }
+            // In suite 2, the next call key 18 seconds after the current
+            // began signing, its statement 2 seconds before its first frame.
+            if let (Some(_), Some(ck)) = (g.tree.own(), g.call_keys.as_mut()) {
+                if let Some(next) = ck.own.as_mut().and_then(|o| o.tick(now)) {
+                    next_key = Some(next);
+                }
+            }
             if let (true, Some(own)) = (here, g.tree.own()) {
-                let f = mesh::frame(&d.keys.signing, &id, &own, g.next, &[]);
-                g.tree.sent(g.next, now);
-                g.next = g.next.wrapping_add(1);
-                for l in g.tree.own_targets(true) {
-                    if let Some((s, _)) = g.sessions.get(&l) {
-                        out.push((s.clone(), label, f.clone()));
+                if let Some(f) = sign_own(&d, g, Kind::Sound, &id, &own, g.next, &[]) {
+                    g.tree.sent(g.next, now);
+                    g.next = g.next.wrapping_add(1);
+                    for l in g.tree.own_targets(true) {
+                        if let Some((s, _)) = g.sessions.get(&l) {
+                            out.push((s.clone(), label, f.clone()));
+                        }
                     }
                 }
             }
@@ -1953,9 +2665,21 @@ async fn drive(d: Arc<Daemon>, id: [u8; 16], mut over: watch::Receiver<bool>) {
         if rekey {
             let keys = device_keys(&d, &space);
             if let Some(g) = groups(&d).get_mut(&id) {
+                // a voice no longer a member device's has no key here
+                if let Some(ck) = g.call_keys.as_mut() {
+                    ck.ring.retain(|v| keys.contains_key(v));
+                }
                 g.keys = keys;
                 g.keys_at = Some(Instant::now());
             }
+        }
+        if let Some(next) = next_key {
+            if let Some(st) = own_statement(&d, &space, &id, next) {
+                send_own_statement(&d, &id, st, now);
+            }
+        }
+        if keepalive {
+            try_kept(&d, &id);
         }
         for (s, l, b) in out {
             let _ = s.send_datagram(l, Priority::RealTime, b);
@@ -2014,6 +2738,13 @@ async fn group_signal(
     name: String,
 ) -> anyhow::Result<()> {
     let (kind, space, id) = (sig.kind, sig.space, sig.id);
+    // A space whose suite's frames this software cannot sign or check
+    // (`calls.md#call-keys`): it neither rings, links nor carries there.
+    // Its signals are let go.
+    if call_keys_in(d, &space).is_none() {
+        tracing::debug!("a group call signal in a space of a suite this app cannot sign, let go");
+        return Ok(());
+    }
     let me = contacts::identity(d).ok();
     let own_device = Some(them) == me;
     // A call by this id in another group is no business of this one.
@@ -2098,18 +2829,15 @@ async fn group_signal(
         JOIN => {
             let carrying = sig.flag == Some(1);
             // This person answered on another of their devices: this one
-            // stops ringing, whether or not it carries the call.
+            // stops ringing, whether or not it carries the call, and does
+            // not start when the ring comes after this.
             if !carrying && own_device {
-                let ringing = lock(d).as_ref().is_some_and(|c| {
-                    c.id == id && c.space == space && c.standing == Standing::Ringing
-                });
-                if ringing {
-                    forget(d, &id, Ending::AnsweredElsewhere);
-                }
+                settled_elsewhere(d, &space, &id, Ending::AnsweredElsewhere);
             }
             if !groups(d).contains_key(&id) {
                 maybe_carry(d, id, space).await;
             }
+            let voice = peer_voice(d, s, &space);
             let (added, answer, went_live, linked) = {
                 let mut gs = groups(d);
                 let Some(g) = gs.get_mut(&id).filter(|g| g.space == space) else {
@@ -2128,6 +2856,10 @@ async fn group_signal(
                 if added {
                     g.linked += 1;
                     g.sessions.insert(ps, (s.clone(), g.linked));
+                    match voice {
+                        Some(v) => g.link_voices.insert(ps, v),
+                        None => g.link_voices.remove(&ps),
+                    };
                 }
                 // One it has a link with already may have lost its own end
                 // of it: answered again, but not more than now and then.
@@ -2141,8 +2873,8 @@ async fn group_signal(
                 }
                 if carrying {
                     // Its person has left, or was never on it.
-                    if let Some(p) = s.peer_identity() {
-                        g.tree.forget(&mesh::voice_of(&p.signing_key));
+                    if let Some(v) = voice {
+                        g.tree.forget(&v);
                     }
                 }
                 let went_live = !carrying && g.waiting;
@@ -2156,6 +2888,19 @@ async fn group_signal(
             }
             if added {
                 carry_link(d, s, space, id, linked);
+                // Before any frame on a new link, every statement held whose
+                // window is open (`calls.md#call-keys`).
+                let statements = groups(d)
+                    .get(&id)
+                    .map(|g| statements_for_new_link(g, Instant::now()))
+                    .unwrap_or_default();
+                for st in &statements {
+                    let sent =
+                        tokio::time::timeout(SIGNAL_WITHIN, send_key_signal(s, &space, &id, st));
+                    if let Ok(Err(e)) = sent.await {
+                        tracing::debug!("a call key statement: {e:#}");
+                    }
+                }
             }
             if answer {
                 // Said back, and if its person is on it, that it is there,
@@ -2163,11 +2908,11 @@ async fn group_signal(
                 let here = {
                     let mut gs = groups(d);
                     gs.get_mut(&id).map(|g| {
-                        let f = g.tree.own().filter(|_| added).map(|own| {
-                            let f = mesh::frame(&d.keys.signing, &id, &own, g.next, &[]);
+                        let f = g.tree.own().filter(|_| added).and_then(|own| {
+                            let f = sign_own(d, g, Kind::Sound, &id, &own, g.next, &[])?;
                             g.tree.sent(g.next, now);
                             g.next = g.next.wrapping_add(1);
-                            f
+                            Some(f)
                         });
                         (g.tree.own().is_none(), f)
                     })
@@ -2186,21 +2931,23 @@ async fn group_signal(
                 caller_gave_up(d, s, &them, &space, &id);
             }
             {
+                let voice = peer_voice(d, s, &space);
                 let mut gs = groups(d);
                 if let Some(g) = gs.get_mut(&id) {
                     let ps = s.peer_static();
                     g.tree.remove_link(&ps);
                     g.pictures.remove_link(&ps);
                     g.sessions.remove(&ps);
+                    g.link_voices.remove(&ps);
                     // That device has left.
-                    if let Some(p) = s.peer_identity() {
-                        g.tree.forget(&mesh::voice_of(&p.signing_key));
+                    if let Some(v) = voice {
+                        g.tree.forget(&v);
                     }
                 }
             }
             d.bump();
         }
-        DECLINED if own_device => declined_elsewhere(d, &space, &id),
+        DECLINED if own_device => settled_elsewhere(d, &space, &id, Ending::DeclinedElsewhere),
         ONGOING => {
             // This person is calling while the group has a call with people
             // on it going on: this device links to it, and once it hears
@@ -2213,7 +2960,7 @@ async fn group_signal(
             let calling = lock(d).as_ref().is_some_and(|c| {
                 c.group && c.space == space && c.standing == Standing::Calling && c.id != id
             });
-            let Some(sender) = s.peer_identity().map(|p| mesh::voice_of(&p.signing_key)) else {
+            let Some(sender) = peer_voice(d, s, &space) else {
                 return Ok(());
             };
             if !calling {
@@ -2230,7 +2977,8 @@ async fn group_signal(
                         false
                     }
                     None => {
-                        let mut g = new_group(space, None, false);
+                        let keyed = call_keys_in(d, &space) == Some(true);
+                        let mut g = new_group(space, None, false, keyed);
                         g.probe = Some((now + PROBE_FOR, sender));
                         let over = g.over.subscribe();
                         gs.insert(id, g);
@@ -2251,8 +2999,7 @@ async fn group_signal(
 }
 
 /// The ring kept on a device on a call between two, from the person it is
-/// on that call with, until that call ends (`profiles.md#calls-guidance`,
-/// "A ring that comes before a call has ended"): only the last one, told
+/// on that call with, until that call ends (`calls.md#a-ring-that-comes-before-a-call-has-ended`): only the last one, told
 /// from those it replaced by how many came before it.
 #[derive(Default)]
 pub struct AfterCall {
@@ -2335,18 +3082,30 @@ fn ring_now(
     caller: Option<[u8; 32]>,
     rings_for: Duration,
 ) -> bool {
-    let fresh = {
+    let (fresh, ended) = {
         let mut call = lock(d);
-        if call.is_some() {
-            false
-        } else {
-            let mut c = Call::new(id, space, name, space, Standing::Ringing, Some(s.clone()));
-            c.group = true;
-            c.caller = caller;
-            *call = Some(c);
-            true
+        let mut c = Call::new(id, space, name, space, Standing::Ringing, Some(s.clone()));
+        c.group = true;
+        c.caller = caller;
+        // Its caller gave up before this ring came: it was missed, also where
+        // another member's ring for it, passed on, rings here already.
+        let over = caller.and_then(|w| had_ended(d, &w, &id));
+        let here = |c: &Call| c.id == id && c.group && c.standing == Standing::Ringing;
+        match over {
+            Some(how) if call.as_ref().is_none_or(here) => {
+                (false, Some((call.take().unwrap_or(c), how)))
+            }
+            None if call.is_none() => {
+                *call = Some(c);
+                (true, None)
+            }
+            _ => (false, None),
         }
     };
+    if let Some((c, how)) = ended {
+        remember(&d.rung_calls, id);
+        finished(d, &c, how);
+    }
     if fresh {
         remember(&d.rung_calls, id);
         d.bump();
@@ -2379,7 +3138,7 @@ fn caller_known(d: &Daemon, id: &[u8; 16], caller: Option<[u8; 32]>) {
 }
 
 /// The person declined group `space` here: a call there that rings stops,
-/// as one they said no to (`profiles.md#calls-guidance`). With `here`
+/// as one they said no to (`calls.md#someone-only-offered-the-group`). With `here`
 /// false, the decline came from another of their devices.
 pub(crate) fn stop_ringing_in(d: &Daemon, space: &SpaceId, here: bool) {
     let ringing = lock(d)
@@ -2396,7 +3155,7 @@ pub(crate) fn stop_ringing_in(d: &Daemon, space: &SpaceId, here: bool) {
 }
 
 /// A call ringing in a group only offered to this person rings only while
-/// all that let it ring still holds (`profiles.md#calls-guidance`, "Someone
+/// all that let it ring still holds (`calls.md#someone-only-offered-the-group`, "Someone
 /// only offered the group"): where the person has declined the group since,
 /// on any device, or whoever rang has left it, or it has ended, it stops.
 /// Looked at whenever something changes.
@@ -2423,7 +3182,7 @@ fn offered_ring_still(d: &Daemon) {
 }
 
 /// A ring kept for a group offered to this person, until the offer has
-/// come and the group opened (`profiles.md#calls-guidance`).
+/// come and the group opened (`calls.md#someone-only-offered-the-group`).
 pub struct Kept {
     space: SpaceId,
     id: [u8; 16],
@@ -2709,6 +3468,7 @@ fn member_devices(d: &Daemon, space: &SpaceId) -> Vec<(Voice, [u8; 32], [u8; 32]
         return out;
     };
     for m in sp.present() {
+        let own = core.identity.as_ref().is_some_and(|i| i.id() == m);
         let state = match core.identity.as_ref() {
             Some(i) if i.id() == m => i.log.state(),
             _ => match core.others.get(&m) {
@@ -2716,11 +3476,33 @@ fn member_devices(d: &Daemon, space: &SpaceId) -> Vec<(Voice, [u8; 32], [u8; 32]
                 None => continue,
             },
         };
-        if state.frozen {
+        // nothing someone else contested or frozen sends is taken (D146)
+        if state.frozen || (state.contested && !own) {
             continue;
         }
+        // each device's voice is its space key's, and its frames are
+        // signed by it (D187); in suite 2 the voice is `first8` of its
+        // space key's fingerprint, here in place of the key, and its frames
+        // are signed by call keys (`calls.md#call-keys`)
+        let two = sp.space_suite() == cardinal_identity::suites::space_suite_2();
+        let suite = if two {
+            cardinal_identity::suites::space_suite_2()
+        } else {
+            cardinal_identity::suites::space_suite_1()
+        };
         for k in state.keys.values().filter(|k| k.link_key.is_some()) {
-            out.push((mesh::voice_of(&k.key), k.key, m));
+            let Some(sk) = state.space_key_of(&k.key, &suite) else {
+                continue;
+            };
+            if two {
+                let fp = cardinal_crypto::space2::fingerprint(&sk);
+                out.push((fp[..8].try_into().expect("8 bytes"), fp, m));
+                continue;
+            }
+            let Ok(sk) = <[u8; 32]>::try_from(sk) else {
+                continue;
+            };
+            out.push((mesh::voice_of(&sk), sk, m));
         }
     }
     out
@@ -2728,33 +3510,39 @@ fn member_devices(d: &Daemon, space: &SpaceId) -> Vec<(Voice, [u8; 32], [u8; 32]
 
 /// One frame of a group call, come on the link `from`.
 fn passed(d: &Arc<Daemon>, from: &Session, id: &[u8; 16], bytes: Bytes) {
-    let Some(f) = Frame::parse(&bytes) else {
+    let Some(keyed) = keyed(d, id) else { return };
+    let Some(f) = In::parse(keyed, &bytes) else {
         return;
     };
     let (voice, n, here) = (f.voice, f.n, f.here());
     let ps = from.peer_static();
     let now = Instant::now();
-    let new = {
+    let (new, space) = {
         let mut gs = groups(d);
         let Some(g) = gs.get_mut(id) else { return };
         // Past its share of frames a link's are dropped unread.
         if !g.tree.admit(&ps, now) {
             return;
         }
-        g.tree.is_new(&voice, n)
+        (g.tree.is_new(&voice, n), g.space)
     };
     // Only a frame not seen here is worth checking, and every one that is
     // gets checked, even one straight from the device whose voice it is,
     // since it is passed on to devices that will check it.
+    // In suite 2, the call key its byte names, held for its voice with
+    // its window open; a frame under none goes nowhere, and is no forgery.
     let key = new
         .then(|| {
-            from.peer_identity()
-                .map(|p| p.signing_key)
-                .filter(|k| mesh::voice_of(k) == voice)
-                .or_else(|| key_of(d, id, &voice))
+            if keyed {
+                check_key(d, id, &f).map(|(_, k)| k)
+            } else {
+                peer_space_key(d, from)
+                    .filter(|k| mesh::voice_of(k) == voice)
+                    .or_else(|| key_of(d, id, &voice))
+            }
         })
         .flatten();
-    let genuine = key.is_some_and(|k| mesh::signed_by(&f, id, &k));
+    let genuine = key.is_some_and(|k| f.signed(Kind::Sound, &space, id, &k));
     // A device passes on only what it checked, so a frame that fails against
     // a key known here was made up by the device that sent it: that link is
     // let go. One whose key is not known here yet only goes nowhere.
@@ -2808,7 +3596,7 @@ fn passed(d: &Arc<Daemon>, from: &Session, id: &[u8; 16], bytes: Bytes) {
     if hear {
         let _ = d
             .call_audio
-            .send((*id, Some(voice), bytes.slice(mesh::HEADER..)));
+            .send((*id, Some(voice), bytes.slice(f.header()..)));
     }
     if went_live {
         live_now(d, id);
@@ -2851,7 +3639,8 @@ fn said(d: &Daemon, from: &Session, id: &[u8; 16], bytes: &[u8]) {
 /// the newest of its voice, signed by its device, is passed on to every other
 /// link and given to this person's window.
 fn viewed(d: &Daemon, from: &Session, id: &[u8; 16], bytes: Bytes) {
-    let Some(f) = Frame::parse(&bytes) else {
+    let Some(keyed) = keyed(d, id) else { return };
+    let Some(f) = In::parse(keyed, &bytes) else {
         return;
     };
     if f.payload.first() == Some(&pictures::PICTURE_KIND) {
@@ -2878,10 +3667,11 @@ fn viewed(d: &Daemon, from: &Session, id: &[u8; 16], bytes: Bytes) {
             return;
         }
     }
-    let Some(key) = key_of(d, id, &f.voice) else {
+    let Some((space, key)) = check_key(d, id, &f) else {
         return;
     };
-    if !mesh::signed_as(mesh::VIEWPORT, &f, id, &key) {
+    if !f.signed(Kind::Viewport, &space, id, &key) {
+        forged_word(d, from, id, keyed);
         return;
     }
     let (to, label, show) = {
@@ -2914,7 +3704,7 @@ fn viewed(d: &Daemon, from: &Session, id: &[u8; 16], bytes: Bytes) {
 /// A group call's word on whether a voice's camera is on, come on the link
 /// `from` (`basics/video.md#cameras`): the newest of its voice, signed by its
 /// device, is kept and passed on to every other link, as a viewport is.
-fn camera_came(d: &Daemon, from: &Session, id: &[u8; 16], f: &Frame<'_>, on: bool, bytes: &Bytes) {
+fn camera_came(d: &Daemon, from: &Session, id: &[u8; 16], f: &In<'_>, on: bool, bytes: &Bytes) {
     let ps = from.peer_static();
     let newest = |g: &Group| {
         g.cameras
@@ -2928,10 +3718,11 @@ fn camera_came(d: &Daemon, from: &Session, id: &[u8; 16], f: &Frame<'_>, on: boo
             return;
         }
     }
-    let Some(key) = key_of(d, id, &f.voice) else {
+    let Some((space, key)) = check_key(d, id, f) else {
         return;
     };
-    if !mesh::signed_as(mesh::CAMERA, f, id, &key) {
+    if !f.signed(Kind::Camera, &space, id, &key) {
+        forged_word(d, from, id, f.key.is_some());
         return;
     }
     let now = Instant::now();
@@ -2971,7 +3762,7 @@ fn camera_came(d: &Daemon, from: &Session, id: &[u8; 16], f: &Frame<'_>, on: boo
 /// A picture of a group call, come on the link `from`
 /// (`basics/video.md#groups`): checked, passed on to the links whose levels
 /// select its size, and given to this person's window if its level does.
-fn pictured(d: &Daemon, from: &Session, id: &[u8; 16], f: &Frame<'_>, bytes: &Bytes) {
+fn pictured(d: &Daemon, from: &Session, id: &[u8; 16], f: &In<'_>, bytes: &Bytes) {
     let [_, size, rtp @ ..] = f.payload else {
         return;
     };
@@ -2990,10 +3781,11 @@ fn pictured(d: &Daemon, from: &Session, id: &[u8; 16], f: &Frame<'_>, bytes: &By
             return;
         }
     }
-    let Some(key) = key_of(d, id, &f.voice) else {
+    let Some((space, key)) = check_key(d, id, f) else {
         return;
     };
-    if !mesh::signed_as(pictures::PICTURE, f, id, &key) {
+    if !f.signed(Kind::Picture, &space, id, &key) {
+        forged_word(d, from, id, f.key.is_some());
         return;
     }
     let (to, label, show) = {
@@ -3023,8 +3815,24 @@ fn pictured(d: &Daemon, from: &Session, id: &[u8; 16], f: &Frame<'_>, bytes: &By
             format: video(),
             from: Some(f.voice),
             size: Some(size),
-            frame: bytes.slice(mesh::HEADER + 2..),
+            frame: bytes.slice(f.header() + 2..),
         });
+    }
+}
+
+/// A picture, viewport or camera word whose signature failed: in a space
+/// whose suite signs with call keys its link is let go, as for a frame
+/// (`basics/video.md#groups`); in suite 1 it only goes nowhere.
+fn forged_word(d: &Daemon, from: &Session, id: &[u8; 16], keyed: bool) {
+    if !keyed {
+        return;
+    }
+    tracing::info!("a group call's link sent a picture or word it made up: letting it go");
+    let ps = from.peer_static();
+    if let Some(g) = groups(d).get_mut(id) {
+        g.tree.remove_link(&ps);
+        g.pictures.remove_link(&ps);
+        g.sessions.remove(&ps);
     }
 }
 
@@ -3050,11 +3858,8 @@ fn admits_picture(
 /// The link of each device of the group linked with this one, by its voice.
 fn direct_links(g: &Group) -> HashMap<Voice, LinkId> {
     g.sessions
-        .iter()
-        .filter_map(|(l, (s, _))| {
-            s.peer_identity()
-                .map(|p| (mesh::voice_of(&p.signing_key), *l))
-        })
+        .keys()
+        .filter_map(|l| g.link_voices.get(l).map(|v| (*v, *l)))
         .collect()
 }
 
@@ -3211,17 +4016,24 @@ fn send_picture(d: &Daemon, size: Size, rtp: &[u8]) {
         let mut gs = groups(d);
         let Some(g) = gs.get_mut(&id) else { return };
         let Some(own) = g.tree.own() else { return };
+        // the key's byte makes a frame one longer in suite 2
+        if g.call_keys.is_some()
+            && callkeys::HEADER + 2 + rtp.len() > cardinal_link::MAX_DATAGRAM_PAYLOAD
+        {
+            return;
+        }
         let targets = g.pictures.sent_own(own, size, Instant::now());
         if targets.is_empty() {
             return;
         }
-        let next = &mut g.picture_next[usize::from(size - 1)];
-        let n = *next;
-        *next = n.wrapping_add(1);
+        let n = g.picture_next[usize::from(size - 1)];
         let mut payload = Vec::with_capacity(2 + rtp.len());
         payload.extend_from_slice(&[pictures::PICTURE_KIND, size]);
         payload.extend_from_slice(rtp);
-        let out = mesh::frame_of(pictures::PICTURE, &d.keys.signing, &id, &own, n, &payload);
+        let Some(out) = sign_own(d, g, Kind::Picture, &id, &own, n, &payload) else {
+            return;
+        };
+        g.picture_next[usize::from(size - 1)] = n.wrapping_add(1);
         let to: Vec<Session> = targets
             .iter()
             .filter_map(|l| g.sessions.get(l).map(|(s, _)| s.clone()))
@@ -3233,6 +4045,15 @@ fn send_picture(d: &Daemon, size: Size, rtp: &[u8]) {
             tracing::trace!("picture: {e}");
         }
     }
+}
+
+/// Whether a signal from a device of `them` is taken: no call or other
+/// ephemeral signal from an identity this device knows to be contested or
+/// frozen is (`identity.md#contested-identities`, D173), the person's own
+/// included, since a thief's devices are theirs too. It is dropped, and
+/// nothing goes back.
+pub(crate) fn takes_signals_from(core: &crate::core::Core, them: &[u8; 32]) -> bool {
+    core.untrusted(them).is_none()
 }
 
 /// Serves the `ephemeral` service. Only someone this person shares the space
@@ -3253,36 +4074,49 @@ pub async fn serve(d: &Arc<Daemon>, s: &Session, mut st: Stream, v: Value) -> an
             return Ok(());
         }
     };
-    // A call's signal is small; the service reads larger messages for others.
-    if v.encode().len() > MAX_SIGNAL {
-        st.reset(0);
+    let own = matches!(d.classify(s), PeerKind::Own(_));
+    if !takes_signals_from(&d.core(), &them) {
+        tracing::debug!(
+            "a signal from {}, who is contested or frozen: dropped",
+            crate::core::short(&them)
+        );
+        return Ok(());
+    }
+    // A call key statement (`calls.md#call-keys`): at most 2,700 bytes,
+    // with exactly the suite's statement in field 6, or malformed; taken
+    // only about a group, never between two people.
+    let kind = v
+        .as_record()
+        .and_then(|r| r.get(0))
+        .and_then(Value::as_uint);
+    if kind == Some(callkeys::KEY) {
+        let Some((space, id, statement)) = callkeys::read_key_signal(&v.encode()) else {
+            st.reset(cardinal_link::reset::MALFORMED);
+            return Ok(());
+        };
+        if crate::groups::shared_group(d, &space, &them).is_none() {
+            st.reset(0);
+            return Ok(());
+        }
+        statement_came(d, s, &space, &id, statement);
+        return Ok(());
+    }
+    // A call's signal is small; from this person's own devices a message
+    // may be larger (D180). Longer, or not the record it must be, it is
+    // malformed.
+    if v.encode().len() > most_ephemeral(own) {
+        st.reset(cardinal_link::reset::MALFORMED);
         return Ok(());
     }
     let Some(sig) = Signal::of(&v) else {
-        st.reset(0);
+        st.reset(cardinal_link::reset::MALFORMED);
         return Ok(());
     };
     let (kind, space, id) = (sig.kind, sig.space, sig.id);
     if let Some(name) = crate::groups::shared_group(d, &space, &them) {
         return group_signal(d, s, them, sig, name).await;
     }
-    let own = matches!(d.classify(s), PeerKind::Own(_));
-    // A group only offered to this person: from their own devices, only
-    // that one of them answered (`join`) or said no (`declined`), either of
-    // which stops the ringing here.
-    if own && crate::groups::only_offered(d, &space) {
-        if kind == DECLINED {
-            declined_elsewhere(d, &space, &id);
-            return Ok(());
-        }
-        let answered = kind == JOIN && sig.flag != Some(1);
-        if answered
-            && lock(d)
-                .as_ref()
-                .is_some_and(|c| c.id == id && c.space == space && c.standing == Standing::Ringing)
-        {
-            forget(d, &id, Ending::AnsweredElsewhere);
-        }
+    if own && own_word(d, &sig) {
         return Ok(());
     }
     if !own {
@@ -3320,23 +4154,52 @@ pub async fn serve(d: &Arc<Daemon>, s: &Session, mut st: Stream, v: Value) -> an
         RING if !may_ring(d, &them) => {
             busy(s, &space, &id).await?;
         }
+        // None of the formats it offers taken here: it does not ring as if
+        // it could; it says someone called, and answers `end` with 4 on
+        // the session the ring came on (D180).
+        RING if takes_none(sig.formats.as_deref()) => {
+            let name = contact.petname.clone();
+            let c = Call::new(id, them, name, space, Standing::Ringing, None);
+            finished(d, &c, Ending::CannotTake);
+            let end = Signal {
+                kind: END,
+                space,
+                id,
+                flag: Some(CANNOT_TAKE),
+                caller: None,
+                formats: None,
+            };
+            send(s, &end).await?;
+            d.bump();
+        }
         RING => {
             // They turned to this person: look for them if this session goes.
             d.rendezvous.use_contact(&them);
-            let busy = {
+            let (busy, ended) = {
                 let mut call = lock(d);
                 let busy = call.is_some();
-                if !busy {
-                    let name = contact.petname.clone();
-                    let ringing = Standing::Ringing;
-                    let session = Some(s.clone());
-                    let mut c = Call::new(id, them, name, space, ringing, session);
-                    c.offered = sig.formats.clone();
-                    *call = Some(c);
+                let name = contact.petname.clone();
+                let ringing = Standing::Ringing;
+                let session = Some(s.clone());
+                let mut c = Call::new(id, them, name, space, ringing, session);
+                c.offered = sig.formats.clone();
+                match had_ended(d, &them, &id) {
+                    Some(how) => (busy, Some((c, how))),
+                    None => {
+                        if !busy {
+                            *call = Some(c);
+                        }
+                        (busy, None)
+                    }
                 }
-                busy
             };
-            if busy {
+            if let Some((c, how)) = ended {
+                // The `end` came first: it ends as if it had rung, and
+                // nothing is said to a caller whose call is over.
+                if !busy && !last_ended(d, &id) {
+                    finished(d, &c, how);
+                }
+            } else if busy {
                 self::busy(s, &space, &id).await?;
             } else {
                 d.bump();
@@ -3374,6 +4237,17 @@ pub async fn serve(d: &Arc<Daemon>, s: &Session, mut st: Stream, v: Value) -> an
             // without.
             take_video_if_camera(d).await;
         }
+        // One device rung cannot take the call: the others go on ringing,
+        // and the call says so if nobody answers (D180).
+        END if sig.flag == Some(CANNOT_TAKE) => {
+            if let Some(c) = lock(d)
+                .as_mut()
+                .filter(|c| c.id == id && c.who == them && c.standing == Standing::Calling)
+            {
+                c.cannot_take = true;
+            }
+            d.bump();
+        }
         END => {
             let ended = {
                 let mut call = lock(d);
@@ -3383,6 +4257,8 @@ pub async fn serve(d: &Arc<Daemon>, s: &Session, mut st: Stream, v: Value) -> an
                     session.is_some_and(|c| c.peer_static() == s.peer_static())
                 });
                 let live = call.as_ref().is_some_and(|c| c.standing == Standing::Live);
+                // Its `ring` may still be on its way, here or again.
+                note_ended(d, &them, &id, sig.flag);
                 // A device that is not on a live call has no say in it.
                 if same && (on_it || !live) {
                     call.take()
@@ -3392,9 +4268,7 @@ pub async fn serve(d: &Arc<Daemon>, s: &Session, mut st: Stream, v: Value) -> an
             };
             if let Some(call) = ended {
                 let how = match (call.standing, sig.flag) {
-                    (Standing::Ringing, Some(ANSWERED_ELSEWHERE)) => Ending::AnsweredElsewhere,
-                    (Standing::Ringing, Some(DECLINED_ELSEWHERE)) => Ending::DeclinedElsewhere,
-                    (Standing::Ringing, _) => Ending::Missed,
+                    (Standing::Ringing, why) => unanswered(why),
                     (Standing::Calling, Some(BUSY)) => Ending::Busy,
                     (Standing::Calling, _) => Ending::TheyDeclined,
                     (Standing::Live, _) => Ending::Over,
@@ -3408,7 +4282,18 @@ pub async fn serve(d: &Arc<Daemon>, s: &Session, mut st: Stream, v: Value) -> an
                 }
             }
         }
-        _ => st.reset(0),
+        JOIN | ONGOING | DECLINED => st.reset(cardinal_link::reset::NONE),
+        // a kind not known between two people: said, and its person told
+        // the other speaks something this app doesn't (D158)
+        _ => {
+            st.reset(cardinal_link::reset::MESSAGE_NOT_KNOWN);
+            d.not_known(
+                &d.classify(s),
+                s.peer_static(),
+                cardinal_link::reset::MESSAGE_NOT_KNOWN,
+                &format!("a call's signal of kind {kind}"),
+            );
+        }
     }
     Ok(())
 }
@@ -3702,8 +4587,10 @@ fn send_viewport(d: &Daemon) {
             .viewports
             .get(&own)
             .map_or_else(mesh::first_number, |n| n.wrapping_add(1));
+        let Some(out) = sign_own(d, g, Kind::Viewport, &id, &own, n, &v) else {
+            return;
+        };
         g.viewports.insert(own, n);
-        let out = mesh::frame_of(mesh::VIEWPORT, &d.keys.signing, &id, &own, n, &v);
         let to: Vec<Session> = g.sessions.values().map(|(s, _)| s.clone()).collect();
         (Bytes::from(out), to)
     };
@@ -3794,7 +4681,9 @@ fn send_camera(d: &Daemon, change: bool) {
                 at: Instant::now(),
             },
         );
-        let out = mesh::frame_of(mesh::CAMERA, &d.keys.signing, &id, &own, n, &word);
+        let Some(out) = sign_own(d, g, Kind::Camera, &id, &own, n, &word) else {
+            return;
+        };
         let to: Vec<Session> = g.sessions.values().map(|(s, _)| s.clone()).collect();
         (Bytes::from(out), to)
     };
@@ -3868,7 +4757,15 @@ fn send_audio(d: &Daemon, frame: Vec<u8>) {
         let mut gs = groups(d);
         let Some(g) = gs.get_mut(&id) else { return };
         let Some(own) = g.tree.own() else { return };
-        let out = Bytes::from(mesh::frame(&d.keys.signing, &id, &own, g.next, &frame));
+        if g.call_keys.is_some()
+            && callkeys::HEADER + frame.len() > cardinal_link::MAX_DATAGRAM_PAYLOAD
+        {
+            return;
+        }
+        let Some(out) = sign_own(d, g, Kind::Sound, &id, &own, g.next, &frame) else {
+            return;
+        };
+        let out = Bytes::from(out);
         g.tree.sent(g.next, Instant::now());
         g.next = g.next.wrapping_add(1);
         let to: Vec<Session> = g
@@ -3890,13 +4787,125 @@ fn send_audio(d: &Daemon, frame: Vec<u8>) {
 mod tests {
     use super::*;
 
+    /// A group call answered, or said no to, on another of this person's
+    /// devices counts as rung for here, whether or not the ring was here
+    /// yet: one that comes after, over another session, does not ring.
+    #[tokio::test]
+    async fn a_group_call_settled_elsewhere_counts_as_rung_for() {
+        let t = crate::hosting::tests::Two::new().await;
+        let hows = [Ending::AnsweredElsewhere, Ending::DeclinedElsewhere];
+        for (id, how) in [[1; 16], [2; 16]].into_iter().zip(hows) {
+            settled_elsewhere(&t.d, &t.rel, &id, how);
+            settled_elsewhere(&t.d, &t.rel, &id, how);
+            let rung = t.d.rung_calls.lock().unwrap();
+            assert_eq!(rung.iter().filter(|r| **r == id).count(), 1, "{how:?}");
+        }
+        assert!(lock(&t.d).is_none(), "and nothing rings");
+    }
+
+    /// Answering in a group only offered joins it, and the account may say
+    /// so here before the answer is looked at: it stops the ringing all the
+    /// same, and one that says it only carries the call does not.
+    #[tokio::test]
+    async fn an_answer_elsewhere_stops_the_ringing_in_a_group_joined_since() {
+        let t = crate::hosting::tests::Two::new().await;
+        let g = crate::groups::create(&t.d, "Choir", &[], false).unwrap();
+        let space = g.group;
+        assert!(!crate::groups::only_offered(&t.d, &space), "joined");
+        let mut call = Call::new(
+            [7; 16],
+            t.bo_id,
+            "Choir".into(),
+            space,
+            Standing::Ringing,
+            None,
+        );
+        call.group = true;
+        *lock(&t.d) = Some(call);
+        let said = |kind, flag| Signal {
+            kind,
+            space,
+            id: [7; 16],
+            flag,
+            caller: None,
+            formats: None,
+        };
+        assert!(own_word(&t.d, &said(JOIN, Some(1))));
+        assert!(lock(&t.d).is_some(), "it only carries it");
+        assert!(own_word(&t.d, &said(JOIN, Some(0))));
+        assert!(lock(&t.d).is_none(), "it rings on");
+        let elsewhere = Signal {
+            space: t.rel,
+            ..said(JOIN, Some(0))
+        };
+        assert!(!own_word(&t.d, &elsewhere), "of no group");
+    }
+
+    /// `calls.md#call-keys`, "Frames", and `basics/video.md#groups`: in a
+    /// space of space suite 2 a frame carries its call key's byte after its
+    /// number and is signed by the call key under the suite's text for its
+    /// kind; read as suite 1's it is not the same frame, and a frame of one
+    /// kind is never taken for another.
+    #[test]
+    fn a_frame_is_read_and_checked_as_its_space_suite_says() {
+        let call_key = cardinal_crypto::SigningKey::from_seed(&[4; 32]);
+        let (space, call, voice): (SpaceId, _, _) = ([6; 32], [3u8; 16], [1u8; 8]);
+        for kind in [Kind::Sound, Kind::Viewport, Kind::Camera, Kind::Picture] {
+            let b = callkeys::frame(kind.text(true), &call_key, 9, &call, &voice, 77, b"xy");
+            let f = In::parse(true, &b).unwrap();
+            assert_eq!(
+                (f.voice, f.n, f.key, f.payload),
+                (voice, 77, Some(9), &b"xy"[..])
+            );
+            assert_eq!(f.header(), mesh::HEADER + 1);
+            assert!(f.signed(kind, &space, &call, &call_key.public_key()));
+            assert!(!f.signed(kind, &space, &[0; 16], &call_key.public_key()));
+            for other in [Kind::Sound, Kind::Viewport, Kind::Camera, Kind::Picture] {
+                assert_eq!(
+                    f.signed(other, &space, &call, &call_key.public_key()),
+                    other == kind
+                );
+            }
+            // the same bytes read as suite 1's are another frame
+            let one = In::parse(false, &b).unwrap();
+            assert!(!one.signed(kind, &space, &call, &call_key.public_key()));
+        }
+        // suite 1's frame, signed by the device's space key
+        let space_key = cardinal_crypto::SigningKey::from_seed(&[5; 32]);
+        let b = mesh::frame(&space_key, &space, &call, &voice, 12, b"sound");
+        let f = In::parse(false, &b).unwrap();
+        assert_eq!(
+            (f.key, f.header(), f.payload),
+            (None, mesh::HEADER, &b"sound"[..])
+        );
+        assert!(f.signed(Kind::Sound, &space, &call, &space_key.public_key()));
+        assert!(!f.signed(Kind::Picture, &space, &call, &space_key.public_key()));
+        assert!(In::parse(true, &b[..callkeys::HEADER - 1]).is_none());
+    }
+
+    /// D350: a device's space key is one for all its groups of space suite
+    /// 1, and whoever begins a call chooses its id. A frame of any kind from
+    /// one group's call is refused in another's with the same id.
+    #[test]
+    fn a_frame_from_one_groups_call_is_refused_in_anothers_with_the_same_id() {
+        let key = cardinal_crypto::SigningKey::from_seed(&[5; 32]);
+        let (here, there, call): (SpaceId, SpaceId, _) = ([6; 32], [7; 32], [3u8; 16]);
+        let voice = mesh::voice_of(&key.public_key());
+        for kind in [Kind::Sound, Kind::Viewport, Kind::Camera, Kind::Picture] {
+            let b = mesh::frame_of(kind.text(false), &key, (&here, &call), &voice, 12, b"xy");
+            let f = In::parse(false, &b).unwrap();
+            assert!(f.signed(kind, &here, &call, &key.public_key()));
+            assert!(!f.signed(kind, &there, &call, &key.public_key()));
+        }
+    }
+
     /// A link dropped from a call, as one that sent a forged frame is, has
     /// its pictures refused and becomes no sender's source.
     #[test]
     fn a_dropped_link_sends_no_pictures() {
         let now = Instant::now();
         let space: SpaceId = [7; 32];
-        let mut g = new_group(space, Some([1; 8]), false);
+        let mut g = new_group(space, Some([1; 8]), false, false);
         let link = [3; 32];
         let ben: Voice = [2; 8];
         g.tree.add_link(link, true, now);
@@ -3937,21 +4946,28 @@ mod tests {
         assert_eq!(camera_in(&[0x80, 1]), None);
         let key = cardinal_crypto::SigningKey::generate();
         let own = mesh::voice_of(&key.public_key());
-        let f = mesh::frame_of(mesh::CAMERA, &key, &[7; 16], &own, 3, &camera_frame(true));
+        let f = mesh::frame_of(
+            mesh::CAMERA,
+            &key,
+            (&[6; 32], &[7; 16]),
+            &own,
+            3,
+            &camera_frame(true),
+        );
         let f = Frame::parse(&f).unwrap();
         assert!(mesh::signed_as(
             mesh::CAMERA,
             &f,
-            &[7; 16],
+            (&[6; 32], &[7; 16]),
             &key.public_key()
         ));
         assert!(!mesh::signed_as(
             mesh::VIEWPORT,
             &f,
-            &[7; 16],
+            (&[6; 32], &[7; 16]),
             &key.public_key()
         ));
-        assert!(!mesh::signed_by(&f, &[7; 16], &key.public_key()));
+        assert!(!mesh::signed_by(&f, &[6; 32], &[7; 16], &key.public_key()));
     }
 
     /// A viewport reads back, is never an RTP packet, and a viewport signed
@@ -3967,21 +4983,84 @@ mod tests {
         assert_eq!(viewport_in(&b[..4]), None);
         let key = cardinal_crypto::SigningKey::generate();
         let own = mesh::voice_of(&key.public_key());
-        let f = mesh::frame_of(mesh::VIEWPORT, &key, &[7; 16], &own, 3, &b);
+        let f = mesh::frame_of(mesh::VIEWPORT, &key, (&[6; 32], &[7; 16]), &own, 3, &b);
         let f = Frame::parse(&f).unwrap();
         assert!(mesh::signed_as(
             mesh::VIEWPORT,
             &f,
-            &[7; 16],
+            (&[6; 32], &[7; 16]),
             &key.public_key()
         ));
-        assert!(!mesh::signed_by(&f, &[7; 16], &key.public_key()));
+        assert!(!mesh::signed_by(&f, &[6; 32], &[7; 16], &key.public_key()));
         assert!(!mesh::signed_as(
             mesh::VIEWPORT,
             &f,
-            &[8; 16],
+            (&[6; 32], &[8; 16]),
             &key.public_key()
         ));
+    }
+
+    /// D180 #2: a message on the `ephemeral` service is at most 192 bytes
+    /// from a contact's device and 64 KiB from one's own; a copy of the
+    /// most text the clipboard takes fits in that.
+    #[test]
+    fn ephemeral_messages_are_bounded_by_who_sends_them() {
+        assert_eq!(most_ephemeral(false), 192);
+        assert_eq!(most_ephemeral(true), 65_536);
+        // a `key` from a contact is read whole, every other signal held to
+        // 192 once read (`calls.md#signals`)
+        assert_eq!(MOST_READ_FROM_A_CONTACT, 2700);
+        let clip = cardinal_encoding::Record::new()
+            .with(0, crate::clipboard::draft_name())
+            .with(1, [7u8; 32])
+            .with(2, vec![b'x'; crate::clipboard::MAX_TEXT])
+            .with(3, (1u64 << 60) - 1);
+        let v = cardinal_encoding::Value::Record(clip);
+        assert!(
+            v.encode().len() <= most_ephemeral(true),
+            "{}",
+            v.encode().len()
+        );
+    }
+
+    /// D180 #1: a ring that names only formats this software does not take
+    /// is one it cannot take; one that names none is voice.
+    #[test]
+    fn a_ring_of_formats_none_taken_is_known() {
+        assert!(!takes_none(None));
+        assert!(!takes_none(Some(&[voice()])));
+        assert!(!takes_none(Some(&[draft_format("x"), video()])));
+        assert!(takes_none(Some(&[draft_format("a format nobody takes")])));
+        assert_eq!(Ending::CannotTake.name(), "cannot_take");
+        assert_eq!(Ending::TheyCannotTake.name(), "they_cannot_take");
+    }
+
+    /// `calls.md#formats`, draft names: `BLAKE3("cardinal draft format: "
+    /// || short name)`, the short name in UTF-8; the two in use are
+    /// `voice 1` and `video vp8 1`. Pinned as bytes, so that a second
+    /// implementation can check its own.
+    #[test]
+    fn the_draft_format_names_are_pinned() {
+        let hex = |f: Format| f.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        assert_eq!(
+            voice(),
+            *blake3::hash(b"cardinal draft format: voice 1").as_bytes()
+        );
+        assert_eq!(
+            video(),
+            *blake3::hash(b"cardinal draft format: video vp8 1").as_bytes()
+        );
+        assert_eq!(
+            hex(voice()),
+            "b3e966f6aa7edff73816f82022426be1f9c77dee4822cb654674bf6c17177c94"
+        );
+        assert_eq!(
+            hex(video()),
+            "5f9a87a001479485126e0c7c2b6dd8f2efbd5ffafb72960cdd48f021f9142df4"
+        );
+        assert_eq!(draft_format("voice 1"), voice());
+        assert_ne!(draft_format("voice 2"), voice());
+        assert_ne!(draft_format("Voice 1"), voice());
     }
 
     #[test]
@@ -4019,6 +5098,63 @@ mod tests {
         };
         let v = Value::Record(answer.record());
         assert_eq!(Signal::of(&v), Some(answer));
+    }
+
+    /// `calls.md`, a receiver's rules: a signal is a record with fields 0,
+    /// 1 and 2 of their types, or it is none (and its stream is reset); a
+    /// field 3 that is not a uint is a number no kind defines; in a list of
+    /// formats, an item that is not 32 bytes is skipped, only the first
+    /// eight of the rest are read, and one named twice counts once.
+    #[test]
+    fn a_signal_is_read_as_the_receivers_rules_say() {
+        let whole = || {
+            Record::new()
+                .with(0, RING)
+                .with(1, [1u8; 32])
+                .with(2, [2u8; 16])
+        };
+        assert!(Signal::of(&Value::Record(whole())).is_some());
+        assert!(Signal::of(&Value::from(&b"not a record"[..])).is_none());
+        for missing in [0, 1, 2] {
+            let mut r = Record::new();
+            for (k, v) in whole().iter() {
+                if *k != missing {
+                    r = r.with(*k, v.clone());
+                }
+            }
+            assert!(Signal::of(&Value::Record(r)).is_none(), "without {missing}");
+        }
+        let wrong = [
+            whole().with(0, "ring"),
+            whole().with(1, [1u8; 31]),
+            whole().with(1, "space"),
+            whole().with(2, [2u8; 17]),
+            whole().with(2, 7u64),
+        ];
+        for r in wrong {
+            assert!(Signal::of(&Value::Record(r.clone())).is_none(), "{r:?}");
+        }
+        let odd = Signal::of(&Value::Record(whole().with(3, "one"))).unwrap();
+        assert_eq!(odd.flag, Some(NOT_A_NUMBER));
+
+        let f = |n: u8| [n; 32];
+        let mut list = vec![Value::from(&[9u8; 31][..]), Value::from("video")];
+        list.extend((1..=10u8).map(|n| Value::from(f(n))));
+        list.insert(3, Value::from(f(1)));
+        let ring = whole().with(5, Value::list(list.clone()));
+        let read = Signal::of(&Value::Record(ring)).unwrap();
+        // skipped: the two that are not 32 bytes; read: the first eight of
+        // the rest, the 1 named twice among them, counted once
+        assert_eq!(
+            read.formats.unwrap(),
+            vec![f(1), f(2), f(3), f(4), f(5), f(6), f(7)]
+        );
+        // an answer's are in field 4, and an `end` has none
+        let answer = whole().with(0, ANSWER).with(4, Value::list(list.clone()));
+        let read = Signal::of(&Value::Record(answer)).unwrap();
+        assert_eq!(read.formats.unwrap().len(), 7);
+        let end = whole().with(0, END).with(4, Value::list(list));
+        assert_eq!(Signal::of(&Value::Record(end)).unwrap().formats, None);
     }
 
     #[test]
@@ -4243,7 +5379,7 @@ pub async fn start_by_name(
     let contact = contacts::listed_by_name(d, who)?;
     let mut theirs = d.sessions_of(&contact.identity);
     // A session that looks open may be one left on a network their device
-    // has since left (`profiles.md#calls-guidance`): each is asked for an
+    // has since left (`calls.md#ringing`): each is asked for an
     // answer, and one that gives none is looked past.
     let asked = Instant::now();
     for s in &theirs {
@@ -4311,6 +5447,7 @@ pub async fn start_group_by_name(
     ring: Option<&[String]>,
 ) -> anyhow::Result<Json> {
     let (space, name) = crate::groups::joined_group_by_name(d, group)?;
+    no_call_keys_here(d, &space, &name)?;
     let some = match ring {
         Some(named) => Some(crate::groups::to_ring_by_name(d, &space, named)?),
         None => None,
@@ -4451,7 +5588,7 @@ pub async fn answer_by_name(
         if crate::groups::only_offered(d, &space) {
             anyhow::ensure!(
                 join_too == Some(true),
-                "answering this call adds you to {name}: say so with `join`. Nothing was \
+                "answering this call adds you to {name}: say that you join it too. Nothing was \
                  written, and the call goes on ringing"
             );
             let still =
@@ -4574,6 +5711,7 @@ async fn end_call_by_name(
     let how = match (call.standing, timed_out) {
         (Standing::Ringing, true) => Ending::Missed,
         (Standing::Ringing, false) => Ending::Declined,
+        (Standing::Calling, true) if call.cannot_take => Ending::TheyCannotTake,
         (Standing::Calling, true) => Ending::NotAnswered,
         (Standing::Calling, false) => Ending::Cancelled,
         (Standing::Live, _) => Ending::Over,

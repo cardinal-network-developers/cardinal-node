@@ -4,7 +4,7 @@
 //!
 //! **Whose word.** The account says which of the person's devices are
 //! light in which space: field 4 of this device's placement under the
-//! space's node (`profiles.md#account`). `cardinal light <space> on` writes
+//! space's node (`profiles.md#account`). `cardinal2 light <space> on` writes
 //! it, creating the space node and the placement where there is none, and
 //! `off` clears it.
 //!
@@ -18,6 +18,14 @@
 //! nowhere (`DEVIATIONS.md`). No other device has to do anything: every
 //! full device of the person is a full holder already.
 //!
+//! **Starting from another device's checkpoint.** Where a valid
+//! checkpoint of this person's, written by any of their devices, gives its
+//! state blob (field 3) and has fewer than [`RETRIM`] entries after it, the
+//! device starts there instead: it fetches the blob, checks it against
+//! the state root (field 2), and starts from it without working the state
+//! out itself. What it needs of the history before the checkpoint to judge
+//! what comes after it still comes by reconciling, as for any holder.
+//!
 //! **When it fetches.** When its state may no longer be the space's
 //! ([`Stale`]), and when its person makes it full again:
 //! what it holds by id leaves its set, reconciling with any holder fetches
@@ -30,8 +38,10 @@
 //! service says it in its log whenever it makes a device light there.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
+use cardinal_encoding::Record;
+use cardinal_identity::EntryId;
 use cardinal_space::{account, SpaceId, Stale};
 
 use crate::api::typed::Reference;
@@ -90,6 +100,7 @@ pub fn tick(d: &Arc<Daemon>) {
     let wanted = wanted(d);
     let mut written: Vec<(SpaceId, Vec<Vec<u8>>)> = Vec::new();
     let mut fetching: Vec<SpaceId> = Vec::new();
+    let mut starting: Vec<(SpaceId, EntryId, Record)> = Vec::new();
     {
         let mut core = d.core();
         let ids: Vec<SpaceId> = core.spaces.keys().copied().collect();
@@ -115,9 +126,24 @@ pub fn tick(d: &Arc<Daemon>) {
                 (false, Some(_)) if !busy => Step::Fetch,
                 _ => Step::Nothing,
             };
+            // another device of this person's checkpoint, where there is
+            // one to start from, before one of its own
+            let received = match step {
+                Step::Start => core
+                    .received_checkpoint(&id, RETRIM)
+                    .filter(|(cp, _)| !lock(&REFUSED).contains(&(id, *cp))),
+                _ => None,
+            };
+            if let Some((cp, blob)) = received {
+                if !lock(&STARTING).contains(&id) {
+                    lock(&STARTING).push(id);
+                    starting.push((id, cp, blob));
+                }
+                continue;
+            }
             match step {
                 Step::Nothing => {}
-                Step::Start => match core.go_light(&id) {
+                Step::Start => match core.go_light(&*d.store, &id) {
                     Ok(w) => {
                         tracing::info!(
                             "space {}: a light holder from a checkpoint now",
@@ -148,6 +174,13 @@ pub fn tick(d: &Arc<Daemon>) {
         }
         d.push(&id, w);
     }
+    for (id, cp, blob) in starting {
+        let d2 = d.clone();
+        d.rt.spawn_blocking(move || {
+            start_from(&d2, &id, &cp, &blob);
+            lock(&STARTING).retain(|s| *s != id);
+        });
+    }
     for id in fetching {
         let d2 = d.clone();
         tokio::spawn(async move {
@@ -162,6 +195,52 @@ pub fn tick(d: &Arc<Daemon>) {
                 }
             }
         });
+    }
+    d.bump();
+}
+
+/// The spaces starting from another device's checkpoint now.
+static STARTING: Mutex<Vec<SpaceId>> = Mutex::new(Vec::new());
+
+/// The checkpoints a light holder could not start from: their state blob
+/// could not be fetched, or did not match their state root. It writes one
+/// of its own instead.
+static REFUSED: Mutex<Vec<(SpaceId, EntryId)>> = Mutex::new(Vec::new());
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Starts as a light holder of `space` from `checkpoint`, another device
+/// of this person's, fetching its state blob (`state.md#light-holders`):
+/// from this device's store, or this person's devices or the space's
+/// members in touch. Where the blob cannot be had, or does not match the
+/// state root, the checkpoint is not tried again, and the next pass
+/// writes one of this device's own.
+fn start_from(d: &Arc<Daemon>, space: &SpaceId, checkpoint: &EntryId, blob: &Record) {
+    let got = crate::following::fetch_blob(d, blob);
+    let done = got.and_then(|bytes| d.core().go_light_from(space, checkpoint, &bytes));
+    match done {
+        Ok(()) => {
+            tracing::info!(
+                "space {}: a light holder from another of your devices' checkpoint now",
+                crate::core::short(space)
+            );
+            if full_holders(d, space).is_empty() {
+                tracing::warn!(
+                    "space {}: none of your devices holds it whole now; if nobody else does, \
+                     its history is lost with them",
+                    crate::core::short(space)
+                );
+            }
+        }
+        Err(e) => {
+            tracing::warn!(
+                "space {}: cannot start from another of your devices' checkpoint: {e:#}",
+                crate::core::short(space)
+            );
+            lock(&REFUSED).push((*space, *checkpoint));
+        }
     }
     d.bump();
 }

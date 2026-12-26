@@ -9,14 +9,18 @@
 //! with none, is refused before anything in it is read or written.
 //!
 //! A directory that holds an identity, a space or an object and has no
-//! marker is format 1: what 0.1.13 and earlier wrote.
+//! marker is format 1: what 0.1.12 and earlier wrote (the marker came in
+//! 0.1.13, with format 2). Format 2 is what 0.1.13 to 0.1.31 wrote. Format
+//! 3 is the fresh start of the base-1 freeze decisions (D116 to D128): new
+//! texts signed, new kinds, so nothing in a store of format 2 verifies or
+//! reads as it did.
 
 use std::path::{Path, PathBuf};
 
 use crate::paths::Paths;
 
 /// The format this build writes and expects.
-pub const FORMAT: u64 = 2;
+pub const FORMAT: u64 = 3;
 
 /// What a data directory holds, as far as its format goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,7 +39,7 @@ pub enum Store {
 
 /// The marker's path.
 pub fn marker(paths: &Paths) -> PathBuf {
-    paths.home.join("format")
+    paths.format()
 }
 
 /// Whether a directory holds any regular file, at any depth.
@@ -93,8 +97,8 @@ pub fn removable_unasked(paths: &Paths) -> bool {
 pub fn cannot_tell(home: &Path) -> String {
     format!(
         "Cardinal cannot tell which version wrote the data in {}: its `format` file is there \
-         and cannot be read. Nothing was changed. Look at that file; `cardinal clear` removes \
-         the data, and asks first.",
+         and cannot be read. Nothing was changed. Look at that file, or clear this device's \
+         Cardinal data, which asks first.",
         home.display()
     )
 }
@@ -134,6 +138,10 @@ pub fn says(paths: &Paths) -> serde_json::Value {
             "other": found.other,
         },
     });
+    if found.stored.0 > 0 {
+        out["holds"]["stored_for"] = serde_json::json!(found.stored.0);
+        out["holds"]["stored_bytes"] = serde_json::json!(found.stored.1);
+    }
     match of(paths) {
         Store::Current => {}
         Store::Empty => out["store"] = serde_json::json!("empty"),
@@ -165,6 +173,8 @@ pub fn report(paths: &Paths) -> Vec<u8> {
         local: found.local.0,
         local_bytes: found.local.1,
         other: found.other,
+        stored_for: (found.stored.0 > 0).then_some(found.stored.0),
+        stored_bytes: (found.stored.0 > 0).then_some(found.stored.1),
     };
     let mut out = cardinal_interface::new!(crate::api::StoreReply {
         holds,
@@ -216,8 +226,8 @@ pub fn refusal(home: &Path, format: Option<u64>) -> String {
     format!(
         "The Cardinal data in {} was written by {by} of Cardinal, and this version cannot \
          read it. Nothing was changed. You can keep running the version that wrote it. Or \
-         copy out the files you want with that version, then run `cardinal clear` and \
-         `cardinal init` with this one to start again.",
+         copy out the files you want with that version, then clear this device's Cardinal \
+         data and start again with this one.",
         home.display()
     )
 }
@@ -274,7 +284,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let paths = at(&dir);
         write(&paths).unwrap();
-        assert_eq!(std::fs::read(marker(&paths)).unwrap(), b"2\n");
+        assert_eq!(std::fs::read(marker(&paths)).unwrap(), b"3\n");
         assert_eq!(of(&paths), Store::Current);
         assert!(check(&paths).is_ok());
     }
@@ -310,8 +320,8 @@ mod tests {
                 "Nothing was changed",
                 "keep running the version that wrote it",
                 "copy out the files you want with that version",
-                "`cardinal clear`",
-                "`cardinal init`",
+                "clear this device's Cardinal data",
+                "start again with this one",
             ] {
                 assert!(said.contains(part), "{what}: {said:?} lacks {part:?}");
             }
@@ -327,7 +337,8 @@ mod tests {
         let paths = at(&dir);
         for (text, found, by) in [
             ("1\n", Store::Other(Some(1)), "an earlier version"),
-            ("3\n", Store::Other(Some(3)), "a later version"),
+            ("2\n", Store::Other(Some(2)), "an earlier version"),
+            ("4\n", Store::Other(Some(4)), "a later version"),
             ("12", Store::Other(Some(12)), "a later version"),
             ("two\n", Store::Other(None), "another version"),
             ("", Store::Other(None), "another version"),

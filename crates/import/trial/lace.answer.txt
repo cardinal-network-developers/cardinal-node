@@ -1,0 +1,97 @@
+```
+[cardinal: Patterns]
+[page: 1]
+[pattern]
+name: Reed Bed Runner
+about: A narrow lace runner for a table or a shelf, with a plain eyelet ground and a small motif at the end.
+[unsure: craft, the pages do not say Knitting or Crochet by name; the words used are knitting words, such as knit, purl and needles]
+size: 18 cm wide, 45 cm long after blocking.
+needles: 3.25 mm (US 3) needles.
+gauge: 20 sts and 26 rows = 10 cm in lace, blocked.
+[part: Runner]
+[row]
+count: 35 sts
+words: Cast on 35 sts loosely.
+[row]
+name: Rows 1 to 4
+words: Knit.
+[repeat 5 times]
+[repeat 3 times]
+[row]
+name: Row 5
+side: right side
+words: K3, *yo, k2tog; rep from * to last 4 sts, k4.
+[row]
+name: Row 6
+side: wrong side
+words: K3, p to last 3 sts, k3.
+[row]
+name: Row 7
+words: K4, *yo, ssk; rep from * to last 3 sts, k3.
+[row]
+name: Row 8
+side: wrong side
+words: K3, p to last 3 sts, k3.
+[end repeat]
+[row]
+name: Rows 17 and 18
+words: Knit.
+[end repeat]
+[page: 2]
+[part: End motif]
+[row]
+name: Row 75
+words: K12, work the 11 sts of chart row 1 (read right to left), k12.
+[row]
+name: Row 76
+words: K3, p to last 3 sts, k3.
+[row]
+name: Row 77
+words: K12, work the 11 sts of chart row 3 (read right to left), k12.
+[row]
+name: Row 78
+words: K3, p to last 3 sts, k3.
+[row]
+name: Row 79
+words: K12, work the 11 sts of chart row 5 (read right to left), k12.
+[row]
+name: Row 80
+words: K3, p to last 3 sts, k3.
+[row]
+name: Row 81
+words: K12, work the 11 sts of chart row 7 (read right to left), k12.
+[row]
+name: Row 82
+words: K3, p to last 3 sts, k3.
+[row]
+name: Row 83
+words: K12, work the 11 sts of chart row 9 (read right to left), k12.
+[row]
+name: Row 84
+words: K3, p to last 3 sts, k3.
+[row]
+name: Rows 85 to 88
+words: Knit.
+[row]
+words: Bind off very loosely.
+[row]
+words: Soak, pin out to size and leave to dry.
+[material]
+what: Fingering weight cotton
+amount: one 100 g skein (400 m)
+[material]
+what: Blocking pins
+[stitch]
+short: yo
+means: yarn over.
+[stitch]
+short: k2tog
+means: knit two together, leans right.
+[stitch]
+short: ssk
+means: slip, slip, knit the two together, leans left.
+[stitch]
+short: sk2p
+means: slip 1, k2tog, pass the slipped st over.
+[end]
+```

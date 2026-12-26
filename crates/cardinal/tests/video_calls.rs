@@ -156,6 +156,47 @@ fn video_goes_on_its_own_channel_when_both_take_it() {
     ask(&a, json!({"cmd": "call-end"}));
 }
 
+/// A relationship in space suite 2 calls with video as one in suite 1
+/// does: between two people a call's frames are carried as they are, and
+/// nothing in them is signed (`calls.md#live`), so the suite changes
+/// nothing on the wire.
+#[test]
+fn a_relationship_of_space_suite_2_calls_with_video() {
+    if !fuse_available() {
+        eprintln!("skipping: /dev/fuse or fusermount3 is not available");
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let (a, b) = (person(root.path(), "ana"), person(root.path(), "bo"));
+    let at = format!("127.0.0.1:{}", a.port);
+    let code = a.cli(&["invite", "--address", &at, "--name", "Ana", "--suite", "2"]);
+    b.cli(&["accept", code.trim(), "--name", "Ana"]);
+    let bo = wait_name(&a);
+    wait("they are connected in suite 2", 30, || {
+        let c = ask(&a, json!({"cmd": "contacts"}));
+        c["contacts"][0]["connected"] == true && c["contacts"][0]["suite"] == 2
+    });
+    assert_eq!(
+        ask(&b, json!({"cmd": "contacts"}))["contacts"][0]["suite"],
+        2
+    );
+    let both = json!(["voice 1", "video vp8 1"]);
+    ask(
+        &a,
+        json!({"cmd": "call-start", "who": bo, "format_names": both}),
+    );
+    wait("bo's device rings", 10, || standing(&b) == "ringing");
+    ask(&b, json!({"cmd": "call-answer", "format_names": both}));
+    wait("ana hears the answer", 10, || standing(&a) == "live");
+    let video = video_hex(&a);
+    let (at_a, at_b) = exchange(&a, &b, &video);
+    let of = |l: &[(String, u32)], k: &str| l.iter().filter(|(x, _)| x == k).count();
+    assert_eq!(of(&at_b, "audio"), 30, "{at_b:?}");
+    assert_eq!(of(&at_b, &video), 30, "{at_b:?}");
+    assert_eq!(of(&at_a, &video), 30, "{at_a:?}");
+    ask(&a, json!({"cmd": "call-end"}));
+}
+
 /// Answered with voice only: no video is sent either way, and a ring that
 /// names nothing is the voice call it always was.
 #[test]

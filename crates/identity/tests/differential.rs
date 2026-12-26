@@ -3,16 +3,18 @@
 //! and on random histories from its fuzzer.
 //!
 //! Needs `python3` and the specification checkout (`core/model`, found next
-//! to any ancestor of this crate, or at `$CARDINAL_CORE`). When either is
+//! to any ancestor of this crate, or at `$CARDINAL2_CORE`). When either is
 //! missing the test prints why and passes. The number of fuzzer histories
-//! of each kind is `$CARDINAL_DIFF_CASES` (default 40), and the seed is
-//! `$CARDINAL_DIFF_SEED` (default 1).
+//! of each kind is `$CARDINAL2_DIFF_CASES` (default 40), and the seed is
+//! `$CARDINAL2_DIFF_SEED` (default 1).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::process::Command;
 
 use cardinal_identity::datalog::Val;
-use cardinal_identity::model::{evaluate_identity, evaluate_space, Entry, Op, World};
+use cardinal_identity::model::{
+    evaluate_identity_with, evaluate_space_with, Entry, Op, Suites, World,
+};
 use serde_json::Value as J;
 
 fn sym(w: &mut World, v: &J) -> u32 {
@@ -34,6 +36,8 @@ fn op(w: &mut World, v: &J) -> Op {
         "add" => Op::Add {
             key: sym(w, &a[1]),
             power: a[2].as_i64().unwrap(),
+            // field 7's algorithm, where the model names one
+            alg: a.get(3).map(|x| sym(w, x)),
         },
         "rem" => Op::Rem { key: sym(w, &a[1]) },
         "policy" => {
@@ -62,16 +66,33 @@ fn op(w: &mut World, v: &J) -> Op {
             decision: sym(w, &a[1]),
         },
         "sek" => Op::Sek,
+        // admin or root (D171), no effect
+        "wrap" => Op::Wrap,
+        // any key of the guardian (D171), no effect
+        "endorse" => Op::Endorse,
         "object" => Op::Object,
         // it names a base, which the rules do not read
         "protocol" => Op::Protocol,
-        // an op the table does not define
-        "unknown" => Op::Invalid,
+        // add_space_key: the key it is for; the suite is not read
+        "spacekey" => Op::SpaceKey { key: sym(w, &a[1]) },
+        // an op the table does not define, and one not written as its
+        // table says (D137)
+        "unknown" | "misshapen" => Op::Invalid,
+        // ("start",) or ("start", OLD, CUT); anything else is no start
+        // the model writes
         "start" => Op::Start {
             succeeds: match a.get(1) {
                 Some(old) if !old.is_null() => Some(sym(w, old)),
                 _ => None,
             },
+            cut: match a.get(2) {
+                Some(c) => syms(w, c),
+                None => Vec::new(),
+            },
+            formed: a.len() == 1 || (a.len() == 3 && !a[1].is_null()),
+        },
+        "suite" => Op::Suite {
+            suite: sym(w, &a[1]),
         },
         "add_member" => Op::AddMember {
             member: sym(w, &a[1]),
@@ -80,10 +101,14 @@ fn op(w: &mut World, v: &J) -> Op {
         "leave" => Op::Leave,
         "succeed" => Op::Succeed {
             successor: sym(w, &a[1]),
+            // a third part, the new owner, where it hands the space on
+            new_owner: a.get(2).map(|o| sym(w, o)),
         },
         "keep" => Op::Keep {
             key: sym(w, &a[1]),
             entries: syms(w, &a[2]),
+            // a third part, "alone", where nothing they build on is kept (D338)
+            alone: a.get(3).is_some(),
         },
         "app" => Op::App,
         "reach" => Op::Reach,
@@ -146,6 +171,8 @@ struct Stats {
     space_queries: usize,
     frozen: usize,
     contested: usize,
+    lacking_queries: usize,
+    unjudged: usize,
     valid_tuples: usize,
     spaces_succeeded: usize,
     closed_tuples: usize,
@@ -175,7 +202,15 @@ fn run(json: &str, stats: &mut Stats) -> Vec<String> {
             let mut diffs = Vec::new();
             if q["type"] == "identity" {
                 stats.identity_queries += 1;
-                let r = evaluate_identity(w, log, &ids);
+                // the algorithms the device has, every one when null (D211)
+                let algs: Option<BTreeSet<u32>> = q["algs"].as_array().map(|a| {
+                    a.iter()
+                        .filter_map(|x| w.get_sym(x.as_str().unwrap()))
+                        .collect()
+                });
+                stats.lacking_queries += algs.is_some() as usize;
+                let r = evaluate_identity_with(w, log, &ids, algs.as_ref());
+                stats.unjudged += r.unjudged as usize;
                 for (k, v) in expected.as_object().unwrap() {
                     match k.as_str() {
                         "frozen" => {
@@ -186,6 +221,11 @@ fn run(json: &str, stats: &mut Stats) -> Vec<String> {
                         "contested" => {
                             if v.as_bool().unwrap() != r.contested {
                                 diffs.push(format!("contested: python {v}, rust {}", r.contested));
+                            }
+                        }
+                        "unjudged" => {
+                            if v.as_bool().unwrap() != r.unjudged {
+                                diffs.push(format!("unjudged: python {v}, rust {}", r.unjudged));
                             }
                         }
                         rel => {
@@ -206,8 +246,33 @@ fn run(json: &str, stats: &mut Stats) -> Vec<String> {
                 stats.valid_tuples += r.rel("valid").count();
             } else {
                 stats.space_queries += 1;
-                let r = evaluate_space(w, log, &ids);
+                let mut suites = Suites::model();
+                if let Some(k) = q["known"].as_array() {
+                    suites.known = k.iter().map(|x| x.as_str().unwrap().to_owned()).collect();
+                }
+                if let Some(m) = q["moves"].as_bool() {
+                    suites.moves = m;
+                }
+                if let Some(r) = q["replaces"].as_object() {
+                    suites.replaces = r
+                        .iter()
+                        .map(|(k, v)| {
+                            let v = v.as_array().unwrap();
+                            (
+                                k.clone(),
+                                v.iter().map(|x| x.as_str().unwrap().to_owned()).collect(),
+                            )
+                        })
+                        .collect();
+                }
+                let r = evaluate_space_with(w, log, &ids, &suites);
                 for (k, v) in expected.as_object().unwrap() {
+                    if k == "leads" {
+                        if v.as_bool().unwrap() != r.leads {
+                            diffs.push(format!("leads: python {v}, rust {}", r.leads));
+                        }
+                        continue;
+                    }
                     let got = rel_json(w, r.rel(k));
                     let want = expected_rel(v);
                     if got != want {
@@ -280,8 +345,8 @@ fn scenarios_match_python_model() {
 
 #[test]
 fn fuzzer_histories_match_python_model() {
-    let n = std::env::var("CARDINAL_DIFF_CASES").unwrap_or_else(|_| "40".into());
-    let seed = std::env::var("CARDINAL_DIFF_SEED").unwrap_or_else(|_| "1".into());
+    let n = std::env::var("CARDINAL2_DIFF_CASES").unwrap_or_else(|_| "40".into());
+    let seed = std::env::var("CARDINAL2_DIFF_SEED").unwrap_or_else(|_| "1".into());
     let web = (n.parse::<usize>().unwrap_or(40) / 2).max(1).to_string();
     check(
         &[
@@ -292,6 +357,10 @@ fn fuzzer_histories_match_python_model() {
             "--web",
             &web,
             "--space",
+            &n,
+            "--suites",
+            &web,
+            "--algs",
             &n,
             "--seed",
             &seed,

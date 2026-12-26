@@ -39,7 +39,7 @@ fn fetch_from_several_devices() {
     // Both others serve slowly (about 5 MB/s each), so gamma is still
     // fetching when it reaches beta.
     a.env
-        .push(("CARDINAL_TEST_BLOB_DELAY_MS".into(), "200".into()));
+        .push(("CARDINAL2_TEST_BLOB_DELAY_MS".into(), "200".into()));
     a.start();
     let out = a.cli(&["init", "--yes", "--name", "alpha"]);
     assert!(out.contains("Set up"), "{out}");
@@ -63,7 +63,7 @@ fn fetch_from_several_devices() {
     )
     .unwrap();
     b.env
-        .push(("CARDINAL_TEST_BLOB_DELAY_MS".into(), "200".into()));
+        .push(("CARDINAL2_TEST_BLOB_DELAY_MS".into(), "200".into()));
     b.start();
     pair(&a, &b);
     b.wait_mounted();

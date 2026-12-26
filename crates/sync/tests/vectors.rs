@@ -1,7 +1,7 @@
 //! Generates and checks `vectors/sync.json`, and checks that this
 //! implementation reproduces the vectors of `sync.md#vectors` exactly.
 //!
-//! Run with `CARDINAL_WRITE_VECTORS=1` to rewrite the file after an
+//! Run with `CARDINAL2_WRITE_VECTORS=1` to rewrite the file after an
 //! intentional change; otherwise the test fails if the file differs from
 //! what this implementation produces.
 
@@ -9,8 +9,8 @@ use cardinal_encoding::{Record, Value};
 use cardinal_sync::exchange::{Opener, Responder, Step, Tuning};
 use cardinal_sync::riblt::{check_of, indices, pack, Decoder, Encoder};
 use cardinal_sync::{
-    identity_log_label, Answer, BlobReply, BlobRequest, Body, Bundle, Id, MemSet, Message, Status,
-    Stripe, Symbols,
+    identity_log_label, Answer, BlobReply, BlobRequest, Body, Id, MemSet, Message, Status, Stripe,
+    Symbols,
 };
 use serde_json::{json, Value as Json};
 
@@ -19,12 +19,16 @@ fn check_or_write(name: &str, value: Json) {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../vectors")
         .join(name);
-    if std::env::var_os("CARDINAL_WRITE_VECTORS").is_some() {
+    if std::env::var_os("CARDINAL2_WRITE_VECTORS").is_some() {
         std::fs::write(&path, text).unwrap();
         return;
     }
-    let existing = std::fs::read_to_string(&path)
-        .unwrap_or_else(|e| panic!("{}: {e}; run with CARDINAL_WRITE_VECTORS=1", path.display()));
+    let existing = std::fs::read_to_string(&path).unwrap_or_else(|e| {
+        panic!(
+            "{}: {e}; run with CARDINAL2_WRITE_VECTORS=1",
+            path.display()
+        )
+    });
     assert!(
         existing == text,
         "{} is out of date with the implementation",
@@ -34,6 +38,12 @@ fn check_or_write(name: &str, value: Json) {
 
 fn hx(b: impl AsRef<[u8]>) -> String {
     hex::encode(b)
+}
+
+/// The text rendering of an encoding (`encoding.md#text-rendering`), for
+/// people, beside its hex: the strict form of `vectors/README.md`.
+fn tx(b: impl AsRef<[u8]>) -> String {
+    cardinal_encoding::decode(b.as_ref()).unwrap().to_string()
 }
 
 /// `BLAKE3("cardinal test vector " || label)`.
@@ -237,7 +247,7 @@ fn the_specifications_vectors() {
     let mut dec = Decoder::new(&label, &other);
     for (i, s) in syms.iter().enumerate() {
         dec.add(*s);
-        dec.decode();
+        dec.decode(&other).unwrap();
         assert_eq!(dec.is_decoded(), i == 7, "after symbol {i}");
     }
     let mut lack = dec.remote().to_vec();
@@ -325,7 +335,7 @@ fn the_specifications_vectors() {
 /// in its Vectors section.
 #[test]
 fn the_vectors_are_the_specifications() {
-    let core = std::env::var_os("CARDINAL_CORE")
+    let core = std::env::var_os("CARDINAL2_CORE")
         .map(std::path::PathBuf::from)
         .or_else(|| {
             let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../core");
@@ -333,10 +343,10 @@ fn the_vectors_are_the_specifications() {
         });
     let Some(core) = core else {
         assert!(
-            std::env::var_os("CARDINAL_TEST_STRICT").is_none(),
-            "no specification checkout (CARDINAL_CORE)"
+            std::env::var_os("CARDINAL2_TEST_STRICT").is_none(),
+            "no specification checkout (CARDINAL2_CORE)"
         );
-        eprintln!("skipping: no specification checkout (CARDINAL_CORE)");
+        eprintln!("skipping: no specification checkout (CARDINAL2_CORE)");
         return;
     };
     let text = std::fs::read_to_string(core.join("spec/sync.md")).unwrap();
@@ -401,9 +411,7 @@ fn sync_vectors() {
         }),
     });
 
-    check_or_write(
-        "sync.json",
-        json!({
+    let mut vectors = json!({
             "description": "Sync (sync.md). Rateless reconciliation: the label is BLAKE3(\"cardinal test vector riblt label\"), id n is BLAKE3(\"cardinal test vector riblt id n\"), each id's check the first 8 bytes of BLAKE3.keyed_hash(label, id) as a little-endian u64. Indices are each check's first, from 0, while below 2^60. Symbols are of the set of id0 to id4: sum, check (8 bytes little-endian), count (a varint). The exchange: the opener holds id0 to id4, the responder id2 to id6; six symbols do not decode, eight do (sync.md#vectors). Other ids are BLAKE3(\"cardinal test vector \" || \"sync id {i}\"). Messages are canonical encodings.",
             "riblt": {
                 "label": hx(rl),
@@ -441,7 +449,22 @@ fn sync_vectors() {
                 "blob_request": hx(request.encode()),
                 "blob_reply": hx(BlobReply::encode(&reply_blob)),
             },
-            "bundle_plain": hx(Bundle::plain(vec![objects]).unwrap().encode()),
-        }),
-    );
+    });
+    // every message and every turn of the exchange is an encoding: its
+    // text rendering beside it, for people
+    for path in [&["messages"][..], &["riblt", "exchange"][..]] {
+        let obj = path.iter().fold(&mut vectors, |v, k| &mut v[*k]);
+        let map = obj.as_object_mut().unwrap();
+        let texts: Vec<(String, Json)> = map
+            .iter()
+            .map(|(k, v)| {
+                (
+                    format!("{k}_text"),
+                    Json::from(tx(hex::decode(v.as_str().unwrap()).unwrap())),
+                )
+            })
+            .collect();
+        map.extend(texts);
+    }
+    check_or_write("sync.json", vectors);
 }

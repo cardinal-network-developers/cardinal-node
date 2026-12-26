@@ -1,9 +1,9 @@
 //! A device that can be reached names itself as a host (D72): the router
 //! gives it a port outside, and its trusted contacts are told the address
-//! in the reach node of the relationship. `cardinal router off` takes it
+//! in the reach node of the relationship. `cardinal2 router off` takes it
 //! out again. A mapping that leads where another of the person's devices
 //! is reached is given back, and another port asked for. The router here is
-//! a stand-in on loopback, named by CARDINAL_TEST_GATEWAY, as in router.rs;
+//! a stand-in on loopback, named by CARDINAL2_TEST_GATEWAY, as in router.rs;
 //! nothing reaches the address it gives, so these show what is written and
 //! said, not a connection through it (scripts/lab.py `mapped` does that).
 
@@ -83,14 +83,14 @@ fn mine(d: &Dev) {
 /// router is asked), with the stand-in router as its gateway.
 fn start_behind(d: &mut Dev, router: u16) {
     d.env.push((
-        "CARDINAL_TEST_GATEWAY".into(),
+        "CARDINAL2_TEST_GATEWAY".into(),
         format!("127.0.0.1:{router}"),
     ));
     // An address is named once the router has given it this long.
-    d.env.push(("CARDINAL_TEST_HOLD_SECS".into(), "2".into()));
+    d.env.push(("CARDINAL2_TEST_HOLD_SECS".into(), "2".into()));
     // The router's hardware address, which knows the network (D76).
     d.env
-        .push(("CARDINAL_TEST_ROUTER_MAC".into(), ROUTER_MAC.into()));
+        .push(("CARDINAL2_TEST_ROUTER_MAC".into(), ROUTER_MAC.into()));
     let log = std::fs::File::create(d.home.join("daemon.log")).unwrap();
     let child = d
         .cmd()
@@ -235,7 +235,7 @@ fn a_device_the_router_gives_a_port_names_itself_to_a_trusted_contact() {
         a.status()["router"]["external"].is_null()
     });
     let said = a.cli(&["router"]);
-    assert!(said.contains("`cardinal router on`"), "{said}");
+    assert!(said.contains("`cardinal2 router on`"), "{said}");
     let _ = a.try_cli(&["stop"]);
     let _ = b.try_cli(&["stop"]);
     if let Some(mut c) = a.child.take() {
@@ -337,23 +337,28 @@ fn a_mapping_where_another_device_is_reached_is_given_back() {
     }
 }
 
+/// A host given only a name is written with the addresses the name stands
+/// for (`hosts.md#grants`, D142), so it is not warned that nobody can use
+/// it.
 #[test]
-fn a_host_given_only_a_name_is_warned_that_contacts_cannot_use_it() {
+fn a_host_given_only_a_name_is_written_with_its_addresses() {
     let root = tempfile::tempdir().unwrap();
     let mut a = Dev::new(root.path(), "ana", free_port());
     start_here(&mut a);
     a.cli(&["init", "--yes", "--name", "Ana"]);
-    let named = format!("saint-joseph.home:{}", a.port);
+    let named = format!("localhost:{}", a.port);
     let said = a.cli(&["host", "--address", &named]);
-    assert!(said.contains(&format!("{named} is a name")), "{said}");
-    assert!(said.contains("Give the address"), "{said}");
+    assert!(said.contains(&named), "{said}");
+    assert!(said.contains(&format!("127.0.0.1:{}", a.port)), "{said}");
+    assert!(!said.contains("is a name"), "{said}");
+    assert!(!said.contains("look up no names"), "{said}");
     let _ = a.try_cli(&["stop"]);
     if let Some(mut c) = a.child.take() {
         let _ = c.wait();
     }
 }
 
-/// Review L2. `cardinal router off` on one device is the person's switch:
+/// Review L2. `cardinal2 router off` on one device is the person's switch:
 /// another device of theirs gives its port back, and asks again once it
 /// is turned on, from any device.
 #[test]

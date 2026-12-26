@@ -443,10 +443,13 @@ impl Opener {
         self.set.len() as u64
     }
 
-    /// The most symbols it sends in all: more than any responder that
-    /// weighs lists against symbols asks for.
+    /// The most symbols it sends in all. A responder that weighs lists
+    /// against symbols asks for this side's ids long before: they cost less
+    /// than as many symbols. The bound follows the set, so that a few bytes
+    /// asking for more do not make this side code and send megabytes about a
+    /// small one.
     fn most_symbols(&self) -> u64 {
-        (4 * self.count() + 4096).max(1 << 20)
+        4 * self.count() + 4096
     }
 
     /// A message from the responder on the exchange's stream, but objects,
@@ -612,8 +615,6 @@ pub struct Responder {
     count: Option<u64>,
     stripe: Option<Stripe>,
     dec: Option<Decoder>,
-    /// Peeled so far, of each side, already checked.
-    checked: (usize, usize),
     /// The index of the next symbol.
     next: u64,
     /// Whether a turn is under way, what it carries (symbols: true), and
@@ -642,7 +643,6 @@ impl Responder {
             count: None,
             stripe: None,
             dec: None,
-            checked: (0, 0),
             next: 0,
             turn: None,
             owed: None,
@@ -838,21 +838,14 @@ impl Responder {
                 None => Decoder::new(&self.label, &self.set),
             });
         }
+        let n_mine = self.n_mine();
         let dec = self.dec.as_mut().expect("a decoder");
         if dec.needs_set_for(syms.len()) {
             dec.add_batch_with(syms, &self.set);
         } else {
             dec.add_batch(syms);
         }
-        dec.decode();
-        // Every id peeled on the right side.
-        let (r0, l0) = self.checked;
-        if dec.remote()[r0..].iter().any(|id| self.set.contains(id))
-            || dec.local()[l0..].iter().any(|id| !self.set.contains(id))
-        {
-            return bad("an id peeled on the wrong side");
-        }
-        self.checked = (dec.remote().len(), dec.local().len());
+        dec.decode(&self.set)?;
         if dec.is_decoded() {
             let mut lack = dec.remote().to_vec();
             let mut they_lack = dec.local().to_vec();
@@ -863,19 +856,20 @@ impl Responder {
             }
             return Ok(self.difference(lack, they_lack));
         }
+        let got = dec.received() as f64;
+        // Whether the turn has ended or not: a turn has no end its sender
+        // must keep to.
+        if got > 4.0 * (count as f64 + n_mine) + 1024.0 {
+            return Ok(self.list(!end));
+        }
         if !end {
             return Ok(Step::Nothing);
         }
-        let got = dec.received() as f64;
         let estimate = dec.estimate();
-        let lower = (count as f64 - self.n_mine()).abs();
+        let lower = (count as f64 - n_mine).abs();
         let est = estimate.max(lower);
         let need = (1.45 * est + 32.0).ceil();
         let more = (need - got).max(got / 2.0).max(64.0);
-        let too_many = got > 4.0 * (count as f64 + self.n_mine()) + 1024.0;
-        if too_many {
-            return Ok(self.list(false));
-        }
         if let Some(step) = self.list_if_cheaper(more, false) {
             return Ok(step);
         }
@@ -1450,5 +1444,125 @@ mod tests {
         let (lack, they_lack) = found.expect("decoded");
         assert_eq!(lack.len(), 40);
         assert_eq!(they_lack.len(), 30);
+    }
+
+    /// `sync.md#decoding`: an id peeled as the opener's that the responder
+    /// holds, or as the responder's that it does not hold, shows the
+    /// symbols false, and the exchange is malformed. Symbols that count a
+    /// shared id twice, or take away an id nobody holds, are refused; the
+    /// same symbols as they should be decode.
+    #[test]
+    fn an_id_peeled_on_the_wrong_side_is_malformed() {
+        use crate::riblt::{check_of, indices};
+        let label = [9u8; 32];
+        let (a, b) = sets(20, 3, 3);
+        let shared = id(0);
+        let nobodys = id(300_000);
+        assert!(a.contains(&shared) && b.contains(&shared));
+        assert!(!a.contains(&nobodys) && !b.contains(&nobodys));
+        let (_, first) = Opener::new(label, a.clone(), None, 64, None);
+        let Message::Symbols(template) = &first[0] else {
+            unreachable!()
+        };
+        const N: usize = 64;
+        let honest = Encoder::new(&label, &a).produce_n(N);
+        // the symbols with `x` put in once more (+1) or taken away (-1)
+        let with = |x: &Id, dir: i64| -> Vec<Symbol> {
+            let mut syms = honest.clone();
+            let check = check_of(&label, x);
+            for i in indices(check, N as u64) {
+                let s = &mut syms[i as usize];
+                for (a, b) in s.sum.iter_mut().zip(x) {
+                    *a ^= b;
+                }
+                s.check ^= check;
+                s.count += dir;
+            }
+            syms
+        };
+        let send = |syms: Vec<Symbol>| {
+            let mut r = Responder::new(label, b.clone(), Tuning::default());
+            r.on_message(&Message::Symbols(Symbols {
+                count: syms[0].count as u64,
+                body: Body::Symbols {
+                    first: 0,
+                    packed: pack(&syms),
+                },
+                end: true,
+                ..template.clone()
+            }))
+        };
+        assert!(send(honest.clone()).is_ok(), "as they should be");
+        let is_bad = |r: Result<Step, SyncError>| matches!(r, Err(SyncError::Malformed(w)) if w.contains("wrong side"));
+        assert!(
+            is_bad(send(with(&shared, 1))),
+            "a shared id peeled as the opener's"
+        );
+        assert!(
+            is_bad(send(with(&nobodys, -1))),
+            "an id nobody holds peeled as the responder's"
+        );
+    }
+
+    /// A first turn of symbols that never ends: the responder asks for a
+    /// list once it has taken more than any difference needs.
+    #[test]
+    fn a_turn_without_end_is_answered_with_a_list() {
+        let label = [9u8; 32];
+        let (a, b) = sets(400, 10, 10);
+        let mut r = Responder::new(label, b, Tuning::default());
+        let mut taken = 0;
+        loop {
+            let m = Message::Symbols(Symbols {
+                label,
+                count: a.len() as u64,
+                body: Body::Symbols {
+                    first: taken,
+                    // symbol 0 as it should be, and noise after it
+                    packed: pack(&[if taken == 0 {
+                        Encoder::new(&label, &a).produce()
+                    } else {
+                        Symbol {
+                            sum: id(taken),
+                            check: taken,
+                            count: 1,
+                        }
+                    }]),
+                },
+                end: false,
+                stripe: None,
+            });
+            taken += 1;
+            match r.on_message(&m).unwrap() {
+                Step::Nothing => assert!(taken < 5000, "still taking symbols"),
+                Step::Send(ms) => {
+                    assert!(matches!(&ms[0], Message::Answer(a)
+                        if matches!(a.status, Status::MyIds | Status::YourIds)));
+                    break;
+                }
+                s => panic!("{s:?}"),
+            }
+        }
+    }
+
+    /// A few bytes asking for a million symbols of a small set are refused.
+    #[test]
+    fn more_symbols_than_the_set_is_worth_are_refused() {
+        let label = [9u8; 32];
+        let (a, _) = sets(200, 3, 3);
+        let (mut o, _) = Opener::symbols(label, a, None, 16, None);
+        let more = |n| {
+            Message::Answer(Answer {
+                label,
+                status: Status::More(n),
+                ids: vec![],
+                last: true,
+            })
+        };
+        assert!(matches!(o.on_message(&more(64)), Ok(Step::Send(_))));
+        assert!(matches!(
+            o.on_message(&more(1 << 20)),
+            Err(SyncError::Malformed(_))
+        ));
     }
 }

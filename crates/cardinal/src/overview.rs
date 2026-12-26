@@ -1,4 +1,4 @@
-//! `cardinal messages` with nobody named: every conversation, people and
+//! `cardinal2 messages` with nobody named: every conversation, people and
 //! groups together, newest first, with what is new in each, laid out for a
 //! person reading a terminal.
 
@@ -51,11 +51,13 @@ struct Row {
     kind: String,
     unread: u64,
     when: Option<u64>,
+    /// When the contact connected or the group was joined.
+    since: Option<u64>,
     /// `you: …` or `Bo: …`, or why there is nothing.
     last: String,
 }
 
-fn rows(conversations: &[api::Conversation], groups: &[api::Group]) -> Vec<Row> {
+fn rows(conversations: &[api::Conversation], groups: &[api::Group], now_ms: u64) -> Vec<Row> {
     let mut rows = Vec::new();
     for c in conversations {
         let mut name = crate::printable(&c.name);
@@ -68,10 +70,11 @@ fn rows(conversations: &[api::Conversation], groups: &[api::Group]) -> Vec<Row> 
             kind: String::new(),
             unread: c.unread,
             when: last.and_then(|l| l.time),
+            since: c.since,
             last: said(last, None),
         });
     }
-    // Groups this person is in; offers are listed by `cardinal groups`.
+    // Groups this person is in; offers are listed by `cardinal2 groups`.
     for g in groups {
         let last = g.last.as_ref();
         rows.push(Row {
@@ -79,11 +82,13 @@ fn rows(conversations: &[api::Conversation], groups: &[api::Group]) -> Vec<Row> 
             kind: format!("group of {}", g.members),
             unread: g.unread,
             when: last.and_then(|l| l.time),
+            since: g.since,
             last: said(last, last.and_then(|l| l.from.as_deref())),
         });
     }
-    // Newest first; a conversation with nothing said goes last.
-    rows.sort_by_key(|r| std::cmp::Reverse(r.when));
+    // The newest first, by the last message or when it came to be here, a
+    // time ahead of this clock counting as now; one with neither goes last.
+    rows.sort_by_key(|r| std::cmp::Reverse(r.when.max(r.since).map(|t| t.min(now_ms))));
     rows
 }
 
@@ -110,9 +115,9 @@ fn said(last: Option<&api::Last>, from: Option<&str>) -> String {
 
 /// The overview, as text.
 pub fn render(conversations: &[api::Conversation], groups: &[api::Group], s: &Style) -> String {
-    let rows = rows(conversations, groups);
+    let rows = rows(conversations, groups, s.now_ms);
     if rows.is_empty() {
-        return "No conversations yet. To start one, invite someone: cardinal invite\n".into();
+        return "No conversations yet. To start one, invite someone: cardinal2 invite\n".into();
     }
     let paint = |code: &str, t: &str| {
         if s.color {
@@ -189,7 +194,7 @@ pub fn render(conversations: &[api::Conversation], groups: &[api::Group], s: &St
     }
     out.push_str(&paint(
         "2",
-        "Read one: cardinal messages <name>    a group: cardinal group messages <group>",
+        "Read one: cardinal2 messages <name>    a group: cardinal2 group messages <group>",
     ));
     out.push('\n');
     out
@@ -319,6 +324,7 @@ mod tests {
             mine,
             text: text.to_owned(),
             time: Some(time),
+            author: None,
         })
     }
 
@@ -431,9 +437,35 @@ mod tests {
     }
 
     #[test]
+    fn one_with_nothing_said_is_as_new_as_it_is_here() {
+        let hour = 3_600_000;
+        let since = |c: api::Conversation, at: u64| api::Conversation {
+            since: Some(at),
+            ..c
+        };
+        let conversations = [
+            conversation("Ana", 0, last(true, None, "hello", NOW - 2 * hour)),
+            since(conversation("Bo", 0, None), NOW - hour),
+            // a clock ahead counts as now, and no more
+            since(conversation("Cy", 0, None), NOW + hour),
+            conversation("Dee", 0, None),
+        ];
+        let made = api::Group {
+            since: Some(NOW - 3 * hour),
+            ..group("Choir", 4, 0, None)
+        };
+        let out = render(&conversations, &[made], &style());
+        let names: Vec<&str> = out
+            .lines()
+            .filter_map(|l| l.split_whitespace().next())
+            .collect();
+        assert_eq!(names[..5], ["Cy", "Bo", "Ana", "Choir", "Dee"], "{out}");
+    }
+
+    #[test]
     fn nothing_yet_says_how_to_begin() {
         let out = render(&[], &[], &style());
-        assert!(out.contains("cardinal invite"));
+        assert!(out.contains("cardinal2 invite"));
     }
 
     #[test]

@@ -7,7 +7,8 @@
 //!   ([`pairing::Shower`], [`pairing::pair_typer`],
 //!   [`pairing::pair_typer_on`]); its result opens a link session with the
 //!   pairing secret and, when the shower has no identity, yields the
-//!   [`pairing::NewDevice`] an admin device adds with `add_key`.
+//!   [`pairing::NewDevice`] an admin device adds with `add_key`, once the
+//!   new device sent its key and proof in the session.
 //! - [`discovery`] over a minimal [`mdns`]: rotating, unlinkable tags only
 //!   holders of the discovery secret recognize.
 //! - [`ble`]: the same tags in a Bluetooth Low Energy advertisement, and
@@ -24,10 +25,10 @@ pub mod pairing;
 
 pub use code::PairingCode;
 pub use endpoint::{Address, EndpointAddr};
-pub use invitation::{ContactMessage, Invitation};
+pub use invitation::{ContactMessage, Invitation, Through, MOST_THROUGH};
 pub use pairing::{
-    pair_typer, pair_typer_on, DeviceEnroller, LocalDevice, NewDevice, PairRole, Paired, PeerInfo,
-    Shower,
+    device_message, pair_typer, pair_typer_on, Adds, LocalDevice, NewDevice, PairRole, Paired,
+    PeerInfo, Shower,
 };
 
 /// Errors from pairing, discovery, and invitations.
@@ -45,6 +46,13 @@ pub enum ContactError {
     NoIdentity,
     /// The new device's proof of possession is missing or invalid.
     BadProof,
+    /// The other device speaks Cardinal 0.1, the line before the fresh
+    /// start (0.1.31 or earlier): a shower that answered the start without
+    /// saying which labels it speaks (D313). It cannot pair with this one.
+    BeforeFreshStart,
+    /// The shower answered the start naming labels other than this
+    /// line's `cardinal 2` (D313): it cannot pair with this one.
+    OtherLabels,
     /// A malformed message or record.
     Malformed(&'static str),
     /// Something well formed that this version cannot use, such as an
@@ -65,6 +73,10 @@ impl std::fmt::Display for ContactError {
             ContactError::Timeout => f.write_str("timed out"),
             ContactError::NoIdentity => f.write_str("no identity to pair into"),
             ContactError::BadProof => f.write_str("invalid proof of possession"),
+            ContactError::BeforeFreshStart => f.write_str("a device of Cardinal 0.1"),
+            ContactError::OtherLabels => {
+                f.write_str("a device that speaks pairing labels this one doesn't")
+            }
             ContactError::Malformed(w) => write!(f, "malformed {w}"),
             ContactError::Unusable(w) => write!(f, "this version cannot use the {w}"),
             ContactError::Io(e) => write!(f, "i/o: {e}"),

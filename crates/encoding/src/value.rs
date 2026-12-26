@@ -600,3 +600,39 @@ impl<V: Into<Value>> FromIterator<(u64, V)> for Record {
         r
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `encoding.md#values`: booleans are the unsigned integers 0 and 1,
+    /// and there is no null. A boolean field holding anything else is of
+    /// the wrong type, and an absent one is absent, not false.
+    #[test]
+    fn a_boolean_is_0_or_1_and_nothing_else() {
+        assert_eq!(Value::from(true), Value::from(1u64));
+        assert_eq!(Value::from(false), Value::from(0u64));
+        assert_eq!(Value::from(true).encode(), Value::from(1u64).encode());
+        let r = Record::new()
+            .with(1, 0u64)
+            .with(2, 1u64)
+            .with(3, 2u64)
+            .with(4, -1i64)
+            .with(5, (1u64 << 60) - 1)
+            .with(6, "1")
+            .with(7, vec![1u8])
+            .with(8, Value::list([Value::from(1u64)]))
+            .with(9, Record::new());
+        assert_eq!(r.bool(1), Ok(false));
+        assert_eq!(r.bool(2), Ok(true));
+        assert_eq!(r.opt_bool(1), Ok(Some(false)));
+        assert_eq!(r.opt_bool(2), Ok(Some(true)));
+        for key in 3..=9 {
+            assert!(r.bool(key).is_err(), "field {key}");
+            assert!(r.opt_bool(key).is_err(), "field {key}");
+            assert_eq!(r.get(key).unwrap().as_bool(), None, "field {key}");
+        }
+        assert_eq!(r.opt_bool(10), Ok(None));
+        assert!(r.bool(10).is_err());
+    }
+}

@@ -1,0 +1,24 @@
+{
+  "name": "Recipes",
+  "sentence": "The dishes you cook, with what they need and what to do.",
+  "words": "A recipe has the ingredients and the steps that stand under it. Name: what it is called. Photo: a picture of it. About: a sentence or two. Minutes: how long it takes. Serves: how many it feeds. Course: when it is eaten; recipes are shown by it. From: whose it was.\nIngredient, amount: how much, in the person's own words. What: of what. Step, words: one thing to do.\nOrder: where a thing stands among the others, as text of the digits 0 to 9 and a to f, compared letter by letter. Without one, it stands where it was made, by its time in milliseconds as twelve such digits.\nLook: how the recipes are shown, as LOOK.md says. The newest one counts.\n",
+  "kinds": [
+    {"kind": 1, "name": "recipe", "within": [0], "fields": [
+      {"key": 1, "name": "name", "type": "text"},
+      {"key": 2, "name": "photo", "type": "file"},
+      {"key": 3, "name": "about", "type": "text"},
+      {"key": 4, "name": "minutes", "type": "integer"},
+      {"key": 5, "name": "serves", "type": "integer"},
+      {"key": 6, "name": "course", "type": "text"},
+      {"key": 7, "name": "from", "type": "text"},
+      {"key": 8, "name": "order", "type": "text"}]},
+    {"kind": 2, "name": "ingredient", "within": [1], "fields": [
+      {"key": 1, "name": "what", "type": "text"},
+      {"key": 2, "name": "amount", "type": "text"},
+      {"key": 3, "name": "order", "type": "text"}]},
+    {"kind": 3, "name": "step", "within": [1], "fields": [
+      {"key": 1, "name": "words", "type": "text"},
+      {"key": 2, "name": "order", "type": "text"}]},
+    {"kind": 4, "name": "look", "within": [0], "fields": [{"key": 1, "name": "look", "type": "text"}]}
+  ]
+}

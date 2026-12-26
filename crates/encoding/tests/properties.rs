@@ -1,7 +1,7 @@
 //! Property tests: round trips, and every accepted encoding is canonical.
 
 use cardinal_encoding::{
-    check_record, decode, decode_prefix, validate, Int, Record, Value, MAX_DEPTH,
+    check_record, decode, decode_prefix, validate, Int, Record, SignedObject, Value, MAX_DEPTH,
 };
 use proptest::prelude::*;
 
@@ -125,4 +125,72 @@ proptest! {
         prop_assert_eq!(validate(&bytes), decode(&bytes).map(drop));
         prop_assert_eq!(check_record(&bytes), Record::decode(&bytes).map(drop));
     }
+}
+
+/// D128 (`encoding.md#limits`): a list or record has depth 1 when it holds
+/// nothing. So 32 lists nested one in another are taken and 33 refused,
+/// whether the innermost holds an integer or nothing; and the contents of
+/// a bytes field that holds an encoding start again from 0.
+#[test]
+fn depth_is_counted_as_written() {
+    fn nested(levels: usize, inner: Option<Value>) -> Value {
+        let mut v = Value::List(inner.into_iter().collect());
+        for _ in 1..levels {
+            v = Value::List(vec![v]);
+        }
+        v
+    }
+    for inner in [None, Some(Value::from(7u32))] {
+        let ok = nested(MAX_DEPTH, inner.clone());
+        assert_eq!(ok.depth(), MAX_DEPTH);
+        assert!(decode(&ok.encode()).is_ok());
+        let deep = nested(MAX_DEPTH + 1, inner.clone());
+        assert!(decode(&deep.encode()).is_err());
+        // an empty record counts as an empty list does
+        let mut r = Value::Record(Record::new());
+        for _ in 1..=MAX_DEPTH {
+            r = Value::List(vec![r]);
+        }
+        assert!(decode(&r.encode()).is_err());
+    }
+    // inside a bytes field that holds an encoding, an input of its own: a
+    // body of depth 32 in a signed object, itself of depth 2
+    let body = Record::new()
+        .with(0, 2u32)
+        .with(1, nested(MAX_DEPTH - 1, None))
+        .encode();
+    // with one signature: a signed object has at least one (D176)
+    let object = Record::new().with(0, 1u32).with(1, body).with(
+        2,
+        Value::list([Value::from(
+            cardinal_encoding::ObjectSignature::new([1; 32], [0; 64]).to_record(),
+        )]),
+    );
+    assert!(SignedObject::from_record(&object).is_ok());
+}
+
+/// D128 (`encoding.md#signed-objects`): a signed object's body is one
+/// canonical record and nothing else.
+#[test]
+fn a_body_is_one_canonical_record_and_nothing_else() {
+    let good = Record::new().with(0, 2u32).encode();
+    let object = |body: Vec<u8>| {
+        Record::new().with(0, 1u32).with(1, body).with(
+            2,
+            Value::list([Value::from(
+                cardinal_encoding::ObjectSignature::new([1; 32], [0; 64]).to_record(),
+            )]),
+        )
+    };
+    assert!(SignedObject::from_record(&object(good.clone())).is_ok());
+    let mut trailing = good.clone();
+    trailing.push(0);
+    assert!(SignedObject::from_record(&object(trailing)).is_err());
+    let list = Value::List(vec![Value::from(2u32)]).encode();
+    assert!(SignedObject::from_record(&object(list)).is_err());
+    let twice = [good.clone(), good].concat();
+    assert!(SignedObject::from_record(&object(twice)).is_err());
+    // not canonical: a key out of order
+    let unsorted = vec![0x15, 0x01, 0x00, 0x00, 0x30];
+    assert!(SignedObject::from_record(&object(unsorted)).is_err());
 }

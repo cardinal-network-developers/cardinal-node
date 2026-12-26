@@ -45,7 +45,7 @@ fn two() -> Two {
     let (mut space, _) = Space::create_with(
         Profile::RELATIONSHIP,
         &ana,
-        &ana_dev.signing,
+        &ana_dev.space,
         &[ana_enc.public_key(), bo_enc.public_key()],
         relationship::genesis_ops(ana.id(), bo.id()),
         None,
@@ -73,7 +73,7 @@ fn records(space: &Space) -> Vec<Record> {
 #[test]
 fn its_id_follows_from_the_identitys() {
     let who = [0x61; 32];
-    let derived = blake3::derive_key("cardinal 1 reach node", &who);
+    let derived = blake3::derive_key("cardinal 2 reach node", &who);
     assert_eq!(reach_node_id(&who), derived[..16]);
     assert_ne!(reach_node_id(&who), reach_node_id(&[0x62; 32]));
     assert_ne!(reach_node_id(&who), ROOT);
@@ -91,12 +91,12 @@ fn two_lists_set_at_once_both_count() {
     let op = relationship::set_reach(&ana, &[reach(1), reach(5)]);
     let (first, _) = t
         .space
-        .write_entry(&t.ana, &t.ana_dev.signing, vec![op], Some(1))
+        .write_entry(&t.ana, &t.ana_dev.space, vec![op], Some(1))
         .unwrap();
     let op = relationship::set_reach(&ana, &[reach(7), reach(2), reach(5)]);
     let (second, _) = t
         .space
-        .write_concurrent(&t.ana, &t.ana_dev.signing, &[first], vec![op], Some(2))
+        .write_concurrent(&t.ana, &t.ana_dev.space, &[first], vec![op], Some(2))
         .unwrap();
 
     let all = relationship::reach_of(&t.space, &ana);
@@ -114,7 +114,7 @@ fn two_lists_set_at_once_both_count() {
 
     let op = relationship::set_reach(&ana, &[reach(3)]);
     t.space
-        .write(&t.ana, &t.ana_dev.signing, vec![op], Some(3))
+        .write(&t.ana, &t.ana_dev.space, vec![op], Some(3))
         .unwrap();
     let all = relationship::reach_of(&t.space, &ana);
     assert_eq!(all, [reach(3)]);
@@ -136,11 +136,11 @@ fn of_two_lists_set_at_once_an_empty_one_wins() {
         let op = relationship::set_reach(&ana, lists[0]);
         let (first, _) = t
             .space
-            .write_entry(&t.ana, &t.ana_dev.signing, vec![op], Some(1))
+            .write_entry(&t.ana, &t.ana_dev.space, vec![op], Some(1))
             .unwrap();
         let op = relationship::set_reach(&ana, lists[1]);
         t.space
-            .write_concurrent(&t.ana, &t.ana_dev.signing, &[first], vec![op], Some(2))
+            .write_concurrent(&t.ana, &t.ana_dev.space, &[first], vec![op], Some(2))
             .unwrap();
         assert_eq!(t.space.state().reach_values(&ana, 1).len(), 2);
         assert!(
@@ -151,7 +151,7 @@ fn of_two_lists_set_at_once_an_empty_one_wins() {
         // The one result, set by a device that has seen both, stands.
         let op = relationship::set_reach(&ana, &[]);
         t.space
-            .write(&t.ana, &t.ana_dev.signing, vec![op], Some(3))
+            .write(&t.ana, &t.ana_dev.space, vec![op], Some(3))
             .unwrap();
         assert_eq!(t.space.state().reach_values(&ana, 1).len(), 1);
         assert!(relationship::reach_of(&t.space, &ana).is_empty());
@@ -167,7 +167,7 @@ fn an_empty_list_is_an_answer() {
     let op = relationship::set_reach(&bo, &[]);
     let (id, _) = t
         .space
-        .write_entry(&t.bo, &t.bo_dev.signing, vec![op], Some(1))
+        .write_entry(&t.bo, &t.bo_dev.space, vec![op], Some(1))
         .unwrap();
     assert!(t.space.validity().is_valid(&id));
     assert!(t.space.state().is_accepted(&id));
@@ -212,7 +212,7 @@ fn nothing_else_names_a_reach_node() {
     for (what, ops) in refused {
         let (id, _) = t
             .space
-            .write_entry(&t.ana, &t.ana_dev.signing, ops, None)
+            .write_entry(&t.ana, &t.ana_dev.space, ops, None)
             .unwrap();
         // a writer may write any op numbered 32 or above: what it does is
         // for state to say
@@ -225,7 +225,7 @@ fn nothing_else_names_a_reach_node() {
     let ops = vec![folder(ROOT), relationship::set_reach(&ana, &[reach(1)])];
     let (id, _) = t
         .space
-        .write_entry(&t.ana, &t.ana_dev.signing, ops, None)
+        .write_entry(&t.ana, &t.ana_dev.space, ops, None)
         .unwrap();
     assert!(t.space.state().is_accepted(&id));
     assert_eq!(relationship::reach_of(&t.space, &ana), [reach(1)]);
@@ -250,7 +250,7 @@ fn in_the_canonical_state() {
     let op = relationship::set_reach(&ana, &[reach(1)]);
     let (set, _) = t
         .space
-        .write_entry(&t.ana, &t.ana_dev.signing, vec![op.clone()], None)
+        .write_entry(&t.ana, &t.ana_dev.space, vec![op.clone()], None)
         .unwrap();
     let found = of_reach(&t.space);
     assert_eq!(found.len(), 1);
@@ -277,7 +277,7 @@ fn in_the_canonical_state() {
         .space
         .write_entry(
             &t.ana,
-            &t.ana_dev.signing,
+            &t.ana_dev.space,
             vec![SpaceOp::set(node, 1, None)],
             None,
         )
@@ -299,15 +299,15 @@ fn the_same_from_scratch() {
     let op = relationship::set_reach(&ana, &[reach(1)]);
     let (first, _) = t
         .space
-        .write_entry(&t.ana, &t.ana_dev.signing, vec![op], Some(1))
+        .write_entry(&t.ana, &t.ana_dev.space, vec![op], Some(1))
         .unwrap();
     let op = relationship::set_reach(&bo, &[reach(2)]);
     t.space
-        .write_concurrent(&t.bo, &t.bo_dev.signing, &[first], vec![op], Some(2))
+        .write_concurrent(&t.bo, &t.bo_dev.space, &[first], vec![op], Some(2))
         .unwrap();
     let op = SpaceOp::set(reach_node_id(&ana), 1, Some(Value::from("mine")));
     t.space
-        .write_concurrent(&t.bo, &t.bo_dev.signing, &[first], vec![op], Some(3))
+        .write_concurrent(&t.bo, &t.bo_dev.space, &[first], vec![op], Some(3))
         .unwrap();
     let valid = t.space.validity().valid.clone();
     let again =
@@ -342,7 +342,7 @@ fn a_long_reach_list_is_read_in_one_pass() {
     twice.extend(list.iter().cloned());
     let set = relationship::set_reach(&who, &twice);
     t.space
-        .write(&t.ana, &t.ana_dev.signing, vec![set], None)
+        .write(&t.ana, &t.ana_dev.space, vec![set], None)
         .unwrap();
     let began = std::time::Instant::now();
     let read = relationship::reach_of(&t.space, &who);
@@ -391,7 +391,7 @@ fn an_endpoint_that_cannot_be_used_is_kept_as_it_came() {
     ]);
     let set = SpaceOp::set(reach_node_id(&who), 1, Some(list.clone()));
     t.space
-        .write(&t.ana, &t.ana_dev.signing, vec![set], None)
+        .write(&t.ana, &t.ana_dev.space, vec![set], None)
         .unwrap();
     let read = relationship::reach_of(&t.space, &who);
     assert_eq!(read.len(), 2, "a host is dropped for an endpoint");

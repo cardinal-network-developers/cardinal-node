@@ -3,6 +3,7 @@
 
 #![allow(dead_code)]
 
+pub mod nat;
 pub mod sync_peer;
 
 use std::io::{BufRead, BufReader};
@@ -10,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-pub const BIN: &str = env!("CARGO_BIN_EXE_cardinal");
+pub const BIN: &str = env!("CARGO_BIN_EXE_cardinal2");
 
 /// A connection to a service's local interface, which speaks its requests
 /// and replies by name (`cardinald::api`).
@@ -20,9 +21,36 @@ pub use cardinald::api::blocking::Client;
 /// arguments by name. The reply is by name too, with `ok`, and `error` when
 /// it is not.
 pub fn reply_at(socket: &Path, req: &serde_json::Value) -> serde_json::Value {
+    // what a window says of this device's conditions lapses as its
+    // connection closes (D291): said here, it is said on one kept open
+    // for the service, as an open window's would be
+    let says =
+        req["cmd"] == "conditions" && (!req["plugged_in"].is_null() || !req["metered"].is_null());
+    if says {
+        return conditions_kept(socket, req);
+    }
     let mut c = Client::connect(socket)
         .unwrap_or_else(|e| panic!("no service at {}: {e}", socket.display()));
     c.ask(req).unwrap_or_else(|e| panic!("{req}: {e:#}"))
+}
+
+/// `conditions` said on a connection kept open to the service on
+/// `socket`, made anew where the service has gone since (D291).
+fn conditions_kept(socket: &Path, req: &serde_json::Value) -> serde_json::Value {
+    static KEPT: std::sync::Mutex<Option<std::collections::HashMap<std::path::PathBuf, Client>>> =
+        std::sync::Mutex::new(None);
+    let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    let kept = kept.get_or_insert_with(Default::default);
+    if let Some(c) = kept.get_mut(socket) {
+        if let Ok(r) = c.ask(req) {
+            return r;
+        }
+    }
+    let mut c = Client::connect(socket)
+        .unwrap_or_else(|e| panic!("no service at {}: {e}", socket.display()));
+    let r = c.ask(req).unwrap_or_else(|e| panic!("{req}: {e:#}"));
+    kept.insert(socket.to_path_buf(), c);
+    r
 }
 
 /// A client's end of a call's media (`call-media`): frames by name, as
@@ -82,6 +110,53 @@ pub fn ask(d: &Dev, req: &serde_json::Value) -> serde_json::Value {
     r
 }
 
+/// After a loss (D212): the person keeps all of their old devices' work in
+/// every space held that awaits their review, as the house fire does, one
+/// "Keep all" a space, group changes among it (D334). Returns how many
+/// spaces it reviewed.
+#[allow(dead_code)]
+pub fn review_all(d: &Dev) -> usize {
+    review_as(d, Moved::Keep)
+}
+
+/// What the person says in a review of the group changes a lost device
+/// made (D334).
+#[allow(dead_code)]
+#[derive(Clone, Copy, PartialEq)]
+pub enum Moved {
+    /// Kept with the rest.
+    Keep,
+    /// "Not me from here" on each, and the rest kept.
+    NotMe,
+    /// Nothing yet, where there is one. No group is reviewed: the change
+    /// may arrive a moment after the rest of the group, and what arrives
+    /// after a review of the space is left out by it.
+    Wait,
+}
+
+/// [`review_all`], with `moved` said of the group changes.
+#[allow(dead_code)]
+pub fn review_as(d: &Dev, moved: Moved) -> usize {
+    let r = reply(d, &serde_json::json!({"cmd": "review"}));
+    let mut n = 0;
+    for s in r["spaces"].as_array().cloned().unwrap_or_default() {
+        if s["held"] != true {
+            continue;
+        }
+        let changes = s["changes"].as_array().cloned().unwrap_or_default();
+        if moved == Moved::Wait && s["group"] == true {
+            continue;
+        }
+        let mut req = serde_json::json!({"cmd": "review-keep", "space": s["space"]});
+        if moved == Moved::NotMe && !changes.is_empty() {
+            let ids: Vec<_> = changes.iter().map(|c| c["id"].clone()).collect();
+            req["not_me"] = ids.into();
+        }
+        n += usize::from(reply(d, &req)["ok"] == true);
+    }
+    n
+}
+
 pub struct Dev {
     pub name: &'static str,
     pub home: PathBuf,
@@ -109,12 +184,15 @@ impl Dev {
             env: vec![
                 // Whether the test machine is plugged in is not under test.
                 (
-                    "CARDINAL_TEST_POWER_SUPPLIES".into(),
+                    "CARDINAL2_TEST_POWER_SUPPLIES".into(),
                     "/nothing/here".into(),
                 ),
                 // No service looks for releases on the internet: it
                 // asks through loopback, where nothing answers.
                 ("ALL_PROXY".into(), "http://127.0.0.1:9".into()),
+                // Secrets as owner-only files, said so: no test asks the
+                // desktop keyring of the machine it runs on (D147).
+                ("CARDINAL2_SECRETS".into(), "files".into()),
             ],
         }
     }
@@ -131,10 +209,32 @@ impl Dev {
 
     pub fn cmd(&self) -> Command {
         let mut c = Command::new(&self.bin);
-        c.env("CARDINAL_HOME", &self.home)
-            .env("CARDINAL_SOCKET", self.home.join("control.sock"))
-            .env("CARDINAL_LOG", "info,cardinald=debug");
-        for (k, v) in &self.env {
+        let mut env = vec![
+            (
+                "CARDINAL2_HOME".to_owned(),
+                self.home.clone().into_os_string(),
+            ),
+            (
+                "CARDINAL2_SOCKET".to_owned(),
+                self.home.join("control.sock").into_os_string(),
+            ),
+            ("CARDINAL2_LOG".to_owned(), "info,cardinald=debug".into()),
+        ];
+        env.extend(self.env.iter().map(|(k, v)| (k.clone(), v.into())));
+        // Another binary may be of 0.1.x, which reads none of these names:
+        // it is given its own too, and a home of its own, so that it never
+        // runs on the data, socket or settings of the machine's user.
+        if self.bin != Path::new(BIN) {
+            let ours = env.clone();
+            env.extend(
+                ours.into_iter()
+                    .filter_map(|(k, v)| Some((name_of_0_1(&k)?, v))),
+            );
+            let home = self.home.with_file_name(format!("{}-user-home", self.name));
+            std::fs::create_dir_all(&home).unwrap();
+            env.push(("HOME".to_owned(), home.into_os_string()));
+        }
+        for (k, v) in env {
             c.env(k, v);
         }
         c
@@ -232,6 +332,25 @@ impl Dev {
         });
     }
 
+    /// Stops the daemon where it is, with its sessions open: it answers
+    /// nobody until it goes on.
+    #[allow(dead_code)]
+    pub fn pause(&self) {
+        self.signal("-STOP");
+    }
+
+    #[allow(dead_code)]
+    pub fn go_on(&self) {
+        self.signal("-CONT");
+    }
+
+    #[allow(dead_code)]
+    fn signal(&self, what: &str) {
+        let pid = self.child.as_ref().expect("running").id().to_string();
+        let done = Command::new("kill").args([what, &pid]).status();
+        assert!(done.unwrap().success());
+    }
+
     pub fn stop(&mut self) {
         // A test may have paused it (SIGSTOP) and failed before going on:
         // a paused daemon never answers `stop`, and the test would hang.
@@ -266,9 +385,31 @@ impl Dev {
     }
 }
 
+impl Dev {
+    /// What is in the data directory that `cardinal2 clear` does not know
+    /// of: nothing should be, whatever the test did.
+    fn unknown_to_clear(&self) -> Vec<String> {
+        let names = std::fs::read_dir(&self.home)
+            .into_iter()
+            .flatten()
+            .flatten();
+        let names = names.map(|e| e.file_name().to_string_lossy().into_owned());
+        let known = |n: &String| {
+            let whole = |k: &str| *n == k || Path::new(k).with_extension("tmp") == Path::new(n);
+            // the harness's own
+            n == "daemon.log" || cardinald::paths::IN_HOME.iter().any(|(k, _)| whole(k))
+        };
+        names.filter(|n| !known(n)).collect()
+    }
+}
+
 impl Drop for Dev {
     fn drop(&mut self) {
         self.stop();
+        let unknown = self.unknown_to_clear();
+        if !unknown.is_empty() && !std::thread::panicking() {
+            panic!("`clear` would leave {unknown:?} in the data directory: see IN_HOME");
+        }
         let _ = Command::new("fusermount3")
             .args(["-u", "-z"])
             .arg(&self.mount)
@@ -277,6 +418,14 @@ impl Drop for Dev {
             eprintln!("---- {} log ----\n{}", self.name, self.log());
         }
     }
+}
+
+/// 0.1.x's name for the setting the 2 line names `name` (`CARDINAL2_HOME`
+/// is 0.1.x's `CARDINAL_HOME`), for running a release of 0.1.x; none for
+/// another name.
+pub fn name_of_0_1(name: &str) -> Option<String> {
+    let rest = name.strip_prefix("CARDINAL2_")?;
+    Some(["CARDINAL", rest].join("_"))
 }
 
 pub fn wait(what: &str, secs: u64, mut f: impl FnMut() -> bool) -> Duration {
@@ -311,11 +460,11 @@ pub fn read(p: &Path) -> Option<String> {
 }
 
 /// Whether this run is the release tier (`scripts/test-tier release` sets
-/// `CARDINAL_TEST_STRICT=1`). There a test that cannot run here fails
+/// `CARDINAL2_TEST_STRICT=1`). There a test that cannot run here fails
 /// rather than passing as a skip: a release run must run every test it
 /// counts.
 pub fn strict() -> bool {
-    std::env::var_os("CARDINAL_TEST_STRICT").is_some_and(|v| v == "1")
+    std::env::var_os("CARDINAL2_TEST_STRICT").is_some_and(|v| v == "1")
 }
 
 /// Says why a test cannot run here, before it returns: a skip, said, or in
@@ -341,16 +490,16 @@ pub fn fuse_available() -> bool {
 }
 
 /// The block of ports this test binary has to itself, `first-last` in
-/// `CARDINAL_TEST_PORTS`: `scripts/test-tier` gives each binary running
+/// `CARDINAL2_TEST_PORTS`: `scripts/test-tier` gives each binary running
 /// side by side its own, below the range the system hands out for port 0.
 /// Malformed, it fails rather than falling back.
 fn port_block() -> Option<(u16, u16)> {
-    let v = std::env::var("CARDINAL_TEST_PORTS").ok()?;
+    let v = std::env::var("CARDINAL2_TEST_PORTS").ok()?;
     let block = v.split_once('-').and_then(|(a, b)| {
         let (a, b) = (a.parse::<u16>().ok()?, b.parse::<u16>().ok()?);
         (a > 1024 && b > a + 200).then_some((a, b))
     });
-    Some(block.unwrap_or_else(|| panic!("CARDINAL_TEST_PORTS={v} is not first-last")))
+    Some(block.unwrap_or_else(|| panic!("CARDINAL2_TEST_PORTS={v} is not first-last")))
 }
 
 /// A port free on both carriers, given out once in this binary. A daemon
@@ -429,7 +578,7 @@ pub fn pair_with(
         line.clear();
         assert!(out.read_line(&mut line).unwrap() > 0, "pair ended early");
         let l = line.trim();
-        if let Some(c) = l.strip_prefix("cardinal pair ") {
+        if let Some(c) = l.strip_prefix("cardinal2 pair ") {
             code = Some(c.to_owned());
         }
         if let Some(i) = l.find("--at ") {

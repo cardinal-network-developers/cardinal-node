@@ -25,7 +25,7 @@
 //!
 //! The radio is behind [`cardinal_contact::ble::Radio`]: BlueZ on Linux
 //! ([`crate::bluez`]), and, for tests, radios meeting in the directory
-//! `CARDINAL_TEST_BLE_ETHER` names.
+//! `CARDINAL2_TEST_BLE_ETHER` names.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
@@ -290,20 +290,20 @@ fn radio(d: &Daemon) -> Result<Arc<dyn Radio>, String> {
 }
 
 /// Where the app that drives the radio connects, where one does: on
-/// Android, or wherever `CARDINAL_BLE_BRIDGE` names a socket.
+/// Android, or wherever `CARDINAL2_BLE_BRIDGE` names a socket.
 fn bridge_path(d: &Daemon) -> Option<std::path::PathBuf> {
-    if let Some(p) = std::env::var_os("CARDINAL_BLE_BRIDGE") {
+    if let Some(p) = std::env::var_os("CARDINAL2_BLE_BRIDGE") {
         return Some(p.into());
     }
-    cfg!(target_os = "android").then(|| d.paths.home.join("bluetooth.sock"))
+    cfg!(target_os = "android").then(|| d.paths.bluetooth_socket())
 }
 
 fn system_radio(d: &Daemon) -> Result<Arc<dyn Radio>, String> {
     #[cfg(unix)]
-    if let Some(dir) = std::env::var_os("CARDINAL_TEST_BLE_ETHER") {
+    if let Some(dir) = std::env::var_os("CARDINAL2_TEST_BLE_ETHER") {
         let ether = ble::DirEther::new(dir).map_err(|e| e.to_string())?;
         // A radio of an older phone, for tests.
-        if std::env::var_os("CARDINAL_TEST_BLE_TOO_OLD").is_some() {
+        if std::env::var_os("CARDINAL2_TEST_BLE_TOO_OLD").is_some() {
             return Ok(Arc::new(ether.old_radio()));
         }
         return Ok(Arc::new(ether.radio()));

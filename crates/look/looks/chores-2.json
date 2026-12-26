@@ -1,0 +1,127 @@
+{
+ "mood": {
+  "colour": "#5b3fd1",
+  "second": "#ffcc33",
+  "paper": "white",
+  "titles": "round",
+  "words": "round",
+  "corners": "round",
+  "air": "easy"
+ },
+ "home": {
+  "column": [
+   {
+    "each": "chore",
+    "group": "who",
+    "gap": 1,
+    "groupGap": 4,
+    "wide": {
+     "side": true
+    },
+    "card": {
+     "fill": "person",
+     "corners": true,
+     "pad": 2
+    },
+    "head": {
+     "row": [
+      {
+       "column": [
+        {
+         "group": true,
+         "as": "display"
+        },
+        {
+         "progress": "done",
+         "of": "chore",
+         "as": "left",
+         "size": "heading"
+        }
+       ],
+       "gap": 0,
+       "grow": true
+      }
+     ],
+     "pad": [
+      2,
+      3,
+      2,
+      3
+     ]
+    },
+    "show": {
+     "when": "done",
+     "show": {
+      "row": [
+       {
+        "tick": "done",
+        "size": 3
+       },
+       {
+        "column": [
+         {
+          "text": "what",
+          "as": "title"
+         },
+         {
+          "say": "Well done!",
+          "as": "body",
+          "strong": true
+         }
+        ],
+        "gap": 0,
+        "grow": true
+       }
+      ],
+      "gap": 3,
+      "pad": [
+       3,
+       3
+      ],
+      "fill": "second",
+      "corners": true,
+      "align": "centre"
+     },
+     "else": {
+      "row": [
+       {
+        "tick": "done",
+        "size": 3
+       },
+       {
+        "column": [
+         {
+          "text": "what",
+          "as": "title"
+         },
+         {
+          "text": "note",
+          "as": "body",
+          "ink": "soft"
+         },
+         {
+          "text": "day",
+          "as": "body",
+          "strong": true
+         }
+        ],
+        "gap": 0,
+        "grow": true
+       }
+      ],
+      "gap": 3,
+      "pad": [
+       2,
+       3
+      ]
+     }
+    },
+    "done": "done"
+   }
+  ],
+  "pad": 3,
+  "wide": {
+   "pad": 5
+  }
+ }
+}

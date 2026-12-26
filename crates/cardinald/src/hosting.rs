@@ -29,14 +29,14 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use cardinal_crypto::{random_bytes, HybridPublicKey};
 use cardinal_encoding::{Record, Value};
 use cardinal_identity::KeyId;
 use cardinal_link::{Service, Session, Target};
 use cardinal_space::account;
-use cardinal_space::grant::{Endpoint, Grant, Quota, MAILBOX, RELAY, RENDEZVOUS};
+use cardinal_space::grant::{Endpoint, Grant, Quota, MAILBOX, RELAY, RENDEZVOUS, STORAGE};
 use cardinal_space::relationship::{self, Hosting, Reach};
 use cardinal_space::{NodeId, SpaceId, SpaceOp};
 #[cfg(any(test, debug_assertions, feature = "by-name"))]
@@ -46,7 +46,7 @@ use crate::api::Ref;
 use crate::core::short;
 use crate::daemon::{Daemon, PeerKind};
 use crate::mailbox::{self, Refused, Store, Token};
-use crate::rendezvous::call;
+use crate::rendezvous::{call, RelayTo};
 
 /// Envelopes waiting, and deposits a day, for one person hosted, all their
 /// tokens together, unless the host says otherwise.
@@ -59,6 +59,10 @@ const DAY: u64 = 24 * 60 * 60;
 /// How often to look at what hosting asks of this device. A look sends
 /// nothing unless something is due.
 const LOOK_EVERY: Duration = Duration::from_secs(10);
+
+/// How often a host named by a host name looks the name up again, to write
+/// its new addresses as they change (D142).
+const NAMES_EVERY: Duration = Duration::from_secs(5 * 60);
 /// How long a hosted device waits before it tries again a host it could
 /// not reach, present itself at or collect from: at first and at most.
 /// Each failure doubles it.
@@ -68,7 +72,8 @@ const OP_PRESENT: u64 = 1;
 const OP_CONNECT: u64 = 2;
 const OP_ANSWER: u64 = 5;
 const OP_RELAY: u64 = 1;
-const BUSY: u64 = 5;
+/// `hosts.md#service-messages`: full, as a relay that carries nothing now is.
+const FULL: u64 = 2;
 
 /// What the person offered is told the host's devices see, where one of
 /// them keeps a mailbox for them.
@@ -151,11 +156,6 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn now() -> u64 {
-    let since = SystemTime::now().duration_since(UNIX_EPOCH);
-    since.map_or(0, |t| t.as_secs())
-}
-
 /// The default quota of a grant to a contact (D87).
 pub fn default_class() -> Quota {
     Quota {
@@ -196,7 +196,7 @@ pub struct Hosted {
     dialed: Mutex<HashMap<[u8; 32], Again>>,
     /// As one hosted: the tokens registered nowhere yet for a host that
     /// refused, and when to try again.
-    naming: Mutex<HashMap<[u8; 32], Again>>,
+    naming: Mutex<HashMap<[u8; 32], Done>>,
     /// Counts the times this device woke or its network changed.
     moved: AtomicU64,
     /// Wakes the look at once.
@@ -324,7 +324,20 @@ impl MyHost {
 /// Every hosting in every relationship with a contact: the contact, the
 /// relationship, whether this person trusts them, and the hosting.
 fn all(d: &Daemon) -> Vec<([u8; 32], SpaceId, bool, Hosting)> {
-    let core = d.core();
+    all_in(&d.core())
+}
+
+/// [`all`], with the core locked already.
+fn all_in(core: &crate::core::Core) -> Vec<([u8; 32], SpaceId, bool, Hosting)> {
+    offers_in(core, relationship::hostings)
+}
+
+/// The offers `of` reads in every relationship with a contact, as [`all`]
+/// gives them: to host for reach, or to store (`storing.rs`).
+pub(crate) fn offers_in(
+    core: &crate::core::Core,
+    of: fn(&cardinal_space::Space) -> Vec<Hosting>,
+) -> Vec<([u8; 32], SpaceId, bool, Hosting)> {
     let contacts = core.contacts();
     let mut out = Vec::new();
     let mut seen = HashSet::new();
@@ -336,7 +349,7 @@ fn all(d: &Daemon) -> Vec<([u8; 32], SpaceId, bool, Hosting)> {
             continue;
         };
         let trusted = cardinal_space::account::connects(&contacts, &c.identity);
-        for h in relationship::hostings(sp) {
+        for h in of(sp) {
             out.push((c.identity, c.space, trusted, h));
         }
     }
@@ -346,7 +359,31 @@ fn all(d: &Daemon) -> Vec<([u8; 32], SpaceId, bool, Hosting)> {
 /// The grants of a hosting that hold: signed by a device of the host, for
 /// that host and the other member.
 fn grants(d: &Daemon, host: &[u8; 32], served: &[u8; 32], h: &Hosting) -> Vec<(NodeId, Grant)> {
-    let core = d.core();
+    grants_in(&d.core(), host, served, h)
+}
+
+/// [`grants`], with the core locked already. One with the storage role is
+/// malformed under an offer for reach, and serves nothing
+/// (`hosts.md#storing-for-a-contact`).
+fn grants_in(
+    core: &crate::core::Core,
+    host: &[u8; 32],
+    served: &[u8; 32],
+    h: &Hosting,
+) -> Vec<(NodeId, Grant)> {
+    let mut gs = signed_grants_in(core, host, served, h);
+    gs.retain(|(_, g)| !g.services.contains(&STORAGE));
+    gs
+}
+
+/// The grants of an offer signed by a device of the host, for that host and
+/// the other member, whatever they give.
+pub(crate) fn signed_grants_in(
+    core: &crate::core::Core,
+    host: &[u8; 32],
+    served: &[u8; 32],
+    h: &Hosting,
+) -> Vec<(NodeId, Grant)> {
     let me = core.me();
     let st = if me == Some(*host) {
         core.identity.as_ref().map(|i| i.state())
@@ -359,11 +396,24 @@ fn grants(d: &Daemon, host: &[u8; 32], served: &[u8; 32], h: &Hosting) -> Vec<(N
     h.serving
         .iter()
         .filter_map(|(node, bytes)| {
-            let (g, signer) = Grant::open(bytes)?;
+            let (g, signer) = Grant::open(bytes, |k| whole_key(core, host, k))?;
             let by_host = st.keys.values().any(|k| k.key == signer);
             (by_host && g.host == *host && g.served == *served).then_some((*node, g))
         })
         .collect()
+}
+
+/// The whole key a fingerprint names in `who`'s log, as held here: this
+/// person's own, or a contact's.
+fn whole_key(
+    core: &crate::core::Core,
+    who: &[u8; 32],
+    key: &[u8; 32],
+) -> Option<(cardinal_crypto::Algorithm, Vec<u8>)> {
+    match core.me() == Some(*who) {
+        true => core.identity.as_ref()?.log.whole_key(key),
+        false => core.others.get(who)?.log.whole_key(key),
+    }
 }
 
 /// The contacts this device serves, or did and keeps envelopes for.
@@ -402,19 +452,34 @@ pub(crate) fn serving(d: &Daemon) -> Vec<Serving> {
 
 /// The contacts' devices that host this person now.
 pub(crate) fn my_hosts(d: &Daemon) -> Vec<MyHost> {
-    let Some(me) = d.core().me() else {
+    my_hosts_in(&d.core())
+}
+
+/// [`my_hosts`], with the core locked already.
+pub(crate) fn my_hosts_in(core: &crate::core::Core) -> Vec<MyHost> {
+    let Some(me) = core.me() else {
         return Vec::new();
     };
     let mut out = Vec::new();
-    for (who, _, trusted, h) in all(d) {
+    for (who, _, trusted, h) in all_in(core) {
         if h.host != who || !h.accepted || h.ended || !trusted {
             continue;
         }
-        for (_, grant) in grants(d, &who, &me, &h) {
+        for (_, grant) in grants_in(core, &who, &me, &h) {
             out.push(MyHost { who, grant });
         }
     }
     out
+}
+
+/// The contacts whose devices host this person and keep a mailbox for
+/// them: what a yes by hand to naming hosts in a space names too, beside
+/// the person's own (D328, [`crate::mailbox`]). The core is locked already.
+pub(crate) fn keeping_mail_in(core: &crate::core::Core) -> Vec<MyHost> {
+    my_hosts_in(core)
+        .into_iter()
+        .filter(|h| h.grant.services.contains(&cardinal_space::grant::MAILBOX))
+        .collect()
 }
 
 /// The static keys of every device a contact offered to host this person
@@ -436,6 +501,13 @@ fn ever_offered(d: &Daemon) -> HashSet<[u8; 32]> {
     out
 }
 
+impl Hosted {
+    /// Has the look at everything hosted made now ([`start`]).
+    pub(crate) fn look(&self) {
+        self.poke.notify_one();
+    }
+}
+
 /// Whether `who` hosts this person now.
 pub(crate) fn hosts_me(d: &Daemon, who: &[u8; 32]) -> bool {
     my_hosts(d).iter().any(|h| h.who == *who)
@@ -455,7 +527,7 @@ pub(crate) fn is_hosted_token(d: &Daemon, token: &Token) -> bool {
 /// Whose a token is, among the contacts served now, and their quota. A
 /// token of this device's own person's is never a contact's, and one
 /// active for two contacts, which no register lets happen, is nobody's.
-fn token_owner(d: &Daemon, token: &Token) -> Option<Serving> {
+pub(crate) fn token_owner(d: &Daemon, token: &Token) -> Option<Serving> {
     if d.mailbox.is_active(token) {
         return None;
     }
@@ -469,6 +541,13 @@ fn token_owner(d: &Daemon, token: &Token) -> Option<Serving> {
         *who
     };
     serving(d).into_iter().find(|s| s.who == who && s.active)
+}
+
+/// The tokens of `who`'s active in their mailbox here.
+pub(crate) fn tokens_of(d: &Daemon, who: &[u8; 32]) -> HashSet<Token> {
+    let stores = lock(&d.mailbox.hosted.stores);
+    let active = stores.get(who).map(Store::active);
+    active.unwrap_or_default().into_iter().collect()
 }
 
 /// Whether a token is active anywhere on this device but in `who`'s
@@ -541,7 +620,7 @@ pub(crate) fn answer_owner(
     let reply = match op {
         Some(mailbox::OP_FETCH) => {
             let after = r.get(1).and_then(Value::as_uint).unwrap_or(0);
-            let (page, more) = store.fetch(device, after, now());
+            let (page, more) = store.fetch(device, after, d.elapsed.now_secs());
             let list = page.iter().map(|h| {
                 let held = Record::new().with(1, h.sequence).with(2, h.token);
                 Value::Record(held.with(3, h.envelope.clone()))
@@ -553,7 +632,7 @@ pub(crate) fn answer_owner(
         }
         Some(mailbox::OP_ACK) => match r.get(1).and_then(Value::as_uint) {
             Some(sequence) => {
-                store.ack(device, sequence, now());
+                store.ack(device, sequence, d.elapsed.now_secs());
                 Record::new().with(0, mailbox::OP_ACK)
             }
             None => mailbox::error(mailbox::MALFORMED),
@@ -569,20 +648,18 @@ pub(crate) fn answer_owner(
             drop(stores);
             // A token active anywhere else here is refused: it is someone
             // else's, and would let them be taken over.
-            let mut active = Vec::new();
-            for t in &tokens {
-                if active_elsewhere(d, who, t) {
-                    tracing::info!("{} registered a token in use here: refused", short(who));
-                    continue;
-                }
-                let mut stores = lock(&d.mailbox.hosted.stores);
-                if let Some(store) = stores.get_mut(who) {
-                    store.register(t);
-                    if store.is_active(t) {
-                        active.push(*t);
-                    }
-                }
+            let (elsewhere, theirs): (Vec<Token>, Vec<Token>) =
+                tokens.iter().partition(|t| active_elsewhere(d, who, t));
+            if !elsewhere.is_empty() {
+                tracing::info!("{} registered a token in use here: refused", short(who));
             }
+            let active = lock(&d.mailbox.hosted.stores)
+                .get_mut(who)
+                .and_then(|store| store.register_theirs(&theirs));
+            let Some(active) = active else {
+                tracing::info!("{} has as many tokens here as it takes", short(who));
+                return Some(mailbox::error(mailbox::FULL));
+            };
             for t in &active {
                 admit(d, who, t);
             }
@@ -596,9 +673,7 @@ pub(crate) fn answer_owner(
                 .iter()
                 .filter_map(|t| t.as_bytes()?.try_into().ok())
                 .collect();
-            for t in &tokens {
-                store.revoke(t);
-            }
+            store.revoke_all(&tokens);
             drop(stores);
             // Only their own tokens stop being let in.
             for t in &tokens {
@@ -668,20 +743,27 @@ pub(crate) async fn serve_rendezvous(
             return Some(Some(Record::new().with(0, OP_PRESENT)));
         }
         // One of their devices looks for another of theirs present here,
-        // or asks to be relayed to it, with no token: as this person's own
-        // devices are helped to each other.
+        // the one field 2 names (D151), or asks to be relayed to it, with
+        // no token: as this person's own devices are helped to each other.
         if r.get(1).is_none() && r.get(3).is_none() {
             let served = serving(d).into_iter().find(|x| x.who == *who && x.active);
             match (served, op) {
                 (Some(_), Some(OP_CONNECT)) if rendezvous => {
+                    let device = r.get(2).and_then(Value::as_bytes);
+                    let Some(device) = device.and_then(|b| KeyId::try_from(b).ok()) else {
+                        return Some(Some(mailbox::error(mailbox::MALFORMED)));
+                    };
                     let present = present_of(d, who);
-                    return Some(Some(crate::rendezvous::connect_among(s, present)));
+                    let found = crate::rendezvous::connect_among(s, present, &device);
+                    return Some(Some(found));
                 }
                 (Some(x), Some(OP_RELAY)) if !rendezvous => {
                     if !d.conditions.helps() {
-                        return Some(Some(mailbox::error(BUSY)));
+                        return Some(Some(mailbox::error(FULL)));
                     }
-                    let device = r.get(2).and_then(Value::as_bytes)?;
+                    let Some(device) = r.get(2).and_then(Value::as_bytes) else {
+                        return Some(Some(mailbox::error(mailbox::MALFORMED)));
+                    };
                     let other = present_of(d, who).into_iter().map(|(_, s, _)| s).find(|o| {
                         o.peer_identity()
                             .is_some_and(|p| p.signing_key.as_slice() == device)
@@ -694,15 +776,20 @@ pub(crate) async fn serve_rendezvous(
         }
     }
     let token: Token = r.get(1)?.as_bytes()?.try_into().ok()?;
+    let owner = token_owner(d, &token)?;
+    // on a session opened with that token, or with another of the same
+    // person's: the one session two devices keep, which a member asks on
+    // for each space it shares with them (round 1220f, `crate::members`)
     let allowed = match kind {
-        PeerKind::Token(t) => *t == token,
+        PeerKind::Token(t, _) => {
+            *t == token || token_owner(d, t).is_some_and(|o| o.who == owner.who)
+        }
         PeerKind::Contact(..) => true,
         _ => false,
     };
     if !allowed {
         return None;
     }
-    let owner = token_owner(d, &token)?;
     let present = present_of(d, &owner.who);
     match op {
         Some(OP_CONNECT) if rendezvous => Some(Some(
@@ -710,13 +797,18 @@ pub(crate) async fn serve_rendezvous(
         )),
         Some(OP_RELAY) if !rendezvous => {
             if !d.conditions.helps() {
-                return Some(Some(mailbox::error(BUSY)));
+                return Some(Some(mailbox::error(FULL)));
             }
-            let device = r.get(2).and_then(Value::as_bytes)?;
-            let other = present.into_iter().map(|(_, s, _)| s).find(|o| {
-                o.peer_identity()
-                    .is_some_and(|p| p.signing_key.as_slice() == device)
+            let Some(to) = RelayTo::of(r) else {
+                return Some(Some(mailbox::error(mailbox::MALFORMED)));
+            };
+            let other = present.into_iter().find(|(x, o, _)| match &to {
+                RelayTo::Static(named) => x == named,
+                RelayTo::Device(key) => o
+                    .peer_identity()
+                    .is_some_and(|p| p.signing_key.as_slice() == key.as_slice()),
             });
+            let other = other.map(|(_, s, _)| s);
             let budget = relay_budget(d, &owner.who, &owner.class);
             Some(Some(crate::rendezvous::relay_holder_to(
                 d, s, other, budget,
@@ -749,7 +841,7 @@ fn present_of(d: &Daemon, who: &[u8; 32]) -> Vec<([u8; 32], Session, Vec<SocketA
 /// together.
 fn relay_budget(d: &Daemon, who: &[u8; 32], class: &Quota) -> Option<Arc<AtomicU64>> {
     let limit = class.relay_bytes?;
-    let day = now() / DAY;
+    let day = d.elapsed.now_secs() / DAY;
     let mut all = lock(&d.mailbox.hosted.relay);
     all.retain(|(_, at), _| *at == day);
     Some(
@@ -785,7 +877,7 @@ fn keep_as_host(d: &Arc<Daemon>) {
                 let store = stores.get_mut(&who);
                 store.map_or_else(Vec::new, |s| {
                     if !devices.is_empty() {
-                        s.keep_fetchers(&devices, now());
+                        s.keep_fetchers(&devices, d.elapsed.now_secs());
                     }
                     s.active()
                 })
@@ -811,9 +903,12 @@ fn keep_as_host(d: &Arc<Daemon>) {
         match ended {
             None => {
                 let _ = std::fs::create_dir_all(d.mailbox.hosted.store_dir(&who));
-                let _ = std::fs::write(&marker, now().to_string());
+                let _ = std::fs::write(&marker, d.elapsed.now_secs().to_string());
             }
-            Some(at) if now().saturating_sub(at) >= KEEP_AFTER_END => {
+            Some(at)
+                if d.elapsed.settled()
+                    && d.elapsed.now_secs().saturating_sub(at) >= KEEP_AFTER_END =>
+            {
                 lock(&d.mailbox.hosted.stores).remove(&who);
                 let _ = std::fs::remove_dir_all(d.mailbox.hosted.store_dir(&who));
             }
@@ -824,8 +919,10 @@ fn keep_as_host(d: &Arc<Daemon>) {
     // that can no longer be reached from outside keeps no mailbox, and
     // still introduces and relays for those in session with it.
     let own = crate::host::own_grant(d).filter(|g| g.endpoints.iter().any(Endpoint::usable));
+    // never a host name alone (D142)
+    let own = own.and_then(|g| d.names.beside_known(&g.endpoints));
     let (services, endpoints) = match own {
-        Some(g) => (self::services(true), g.endpoints),
+        Some(endpoints) => (self::services(true), endpoints),
         None => (self::services(false), Vec::new()),
     };
     for s in serving.iter().filter(|s| s.active) {
@@ -837,7 +934,10 @@ fn keep_as_host(d: &Arc<Daemon>) {
             endpoints: endpoints.clone(),
             ..s.grant.clone()
         };
-        let op = relationship::set_host_serving(s.node, &grant.sign(&d.keys.signing));
+        let Ok(signed) = grant.sign(&*d.keys.signing) else {
+            continue;
+        };
+        let op = relationship::set_host_serving(s.node, &signed);
         if let Err(e) = d.write_and_push(&s.space, vec![op]) {
             tracing::debug!("keeping a grant to {} current: {e:#}", short(&s.who));
         }
@@ -921,9 +1021,11 @@ async fn keep_as_hosted(d: &Arc<Daemon>) {
         if !named_in_reach(&h.grant) {
             continue;
         }
-        let naming_due = lock(&d.mailbox.hosted.naming)
-            .get(&key)
-            .is_none_or(|a| a.due(moved, Instant::now()));
+        // a failure on a session since replaced says nothing of this one
+        let naming_due = {
+            let m = lock(&d.mailbox.hosted.naming);
+            due(m.get(&key), session, moved, Instant::now())
+        };
         if naming_due {
             let ok = name(d, h, &s).await;
             let mut m = lock(&d.mailbox.hosted.naming);
@@ -931,7 +1033,7 @@ async fn keep_as_hosted(d: &Arc<Daemon>) {
                 m.remove(&key);
             } else {
                 let was = m.get(&key).copied();
-                m.insert(key, Again::after(was.as_ref(), moved, Instant::now()));
+                m.insert(key, done(was.as_ref(), session, moved, ok, Instant::now()));
             }
         }
     }
@@ -976,12 +1078,20 @@ async fn reach_host(d: &Arc<Daemon>, h: &MyHost, moved: u64) {
     {
         return;
     }
-    for addr in h.grant.endpoints.iter().filter_map(|e| e.socket_addr()) {
-        let link = h.grant.link_key.clone();
-        if let Ok(s) = d.dial(|c| Target::new(addr, c, &link)).await {
-            d.on_session(s);
-            lock(&d.mailbox.hosted.dialed).remove(&key);
-            return;
+    // The addresses first, and the names only when none answered (D142).
+    let first = crate::resolved::literal(&h.grant.endpoints);
+    for names in [false, true] {
+        let addrs = match names {
+            false => first.clone(),
+            true => d.names.looked_up(&h.grant.endpoints, &first).await,
+        };
+        for addr in addrs {
+            let link = h.grant.link_key.clone();
+            if let Ok(s) = d.dial(|c| Target::new(addr, c, &link)).await {
+                d.on_session(s);
+                lock(&d.mailbox.hosted.dialed).remove(&key);
+                return;
+            }
         }
     }
     let mut m = lock(&d.mailbox.hosted.dialed);
@@ -1010,9 +1120,9 @@ pub(crate) fn told_waiting(d: &Daemon, who: &[u8; 32], from: &[u8; 32]) {
 }
 
 /// Names a host wherever this person's hosts are named unasked and it is
-/// not named yet: only where every other member is a trusted contact (it
-/// is someone's home address), never where the person said no, and only
-/// once the account holds whatever no the list rests on (D75). A token is
+/// not named yet: only in a relationship (D166), with a trusted contact
+/// (it is someone's home address), never where the person said no, and
+/// only once the account holds whatever no the list rests on (D75). A token is
 /// registered with the host first, over the session `s`. Gives whether
 /// the host took every token asked of it.
 async fn name(d: &Arc<Daemon>, h: &MyHost, s: &Session) -> bool {
@@ -1021,6 +1131,16 @@ async fn name(d: &Arc<Daemon>, h: &MyHost, s: &Session) -> bool {
     let Some(me) = d.core().me() else {
         return true;
     };
+    // Never a host name alone (D142): a grant written before it that gives
+    // only names goes with what they gave here, or is not named at all.
+    let Some(endpoints) = d.names.beside_known(&h.grant.endpoints) else {
+        tracing::info!(
+            "not naming {}'s device as a host: its grant gives only names, \
+             and none has an address here",
+            short(&h.who)
+        );
+        return false;
+    };
     let spaces = d.core().shared_spaces();
     for (space, _) in spaces {
         let (named, decided) = {
@@ -1028,6 +1148,7 @@ async fn name(d: &Arc<Daemon>, h: &MyHost, s: &Session) -> bool {
             let t = core.telling(&space);
             let named = core.reach_of(&space, &me);
             let skip = !t.joined
+                || !t.relationship
                 || t.left
                 || !t.who.is_empty()
                 || !t.trusted_only
@@ -1057,7 +1178,7 @@ async fn name(d: &Arc<Daemon>, h: &MyHost, s: &Session) -> bool {
         }
         let mut reach = named;
         reach.push(Reach {
-            endpoints: h.grant.endpoints.clone(),
+            endpoints: endpoints.clone(),
             host,
             token,
             extra: Default::default(),
@@ -1133,6 +1254,7 @@ pub fn start(d: Arc<Daemon>) {
     tokio::spawn(async move {
         let mut changed = d.changed.subscribe();
         let mut every = tokio::time::interval(LOOK_EVERY);
+        let mut names_looked: Option<Instant> = None;
         loop {
             tokio::select! {
                 _ = every.tick() => {}
@@ -1142,9 +1264,14 @@ pub fn start(d: Arc<Daemon>) {
             if d.core().identity.is_none() {
                 continue;
             }
+            if names_looked.is_none_or(|t| t.elapsed() >= NAMES_EVERY) {
+                names_looked = Some(Instant::now());
+                crate::host::keep_names_current(&d).await;
+            }
             say_always_on(&d);
             keep_as_host(&d);
             keep_as_hosted(&d).await;
+            crate::helped::end_tokens(&d).await;
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
     });
@@ -1154,7 +1281,7 @@ pub fn start(d: Arc<Daemon>) {
 /// on: whether it helps others now. Its person's other devices go by it to
 /// say which of their devices can host someone. Written only when it
 /// changes.
-fn say_always_on(d: &Arc<Daemon>) {
+pub(crate) fn say_always_on(d: &Arc<Daemon>) {
     let helps = d.conditions.helps();
     let me = d.keys.key();
     let (space, node) = {
@@ -1240,20 +1367,21 @@ pub(crate) fn able(devices: Vec<Device>) -> Vec<Able> {
 /// This person's devices that can host someone now, each with what it can
 /// give. This device goes by whether it helps others now; the others by
 /// what they say in their device nodes.
-fn can_host(d: &Daemon) -> Vec<Able> {
+pub(crate) fn can_host(d: &Daemon) -> Vec<Able> {
     let here = d.keys.key();
     let helps = d.conditions.helps();
     let core = d.core();
     let Some(sp) = core.account().and_then(|a| a.space.as_ref()) else {
         return Vec::new();
     };
-    // a host named by a host name (as `cardinal host --address name:port`
+    // a host named by a host name (as `cardinal2 host --address name:port`
     // writes) is reachable as much as one named by address
     let outside: HashMap<KeyId, (Vec<Endpoint>, HybridPublicKey)> = core
         .mailboxes()
         .into_iter()
         .filter(|(g, _)| g.endpoints.iter().any(Endpoint::usable))
-        .map(|(g, k)| (k, (g.endpoints, g.link_key)))
+        // never a host name alone in a grant this device writes (D142)
+        .filter_map(|(g, k)| Some((k, (d.names.beside_known(&g.endpoints)?, g.link_key))))
         .collect();
     let links: HashMap<KeyId, HybridPublicKey> = core
         .identity
@@ -1298,7 +1426,7 @@ fn hostable(name: String, services: &[u64], endpoints: &[Endpoint]) -> crate::ap
     }
 }
 
-fn device_name(d: &Daemon, key: &KeyId) -> String {
+pub(crate) fn device_name(d: &Daemon, key: &KeyId) -> String {
     let names = d.core().device_names();
     names
         .get(key)
@@ -1328,7 +1456,7 @@ fn held(r: Ref<'_>) -> String {
 
 /// A day's relay quota in bytes, as the grant says it: an integer the
 /// encoding cannot hold is refused, not wrapped to another quota.
-fn relay_bytes(mb: u64) -> anyhow::Result<u64> {
+pub(crate) fn relay_bytes(mb: u64) -> anyhow::Result<u64> {
     mb.checked_mul(1_000_000)
         .filter(|b| *b < 1 << 60)
         .ok_or_else(|| anyhow::anyhow!("{mb} MB a day is more than a quota can say"))
@@ -1401,12 +1529,12 @@ pub fn offer(
             endpoints: endpoints.to_vec(),
             link_key: link_key.clone(),
         }
-        .sign(&d.keys.signing)
+        .sign(&*d.keys.signing)
     };
     let new_grant = |a: &Able| grant_for(a.services(), &a.endpoints, &a.link_key);
     let ops = match &standing {
         None => {
-            let grants: Vec<Vec<u8>> = chosen.iter().map(new_grant).collect();
+            let grants: Vec<Vec<u8>> = chosen.iter().map(new_grant).collect::<Result<_, _>>()?;
             relationship::create_host_offer(&grants)
         }
         Some((_, h)) => {
@@ -1416,12 +1544,12 @@ pub fn offer(
             for (node, g) in &have {
                 if g.quota.as_ref() != Some(&class) {
                     let again = grant_for(g.services.clone(), &g.endpoints, &g.link_key);
-                    ops.push(relationship::set_host_serving(*node, &again));
+                    ops.push(relationship::set_host_serving(*node, &again?));
                 }
             }
             for a in &chosen {
                 if !have.iter().any(|(_, o)| o.link_key == a.link_key) {
-                    ops.push(relationship::create_host_serving(h.offer, &new_grant(a)));
+                    ops.push(relationship::create_host_serving(h.offer, &new_grant(a)?));
                 }
             }
             ops
@@ -1493,7 +1621,11 @@ pub fn end(d: &Arc<Daemon>, who: Ref<'_>) -> anyhow::Result<crate::api::HostEndR
 /// The message in the conversation of `space` that an offer at `place`
 /// comes just after, in the order `messages` gives them; `None` where it
 /// comes before every one.
-fn after_message(d: &Daemon, space: &SpaceId, place: &relationship::Place) -> Option<NodeId> {
+pub(crate) fn after_message(
+    d: &Daemon,
+    space: &SpaceId,
+    place: &relationship::Place,
+) -> Option<NodeId> {
     let core = d.core();
     let sp = core.spaces.get(space)?.space.as_ref()?;
     let said = relationship::messages(sp);
@@ -1680,12 +1812,12 @@ pub fn offer_by_name(
             endpoints: endpoints.to_vec(),
             link_key: link_key.clone(),
         }
-        .sign(&d.keys.signing)
+        .sign(&*d.keys.signing)
     };
     let new_grant = |a: &Able| grant_for(a.services(), &a.endpoints, &a.link_key);
     let ops = match &standing {
         None => {
-            let grants: Vec<Vec<u8>> = chosen.iter().map(new_grant).collect();
+            let grants: Vec<Vec<u8>> = chosen.iter().map(new_grant).collect::<Result<_, _>>()?;
             relationship::create_host_offer(&grants)
         }
         Some((_, h)) => {
@@ -1695,12 +1827,12 @@ pub fn offer_by_name(
             for (node, g) in &have {
                 if g.quota.as_ref() != Some(&class) {
                     let again = grant_for(g.services.clone(), &g.endpoints, &g.link_key);
-                    ops.push(relationship::set_host_serving(*node, &again));
+                    ops.push(relationship::set_host_serving(*node, &again?));
                 }
             }
             for a in &chosen {
                 if !have.iter().any(|(_, o)| o.link_key == a.link_key) {
-                    ops.push(relationship::create_host_serving(h.offer, &new_grant(a)));
+                    ops.push(relationship::create_host_serving(h.offer, &new_grant(a)?));
                 }
             }
             ops
@@ -1860,25 +1992,31 @@ pub fn list_by_name(d: &Daemon) -> Json {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::net::Access;
     use cardinal_space::grant::Endpoint;
 
+    /// A host's endpoints, written as `cardinal2 host --address` writes
+    /// them.
+    fn at(a: &str) -> Vec<Endpoint> {
+        vec![Endpoint::parse(a).unwrap()]
+    }
+
     /// A service in this process, with nothing running in it but what a
     /// test calls: one device of a person who has one trusted contact, Bo,
     /// whose device is a core of its own here.
-    struct Two {
-        d: Arc<Daemon>,
-        rel: SpaceId,
-        bo_id: [u8; 32],
-        bo: crate::core::Core,
-        bo_keys: Arc<crate::keys::Keys>,
+    pub(crate) struct Two {
+        pub d: Arc<Daemon>,
+        pub rel: SpaceId,
+        pub bo_id: [u8; 32],
+        pub bo: crate::core::Core,
+        pub bo_keys: Arc<crate::keys::Keys>,
         _dirs: [tempfile::TempDir; 2],
     }
 
     impl Two {
-        async fn new() -> Two {
+        pub(crate) async fn new() -> Two {
             use cardinal_space::account::{self, Regard};
             let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
             let (paths, config) = crate::testing::set_up(dirs[0].path());
@@ -1909,13 +2047,13 @@ mod tests {
         }
 
         /// What this device wrote in the relationship reaches Bo.
-        fn bo_hears(&mut self) {
+        pub(crate) fn bo_hears(&mut self) {
             let mine = self.d.core().entries_by(&self.rel, &self.d.keys.key());
             let mine: Vec<Vec<u8>> = mine.into_iter().map(|(_, e)| e).collect();
             self.bo.ingest_space(self.rel, &mine).unwrap();
         }
 
-        fn bo_writes(&mut self, ops: Vec<SpaceOp>) {
+        pub(crate) fn bo_writes(&mut self, ops: Vec<SpaceOp>) {
             let (_, entry) = self.bo.write_entry(&self.rel, ops).unwrap();
             self.d.ingest(self.rel, vec![entry], Access::Full).unwrap();
         }
@@ -1926,8 +2064,8 @@ mod tests {
         }
 
         /// This device can be reached, offers to host Bo, and he says yes.
-        fn hosts_bo(&mut self, envelopes: Option<u64>) {
-            crate::host::enable(&self.d, &["203.0.113.5:7171".to_owned()]).unwrap();
+        pub(crate) fn hosts_bo(&mut self, envelopes: Option<u64>) {
+            crate::host::enable_at(&self.d, at("203.0.113.5:7171")).unwrap();
             self.offers_bo(envelopes);
         }
 
@@ -1948,7 +2086,7 @@ mod tests {
             answer_owner(&self.d, &self.bo_id, &device, &r).unwrap()
         }
 
-        fn bo_registers(&self, t: &Token) {
+        pub(crate) fn bo_registers(&self, t: &Token) {
             let one = Value::Record(Record::new().with(1, *t));
             let r = Record::new()
                 .with(0, mailbox::OP_REGISTER)
@@ -1956,7 +2094,7 @@ mod tests {
             assert_eq!(self.bo_asks(r).get(0).and_then(Value::as_uint), Some(4));
         }
 
-        fn bo_revokes(&self, t: &Token) {
+        pub(crate) fn bo_revokes(&self, t: &Token) {
             let r = Record::new()
                 .with(0, mailbox::OP_REVOKE)
                 .with(1, Value::list([Value::from(*t)]));
@@ -1979,7 +2117,7 @@ mod tests {
             cy
         }
 
-        fn trusts_bo(&self, trusted: bool) {
+        pub(crate) fn trusts_bo(&self, trusted: bool) {
             use cardinal_space::account;
             let account = self.d.core().account_id().unwrap();
             let node = self.d.core().contacts()[0].node;
@@ -1988,7 +2126,7 @@ mod tests {
         }
     }
 
-    fn plugged_in(d: &Daemon, plugged_in: bool) {
+    pub(crate) fn plugged_in(d: &Daemon, plugged_in: bool) {
         d.conditions.tell(crate::conditions::Told {
             plugged_in,
             metered: false,
@@ -2008,7 +2146,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_relay_quota_past_what_a_grant_holds_is_refused() {
         let mut h = Two::new().await;
-        crate::host::enable(&h.d, &["203.0.113.5:7171".to_owned()]).unwrap();
+        crate::host::enable_at(&h.d, at("203.0.113.5:7171")).unwrap();
         let most = ((1u64 << 60) - 1) / 1_000_000;
         let bo = || Ref::Typed("Bo");
         for mb in [most + 1, u64::MAX / 1_000_000 + 1, (1 << 60) - 1, u64::MAX] {
@@ -2070,7 +2208,13 @@ mod tests {
             .with(1, Value::list([one]));
         assert_eq!(h.bo_asks(r), mailbox::error(mailbox::NOT_PERMITTED));
         assert!(!h.bos_store_has(&his));
-        assert!(deposit(&h.d, &his, b"x", now()).is_err());
+        assert!(deposit(
+            &h.d,
+            &his,
+            &[0; crate::mailbox::ENVELOPE_SIZES[0]],
+            h.d.elapsed.now_secs()
+        )
+        .is_err());
         // Its upkeep keeps the grant as it is: it serves on.
         keep_as_host(&h.d);
         assert_eq!(served(&h), g);
@@ -2088,7 +2232,7 @@ mod tests {
     async fn a_reachable_device_offers_a_mailbox() {
         let mut h = Two::new().await;
         plugged_in(&h.d, false);
-        crate::host::enable(&h.d, &["203.0.113.5:7171".to_owned()]).unwrap();
+        crate::host::enable_at(&h.d, at("203.0.113.5:7171")).unwrap();
         let v = list_by_name(&h.d);
         let dv = &v["devices"][0];
         assert_eq!(dv["outside"], true, "{v}");
@@ -2105,6 +2249,45 @@ mod tests {
         assert_eq!(g.services, vec![RENDEZVOUS, RELAY], "it stopped serving");
         assert!(g.endpoints.is_empty());
         assert!(!named_in_reach(&g));
+    }
+
+    /// A host given by a name is written with the addresses the name stands
+    /// for, and refused where it stands for none; when they change, the host
+    /// writes its new ones (`hosts.md#grants`, D142). No resolver is asked:
+    /// the test gives the answers.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_host_is_never_named_by_a_name_alone() {
+        let h = Two::new().await;
+        let ep = |s: &str| Endpoint::parse(s).unwrap();
+        let addr = |s: &str| -> SocketAddr { s.parse().unwrap() };
+        let given = ["nuc.lan:7171".to_owned()];
+        let written = || crate::host::own_grant(&h.d).map(|g| g.endpoints);
+
+        h.d.names.answer("nuc.lan:7171", Vec::new());
+        let e = crate::host::enable(&h.d, &given).await.unwrap_err();
+        assert!(e.to_string().contains("give its address too"), "{e}");
+        assert_eq!(written(), None, "nothing is written");
+
+        h.d.names
+            .answer("nuc.lan:7171", vec![addr("192.0.2.7:7171")]);
+        crate::host::enable(&h.d, &given).await.unwrap();
+        let at_7 = vec![ep("nuc.lan:7171"), ep("192.0.2.7:7171")];
+        assert_eq!(written(), Some(at_7.clone()));
+        assert_eq!(h.d.config().host_given, given);
+        crate::host::keep_names_current(&h.d).await;
+        assert_eq!(written(), Some(at_7), "nothing moved");
+
+        // The name moves: the host writes where it is now.
+        h.d.names
+            .answer("nuc.lan:7171", vec![addr("192.0.2.8:7171")]);
+        crate::host::keep_names_current(&h.d).await;
+        let at_8 = vec![ep("nuc.lan:7171"), ep("192.0.2.8:7171")];
+        assert_eq!(written(), Some(at_8.clone()));
+        // It stops resolving: what was written stays.
+        h.d.names.answer("nuc.lan:7171", Vec::new());
+        crate::host::keep_names_current(&h.d).await;
+        assert_eq!(written(), Some(at_8));
+        assert_eq!(h.d.names.lookups(), 0);
     }
 
     /// What the offer tells Bo, as his device would read it.
@@ -2195,7 +2378,8 @@ mod tests {
             endpoints: Vec::new(),
             link_key: h.bo_keys.link.public_key().clone(),
         }
-        .sign(&h.bo_keys.signing);
+        .sign(&*h.bo_keys.signing)
+        .unwrap();
         h.bo_writes(relationship::create_host_offer(&[grant]));
         let said = accept_by_name(&h.d, "Bo").unwrap();
         assert_eq!(said["sees"], SEES_NO_MAILBOX, "{said}");
@@ -2219,20 +2403,38 @@ mod tests {
         assert!(!h.bos_store_has(&own), "the host's own token was taken");
         assert!(token_owner(&h.d, &own).is_none());
         assert!(!is_hosted_token(&h.d, &own));
-        assert!(deposit(&h.d, &own, b"x", now()).is_err());
+        assert!(deposit(
+            &h.d,
+            &own,
+            &[0; crate::mailbox::ENVELOPE_SIZES[0]],
+            h.d.elapsed.now_secs()
+        )
+        .is_err());
 
         let cys: Token = random_bytes();
         h.cy_has(&cys);
         h.bo_registers(&cys);
         assert!(!h.bos_store_has(&cys), "another contact's token was taken");
-        assert!(deposit(&h.d, &cys, b"x", now()).is_err());
+        assert!(deposit(
+            &h.d,
+            &cys,
+            &[0; crate::mailbox::ENVELOPE_SIZES[0]],
+            h.d.elapsed.now_secs()
+        )
+        .is_err());
 
         let his: Token = random_bytes();
         h.bo_registers(&his);
         assert!(h.bos_store_has(&his));
         assert_eq!(token_owner(&h.d, &his).map(|s| s.who), Some(h.bo_id));
         assert!(h.d.mailbox.admits(&his));
-        assert!(deposit(&h.d, &his, b"x", now()).is_ok());
+        assert!(deposit(
+            &h.d,
+            &his,
+            &[0; crate::mailbox::ENVELOPE_SIZES[0]],
+            h.d.elapsed.now_secs()
+        )
+        .is_ok());
     }
 
     /// Review H1. A revoke from a contact this device hosts ends only their
@@ -2301,10 +2503,30 @@ mod tests {
         for t in &tokens {
             h.bo_registers(t);
         }
-        assert!(deposit(&h.d, &tokens[0], b"x", now()).is_ok());
-        assert!(deposit(&h.d, &tokens[1], b"x", now()).is_ok());
+        assert!(deposit(
+            &h.d,
+            &tokens[0],
+            &[0; crate::mailbox::ENVELOPE_SIZES[0]],
+            h.d.elapsed.now_secs()
+        )
+        .is_ok());
+        assert!(deposit(
+            &h.d,
+            &tokens[1],
+            &[0; crate::mailbox::ENVELOPE_SIZES[0]],
+            h.d.elapsed.now_secs()
+        )
+        .is_ok());
         for t in &tokens {
-            assert_eq!(deposit(&h.d, t, b"x", now()), Err(Refused::Full));
+            assert_eq!(
+                deposit(
+                    &h.d,
+                    t,
+                    &[0; crate::mailbox::ENVELOPE_SIZES[0]],
+                    h.d.elapsed.now_secs()
+                ),
+                Err(Refused::Full)
+            );
         }
         let class = serving(&h.d)[0].class.clone();
         let a = relay_budget(&h.d, &h.bo_id, &class).unwrap();
@@ -2325,7 +2547,13 @@ mod tests {
         let fetch = Record::new().with(0, mailbox::OP_FETCH).with(1, 0u64);
         h.bo_asks(fetch.clone());
         answer_owner(&h.d, &h.bo_id, &[9; 32], &fetch).unwrap();
-        let sequence = deposit(&h.d, &his, b"x", now()).unwrap();
+        let sequence = deposit(
+            &h.d,
+            &his,
+            &[0; crate::mailbox::ENVELOPE_SIZES[0]],
+            h.d.elapsed.now_secs(),
+        )
+        .unwrap();
         h.bo_asks(Record::new().with(0, mailbox::OP_ACK).with(1, sequence));
         let waiting = || lock(&h.d.mailbox.hosted.stores)[&h.bo_id].waiting();
         assert_eq!(waiting(), 1, "the other device has not collected it");
@@ -2349,7 +2577,8 @@ mod tests {
             endpoints: vec![Endpoint::parse("192.0.2.1:7171").unwrap()],
             link_key: h.bo_keys.link.public_key().clone(),
         }
-        .sign(&h.bo_keys.signing);
+        .sign(&*h.bo_keys.signing)
+        .unwrap();
         h.bo_writes(relationship::create_host_offer(&[grant]));
         accept_by_name(&h.d, "Bo").unwrap();
         assert_eq!(my_hosts(&h.d).len(), 1);
@@ -2404,7 +2633,7 @@ mod tests {
         use crate::daemon::Dial;
         let h = Two::new().await;
         // with a host of its own, it stays in touch with nobody for that
-        crate::host::enable(&h.d, &["203.0.113.5:7171".to_owned()]).unwrap();
+        crate::host::enable_at(&h.d, at("203.0.113.5:7171")).unwrap();
         let bo = h.bo_keys.key();
         let x = *h.bo_keys.link.public_key().x25519();
         h.d.neighbours.choose_now(bo, x, Instant::now());

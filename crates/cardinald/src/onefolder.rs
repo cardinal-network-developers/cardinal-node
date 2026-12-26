@@ -11,10 +11,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use cardinal_blob::{BlobReader, BlobWriter, ConvergenceSecret, INLINE_LIMIT};
-use cardinal_identity::EntryId;
 use cardinal_link::Priority;
 use cardinal_space::account::ContactRecord;
-use cardinal_space::files::{self, Content, FileKind, Files, Kinds};
+use cardinal_space::files::{self, Content, FileKind, Files, Kinds, VersionId};
 use cardinal_space::{group, relationship, NodeId, Space, SpaceId, SpaceOp, ROOT};
 #[cfg(any(test, debug_assertions, feature = "by-name"))]
 use serde_json::{json, Value as Json};
@@ -106,16 +105,7 @@ impl Shown {
 
 /// A name as a folder can carry it.
 pub fn folder_name(name: &str) -> String {
-    let n: String = name
-        .trim()
-        .chars()
-        .map(|c| if c == '/' || c == '\0' { '-' } else { c })
-        .collect();
-    if n.is_empty() || n == "." || n == ".." {
-        format!("_{n}")
-    } else {
-        n
-    }
+    files::as_file_name(name.trim())
 }
 
 /// `name` made unique among `taken`: `name (2)`, or the next number free,
@@ -318,7 +308,7 @@ pub struct At {
     /// The node; the root for the one folder's root or a relationship's folder.
     pub node: NodeId,
     /// For a copy of a file in conflict, the version it shows.
-    pub version: Option<EntryId>,
+    pub version: Option<VersionId>,
     /// What it is.
     pub kind: FileKind,
     /// The relationship, in a shared folder.
@@ -349,11 +339,26 @@ pub(crate) fn open<'a>(core: &'a crate::core::Core, space: &SpaceId) -> anyhow::
         .ok_or_else(|| anyhow::anyhow!("that space is not here yet"))
 }
 
+/// The files of a space under the names the mounted folder shows: a copy is
+/// named after the device that wrote it, as the person's own devices are
+/// called.
+pub(crate) fn files_of<'a>(
+    core: &'a crate::core::Core,
+    space: &SpaceId,
+) -> anyhow::Result<Files<'a>> {
+    let names = core.device_names();
+    Ok(Files::with_device_names(open(core, space)?, move |k| {
+        let name = names.get(k).filter(|n| !n.is_empty());
+        name.cloned()
+            .unwrap_or_else(|| cardinal_space::account::short_key(k))
+    }))
+}
+
 fn walk(
     files: &Files,
     from: NodeId,
     parts: &[&str],
-) -> Option<(NodeId, Option<EntryId>, FileKind)> {
+) -> Option<(NodeId, Option<VersionId>, FileKind)> {
     let mut cur = (from, None, FileKind::Folder);
     for p in parts {
         if cur.1.is_some() || cur.2 != FileKind::Folder {
@@ -396,7 +401,7 @@ pub fn resolve(d: &Daemon, path: &str) -> anyhow::Result<Place> {
             .into_iter()
             .find(|s| s.category == *first && s.name == *second)
             .ok_or_else(missing)?;
-        let files = Files::new(open(&core, &rel.space)?);
+        let files = files_of(&core, &rel.space)?;
         let (node, version, kind) = walk(&files, ROOT, &parts[2..]).ok_or_else(missing)?;
         return Ok(Place::In(At {
             space: rel.space,
@@ -406,7 +411,7 @@ pub fn resolve(d: &Daemon, path: &str) -> anyhow::Result<Place> {
             shared: Some(rel),
         }));
     }
-    let files = Files::new(open(&core, &mine)?);
+    let files = files_of(&core, &mine)?;
     let (_, top) = root_entries(&files, &cats)
         .into_iter()
         .find(|(n, _)| n == first)
@@ -451,6 +456,7 @@ pub fn list(d: &Daemon, path: &str) -> anyhow::Result<FilesReply> {
                         size: None,
                         time: None,
                         versions: None,
+                        carried: None,
                     },
                 ));
             }
@@ -460,7 +466,7 @@ pub fn list(d: &Daemon, path: &str) -> anyhow::Result<FilesReply> {
             let cats = categories(&shown);
             let core = d.core();
             let me = core.identity.as_ref().map(|i| i.id());
-            let files = Files::new(open(&core, &at.space)?);
+            let files = files_of(&core, &at.space)?;
             // Who added a file, where it was someone else: by what this
             // person calls them.
             let contacts = core.contacts();
@@ -472,6 +478,9 @@ pub fn list(d: &Daemon, path: &str) -> anyhow::Result<FilesReply> {
                     .unwrap_or_else(|| cardinal_space::account::short_key(who))
             };
             let at_root = at.shared.is_none() && at.node == ROOT;
+            // what a successor opened unchecked carried
+            // (`spaces.md#what-comes-across`)
+            let carried = core.carried_unchecked(&at.space);
             if at_root {
                 for c in &cats {
                     found.push((
@@ -487,6 +496,7 @@ pub fn list(d: &Daemon, path: &str) -> anyhow::Result<FilesReply> {
                             versions: None,
                             who: None,
                             group: None,
+                            carried: None,
                         },
                     ));
                 }
@@ -504,7 +514,7 @@ pub fn list(d: &Daemon, path: &str) -> anyhow::Result<FilesReply> {
                 let is_folder = e.kind == FileKind::Folder;
                 let versions = files.content(&e.node);
                 let shown = match e.conflict_version {
-                    Some(v) => versions.iter().find(|x| x.entry == v),
+                    Some(v) => versions.iter().find(|x| x.id() == v),
                     None => versions.last(),
                 };
                 let first = versions.first().filter(|v| Some(v.author) != me);
@@ -524,6 +534,7 @@ pub fn list(d: &Daemon, path: &str) -> anyhow::Result<FilesReply> {
                         category: None,
                         who: None,
                         group: None,
+                        carried: crate::groups::carried_mark(carried.as_ref(), &e.node),
                     },
                 ));
             }
@@ -636,6 +647,12 @@ fn write_creating(
         ids.len() == batches.len(),
         "the write was split unexpectedly"
     );
+    {
+        let core = d.core();
+        let sp = open(&core, space)?;
+        let taken = |id| sp.validity().is_valid(id) && sp.state().is_accepted(id);
+        anyhow::ensure!(ids.iter().all(taken), "that folder did not take it");
+    }
     Ok(ids
         .iter()
         .zip(batches)
@@ -655,8 +672,51 @@ pub fn mkdir(d: &Arc<Daemon>, path: &str) -> anyhow::Result<PathReply> {
     })
 }
 
-/// Removes a file or a folder. Removing a copy of a file in conflict keeps
-/// the main version, which settles the conflict (`profiles.md#files`).
+/// Removes what a path shows: a file, a folder, or of a file in conflict
+/// the one version that goes by that name, the main one like any copy. The
+/// others stay, and a single one left has the file's own name
+/// (`profiles.md#mapping-to-a-disk-guidance`).
+fn remove_shown(d: &Arc<Daemon>, at: &At, path: &str) -> anyhow::Result<()> {
+    let written = d.write_and_push_with(&at.space, |core| {
+        let ops = remove_ops(&files_of(core, &at.space)?, at);
+        Ok((!ops.is_empty()).then_some(ops))
+    })?;
+    anyhow::ensure!(
+        written.is_some(),
+        "{path} was changed on another device just now: look at it again"
+    );
+    Ok(())
+}
+
+/// The ops that remove what `at` shows; none if a version it shows is there
+/// no longer, or is the only one left.
+fn remove_ops(files: &Files, at: &At) -> Vec<SpaceOp> {
+    let versions = files.content(&at.node);
+    let shown = match at.version {
+        None if versions.len() > 1 => versions.last().map(|v| v.id()),
+        version => version,
+    };
+    match shown {
+        Some(gone) => files.without_versions(&at.node, |v| *v == gone, None),
+        None => vec![SpaceOp::delete(at.node)],
+    }
+}
+
+/// The ops that save `content` over what `at` shows, a file or a copy of
+/// one: any other version of it stays
+/// (`profiles.md#mapping-to-a-disk-guidance`, D383).
+pub(crate) fn save_ops(files: &Files, at: &At, content: &Content) -> Vec<SpaceOp> {
+    match at.version {
+        Some(copy) => files.replace_copy(&at.node, copy, content),
+        None => {
+            let main = files.content(&at.node).last().map(|v| v.id());
+            files.replace_version(&at.node, main, content)
+        }
+    }
+}
+
+/// Removes a file or a folder, or one version of a file in conflict
+/// ([`remove_shown`]).
 pub fn remove(d: &Arc<Daemon>, path: &str) -> anyhow::Result<PathReply> {
     let at = match resolve(d, path)? {
         Place::In(at) if at.is_relationship() => match at.shared.and_then(|s| s.group()) {
@@ -670,17 +730,7 @@ pub fn remove(d: &Arc<Daemon>, path: &str) -> anyhow::Result<PathReply> {
         Place::In(at) if at.node != ROOT => at,
         _ => anyhow::bail!("{path} cannot be removed"),
     };
-    let op = match at.version {
-        Some(_) => {
-            let core = d.core();
-            let files = Files::new(open(&core, &at.space)?);
-            let main = files.content(&at.node).pop().and_then(|v| v.content);
-            let main = main.ok_or_else(|| anyhow::anyhow!("{path} has no version to keep"))?;
-            files::set_content(at.node, &main)
-        }
-        None => SpaceOp::delete(at.node),
-    };
-    d.write_and_push(&at.space, vec![op])?;
+    remove_shown(d, &at, path)?;
     Ok(PathReply {
         path: path.to_string(),
     })
@@ -721,17 +771,18 @@ pub async fn move_to(d: &Arc<Daemon>, from: &str, to: &str) -> anyhow::Result<Pa
             let shown = s.shared.expect("shared");
             rename_shared(d, &shown, &c, &name)?;
         }
-        (Place::In(s), Place::In(p)) if s.node != ROOT && s.version.is_none() && p.is_folder() => {
+        (Place::In(s), Place::In(p)) if s.node != ROOT && p.is_folder() => {
             not_a_category(d, &p, &name)?;
-            if s.space == p.space {
+            if s.space == p.space && s.version.is_some() {
+                move_copy(d, &s, &p, from, &name)?;
+            } else if s.space == p.space {
                 anyhow::ensure!(
                     !within(d, &p.space, p.node, s.node),
                     "a folder cannot go inside itself"
                 );
                 d.write_and_push(&s.space, vec![SpaceOp::mv(s.node, p.node, &name)])?;
             } else {
-                copy_into(d, &s, &p, &name).await?;
-                d.write_and_push(&s.space, vec![SpaceOp::delete(s.node)])?;
+                move_between(d, &s, &p, from, to, &name).await?;
             }
         }
         _ => anyhow::bail!("{from} cannot be moved there"),
@@ -739,6 +790,102 @@ pub async fn move_to(d: &Arc<Daemon>, from: &str, to: &str) -> anyhow::Result<Pa
     Ok(PathReply {
         path: to.to_string(),
     })
+}
+
+/// Renames or moves a copy of a file in conflict within its space: it is a
+/// file of its own from then on, or, under the file's own name, the main
+/// version of it in the place of the one there
+/// (`profiles.md#mapping-to-a-disk-guidance`, D383).
+fn move_copy(d: &Arc<Daemon>, src: &At, dst: &At, from: &str, name: &str) -> anyhow::Result<()> {
+    let written = d.write_and_push_with(&src.space, |core| {
+        let files = files_of(core, &src.space)?;
+        let versions = files.content(&src.node);
+        let shown = versions.iter().find(|v| Some(v.id()) == src.version);
+        let Some(content) = shown.and_then(|v| v.content.clone()) else {
+            return Ok(None);
+        };
+        let listed = files.list(&dst.node);
+        let there = listed.iter().find(|e| e.name == name);
+        if there.is_some_and(|e| e.node == src.node && e.conflict_version.is_none()) {
+            let main = versions.last().map(|v| v.id());
+            let ops = files.without_versions(&src.node, |v| Some(*v) == main, src.version);
+            return Ok(Some(ops));
+        }
+        let mode = files.stat(&src.node).and_then(|s| s.mode).unwrap_or(0o644);
+        let kinds = files.kinds();
+        let make = kinds.create_file(
+            dst.node,
+            name,
+            &content,
+            mode as u32,
+            shown.and_then(|v| v.time),
+        );
+        let mut ops = vec![make];
+        ops.extend(remove_ops(&files, src));
+        Ok(Some(ops))
+    })?;
+    anyhow::ensure!(
+        written.is_some(),
+        "{from} was changed on another device just now: look at it again"
+    );
+    Ok(())
+}
+
+/// Moves `src` into a folder of another space: copies it there, which may
+/// take as long as downloading it does, and then removes it, if all of it
+/// was copied and it is still what was copied. Otherwise it stays, and the
+/// copy with it: nothing goes from here that is not there.
+async fn move_between(
+    d: &Arc<Daemon>,
+    src: &At,
+    dst: &At,
+    from: &str,
+    to: &str,
+    name: &str,
+) -> anyhow::Result<()> {
+    let copied = {
+        let core = d.core();
+        let files = files_of(&core, &src.space)?;
+        whole(&files, src.node)?;
+        read_tree(&files, src.node, src.version, name)
+            .ok_or_else(|| anyhow::anyhow!("there is nothing to move there"))?
+    };
+    copy_item(d, copied.clone(), src, dst).await?;
+    let removed = d.write_and_push_with(&src.space, |core| {
+        let files = files_of(core, &src.space)?;
+        let same = whole(&files, src.node).is_ok()
+            && files.shows(&src.node)
+            && read_tree(&files, src.node, src.version, name).as_ref() == Some(&copied);
+        // (of a file in conflict, the version that was moved)
+        Ok(same.then(|| remove_ops(&files, src)))
+    })?;
+    anyhow::ensure!(
+        removed.is_some(),
+        "{from} was changed while it was being moved, so it is still there; {to} is a copy of \
+         it as it was before"
+    );
+    Ok(())
+}
+
+/// Refuses what cannot be copied whole: what this software does not know,
+/// and a file whose content it cannot read, are left out of a listing, and
+/// would be lost with the folder they are in.
+pub(crate) fn whole(files: &Files, node: NodeId) -> anyhow::Result<()> {
+    let listed = files.list(&node);
+    let known = match files.stat(&node).map(|s| s.kind) {
+        Some(FileKind::Folder | FileKind::Link) => true,
+        Some(FileKind::File) => {
+            let versions = files.content(&node);
+            !versions.is_empty() && versions.iter().all(|v| v.content.is_some())
+        }
+        Some(FileKind::Other) | None => false,
+    };
+    anyhow::ensure!(
+        known && !files.leaves_out(&node, &listed),
+        "something in it was made by a newer version of Cardinal, or by another program, and \
+         cannot be read here, so it was left where it is"
+    );
+    listed.iter().try_for_each(|e| whole(files, e.node))
 }
 
 /// Renames a shared folder, or moves it to the category folder `category`:
@@ -772,7 +919,7 @@ pub fn rename_shared(
             }
             let who = shown.who().unwrap_or_default();
             if name != shown.name {
-                crate::contacts::rename(d, crate::api::Ref::Typed(&who), name)
+                crate::contacts::rename_by_folder(d, crate::api::Ref::Typed(&who), name)
                     .map_err(Refused::Other)?;
             }
             if category != shown.category {
@@ -815,6 +962,7 @@ impl From<crate::groups::NotAdmin> for Refused {
 }
 
 /// What is copied: a tree read out of a space.
+#[derive(Clone, PartialEq)]
 enum Item {
     Folder(String, Vec<Item>),
     File {
@@ -826,7 +974,7 @@ enum Item {
     Link(String, String),
 }
 
-fn read_tree(files: &Files, node: NodeId, version: Option<EntryId>, name: &str) -> Option<Item> {
+fn read_tree(files: &Files, node: NodeId, version: Option<VersionId>, name: &str) -> Option<Item> {
     let st = files.stat(&node)?;
     Some(match st.kind {
         FileKind::Folder => Item::Folder(
@@ -840,7 +988,7 @@ fn read_tree(files: &Files, node: NodeId, version: Option<EntryId>, name: &str) 
         FileKind::File => {
             let versions = files.content(&node);
             let v = match version {
-                Some(at) => versions.into_iter().find(|v| v.entry == at),
+                Some(at) => versions.into_iter().find(|v| v.id() == at),
                 None => versions.into_iter().last(),
             };
             Item::File {
@@ -991,10 +1139,15 @@ fn write_tree(
 async fn copy_into(d: &Arc<Daemon>, src: &At, dst: &At, name: &str) -> anyhow::Result<()> {
     let item = {
         let core = d.core();
-        let files = Files::new(open(&core, &src.space)?);
+        let files = files_of(&core, &src.space)?;
         read_tree(&files, src.node, src.version, name)
             .ok_or_else(|| anyhow::anyhow!("there is nothing to copy there"))?
     };
+    copy_item(d, item, src, dst).await
+}
+
+/// Writes `item`, read from the space `src` is in, into the folder `dst`.
+async fn copy_item(d: &Arc<Daemon>, item: Item, src: &At, dst: &At) -> anyhow::Result<()> {
     let same = src.space == dst.space;
     let secret = secret(d, &dst.space)?;
     let (d, from, space, parent) = (d.clone(), src.others(), dst.space, dst.node);
@@ -1138,19 +1291,30 @@ fn dst_path_hint(at: &At) -> String {
 
 /// Makes the file at `path` hold what `from` on this device's disk holds: a
 /// new version of it if it is there, and a new file if not. This is how an
-/// application that edited a copy saves it back.
+/// application that edited a copy saves it back. It replaces the version
+/// that had the name when this began: the application worked on that one,
+/// and may not know that there are others, so those stay beside it.
 pub async fn write(d: &Arc<Daemon>, from: &str, path: &str) -> anyhow::Result<PathReply> {
     let (parent, name) = split_last(path)?;
     let dst = folder(d, &parent)?;
     let existing = {
         let core = d.core();
-        let files = Files::new(open(&core, &dst.space)?);
+        let files = files_of(&core, &dst.space)?;
         files
             .list(&dst.node)
             .into_iter()
-            .find(|e| e.name == name && e.conflict_version.is_none())
-            .map(|e| (e.node, e.kind))
+            .find(|e| e.name == name)
+            .map(|e| {
+                let versions = files.content(&e.node);
+                let main = versions.last().map(|v| v.id());
+                (e.node, e.kind, e.conflict_version, main)
+            })
     };
+    match &existing {
+        Some((_, FileKind::File, ..)) => {}
+        Some(_) => anyhow::bail!("{path} is a folder"),
+        None => not_a_category(d, &dst, &name)?,
+    }
     let secret = secret(d, &dst.space)?;
     let (d2, local) = (d.clone(), PathBuf::from(from));
     let content = tokio::task::spawn_blocking(move || -> anyhow::Result<Content> {
@@ -1160,22 +1324,22 @@ pub async fn write(d: &Arc<Daemon>, from: &str, path: &str) -> anyhow::Result<Pa
         encode(&mut f, &secret, &d2, size, false)
     })
     .await??;
-    match existing {
-        Some((node, FileKind::File)) => {
-            let ops = vec![
-                files::set_content(node, &content),
-                files::set_mtime(node, now_ms()),
-            ];
-            d.write_and_push(&dst.space, ops)?;
-        }
-        Some(_) => anyhow::bail!("{path} is a folder"),
-        None => {
-            not_a_category(d, &dst, &name)?;
-            let op =
-                kinds(d, &dst.space)?.create_file(dst.node, &name, &content, 0o644, Some(now_ms()));
-            d.write_and_push(&dst.space, vec![op])?;
-        }
-    }
+    let make = kinds(d, &dst.space)?.create_file(dst.node, &name, &content, 0o644, Some(now_ms()));
+    d.write_and_push_with(&dst.space, |core| {
+        let sp = open(core, &dst.space)?;
+        Ok(Some(match existing {
+            Some((node, _, Some(copy), _)) if sp.state().is_visible(&node) => {
+                Files::new(sp).replace_copy(&node, copy, &content)
+            }
+            Some((node, _, None, shown)) if sp.state().is_visible(&node) => {
+                let mut ops = Files::new(sp).replace_version(&node, shown, &content);
+                ops.push(files::set_mtime(node, now_ms()));
+                ops
+            }
+            // (or deleted on another device meanwhile)
+            _ => vec![make],
+        }))
+    })?;
     Ok(PathReply {
         path: path.to_string(),
     })
@@ -1198,11 +1362,11 @@ pub async fn save(
         let core = d.core();
         let sp = open(&core, &at.space)?;
         match version {
-            Some(n) => crate::file_history::version_of(sp, &at.node, path, n)?,
+            Some(n) => crate::file_history::version_of(&core, &at.space, &at.node, path, n)?,
             None => {
                 let versions = Files::new(sp).content(&at.node);
                 let v = match at.version {
-                    Some(e) => versions.into_iter().find(|v| v.entry == e),
+                    Some(e) => versions.into_iter().find(|v| v.id() == e),
                     None => versions.into_iter().last(),
                 };
                 v.and_then(|v| v.content)
@@ -1252,8 +1416,8 @@ pub async fn share(
             let in_group = crate::groups::joined_group(d, w);
             match (contact, in_group) {
                 (Ok(_), Ok(_)) => anyhow::bail!(
-                    "{w} is both a contact and a group: say which, with --group for the \
-                     group, or by the contact's id"
+                    "{w} is both a contact and a group: say which, the group, or the \
+                     contact by its id"
                 ),
                 (Ok(_), Err(_)) => crate::contacts::listed(d, w)?.space,
                 (Err(_), Ok((g, _))) => g,
@@ -1305,10 +1469,10 @@ pub async fn share(
         }
         let content = {
             let core = d.core();
-            let files = Files::new(open(&core, &at.space)?);
+            let files = files_of(&core, &at.space)?;
             let versions = files.content(&at.node);
             let v = match at.version {
-                Some(e) => versions.into_iter().find(|v| v.entry == e),
+                Some(e) => versions.into_iter().find(|v| v.id() == e),
                 None => versions.into_iter().last(),
             };
             v.and_then(|v| v.content)
@@ -1375,7 +1539,7 @@ pub fn list_by_name(d: &Daemon, path: &str) -> anyhow::Result<Json> {
             let cats = categories(&shown);
             let core = d.core();
             let me = core.identity.as_ref().map(|i| i.id());
-            let files = Files::new(open(&core, &at.space)?);
+            let files = files_of(&core, &at.space)?;
             // Who added a file, where it was someone else: by what this
             // person calls them.
             let called = |who: &[u8; 32]| {
@@ -1386,6 +1550,9 @@ pub fn list_by_name(d: &Daemon, path: &str) -> anyhow::Result<Json> {
                     .unwrap_or_else(|| cardinal_space::account::short_key(who))
             };
             let at_root = at.shared.is_none() && at.node == ROOT;
+            // what a successor opened unchecked carried
+            // (`spaces.md#what-comes-across`)
+            let carried = core.carried_unchecked(&at.space);
             if at_root {
                 for c in &cats {
                     found.push((false, json!({"name": c, "folder": true, "category": true})));
@@ -1404,7 +1571,7 @@ pub fn list_by_name(d: &Daemon, path: &str) -> anyhow::Result<Json> {
                 let is_folder = e.kind == FileKind::Folder;
                 let versions = files.content(&e.node);
                 let shown = match e.conflict_version {
-                    Some(v) => versions.iter().find(|x| x.entry == v),
+                    Some(v) => versions.iter().find(|x| x.id() == v),
                     None => versions.last(),
                 };
                 let mut entry = json!({
@@ -1419,6 +1586,9 @@ pub fn list_by_name(d: &Daemon, path: &str) -> anyhow::Result<Json> {
                 }
                 if let Some(first) = versions.first().filter(|v| Some(v.author) != me) {
                     entry["added_by"] = json!(called(&first.author));
+                }
+                if let Some(c) = crate::groups::carried_mark(carried.as_ref(), &e.node) {
+                    entry["carried"] = json!(c);
                 }
                 found.push((!is_folder, entry));
             }
@@ -1468,17 +1638,7 @@ pub fn remove_by_name(d: &Arc<Daemon>, path: &str) -> anyhow::Result<Json> {
         Place::In(at) if at.node != ROOT => at,
         _ => anyhow::bail!("{path} cannot be removed"),
     };
-    let op = match at.version {
-        Some(_) => {
-            let core = d.core();
-            let files = Files::new(open(&core, &at.space)?);
-            let main = files.content(&at.node).pop().and_then(|v| v.content);
-            let main = main.ok_or_else(|| anyhow::anyhow!("{path} has no version to keep"))?;
-            files::set_content(at.node, &main)
-        }
-        None => SpaceOp::delete(at.node),
-    };
-    d.write_and_push(&at.space, vec![op])?;
+    remove_shown(d, &at, path)?;
     Ok(json!({"path": path}))
 }
 
@@ -1486,30 +1646,8 @@ pub fn remove_by_name(d: &Arc<Daemon>, path: &str) -> anyhow::Result<Json> {
 #[cfg(any(test, debug_assertions, feature = "by-name"))]
 #[allow(dead_code, clippy::all)]
 pub async fn move_to_by_name(d: &Arc<Daemon>, from: &str, to: &str) -> anyhow::Result<Json> {
-    let src = resolve(d, from)?;
-    let (parent, name) = split_last(to)?;
-    let dst = resolve(d, &parent)?;
-    match (src, dst) {
-        (Place::In(s), Place::Category(c)) if s.is_relationship() => {
-            let shown = s.shared.expect("shared");
-            rename_shared(d, &shown, &c, &name)?;
-        }
-        (Place::In(s), Place::In(p)) if s.node != ROOT && s.version.is_none() && p.is_folder() => {
-            not_a_category(d, &p, &name)?;
-            if s.space == p.space {
-                anyhow::ensure!(
-                    !within(d, &p.space, p.node, s.node),
-                    "a folder cannot go inside itself"
-                );
-                d.write_and_push(&s.space, vec![SpaceOp::mv(s.node, p.node, &name)])?;
-            } else {
-                copy_into(d, &s, &p, &name).await?;
-                d.write_and_push(&s.space, vec![SpaceOp::delete(s.node)])?;
-            }
-        }
-        _ => anyhow::bail!("{from} cannot be moved there"),
-    }
-    Ok(json!({"path": to}))
+    let moved = move_to(d, from, to).await?;
+    Ok(json!({"path": moved.path}))
 }
 
 /// `copy` as main had it, by name.
@@ -1586,43 +1724,8 @@ pub async fn put_by_name(d: &Arc<Daemon>, from: &str, to: &str) -> anyhow::Resul
 #[cfg(any(test, debug_assertions, feature = "by-name"))]
 #[allow(dead_code, clippy::all)]
 pub async fn write_by_name(d: &Arc<Daemon>, from: &str, path: &str) -> anyhow::Result<Json> {
-    let (parent, name) = split_last(path)?;
-    let dst = folder(d, &parent)?;
-    let existing = {
-        let core = d.core();
-        let files = Files::new(open(&core, &dst.space)?);
-        files
-            .list(&dst.node)
-            .into_iter()
-            .find(|e| e.name == name && e.conflict_version.is_none())
-            .map(|e| (e.node, e.kind))
-    };
-    let secret = secret(d, &dst.space)?;
-    let (d2, local) = (d.clone(), PathBuf::from(from));
-    let content = tokio::task::spawn_blocking(move || -> anyhow::Result<Content> {
-        let mut f = std::fs::File::open(&local)
-            .map_err(|e| anyhow::anyhow!("cannot read {}: {e}", local.display()))?;
-        let size = f.metadata()?.len();
-        encode(&mut f, &secret, &d2, size, false)
-    })
-    .await??;
-    match existing {
-        Some((node, FileKind::File)) => {
-            let ops = vec![
-                files::set_content(node, &content),
-                files::set_mtime(node, now_ms()),
-            ];
-            d.write_and_push(&dst.space, ops)?;
-        }
-        Some(_) => anyhow::bail!("{path} is a folder"),
-        None => {
-            not_a_category(d, &dst, &name)?;
-            let op =
-                kinds(d, &dst.space)?.create_file(dst.node, &name, &content, 0o644, Some(now_ms()));
-            d.write_and_push(&dst.space, vec![op])?;
-        }
-    }
-    Ok(json!({"path": path}))
+    let written = write(d, from, path).await?;
+    Ok(json!({"path": written.path}))
 }
 
 /// `save` as main had it, by name.
@@ -1642,11 +1745,11 @@ pub async fn save_by_name(
         let core = d.core();
         let sp = open(&core, &at.space)?;
         match version {
-            Some(n) => crate::file_history::version_of(sp, &at.node, path, n)?,
+            Some(n) => crate::file_history::version_of(&core, &at.space, &at.node, path, n)?,
             None => {
                 let versions = Files::new(sp).content(&at.node);
                 let v = match at.version {
-                    Some(e) => versions.into_iter().find(|v| v.entry == e),
+                    Some(e) => versions.into_iter().find(|v| v.id() == e),
                     None => versions.into_iter().last(),
                 };
                 v.and_then(|v| v.content)
@@ -1692,8 +1795,8 @@ pub async fn share_by_name(
             let in_group = crate::groups::joined_group_by_name(d, w);
             match (contact, in_group) {
                 (Ok(_), Ok(_)) => anyhow::bail!(
-                    "{w} is both a contact and a group: say which, with --group for the \
-                     group, or by the contact's id"
+                    "{w} is both a contact and a group: say which, the group, or the \
+                     contact by its id"
                 ),
                 (Ok(_), Err(_)) => crate::contacts::listed_by_name(d, w)?.space,
                 (Err(_), Ok((g, _))) => g,
@@ -1742,10 +1845,10 @@ pub async fn share_by_name(
         }
         let content = {
             let core = d.core();
-            let files = Files::new(open(&core, &at.space)?);
+            let files = files_of(&core, &at.space)?;
             let versions = files.content(&at.node);
             let v = match at.version {
-                Some(e) => versions.into_iter().find(|v| v.entry == e),
+                Some(e) => versions.into_iter().find(|v| v.id() == e),
                 None => versions.into_iter().last(),
             };
             v.and_then(|v| v.content)

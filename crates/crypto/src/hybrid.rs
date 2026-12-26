@@ -15,23 +15,18 @@ use crate::Error;
 pub const SECRET_LEN: usize = 32 + KEM_SEED_LEN;
 
 /// A hybrid public key, the record `{1: x25519 public, 2: ML-KEM-768
-/// encapsulation key}`. Unknown fields of a decoded key are preserved, so
-/// its encoding and fingerprint are unchanged.
+/// encapsulation key}`. It holds only keys 1 and 2, so that its
+/// fingerprint means one key: one with any other is malformed (D126).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HybridPublicKey {
     x25519: [u8; 32],
     kem: KemPublicKey,
-    extra: Record,
 }
 
 impl HybridPublicKey {
     /// A key from its two parts.
     pub fn new(x25519: [u8; 32], kem: KemPublicKey) -> HybridPublicKey {
-        HybridPublicKey {
-            x25519,
-            kem,
-            extra: Record::new(),
-        }
+        HybridPublicKey { x25519, kem }
     }
 
     /// The X25519 public key.
@@ -46,14 +41,17 @@ impl HybridPublicKey {
 
     /// The record form.
     pub fn to_record(&self) -> Record {
-        self.extra
-            .clone()
+        Record::new()
             .with(1, self.x25519)
             .with(2, self.kem.as_bytes().to_vec())
     }
 
-    /// Reads the record form, validating both keys.
+    /// Reads the record form, validating both keys. A record that holds
+    /// any key but 1 and 2 is malformed (`crypto.md#hybrid-public-keys`).
     pub fn from_record(r: &Record) -> Result<HybridPublicKey, Error> {
+        if r.keys().any(|k| k != 1 && k != 2) {
+            return Err(SchemaError::Invalid("a hybrid public key holds only keys 1 and 2").into());
+        }
         let x25519 = r.bytes_n::<32>(1)?;
         let kem_bytes = r.bytes(2)?;
         if kem_bytes.len() != crate::kem::PUBLIC_KEY_LEN {
@@ -65,11 +63,7 @@ impl HybridPublicKey {
             .into());
         }
         let kem = KemPublicKey::from_bytes(kem_bytes)?;
-        Ok(HybridPublicKey {
-            x25519,
-            kem,
-            extra: r.without(&[1, 2]),
-        })
+        Ok(HybridPublicKey { x25519, kem })
     }
 
     /// The canonical encoding of the record.
@@ -192,13 +186,19 @@ mod tests {
         assert_eq!(a.secret_bytes()[..], expect[..]);
     }
 
+    /// A hybrid public key holds only keys 1 and 2: one with any other is
+    /// malformed, so a fingerprint never covers extra bytes (D126).
     #[test]
-    fn unknown_fields_kept() {
+    fn holds_only_keys_1_and_2() {
         let kp = HybridKeyPair::from_seed(b"x");
-        let r = kp.public_key().to_record().with(9, "future");
-        let k = HybridPublicKey::from_record(&r).unwrap();
-        assert_eq!(k.to_record(), r);
-        assert_ne!(k.fingerprint(), kp.public_key().fingerprint());
+        for key in [0u64, 3, 9, 1000] {
+            let r = kp.public_key().to_record().with(key, "future");
+            assert!(HybridPublicKey::from_record(&r).is_err(), "key {key}");
+            assert!(HybridPublicKey::decode(&r.encode()).is_err(), "key {key}");
+        }
+        let r = kp.public_key().to_record();
+        assert_eq!(HybridPublicKey::from_record(&r).unwrap(), *kp.public_key());
+        assert_eq!(r.keys().collect::<Vec<_>>(), [1, 2]);
     }
 
     #[test]

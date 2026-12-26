@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use cardinal_blob::{BlobReader, FsStore};
@@ -16,9 +16,10 @@ use fuser::{
 use libc::{c_int, EACCES, EEXIST, EINVAL, EIO, EISDIR, ENOENT, ENOTDIR, ENOTEMPTY, EPERM, EXDEV};
 
 use super::local::IGNORE_FILE;
-use super::tree::{Kind, Staged, Tree, ROOT_INO};
+use super::tree::{lock, Dirty, Kind, Staged, Tree, ROOT_INO};
 use crate::daemon::Daemon;
 use crate::fetch::{blob_ref, Fetcher};
+use crate::order::Held;
 
 const TTL: Duration = Duration::from_secs(1);
 const BLOCK: u64 = 4096;
@@ -33,13 +34,44 @@ struct Handle {
 
 /// The filesystem.
 pub struct CardinalFs {
-    pub(crate) d: Arc<Daemon>,
-    pub(crate) tree: Arc<Mutex<Tree>>,
-    fetcher: &'static Fetcher,
+    ops: Ops,
     handles: HashMap<u64, Handle>,
     next_fh: u64,
+}
+
+/// What an operation needs, apart from the open handles: cheap to clone,
+/// for one that goes on after its content was downloaded.
+#[derive(Clone)]
+pub struct Ops {
+    d: Arc<Daemon>,
+    tree: Arc<Mutex<Tree>>,
+    fetcher: &'static Fetcher,
     uid: u32,
     gid: u32,
+}
+
+impl std::ops::Deref for CardinalFs {
+    type Target = Ops;
+    fn deref(&self) -> &Ops {
+        &self.ops
+    }
+}
+
+/// Why an operation did nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Stop {
+    /// It cannot be done: what the application is told.
+    Errno(c_int),
+    /// It needs the content of this file, which has to be copied out of
+    /// the store and perhaps downloaded first. That is never done under
+    /// the tree's lock ([`Ops::fetch_then`]).
+    Fetch(u64),
+}
+
+impl From<c_int> for Stop {
+    fn from(e: c_int) -> Stop {
+        Stop::Errno(e)
+    }
 }
 
 /// Logs a local I/O failure and returns its errno, so the application
@@ -49,8 +81,13 @@ fn errno(what: &str, e: std::io::Error) -> c_int {
     e.raw_os_error().unwrap_or(EIO)
 }
 
-fn lock(t: &Mutex<Tree>) -> MutexGuard<'_, Tree> {
-    t.lock().unwrap_or_else(|e| e.into_inner())
+/// Refuses a change once the folder is about to be unmounted: nothing would
+/// save it.
+fn open_tree(t: &Tree) -> Result<(), c_int> {
+    match t.closed {
+        true => Err(EIO),
+        false => Ok(()),
+    }
 }
 
 fn name_str(name: &OsStr) -> Result<&str, c_int> {
@@ -74,45 +111,52 @@ impl CardinalFs {
         let fetcher: &'static Fetcher =
             Box::leak(Box::new(Fetcher::from_others(&d, priority, others)));
         CardinalFs {
-            d,
-            tree,
-            fetcher,
+            ops: Ops {
+                d,
+                tree,
+                fetcher,
+                // SAFETY: getuid and getgid cannot fail.
+                uid: unsafe { libc::getuid() },
+                gid: unsafe { libc::getgid() },
+            },
             handles: HashMap::new(),
             next_fh: 1,
-            // SAFETY: getuid and getgid cannot fail.
-            uid: unsafe { libc::getuid() },
-            gid: unsafe { libc::getgid() },
         }
     }
 
-    /// Removes a file, a link, or a conflict copy (which settles the conflict).
-    /// What the operation of that name does, apart from the reply: done,
-    /// or an errno.
-    pub(crate) fn do_unlink(&mut self, parent: u64, name: &OsStr) -> Result<(), c_int> {
+    fn open_handle(&mut self, ino: u64, write: bool) -> u64 {
+        let fh = self.next_fh;
+        self.next_fh += 1;
+        self.handles.insert(
+            fh,
+            Handle {
+                ino,
+                write,
+                reader: Arc::new(Mutex::new(None)),
+            },
+        );
+        fh
+    }
+}
+
+impl Ops {
+    /// Removes a file or a link; of a file in conflict, the one version
+    /// that goes by this name. What the operation of that name does, apart
+    /// from the reply: done, or an errno.
+    pub(crate) fn do_unlink(&self, parent: u64, name: &OsStr) -> Result<(), c_int> {
         let Ok(name) = name_str(name) else {
             return Err(ENOENT);
         };
         let mut t = lock(&self.tree);
+        open_tree(&t)?;
         let Some(ino) = t.child(parent, name) else {
             return Err(ENOENT);
-        };
-        let (kind, node) = {
-            let i = &t.inodes[&ino];
-            (i.kind, i.node)
         };
         if t.inodes[&ino].locked {
             return Err(EACCES);
         }
-        match kind {
-            Kind::Dir => return Err(EISDIR),
-            Kind::Conflict(_) => {
-                // Deleting a conflict copy keeps the version shown under
-                // the file's own name.
-                if let Some(n) = node {
-                    t.settle.insert(n, None);
-                }
-            }
-            _ => {}
+        if t.inodes[&ino].kind == Kind::Dir {
+            return Err(EISDIR);
         }
         let local = t.inodes[&ino].local;
         if local {
@@ -136,11 +180,12 @@ impl CardinalFs {
     /// Removes an empty folder.
     /// What the operation of that name does, apart from the reply: done,
     /// or an errno.
-    pub(crate) fn do_rmdir(&mut self, parent: u64, name: &OsStr) -> Result<(), c_int> {
+    pub(crate) fn do_rmdir(&self, parent: u64, name: &OsStr) -> Result<(), c_int> {
         let Ok(name) = name_str(name) else {
             return Err(ENOENT);
         };
         let mut t = lock(&self.tree);
+        open_tree(&t)?;
         let Some(ino) = t.child(parent, name) else {
             return Err(ENOENT);
         };
@@ -169,55 +214,57 @@ impl CardinalFs {
 
     /// Moves or renames, replacing what is there if that is allowed.
     /// What the operation of that name does, apart from the reply: done,
-    /// or an errno.
+    /// or why not. When a file's content has to be fetched first, nothing
+    /// has been changed yet.
     pub(crate) fn do_rename(
-        &mut self,
+        &self,
+        t: &mut Tree,
         parent: u64,
         name: &OsStr,
         newparent: u64,
         newname: &OsStr,
         flags: u32,
-    ) -> Result<(), c_int> {
+    ) -> Result<(), Stop> {
         let (Ok(name), Ok(newname)) = (name_str(name), name_str(newname)) else {
-            return Err(EINVAL);
+            return Err(EINVAL.into());
         };
+        open_tree(t)?;
         if flags & libc::RENAME_EXCHANGE != 0 {
-            return Err(EINVAL);
+            return Err(EINVAL.into());
         }
-        let mut t = lock(&self.tree);
         let Some(src) = t.child(parent, name) else {
-            return Err(ENOENT);
+            return Err(ENOENT.into());
         };
         match t.inodes.get(&newparent) {
             Some(p) if p.kind == Kind::Dir && p.parent != 0 => {}
-            Some(_) => return Err(ENOTDIR),
-            None => return Err(ENOENT),
+            Some(_) => return Err(ENOTDIR.into()),
+            None => return Err(ENOENT.into()),
         }
-        let skind = t.inodes[&src].kind;
-        if let Kind::Conflict(v) = skind {
-            // Renaming a conflict copy onto the file's own name picks that
-            // version; anything else is a copy (EXDEV makes `mv` copy).
+        let mut skind = t.inodes[&src].kind;
+        if let Kind::Conflict(_) = skind {
+            // Renaming a copy onto the file's own name picks that version
+            // instead of the one shown there (unless it was changed here
+            // just now: then it is saved there as any file is).
             let node = t.inodes[&src].node;
             let main = node.and_then(|n| t.by_node.get(&n).copied());
-            if Some(newparent) == main.map(|m| t.inodes[&m].parent)
-                && main.is_some_and(|m| t.inodes[&m].name == newname)
-            {
+            let itself = |m: &u64| {
+                let m = &t.inodes[m];
+                m.parent == newparent && m.name == newname
+            };
+            let changed = t.inodes[&src].dirty.content;
+            if let Some(main) = main.filter(itself).filter(|_| !changed) {
                 // Which version stands is for whoever may change the file
                 // to say, as deleting the copy is (S6).
-                if t.inodes[&src].locked || main.is_some_and(|m| t.inodes[&m].locked) {
-                    return Err(EACCES);
+                if t.inodes[&src].locked || t.inodes[&main].locked {
+                    return Err(EACCES.into());
                 }
-                if let Some(n) = node {
-                    t.settle.insert(n, Some(v));
-                }
-                t.remove(src);
+                t.choose(main, src);
                 t.touch();
                 return Ok(());
             }
-            return Err(EXDEV);
         }
         if skind == Kind::Dir && t.is_ancestor(src, newparent) {
-            return Err(EINVAL);
+            return Err(EINVAL.into());
         }
         let dst = t.child(newparent, newname);
         if dst == Some(src) {
@@ -226,7 +273,7 @@ impl CardinalFs {
         // Neither what is moved nor what it would replace may be someone
         // else's to change.
         if t.inodes[&src].locked || dst.is_some_and(|d| t.inodes[&d].locked) {
-            return Err(EACCES);
+            return Err(EACCES.into());
         }
         // Where it goes: a local place or a synced one (`fs/local.rs`).
         let store = self.d.store.clone();
@@ -235,25 +282,34 @@ impl CardinalFs {
         if !src_local && to_local && skind == Kind::Dir {
             // A synced folder does not become local in one step: `mv`
             // copies it instead.
-            return Err(EXDEV);
+            return Err(EXDEV.into());
         }
         if let Some(dst) = dst {
             if flags & libc::RENAME_NOREPLACE != 0 {
-                return Err(EEXIST);
+                return Err(EEXIST.into());
             }
             match (skind, t.inodes[&dst].kind) {
-                (_, Kind::Conflict(_)) => return Err(EPERM),
-                (Kind::Dir, Kind::Dir) if !t.dir_is_empty(dst) => return Err(ENOTEMPTY),
+                (Kind::Dir, Kind::Dir) if !t.dir_is_empty(dst) => return Err(ENOTEMPTY.into()),
                 (Kind::Dir, Kind::Dir) => {}
-                (Kind::Dir, _) => return Err(ENOTDIR),
-                (_, Kind::Dir) => return Err(EISDIR),
+                (Kind::Dir, _) => return Err(ENOTDIR.into()),
+                (_, Kind::Dir) => return Err(EISDIR.into()),
                 _ => {}
             }
+        }
+        // Anywhere else, a copy is a file of its own from here on
+        // (`profiles.md#mapping-to-a-disk-guidance`, D383). One that would
+        // be kept on this device alone is copied by `mv` instead.
+        if let Kind::Conflict(_) = skind {
+            if to_local {
+                return Err(EXDEV.into());
+            }
+            t.set_free(src);
+            skind = Kind::File;
         }
         let old_local = if src_local { t.local_path(src) } else { None };
         // A synced file going local: its content first (it may be fetched).
         let going_local = if !src_local && to_local && skind == Kind::File {
-            match self.stage(&mut t, src) {
+            match self.stage(t, src) {
                 Ok(st) => Some(st),
                 Err(e) => return Err(e),
             }
@@ -264,10 +320,10 @@ impl CardinalFs {
         // replaces a synced file as an edit of it.
         if src_local && !to_local && skind != Kind::Dir {
             let Some(old) = old_local.clone() else {
-                return Err(ENOENT);
+                return Err(ENOENT.into());
             };
             if let Err(e) = t.local_to_synced(&store, src, old) {
-                return Err(errno("cannot sync a file", e));
+                return Err(errno("cannot sync a file", e).into());
             }
         }
         // Local to local: the real file moves first (replacing a local
@@ -276,14 +332,14 @@ impl CardinalFs {
             let (Some(old), Some(new)) =
                 (old_local.clone(), t.local_child_path(newparent, newname))
             else {
-                return Err(ENOENT);
+                return Err(ENOENT.into());
             };
             let r = new
                 .parent()
                 .map_or(Ok(()), std::fs::create_dir_all)
                 .and_then(|()| std::fs::rename(&old, &new));
             if let Err(e) = r {
-                return Err(errno("cannot move a file", e));
+                return Err(errno("cannot move a file", e).into());
             }
             t.prune(&old);
         }
@@ -291,43 +347,56 @@ impl CardinalFs {
         if let Some(dst) = dst {
             let dlocal = t.inodes[&dst].local;
             if dlocal && !(src_local && to_local) {
-                if let Err(e) = remove_local(&t, dst) {
-                    return Err(errno("cannot replace a file", e));
+                if let Err(e) = remove_local(t, dst) {
+                    return Err(errno("cannot replace a file", e).into());
                 }
             }
             let (dkind, dnode) = (t.inodes[&dst].kind, t.inodes[&dst].node);
             let take_over = match dnode {
-                Some(dn) if !to_local && skind == Kind::File && dkind == Kind::File => Some(dn),
+                Some(dn) if !to_local && skind == Kind::File && dkind.has_content() => Some(dn),
                 _ => None,
             };
             if let Some(dn) = take_over {
                 // Replacing a file keeps the replaced file's identity, so
                 // the change is an edit of it (history, conflicts): the
                 // source inode takes over the destination's node.
-                let snode = t.inodes[&src].node;
-                let ddirty = t.inodes[&dst].dirty;
-                let dseen = t.inodes[&dst].seen.clone();
+                let (snode, sseen, sversion) = {
+                    let s = &t.inodes[&src];
+                    (s.node, s.seen.clone(), s.version)
+                };
+                let (ddirty, dseen, dversion) = {
+                    let d = &t.inodes[&dst];
+                    (d.dirty, d.seen.clone(), d.version)
+                };
                 // forget the destination without deleting its node
                 t.detach(dst);
                 if let Some(di) = t.inodes.get_mut(&dst) {
                     di.node = None;
                     di.dirty = Default::default();
                 }
+                t.let_go(dst);
                 t.gc(dst);
                 if let Some(sn) = snode {
                     t.by_node.remove(&sn);
-                    t.delete_node(sn, None);
+                    t.leave_file(sn, sversion, sseen);
                 }
                 t.detach(src);
-                t.by_node.insert(dn, src);
-                let s = t.inodes.get_mut(&src).expect("src");
-                s.node = Some(dn);
-                s.seen = dseen;
-                s.dirty.content = true;
-                s.dirty.mode = true;
-                s.dirty.mtime = true;
-                s.dirty.pos = ddirty.pos;
-                s.wrote();
+                if let Kind::Conflict(v) = dkind {
+                    // a save over a copy, by its own name
+                    t.by_conflict.insert((dn, v), src);
+                    let s = t.inodes.get_mut(&src).expect("src");
+                    s.kind = dkind;
+                    s.node = Some(dn);
+                    s.seen = dseen;
+                    s.version = dversion;
+                    s.dirty = Dirty {
+                        content: true,
+                        ..Dirty::default()
+                    };
+                    s.wrote();
+                } else {
+                    t.stand_for(src, dn, dversion, dseen, ddirty.pos);
+                }
                 t.attach(src, newparent, newname);
                 took_over = true;
             } else {
@@ -347,12 +416,16 @@ impl CardinalFs {
                     }
                 }
             } else if !src_local && to_local {
-                if let Err(e) = synced_to_local(&mut t, src, going_local) {
-                    return Err(errno("cannot keep a file on this device", e));
+                if let Err(e) = synced_to_local(t, src, going_local) {
+                    return Err(errno("cannot keep a file on this device", e).into());
                 }
             } else if let Some(s) = t.inodes.get_mut(&src) {
                 if s.node.is_some() {
                     s.dirty.pos = true;
+                    // (a save may be on its way: `Tree::take_place`)
+                    s.was_at = Some((parent, name.to_owned()));
+                } else {
+                    t.take_place(src);
                 }
             }
             if let Some(s) = t.inodes.get_mut(&src) {
@@ -365,15 +438,16 @@ impl CardinalFs {
                 }
             }
         }
+        t.note_place(src);
         t.touch();
         if name == IGNORE_FILE || newname == IGNORE_FILE {
-            self.ignores_changed(&mut t);
+            self.ignores_changed(t);
         }
         Ok(())
     }
 
     /// Answers a lookup of this tree's root, from the folder it is listed in.
-    pub(crate) fn root_entry(&mut self, reply: ReplyEntry) {
+    pub(crate) fn root_entry(&self, reply: ReplyEntry) {
         let mut t = lock(&self.tree);
         let root = t.root;
         if let Some(i) = t.inodes.get_mut(&root) {
@@ -422,44 +496,134 @@ impl CardinalFs {
         })
     }
 
-    /// Makes sure a file has staged content holding its current bytes.
-    fn stage(&self, t: &mut Tree, ino: u64) -> Result<Arc<Staged>, c_int> {
-        if let Some(s) = t.inodes.get(&ino).and_then(|i| i.staged.clone()) {
-            return Ok(s);
+    /// Makes sure a file has staged content holding its current bytes, or
+    /// says that they have to be fetched first.
+    fn stage(&self, t: &mut Tree, ino: u64) -> Result<Arc<Staged>, Stop> {
+        open_tree(t)?;
+        let i = t.inodes.get(&ino).ok_or(ENOENT)?;
+        if let Some(s) = &i.staged {
+            return Ok(s.clone());
         }
-        let content = t.inodes.get(&ino).ok_or(ENOENT)?.content.clone();
+        let bytes = match &i.content {
+            None => Vec::new(),
+            Some(Content::Inline(b)) => b.clone(),
+            Some(Content::Blob(_)) => return Err(Stop::Fetch(ino)),
+        };
         let st = t
             .new_staged()
             .map_err(|e| errno("cannot stage a change", e))?;
-        match content {
-            None => {}
-            Some(Content::Inline(b)) => st
-                .write_all_at(&b, 0)
-                .map_err(|e| errno("cannot stage a change", e))?,
-            Some(Content::Blob(r)) => {
-                let mut rd = BlobReader::new(self.d.store.clone(), self.fetcher, blob_ref(&r));
-                let mut buf = vec![0u8; 1 << 20];
-                let mut off = 0u64;
-                loop {
-                    let n = rd.read_at(off, &mut buf).map_err(|e| {
-                        tracing::warn!("cannot read {} to change it: {e}", t.path(ino));
-                        EIO
-                    })?;
-                    if n == 0 {
-                        break;
-                    }
-                    st.write_all_at(&buf[..n], off)
-                        .map_err(|e| errno("cannot stage a change", e))?;
-                    off += n as u64;
-                }
-            }
-        }
+        st.write_all_at(&bytes, 0)
+            .map_err(|e| errno("cannot stage a change", e))?;
         t.inodes.get_mut(&ino).ok_or(ENOENT)?.staged = Some(st.clone());
         Ok(st)
     }
 
+    /// Does `op` once the content of `ino` is here as a file it can change,
+    /// and tells `reply` how it went. The content is copied out of the
+    /// store, and downloaded if it has to be, on a thread of its own with
+    /// no lock held, so that everything else goes on meanwhile. Then the
+    /// lock is taken again and `op` is done from the start, on whatever
+    /// the tree is by then.
+    fn fetch_then<R: 'static>(
+        &self,
+        mut t: Held<'_, Tree>,
+        ino: u64,
+        mut op: impl FnMut(&Ops, &mut Tree) -> Result<R, Stop> + Send + 'static,
+        reply: impl FnOnce(&Ops, Result<R, c_int>) + Send + 'static,
+    ) {
+        t.fetch_begins(ino);
+        drop(t);
+        let ops = self.clone();
+        self.d.rt.spawn_blocking(move || {
+            let mut ino = ino;
+            let done = loop {
+                let (mut t, r) = ops.fetch(ino);
+                if let Err(e) = r {
+                    break Err(e);
+                }
+                match op(&ops, &mut t) {
+                    Ok(r) => break Ok(r),
+                    Err(Stop::Errno(e)) => break Err(e),
+                    // something else is there by now
+                    Err(Stop::Fetch(other)) => {
+                        t.fetch_begins(other);
+                        ino = other;
+                    }
+                }
+            };
+            // what arrived from other devices meanwhile
+            ops.d.bump();
+            reply(&ops, done);
+        });
+    }
+
+    /// Copies the content of `ino`, which [`Tree::fetch_begins`] was told
+    /// of, into a staging file, and gives it to the inode if that content
+    /// is still what it has. Returns the tree, locked since.
+    fn fetch(&self, ino: u64) -> (Held<'_, Tree>, Result<(), c_int>) {
+        let (content, to, name) = {
+            let mut t = lock(&self.tree);
+            let content = t.inodes.get(&ino).and_then(|i| match i.staged {
+                Some(_) => None,
+                None => i.content.clone(),
+            });
+            (content, t.fetch_name(), t.path(ino))
+        };
+        let Some(Content::Blob(r)) = content else {
+            let mut t = lock(&self.tree);
+            t.fetch_ends(ino);
+            return (t, Ok(()));
+        };
+        crate::order::may_wait();
+        let copied = self.copy_out(&r, &to, &name);
+        let mut t = lock(&self.tree);
+        t.fetch_ends(ino);
+        let done = copied.and_then(|()| {
+            open_tree(&t)?;
+            let same = |i: &super::tree::Inode| {
+                i.staged.is_none() && i.content == Some(Content::Blob(r.clone()))
+            };
+            if t.inodes.get(&ino).is_some_and(same) {
+                let st = t
+                    .stage_from(&to)
+                    .map_err(|e| errno("cannot stage a change", e))?;
+                t.inodes.get_mut(&ino).expect("ino").staged = Some(st);
+                t.note_place(ino);
+            }
+            Ok(())
+        });
+        // Whatever of it was not taken is a copy of what the store has.
+        let _ = std::fs::remove_file(&to);
+        (t, done)
+    }
+
+    /// Writes a blob's bytes to a new file at `to`.
+    fn copy_out(
+        &self,
+        r: &cardinal_space::files::BlobRef,
+        to: &Path,
+        name: &str,
+    ) -> Result<(), c_int> {
+        let failed = |e| errno("cannot stage a change", e);
+        let file = std::fs::File::create_new(to).map_err(failed)?;
+        let mut rd = BlobReader::new(self.d.store.clone(), self.fetcher, blob_ref(r));
+        let mut buf = vec![0u8; 1 << 20];
+        let mut off = 0u64;
+        loop {
+            let n = rd.read_at(off, &mut buf).map_err(|e| {
+                tracing::warn!("cannot read {name} to change it: {e}");
+                EIO
+            })?;
+            if n == 0 {
+                return Ok(());
+            }
+            std::io::Write::write_all(&mut &file, &buf[..n]).map_err(failed)?;
+            off += n as u64;
+        }
+    }
+
     fn new_child(
-        &mut self,
+        &self,
         parent: u64,
         name: &OsStr,
         kind: Kind,
@@ -467,6 +631,7 @@ impl CardinalFs {
     ) -> Result<(u64, FileAttr), c_int> {
         let name = name_str(name)?;
         let mut t = lock(&self.tree);
+        open_tree(&t)?;
         let p = t.inodes.get(&parent).ok_or(ENOENT)?;
         if p.kind != Kind::Dir || p.parent == 0 {
             return Err(ENOTDIR);
@@ -493,6 +658,7 @@ impl CardinalFs {
                 return Err(errno("cannot keep a file on this device", e));
             }
         }
+        t.take_place(ino);
         if let Some(p) = t.inodes.get_mut(&parent) {
             p.mtime = SystemTime::now();
         }
@@ -503,27 +669,14 @@ impl CardinalFs {
         Ok((ino, a))
     }
 
-    fn open_handle(&mut self, ino: u64, write: bool) -> u64 {
-        let fh = self.next_fh;
-        self.next_fh += 1;
-        self.handles.insert(
-            fh,
-            Handle {
-                ino,
-                write,
-                reader: Arc::new(Mutex::new(None)),
-            },
-        );
-        fh
-    }
-
-    fn truncate(&self, t: &mut Tree, ino: u64, size: u64) -> Result<(), c_int> {
+    fn truncate(&self, t: &mut Tree, ino: u64, size: u64) -> Result<(), Stop> {
+        open_tree(t)?;
         let kind = t.inodes.get(&ino).ok_or(ENOENT)?.kind;
         match kind {
-            Kind::File if t.inodes[&ino].locked => return Err(EACCES),
-            Kind::File => {}
-            Kind::Dir => return Err(EISDIR),
-            _ => return Err(EACCES),
+            _ if t.inodes[&ino].locked => return Err(EACCES.into()),
+            Kind::File | Kind::Conflict(_) => {}
+            Kind::Dir => return Err(EISDIR.into()),
+            _ => return Err(EACCES.into()),
         }
         let local = t.inodes[&ino].local;
         let st = if size == 0 && !local {
@@ -545,6 +698,9 @@ impl CardinalFs {
         if !local {
             i.dirty.content = true;
             t.touch();
+        }
+        if !st.has_place() {
+            t.note_place(ino);
         }
         Ok(())
     }
@@ -650,17 +806,114 @@ fn synced_to_local(t: &mut Tree, ino: u64, staged: Option<Arc<Staged>>) -> std::
         return Err(e);
     }
     let i = t.inodes.get_mut(&ino).expect("ino");
-    let node = i.node.take();
-    let seen = i.seen.clone();
+    let (node, kind) = (i.node.take(), i.kind);
+    let (seen, version) = (i.seen.clone(), i.version);
     i.dirty = Default::default();
     if let Some(n) = node {
         t.by_node.remove(&n);
-        t.delete_node(n, Some(seen));
+        match kind {
+            Kind::File => t.leave_file(n, version, seen),
+            _ => t.delete_node(n, None),
+        }
     }
     Ok(())
 }
 
-impl CardinalFs {
+impl Ops {
+    /// Changes a file's size, mode and modified time, as far as each is
+    /// given. When its content has to be fetched first, nothing has been
+    /// changed yet.
+    fn do_setattr(
+        &self,
+        t: &mut Tree,
+        ino: u64,
+        mode: Option<u32>,
+        size: Option<u64>,
+        mtime: Option<TimeOrNow>,
+    ) -> Result<FileAttr, Stop> {
+        let Some(kind) = t.inodes.get(&ino).map(|i| i.kind) else {
+            return Err(ENOENT.into());
+        };
+        // (a copy has the mode of its file)
+        if matches!(kind, Kind::Conflict(_)) && mode.is_some() {
+            return Err(EACCES.into());
+        }
+        // Someone else's to change: refused here, where it is made.
+        if t.inodes[&ino].locked && (size.is_some() || mode.is_some() || mtime.is_some()) {
+            return Err(EACCES.into());
+        }
+        if let Some(s) = size {
+            self.truncate(t, ino, s)?;
+        }
+        if let Some(m) = mode {
+            let p = (m & 0o7777) as u16;
+            if t.inodes[&ino].local && t.inodes[&ino].kind != Kind::Symlink {
+                if let Some(path) = t.local_path(ino) {
+                    use std::os::unix::fs::PermissionsExt;
+                    let r =
+                        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(p.into()));
+                    if let Err(e) = r {
+                        return Err(errno("cannot change a file's mode", e).into());
+                    }
+                }
+            }
+            let i = t.inodes.get_mut(&ino).expect("ino");
+            if p != i.perm {
+                i.perm = p;
+                i.ctime = SystemTime::now();
+                if i.kind == Kind::File && !i.local {
+                    i.dirty.mode = true;
+                    t.touch();
+                    t.note_place(ino);
+                }
+            }
+        }
+        if let Some(mt) = mtime {
+            let when = match mt {
+                TimeOrNow::Now => SystemTime::now(),
+                TimeOrNow::SpecificTime(x) => x,
+            };
+            if t.inodes[&ino].local {
+                set_local_mtime(t, ino, when);
+            }
+            let i = t.inodes.get_mut(&ino).expect("ino");
+            if !matches!(i.kind, Kind::Conflict(_)) && i.mtime != when {
+                i.mtime = when;
+                if i.kind == Kind::File && !i.local {
+                    i.dirty.mtime = true;
+                    t.touch();
+                }
+            }
+        }
+        Ok(self.attr(t, ino).ok_or(ENOENT)?)
+    }
+
+    /// Writes `data` at `offset`. When the content before it has to be
+    /// fetched first, nothing has been written yet.
+    fn do_write(&self, t: &mut Tree, ino: u64, offset: u64, data: &[u8]) -> Result<u32, Stop> {
+        let i = t.inodes.get(&ino).ok_or(ENOENT)?;
+        if i.locked {
+            return Err(EACCES.into());
+        }
+        let st = self.stage(t, ino)?;
+        st.write_all_at(data, offset)
+            .map_err(|e| errno("cannot save a write", e))?;
+        let i = t.inodes.get_mut(&ino).expect("ino");
+        i.size = i.size.max(offset + data.len() as u64);
+        i.wrote();
+        i.last_write = Some(Instant::now());
+        i.mtime = SystemTime::now();
+        i.ctime = i.mtime;
+        if !i.local {
+            i.dirty.content = true;
+            t.touch();
+        }
+        if !st.has_place() {
+            t.note_place(ino);
+        }
+        Ok(data.len() as u32)
+    }
+
     /// After a `.cardinalignore` changed here: local items it no longer
     /// names become synced.
     fn ignores_changed(&self, t: &mut Tree) {
@@ -721,63 +974,19 @@ impl Filesystem for CardinalFs {
         reply: ReplyAttr,
     ) {
         let mut t = lock(&self.tree);
-        let Some(kind) = t.inodes.get(&ino).map(|i| i.kind) else {
-            return reply.error(ENOENT);
+        let done = |r: Result<FileAttr, c_int>| match r {
+            Ok(a) => reply.attr(&TTL, &a),
+            Err(e) => reply.error(e),
         };
-        if matches!(kind, Kind::Conflict(_)) && (size.is_some() || mode.is_some()) {
-            return reply.error(EACCES);
-        }
-        // Someone else's to change: refused here, where it is made.
-        if t.inodes[&ino].locked && (size.is_some() || mode.is_some() || mtime.is_some()) {
-            return reply.error(EACCES);
-        }
-        if let Some(s) = size {
-            if let Err(e) = self.truncate(&mut t, ino, s) {
-                return reply.error(e);
-            }
-        }
-        if let Some(m) = mode {
-            let p = (m & 0o7777) as u16;
-            if t.inodes[&ino].local && t.inodes[&ino].kind != Kind::Symlink {
-                if let Some(path) = t.local_path(ino) {
-                    use std::os::unix::fs::PermissionsExt;
-                    let r =
-                        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(p.into()));
-                    if let Err(e) = r {
-                        return reply.error(errno("cannot change a file's mode", e));
-                    }
-                }
-            }
-            let i = t.inodes.get_mut(&ino).expect("ino");
-            if p != i.perm {
-                i.perm = p;
-                i.ctime = SystemTime::now();
-                if i.kind == Kind::File && !i.local {
-                    i.dirty.mode = true;
-                    t.touch();
-                }
-            }
-        }
-        if let Some(mt) = mtime {
-            let when = match mt {
-                TimeOrNow::Now => SystemTime::now(),
-                TimeOrNow::SpecificTime(x) => x,
-            };
-            if t.inodes[&ino].local {
-                set_local_mtime(&t, ino, when);
-            }
-            let i = t.inodes.get_mut(&ino).expect("ino");
-            if !matches!(i.kind, Kind::Conflict(_)) && i.mtime != when {
-                i.mtime = when;
-                if i.kind == Kind::File && !i.local {
-                    i.dirty.mtime = true;
-                    t.touch();
-                }
-            }
-        }
-        match self.attr(&t, ino) {
-            Some(a) => reply.attr(&TTL, &a),
-            None => reply.error(ENOENT),
+        match self.do_setattr(&mut t, ino, mode, size, mtime) {
+            Ok(a) => done(Ok(a)),
+            Err(Stop::Errno(e)) => done(Err(e)),
+            Err(Stop::Fetch(f)) => self.fetch_then(
+                t,
+                f,
+                move |ops, t| ops.do_setattr(t, ino, mode, size, mtime),
+                move |_, r| done(r),
+            ),
         }
     }
 
@@ -882,9 +1091,23 @@ impl Filesystem for CardinalFs {
         flags: u32,
         reply: ReplyEmpty,
     ) {
-        match self.do_rename(parent, name, newparent, newname, flags) {
+        let done = |r: Result<(), c_int>| match r {
             Ok(()) => reply.ok(),
             Err(e) => reply.error(e),
+        };
+        let mut t = lock(&self.tree);
+        match self.do_rename(&mut t, parent, name, newparent, newname, flags) {
+            Ok(()) => done(Ok(())),
+            Err(Stop::Errno(e)) => done(Err(e)),
+            Err(Stop::Fetch(f)) => {
+                let (name, newname) = (name.to_owned(), newname.to_owned());
+                self.fetch_then(
+                    t,
+                    f,
+                    move |ops, t| ops.do_rename(t, parent, &name, newparent, &newname, flags),
+                    move |_, r| done(r),
+                )
+            }
         }
     }
 
@@ -909,13 +1132,15 @@ impl Filesystem for CardinalFs {
         };
         match i.kind {
             Kind::Dir => return reply.error(EISDIR),
-            Kind::Conflict(_) if write => return reply.error(EACCES),
             _ if write && i.locked => return reply.error(EACCES),
             _ => {}
         }
         if write && flags & libc::O_TRUNC != 0 {
-            if let Err(e) = self.truncate(&mut t, ino, 0) {
-                return reply.error(e);
+            match self.truncate(&mut t, ino, 0) {
+                Ok(()) => {}
+                Err(Stop::Errno(e)) => return reply.error(e),
+                // (nothing is kept of the content, so nothing is fetched)
+                Err(Stop::Fetch(_)) => return reply.error(EIO),
             }
         }
         let i = t.inodes.get_mut(&ino).expect("ino");
@@ -1045,32 +1270,25 @@ impl Filesystem for CardinalFs {
         _lock_owner: Option<u64>,
         reply: ReplyWrite,
     ) {
-        let mut t = lock(&self.tree);
-        if matches!(t.inodes.get(&ino).map(|i| i.kind), Some(Kind::Conflict(_))) {
-            return reply.error(EACCES);
-        }
-        if t.inodes.get(&ino).is_some_and(|i| i.locked) {
-            return reply.error(EACCES);
-        }
-        let st = match self.stage(&mut t, ino) {
-            Ok(s) => s,
-            Err(e) => return reply.error(e),
-        };
         let offset = offset.max(0) as u64;
-        if let Err(e) = st.write_all_at(data, offset) {
-            return reply.error(errno("cannot save a write", e));
+        let done = |r: Result<u32, c_int>| match r {
+            Ok(n) => reply.written(n),
+            Err(e) => reply.error(e),
+        };
+        let mut t = lock(&self.tree);
+        match self.do_write(&mut t, ino, offset, data) {
+            Ok(n) => done(Ok(n)),
+            Err(Stop::Errno(e)) => done(Err(e)),
+            Err(Stop::Fetch(f)) => {
+                let data = data.to_vec();
+                self.fetch_then(
+                    t,
+                    f,
+                    move |ops, t| ops.do_write(t, ino, offset, &data),
+                    move |_, r| done(r),
+                )
+            }
         }
-        let i = t.inodes.get_mut(&ino).expect("ino");
-        i.size = i.size.max(offset + data.len() as u64);
-        i.wrote();
-        i.last_write = Some(Instant::now());
-        i.mtime = SystemTime::now();
-        i.ctime = i.mtime;
-        if !i.local {
-            i.dirty.content = true;
-            t.touch();
-        }
-        reply.written(data.len() as u32);
     }
 
     fn flush(&mut self, _req: &Request<'_>, _ino: u64, _fh: u64, _lo: u64, reply: ReplyEmpty) {
@@ -1117,8 +1335,8 @@ impl Filesystem for CardinalFs {
 
     fn fsync(&mut self, _req: &Request<'_>, ino: u64, _fh: u64, _ds: bool, reply: ReplyEmpty) {
         // What is flushed survives a crash, as on any disk: the staging
-        // file's data, then a journal record of where it belongs, which a
-        // restart commits (`profiles.md#mapping-to-a-disk-guidance`).
+        // file's data, then what is said of where it belongs, which a
+        // restart takes it up from (`profiles.md#mapping-to-a-disk-guidance`).
         let st = lock(&self.tree)
             .inodes
             .get(&ino)
@@ -1127,7 +1345,7 @@ impl Filesystem for CardinalFs {
             if let Err(e) = st.sync_data() {
                 return reply.error(errno("cannot flush a file", e));
             }
-            if let Err(e) = lock(&self.tree).journal_flushed(ino) {
+            if let Err(e) = lock(&self.tree).flushed(ino) {
                 return reply.error(errno("cannot flush a file", e));
             }
         }
@@ -1135,9 +1353,8 @@ impl Filesystem for CardinalFs {
     }
 
     fn fsyncdir(&mut self, _req: &Request<'_>, _ino: u64, _fh: u64, _ds: bool, reply: ReplyEmpty) {
-        // Renames and deletes of flushed files are durable from here: the
-        // journal names each where it is now.
-        if let Err(e) = lock(&self.tree).journal_rewrite() {
+        // Renames of flushed files are durable from here.
+        if let Err(e) = lock(&self.tree).say_places() {
             return reply.error(errno("cannot flush a folder", e));
         }
         reply.ok();
@@ -1346,7 +1563,12 @@ mod tests {
 
         fn rename(&mut self, from: &str, to: &str) -> Result<(), c_int> {
             let (from, to) = (OsStr::new(from), OsStr::new(to));
-            self.fs.do_rename(ROOT_INO, from, ROOT_INO, to, 0)
+            let mut t = lock(&self.fs.tree);
+            let r = self.fs.do_rename(&mut t, ROOT_INO, from, ROOT_INO, to, 0);
+            r.map_err(|e| match e {
+                Stop::Errno(e) => e,
+                Stop::Fetch(_) => panic!("nothing here is to be fetched"),
+            })
         }
 
         /// Whether anything waits to be written for what was done.
@@ -1373,8 +1595,10 @@ mod tests {
         // S6. Renaming the copy onto the file picks that version: the
         // check that the file is theirs came after this was taken.
         assert_eq!(s.rename(&copy, "hers.txt"), Err(EACCES));
-        // The copy may still be copied out: `mv` does that on EXDEV.
-        assert_eq!(s.rename(&copy, "a copy.txt"), Err(EXDEV));
+        // Nor does the copy move away, which deletes that version (D383),
+        // and nothing is saved over it.
+        assert_eq!(s.rename(&copy, "a copy.txt"), Err(EACCES));
+        assert_eq!(s.rename("mine.txt", &copy), Err(EACCES));
         assert_eq!(s.names(), before);
         assert!(!s.pending(), "something of it was taken up");
         // What anyone may change is changed.

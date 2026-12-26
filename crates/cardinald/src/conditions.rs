@@ -16,9 +16,26 @@ pub struct Told {
     pub metered: bool,
 }
 
+/// One field's word: its value, and the control connection a window said
+/// it on, whose close lapses it; none for what the service told itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Word {
+    value: bool,
+    by: Option<u64>,
+}
+
+/// What was said, each field alone (D291): one never said keeps the
+/// service's own reading, and each stands until the connection it was
+/// said on closes, whatever another connection says of the other field.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Said {
+    plugged_in: Option<Word>,
+    metered: Option<Word>,
+}
+
 #[derive(Default)]
 pub struct Conditions {
-    told: Mutex<Option<Told>>,
+    told: Mutex<Said>,
     /// What the system said lately, and when: reading a battery can take a
     /// while, and the answer is asked for often.
     read: Mutex<Option<(std::time::Instant, Option<bool>)>>,
@@ -29,22 +46,63 @@ const READ_FOR: std::time::Duration = std::time::Duration::from_secs(10);
 
 impl Conditions {
     pub fn tell(&self, t: Told) {
-        *self.told.lock().unwrap_or_else(|e| e.into_inner()) = Some(t);
+        *self.told.lock().unwrap_or_else(|e| e.into_inner()) = Said {
+            plugged_in: Some(Word {
+                value: t.plugged_in,
+                by: None,
+            }),
+            metered: Some(Word {
+                value: t.metered,
+                by: None,
+            }),
+        };
+    }
+
+    /// What a window said on its control connection `by`, either field
+    /// alone (D291): the one left out keeps what was said of it, on this
+    /// connection or another, or else the service's own reading. With
+    /// neither, nothing changes.
+    pub fn told_by(&self, plugged_in: Option<bool>, metered: Option<bool>, by: Option<u64>) {
+        let mut told = self.told.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(value) = plugged_in {
+            told.plugged_in = Some(Word { value, by });
+        }
+        if let Some(value) = metered {
+            told.metered = Some(Word { value, by });
+        }
+    }
+
+    /// The control connection `by` closed: what a window said on it lapses
+    /// (D291), each field whose word was its; another connection's word
+    /// stands. Returns whether anything did.
+    pub fn lapse(&self, by: u64) -> bool {
+        let mut guard = self.told.lock().unwrap_or_else(|e| e.into_inner());
+        let told = &mut *guard;
+        let mut lapsed = false;
+        for w in [&mut told.plugged_in, &mut told.metered] {
+            if w.is_some_and(|w| w.by == Some(by)) {
+                *w = None;
+                lapsed = true;
+            }
+        }
+        lapsed
     }
 
     /// Whether it is plugged in, if known, and whether metered.
     pub fn now(&self) -> (Option<bool>, bool) {
-        let told = *self.told.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(t) = told {
-            return (Some(t.plugged_in), t.metered);
+        let said = *self.told.lock().unwrap_or_else(|e| e.into_inner());
+        // the service's own reading of what was not said
+        let metered = said.metered.is_some_and(|w| w.value);
+        if let Some(p) = said.plugged_in {
+            return (Some(p.value), metered);
         }
         let mut read = self.read.lock().unwrap_or_else(|e| e.into_inner());
         match *read {
-            Some((at, plugged_in)) if at.elapsed() < READ_FOR => (plugged_in, false),
+            Some((at, plugged_in)) if at.elapsed() < READ_FOR => (plugged_in, metered),
             _ => {
                 let plugged_in = plugged_in_here();
                 *read = Some((std::time::Instant::now(), plugged_in));
-                (plugged_in, false)
+                (plugged_in, metered)
             }
         }
     }
@@ -91,7 +149,7 @@ impl Conditions {
 /// whether it is plugged in, and says somewhere else.
 #[cfg(target_os = "linux")]
 fn plugged_in_here() -> Option<bool> {
-    let dir = std::env::var_os("CARDINAL_TEST_POWER_SUPPLIES").map_or_else(
+    let dir = std::env::var_os("CARDINAL2_TEST_POWER_SUPPLIES").map_or_else(
         || "/sys/class/power_supply".into(),
         std::path::PathBuf::from,
     );
@@ -201,5 +259,63 @@ mod tests {
             metered: false,
         });
         assert!(c.helps());
+    }
+
+    /// D291: a window may say either alone, the other kept as said
+    /// before, or else as the service reads it, and what it said lapses as
+    /// its connection closes.
+    #[test]
+    fn either_alone_and_lapsing_with_the_window() {
+        let c = Conditions::default();
+        let own = c.now();
+        c.told_by(None, Some(true), Some(7));
+        assert_eq!(c.now(), (own.0, true), "metered alone: power as read");
+        assert!(!c.helps());
+        c.told_by(Some(false), None, Some(7));
+        assert_eq!(
+            c.now(),
+            (Some(false), true),
+            "plugged in alone: metered kept"
+        );
+        c.told_by(None, Some(false), Some(7));
+        assert_eq!(c.now(), (Some(false), false));
+        c.told_by(None, None, Some(7));
+        assert_eq!(c.now(), (Some(false), false), "neither changes nothing");
+        assert!(!c.lapse(8), "another connection's close");
+        assert_eq!(c.now(), (Some(false), false));
+        assert!(c.lapse(7));
+        assert_eq!(c.now(), own, "lapsed with its connection");
+        // what the service told itself does not lapse
+        c.tell(Told {
+            plugged_in: true,
+            metered: false,
+        });
+        assert!(!c.lapse(7));
+        assert!(c.helps());
+    }
+
+    /// One connection's word on one field leaves what another said on the
+    /// other: a window saying `metered` alone keeps a `plugged_in` a tray
+    /// program said, and each word lapses with its own connection.
+    #[test]
+    fn each_connections_word_stands_alone() {
+        let c = Conditions::default();
+        let own = c.now();
+        c.told_by(Some(true), None, Some(1));
+        c.told_by(None, Some(false), Some(2));
+        assert_eq!(c.now(), (Some(true), false), "both words kept");
+        assert!(c.helps());
+        c.told_by(None, Some(true), Some(2));
+        assert_eq!(c.now(), (Some(true), true), "said again, same field");
+        assert!(c.lapse(2));
+        assert_eq!(c.now(), (Some(true), false), "metered lapsed alone");
+        assert!(!c.lapse(2), "nothing more of that connection's");
+        assert!(c.lapse(1));
+        assert_eq!(c.now(), own, "plugged in lapsed with its own");
+        // a word said again on another connection is that connection's
+        c.told_by(None, Some(true), Some(3));
+        c.told_by(None, Some(false), Some(4));
+        assert!(!c.lapse(3), "its word was replaced");
+        assert_eq!(c.now(), (own.0, false));
     }
 }

@@ -67,6 +67,23 @@ impl EpochKey {
         seal(recipient, &self.0[..], &Self::wrap_context(&self.id()))
     }
 
+    /// Seals this key to each of `recipients`, the list in random order
+    /// (`spaces.md#distribution`): it names no recipients, and its order
+    /// says nothing of who they are, nor which is the writer's own.
+    pub fn wrap_all<'a>(
+        &self,
+        recipients: impl IntoIterator<Item = &'a HybridPublicKey>,
+    ) -> Vec<Sealed> {
+        let mut wraps: Vec<Sealed> = recipients.into_iter().map(|r| self.wrap(r)).collect();
+        // Fisher-Yates; a 64-bit draw makes the bias of `%` negligible
+        for i in (1..wraps.len()).rev() {
+            let draw = u64::from_le_bytes(cardinal_crypto::random_bytes::<8>());
+            let j = (draw % (i as u64 + 1)) as usize;
+            wraps.swap(i, j);
+        }
+        wraps
+    }
+
     /// Tries to open a wrap of epoch `id` with any of `keys`.
     pub fn open_wraps(wraps: &[Sealed], id: &EpochId, keys: &[&HybridKeyPair]) -> Option<EpochKey> {
         let ctx = Self::wrap_context(id);

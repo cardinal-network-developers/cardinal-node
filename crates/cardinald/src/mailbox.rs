@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use cardinal_crypto::aead::{xchacha20poly1305_decrypt, xchacha20poly1305_encrypt_random};
 use cardinal_crypto::{derive, random_bytes, Purpose};
@@ -25,6 +25,7 @@ use cardinal_sync::{identity_log_label, Message};
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
 
+use crate::allowing::{fit, Fit};
 use crate::daemon::{Daemon, PeerKind};
 use crate::net::{self, from_value, to_value, Access};
 use crate::paths::write_private;
@@ -33,10 +34,20 @@ use crate::rendezvous::call;
 /// A delivery token.
 pub type Token = [u8; 16];
 
+/// The two sizes of an envelope's plaintext: the payload, then zero bytes
+/// (`hosts.md#envelopes`, D189), so that its size does not tell a mailbox
+/// host the space's suite.
+pub const PADDED: [usize; 2] = [3072, 4096];
+/// What every signature record of this base's suites fits, kept free in
+/// an envelope that carries an entry.
+const RESERVE: usize = 2560;
+/// The two sizes of an envelope, encoded: the only ones a host takes.
+pub const ENVELOPE_SIZES: [usize; 2] = [3141, 4165];
 /// The longest envelope, encoded.
-pub const MAX_ENVELOPE: usize = 1024;
-/// Envelopes in one reply to `fetch`.
-const FETCH_PAGE: usize = 64;
+pub const MAX_ENVELOPE: usize = 4165;
+/// Envelopes in one reply to `fetch`: as many of the longest as fit the
+/// 64 KiB a reply may be.
+const FETCH_PAGE: usize = 14;
 /// The longest message here: a page of envelopes.
 const MAX_MESSAGE: usize = 128 * 1024;
 /// Quota class 0, the only one: envelopes waiting under one token.
@@ -91,9 +102,15 @@ pub(crate) const OP_USAGE: u64 = 6;
 /// present there: an envelope waits (D87). No reply.
 pub(crate) const OP_WAITING: u64 = 7;
 pub(crate) const NOT_PERMITTED: u64 = 1;
-const FULL: u64 = 2;
+pub(crate) const FULL: u64 = 2;
 pub(crate) const UNKNOWN: u64 = 3;
 pub(crate) const MALFORMED: u64 = 4;
+
+/// The most tokens remembered for a contact hosted here, revoked ones too:
+/// far more than anyone's spaces and years of refusals need, and few
+/// enough that whoever registers them without end costs this device
+/// nothing to speak of.
+pub(crate) const MOST_TOKENS: usize = 8192;
 
 /// An envelope a host holds.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -165,7 +182,7 @@ pub struct Store {
 impl Store {
     /// Opens what is in `dir`.
     pub fn load(dir: PathBuf) -> Store {
-        let saved = std::fs::read(dir.join("state.json"))
+        let mut saved: Saved = std::fs::read(dir.join("state.json"))
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
@@ -174,6 +191,9 @@ impl Store {
             let sequence = file.file_name().to_str().and_then(|n| n.parse().ok());
             let bytes = std::fs::read(file.path()).ok();
             if let (Some(sequence), Some(bytes)) = (sequence, bytes) {
+                // A number once given out is never given again, even where
+                // the count was not saved after it.
+                saved.last = saved.last.max(sequence);
                 if let Some(h) = Held::read(sequence, &bytes) {
                     held.insert(sequence, h);
                 }
@@ -234,12 +254,45 @@ impl Store {
         true
     }
 
+    /// [`register`](Self::register), for the tokens a contact hosted here
+    /// asks for at once: gives those of them that are active then, or
+    /// `None`, registering none, where that would be more than
+    /// [`MOST_TOKENS`].
+    pub(crate) fn register_theirs(&mut self, tokens: &[Token]) -> Option<Vec<Token>> {
+        let hex: BTreeSet<String> = tokens.iter().map(hex::encode).collect();
+        let new: Vec<String> = hex.into_iter().filter(|t| !self.knows(t)).collect();
+        if !new.is_empty() {
+            if self.saved.active.len() + self.saved.revoked.len() + new.len() > MOST_TOKENS {
+                return None;
+            }
+            self.saved.active.extend(new);
+            let _ = self.save();
+        }
+        let active = tokens.iter().filter(|t| self.is_active(t));
+        Some(active.copied().collect())
+    }
+
+    fn knows(&self, t: &String) -> bool {
+        self.saved.active.contains(t) || self.saved.revoked.contains(t)
+    }
+
     /// Revokes a token for good. What was left under it stays until
     /// collected.
     pub fn revoke(&mut self, token: &Token) {
-        let t = hex::encode(token);
-        self.saved.active.remove(&t);
-        self.saved.revoked.insert(t);
+        self.revoke_all(&[*token]);
+    }
+
+    /// Revokes several. For a contact hosted here, one never registered is
+    /// noted only while there is room, past which no token is registered
+    /// anyway.
+    pub(crate) fn revoke_all(&mut self, tokens: &[Token]) {
+        for t in tokens.iter().map(hex::encode) {
+            let was_active = self.saved.active.remove(&t);
+            let known = self.saved.active.len() + self.saved.revoked.len();
+            if was_active || !self.whole || known < MOST_TOKENS {
+                self.saved.revoked.insert(t);
+            }
+        }
         let _ = self.save();
     }
 
@@ -274,7 +327,8 @@ impl Store {
         now: u64,
         (outstanding, per_day): (Option<u64>, Option<u64>),
     ) -> Result<u64, Refused> {
-        if envelope.is_empty() || envelope.len() > MAX_ENVELOPE {
+        // one of the two sizes, or error 4 (D189)
+        if !ENVELOPE_SIZES.contains(&envelope.len()) {
             return Err(Refused::Malformed);
         }
         if !self.is_active(token) {
@@ -303,19 +357,22 @@ impl Store {
             at: now,
             envelope: envelope.to_vec(),
         };
-        // Nothing is promised until it is on disk.
-        let kept = std::fs::create_dir_all(&self.dir).and_then(|()| {
-            write_private(
-                &self.dir.join(held.sequence.to_string()),
-                &held.bytes(),
-                0o600,
-            )
-        });
-        kept.map_err(|_| Refused::Full)?;
+        // Nothing is promised until it is on disk, and the count of the
+        // numbers given out first: were it lost, the next envelope would
+        // take the number of this one, and its owner's devices, which have
+        // that one, would never fetch it. A number that ends up unused is
+        // no harm.
         self.saved.last = held.sequence;
-        self.saved.deposits.insert(t, today + 1);
+        self.saved.deposits.insert(t.clone(), today + 1);
+        let counted = self.save();
+        let path = self.dir.join(held.sequence.to_string());
+        let kept = counted.and_then(|()| write_private(&path, &held.bytes(), 0o600));
+        if let Err(e) = kept {
+            tracing::warn!("cannot keep an envelope: {e}");
+            self.saved.deposits.insert(t, today);
+            return Err(Refused::Full);
+        }
         self.held.insert(held.sequence, held);
-        let _ = self.save();
         Ok(self.saved.last)
     }
 
@@ -403,16 +460,44 @@ impl Held {
 pub struct Mailbox {
     store: Mutex<Store>,
     /// Tokens, by the id of their secret at the endpoint.
-    secrets: Mutex<HashMap<u64, Token>>,
+    pub(crate) secrets: Mutex<HashMap<u64, Token>>,
     /// Which of this device's entries each member has been sent, by space
     /// and member, so that nothing is lost to being offline or restarting.
     sent: Mutex<BTreeMap<String, BTreeSet<String>>>,
     sent_path: PathBuf,
+    /// How often [`Self::mark_sent`] had something to note of a space since
+    /// the start, so that a window is told when what was written arrived.
+    arrived: Mutex<HashMap<SpaceId, u64>>,
+    /// The spaces and members in touch where it is being made sure that what
+    /// was written has arrived, or was tried ([`make_sure`]).
+    sure: Mutex<HashMap<(SpaceId, [u8; 32]), Sure>>,
     /// Hosts of others in use. The link keeps one session between two
     /// devices, so a second would end the first.
     going: Mutex<HashSet<[u8; 32]>>,
     /// When each space was last fetched for an envelope's sake.
     pulled: Mutex<HashMap<SpaceId, Instant>>,
+    /// The sessions this device opened with another member's token, to a
+    /// host of theirs that is their own device, for a space both are in
+    /// (round 1220d, [`crate::members`]): by the peer's static key, the
+    /// token and the very session.
+    pub(crate) links: Mutex<HashMap<[u8; 32], (Token, Session)>>,
+    /// The sessions with other people's hosts that this device's relayed
+    /// sessions with members' devices run through (D327,
+    /// [`crate::members`]): by the host's static key, with the static keys
+    /// of the devices reached through it. A second session with the host
+    /// would end the first, and the relays with it.
+    pub(crate) relay_hosts: Mutex<HashMap<[u8; 32], RelayHost>>,
+    /// The handshakes with this person's tokens that this device admits from
+    /// a member's device it agreed to be relayed to (D327): by the secret's
+    /// number, the device's static key, and when it agreed.
+    pub(crate) relay_admits: Mutex<HashMap<u64, ([u8; 32], Instant)>>,
+    /// The further tokens a member's session was reached with, beyond the
+    /// one it was opened with: two devices keep one session between them
+    /// (`link.md#identity-binding`), so one that links two members for a
+    /// space and is reached with another space's token as well carries
+    /// both ([`crate::members`]). By the peer's static key, with the very
+    /// session; gone with it.
+    pub(crate) carried: Mutex<HashMap<[u8; 32], Carried>>,
     /// Held while this device writes where to reach its person.
     pub(crate) reaching: tokio::sync::Mutex<()>,
     /// The contacts this device hosts, and its hosts that are contacts'
@@ -450,11 +535,6 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn now() -> u64 {
-    let since = SystemTime::now().duration_since(UNIX_EPOCH);
-    since.map_or(0, |t| t.as_secs())
-}
-
 impl Mailbox {
     /// Opens the mailbox in `dir`.
     pub fn load(dir: PathBuf) -> Mailbox {
@@ -476,8 +556,14 @@ impl Mailbox {
             secrets: Mutex::new(HashMap::new()),
             sent: Mutex::new(sent),
             sent_path,
+            arrived: Mutex::new(HashMap::new()),
+            sure: Mutex::new(HashMap::new()),
             going: Mutex::new(HashSet::new()),
             pulled: Mutex::new(HashMap::new()),
+            links: Mutex::new(HashMap::new()),
+            relay_hosts: Mutex::new(HashMap::new()),
+            relay_admits: Mutex::new(HashMap::new()),
+            carried: Mutex::new(HashMap::new()),
             reaching: tokio::sync::Mutex::new(()),
             hosted: crate::hosting::Hosted::load(dir.join("hosted")),
             put_off: Mutex::new(HashMap::new()),
@@ -488,13 +574,17 @@ impl Mailbox {
         }
     }
 
-    /// Notes that a member has these entries of a space.
-    pub(crate) fn mark_sent(&self, space: &SpaceId, member: &[u8; 32], ids: &[EntryId]) {
+    /// Notes that a member has these entries of a space: a device or a host
+    /// of theirs. For the person themself, another device of theirs. Says
+    /// whether any of it is news.
+    pub(crate) fn mark_sent(&self, space: &SpaceId, member: &[u8; 32], ids: &[EntryId]) -> bool {
         let mut sent = lock(&self.sent);
         let got = sent.entry(sent_key(space, member)).or_default();
         let before = got.len();
         got.extend(ids.iter().map(hex::encode));
-        if got.len() != before {
+        let news = got.len() != before;
+        if news {
+            *lock(&self.arrived).entry(*space).or_default() += 1;
             let bytes = serde_json::to_vec(&*sent).unwrap_or_default();
             let saved = self.sent_path.parent().map(std::fs::create_dir_all);
             if !matches!(saved, Some(Ok(())))
@@ -503,6 +593,13 @@ impl Mailbox {
                 tracing::warn!("cannot save what was delivered");
             }
         }
+        news
+    }
+
+    /// How often something written here in a space arrived somewhere, since
+    /// the start.
+    pub(crate) fn arrived(&self, space: &SpaceId) -> u64 {
+        lock(&self.arrived).get(space).copied().unwrap_or(0)
     }
 
     /// Those of `ids` a member has not been sent, by id.
@@ -518,20 +615,6 @@ impl Mailbox {
         ids.into_iter().filter(|id| !was_sent(id)).collect()
     }
 
-    /// Those of `ids` a member has not been sent.
-    fn unsent(
-        &self,
-        space: &SpaceId,
-        member: &[u8; 32],
-        ids: Vec<(EntryId, Vec<u8>)>,
-    ) -> Vec<(EntryId, Vec<u8>)> {
-        let sent = lock(&self.sent);
-        let got = sent.get(&sent_key(space, member));
-        ids.into_iter()
-            .filter(|(id, _)| !got.is_some_and(|g| g.contains(&hex::encode(id))))
-            .collect()
-    }
-
     /// Whether a token is active here.
     pub fn is_active(&self, token: &Token) -> bool {
         lock(&self.store).is_active(token)
@@ -543,16 +626,54 @@ impl Mailbox {
         lock(&self.secrets).values().any(|t| t == token)
     }
 
-    /// The token a session was opened with, if it was.
+    /// The token a session was opened with, if it was: one this device
+    /// gave out, or another member's that this device opened it with
+    /// ([`crate::members`]).
     pub fn token_of(&self, s: &Session) -> Option<Token> {
         match s.admission() {
             Admission::Secret { id, .. } if s.role() == Role::Responder => {
                 lock(&self.secrets).get(&id).copied()
             }
+            Admission::Secret { .. } => lock(&self.links)
+                .get(&s.peer_static())
+                .filter(|(_, mine)| mine.is(s))
+                .map(|(token, _)| *token),
             _ => None,
         }
     }
 }
+
+impl Mailbox {
+    /// Notes that `s` was reached with `token` as well: it carries that
+    /// token's space too, on both ends ([`crate::members`]).
+    pub(crate) fn carry(&self, s: &Session, token: Token) {
+        let mut carried = lock(&self.carried);
+        carried.retain(|_, (x, _)| !x.is_closed());
+        let entry = carried
+            .entry(s.peer_static())
+            .or_insert_with(|| (s.clone(), BTreeSet::new()));
+        if !entry.0.is(s) {
+            *entry = (s.clone(), BTreeSet::new());
+        }
+        entry.1.insert(token);
+    }
+
+    /// The tokens `s` was reached with beyond the one it was opened with.
+    pub(crate) fn carried_by(&self, s: &Session) -> Vec<Token> {
+        lock(&self.carried)
+            .get(&s.peer_static())
+            .filter(|(x, _)| x.is(s))
+            .map(|(_, t)| t.iter().copied().collect())
+            .unwrap_or_default()
+    }
+}
+
+/// A member's session, and the further tokens it was reached with.
+pub(crate) type Carried = (Session, BTreeSet<Token>);
+
+/// A session with someone else's host that relays, and the static keys of
+/// the devices reached through it (D327, [`crate::members`]).
+pub(crate) type RelayHost = (Session, HashSet<[u8; 32]>);
 
 /// Lets a token's holder open a session with this host (`link.md#handshake`).
 pub(crate) fn admit(d: &Daemon, token: &Token) {
@@ -643,6 +764,13 @@ fn answer(d: &Daemon, s: &Session, r: &Record) -> Record {
     }
     let op = r.get(0).and_then(Value::as_uint);
     if op == Some(OP_DEPOSIT) {
+        // needs no name (D156): said in the log only to show whether one
+        // came
+        let said = match s.peer_identity() {
+            Some(_) => "a depositor that said who it is",
+            None => "a depositor that said nothing of who it is",
+        };
+        tracing::debug!("an envelope from {said}");
         return deposit(d, r);
     }
     let device = match d.classify(s) {
@@ -652,12 +780,17 @@ fn answer(d: &Daemon, s: &Session, r: &Record) -> Record {
             return crate::hosting::answer_owner(d, &who, &device, r)
                 .unwrap_or(error(NOT_PERMITTED))
         }
-        _ => return error(NOT_PERMITTED),
+        // an op of the owner's, from anyone else: not permitted; one the
+        // service does not have: unknown (D163)
+        _ if op.is_some_and(|op| (OP_FETCH..=OP_WAITING).contains(&op)) => {
+            return error(NOT_PERMITTED)
+        }
+        _ => return error(UNKNOWN),
     };
     match op {
         Some(OP_FETCH) => {
             let after = r.get(1).and_then(Value::as_uint).unwrap_or(0);
-            let (page, more) = lock(&d.mailbox.store).fetch(&device, after, now());
+            let (page, more) = lock(&d.mailbox.store).fetch(&device, after, d.elapsed.now_secs());
             let list = page.iter().map(|h| {
                 let held = Record::new().with(1, h.sequence).with(2, h.token);
                 Value::Record(held.with(3, h.envelope.clone()))
@@ -671,7 +804,7 @@ fn answer(d: &Daemon, s: &Session, r: &Record) -> Record {
             let Some(sequence) = r.get(1).and_then(Value::as_uint) else {
                 return error(MALFORMED);
             };
-            lock(&d.mailbox.store).ack(&device, sequence, now());
+            lock(&d.mailbox.store).ack(&device, sequence, d.elapsed.now_secs());
             Record::new().with(0, OP_ACK)
         }
         Some(OP_REGISTER) => {
@@ -712,9 +845,9 @@ fn deposit(d: &Daemon, r: &Record) -> Record {
     };
     let own = lock(&d.mailbox.store).is_active(&token);
     let left = match own {
-        true => lock(&d.mailbox.store).deposit(&token, envelope, now()),
+        true => lock(&d.mailbox.store).deposit(&token, envelope, d.elapsed.now_secs()),
         // a token of a contact this device hosts, or none
-        false => crate::hosting::deposit(d, &token, envelope, now()),
+        false => crate::hosting::deposit(d, &token, envelope, d.elapsed.now_secs()),
     };
     match left {
         Ok(_) => {
@@ -727,16 +860,41 @@ fn deposit(d: &Daemon, r: &Record) -> Record {
     }
 }
 
-/// Seals one entry of a space, or a heads message, into an envelope.
-fn seal(epoch: &EpochId, key: &[u8; 32], notice: impl Into<Value>) -> Vec<u8> {
-    let payload = Record::new().with(0, PAYLOAD).with(1, notice).encode();
+/// The size an envelope's plaintext is padded to (`hosts.md#envelopes`,
+/// D189): the smaller of [`PADDED`] that is at least the payload's length
+/// and, for a sealed entry whose signature records take `signatures`
+/// bytes encoded, that length less them plus [`RESERVE`]. `None` where
+/// neither serves: the entry goes as a heads message, and a heads message
+/// is not sent by mailbox.
+fn padded_size(payload: usize, signatures: Option<usize>) -> Option<usize> {
+    let need = match signatures {
+        Some(s) => payload.max(payload.saturating_sub(s) + RESERVE),
+        None => payload,
+    };
+    PADDED.into_iter().find(|n| *n >= need)
+}
+
+/// Seals one entry of a space (with the encoded length of its signature
+/// records), or a heads message (`None`), into an envelope, its plaintext
+/// padded with zero bytes. `None` where it fits no envelope.
+fn seal(
+    epoch: &EpochId,
+    key: &[u8; 32],
+    notice: impl Into<Value>,
+    signatures: Option<usize>,
+) -> Option<Vec<u8>> {
+    let mut payload = Record::new().with(0, PAYLOAD).with(1, notice).encode();
+    let size = padded_size(payload.len(), signatures)?;
+    payload.resize(size, 0);
     let (nonce, ciphertext) = xchacha20poly1305_encrypt_random(key, &[], &payload);
-    Record::new()
-        .with(0, ENVELOPE)
-        .with(1, *epoch)
-        .with(2, nonce)
-        .with(3, ciphertext)
-        .encode()
+    Some(
+        Record::new()
+            .with(0, ENVELOPE)
+            .with(1, *epoch)
+            .with(2, nonce)
+            .with(3, ciphertext)
+            .encode(),
+    )
 }
 
 /// Which epoch an envelope is sealed under.
@@ -754,24 +912,70 @@ enum Notice {
     Heads(Vec<[u8; 32]>),
 }
 
-/// Opens an envelope.
+/// Opens an envelope, as [`open_envelope_sized`] does, for its notice.
+#[cfg(test)]
 fn open_envelope(envelope: &[u8], key: &[u8; 32]) -> Option<Notice> {
+    open_envelope_sized(envelope, key).map(|o| o.notice)
+}
+
+/// An envelope opened: what it holds, and the lengths its size is
+/// checked by (D189, D203 #4).
+#[derive(Debug, PartialEq, Eq)]
+struct Opened {
+    notice: Notice,
+    /// The plaintext's length, padding included.
+    plain: usize,
+    /// The payload's length, before the padding.
+    payload: usize,
+}
+
+impl Opened {
+    /// Whether the plaintext is the size the rule gives (`hosts.md#envelopes`,
+    /// D203 #4): the smaller of the two whenever it serves, for an entry
+    /// counting the encoded length of its signature records,
+    /// `signatures`. An owner drops one of any other size as malformed.
+    fn sized_right(&self, signatures: Option<usize>) -> bool {
+        padded_size(self.payload, signatures) == Some(self.plain)
+    }
+}
+
+/// Opens an envelope. A heads message whose plaintext is not the size the
+/// rule gives is malformed and opens to nothing; an entry's size is
+/// checked by [`Opened::sized_right`] once its signature records are
+/// known.
+fn open_envelope_sized(envelope: &[u8], key: &[u8; 32]) -> Option<Opened> {
     let r = Record::decode(envelope).ok()?;
     if r.get(0)?.as_uint()? != ENVELOPE {
         return None;
     }
     let nonce: [u8; 24] = r.get(2)?.as_bytes()?.try_into().ok()?;
     let plain = xchacha20poly1305_decrypt(key, &nonce, &[], r.get(3)?.as_bytes()?).ok()?;
-    let payload = Record::decode(&plain).ok()?;
+    // exactly one of the two sizes, the payload followed by zero bytes, or
+    // it is malformed and dropped (D189)
+    if !PADDED.contains(&plain.len()) {
+        return None;
+    }
+    let (payload, used) = cardinal_encoding::decode_prefix(&plain).ok()?;
+    if plain[used..].iter().any(|b| *b != 0) {
+        return None;
+    }
+    let payload = payload.as_record()?;
     if payload.get(0)?.as_uint()? != PAYLOAD {
         return None;
     }
     let notice = payload.get(1)?;
+    let opened = |notice| Opened {
+        notice,
+        plain: plain.len(),
+        payload: used,
+    };
     if let Some(entry) = notice.as_bytes() {
-        return Some(Notice::Entry(entry.to_vec()));
+        return Some(opened(Notice::Entry(entry.to_vec())));
     }
     match from_value(notice.clone()).ok()? {
-        Message::Heads { ids, .. } => Some(Notice::Heads(ids)),
+        Message::Heads { ids, .. } => {
+            Some(opened(Notice::Heads(ids))).filter(|o| o.sized_right(None))
+        }
         _ => None,
     }
 }
@@ -835,6 +1039,17 @@ async fn reach_here(
         if crate::outside::is_self_named(&grant) && !trusted {
             continue;
         }
+        // A list that names its host by a name alone, as one written
+        // before D142 may, goes with the addresses the name gave here, or
+        // not at all.
+        let Some(endpoints) = d.names.beside_known(&grant.endpoints) else {
+            tracing::info!(
+                "not naming {} where this person's hosts are: it gives only names, \
+                 and none has an address here",
+                crate::core::short(&host)
+            );
+            continue;
+        };
         let (token, new) = if device == me {
             own_token(d, space)
         } else {
@@ -853,7 +1068,7 @@ async fn reach_here(
             (token, true)
         };
         let reach = Reach {
-            endpoints: grant.endpoints,
+            endpoints,
             host,
             token,
             extra: Default::default(),
@@ -862,6 +1077,48 @@ async fn reach_here(
             given.new.push(reach.clone());
         }
         given.reach.push(reach);
+    }
+    // The person's yes by hand names the devices of contacts that host
+    // them and keep a mailbox for them too: hosts they have, which relay
+    // the members who are not their contacts (D327). Unasked, those are
+    // named only in a relationship ([`crate::hosting`]).
+    if !unasked && add == Add::Every {
+        for h in crate::hosting::my_hosts(d) {
+            let host = *h.grant.link_key.x25519();
+            let named_now = named.iter().chain(&given.reach).any(|r| r.host == host);
+            if named_now || !h.grant.services.contains(&cardinal_space::grant::MAILBOX) {
+                continue;
+            }
+            let Some(endpoints) = d.names.beside_known(&h.grant.endpoints) else {
+                continue;
+            };
+            if endpoints.is_empty() {
+                continue;
+            }
+            let Some(s) = d.session(&host) else {
+                continue;
+            };
+            let token: Token = random_bytes();
+            let one = Value::Record(Record::new().with(1, token));
+            let ask = Record::new()
+                .with(0, OP_REGISTER)
+                .with(1, Value::list([one]));
+            match call(&s, Service::MAILBOX, ask).await {
+                Ok(r) if r.get(0).and_then(Value::as_uint) == Some(OP_REGISTER) => {}
+                other => {
+                    tracing::debug!("registering a token with a contact's host: {other:?}");
+                    continue;
+                }
+            }
+            let reach = Reach {
+                endpoints,
+                host,
+                token,
+                extra: Default::default(),
+            };
+            given.new.push(reach.clone());
+            given.reach.push(reach);
+        }
     }
     #[cfg(test)]
     if let Some(arrives) = lock(&d.mailbox.before_write).take() {
@@ -1247,7 +1504,7 @@ pub async fn share_reach(d: &Arc<Daemon>, space: &SpaceId) -> anyhow::Result<Sha
     let _one = d.mailbox.reaching.lock().await;
     let me = me(d)?;
     let t = d.core().telling(space);
-    if !t.hosted && !t.shared {
+    if !t.has_hosts() && !t.shared {
         return Ok(Shared::NoHost);
     }
     // A yes by hand clears the record of a no (D75).
@@ -1409,12 +1666,14 @@ pub fn revoke_left(d: &Daemon, space: &SpaceId) {
     }
 }
 
-/// Ends every token this device ever gave out as a host in the
-/// relationship with anyone refused, named in the list there now or not
-/// (R3: a token two lists once held, of which the one result kept the
-/// other, let a refused contact in). The host does this itself, from what
-/// reaches it in the account space, so that a refusal made on a device
-/// that cannot reach it still holds.
+/// Ends every token this device ever gave out as a host in a space anyone
+/// refused holds one of: the relationship with them, and every group they
+/// are a member of (`hosts.md#delivery-tokens`), named in the list there
+/// now or not (R3: a token two lists once held, of which the one result
+/// kept the other, let a refused contact in). The host does this itself,
+/// from what reaches it in the account space, so that a refusal made on a
+/// device that cannot reach it still holds. Where others not refused are
+/// members, [`keep_own_entry`] then gives the space a fresh token.
 pub fn revoke_refused(d: &Daemon) {
     let here = *d.keys.link.public_key().x25519();
     let active: HashSet<Token> = lock(&d.mailbox.store).active().into_iter().collect();
@@ -1424,9 +1683,20 @@ pub fn revoke_refused(d: &Daemon) {
     let given: Vec<Token> = {
         let core = d.core();
         let contacts = core.contacts();
-        let refused = contacts.iter().filter(|c| c.refused);
-        refused
-            .flat_map(|c| core.tokens_given(&c.space, &here))
+        let refused: Vec<&cardinal_space::account::ContactRecord> =
+            contacts.iter().filter(|c| c.refused).collect();
+        let mut spaces: Vec<SpaceId> = refused.iter().map(|c| c.space).collect();
+        for (id, h) in &core.spaces {
+            let Some(sp) = h.space.as_ref() else { continue };
+            let holds =
+                |c: &&cardinal_space::account::ContactRecord| sp.role_of(&c.identity).is_some();
+            if !spaces.contains(id) && refused.iter().any(holds) {
+                spaces.push(*id);
+            }
+        }
+        spaces
+            .iter()
+            .flat_map(|s| core.tokens_given(s, &here))
             .collect()
     };
     for token in given.iter().filter(|t| active.contains(*t)) {
@@ -1488,7 +1758,8 @@ pub fn keep_own_entry(d: &Arc<Daemon>) {
     if named.is_empty() {
         return;
     }
-    let endpoints = crate::host::own_grant(d).map(|g| g.endpoints);
+    // never a host name alone (D142)
+    let endpoints = crate::host::own_grant(d).and_then(|g| d.names.beside_known(&g.endpoints));
     // Someone refused is given nothing new: their space is not shared.
     let shared: HashSet<SpaceId> = {
         let shared = d.core().shared_spaces().into_iter();
@@ -1506,11 +1777,13 @@ pub fn keep_own_entry(d: &Arc<Daemon>) {
         let mut new = Vec::new();
         let (due, decided) = {
             let core = d.core();
-            let given = core.tokens_given(&space, &here);
             // One it gave here before and still honours, before a new
-            // one: it never holds two where one serves.
+            // one: it never holds two where one serves. But not one that
+            // someone who is out of the space knows.
+            let given = core.tokens_given(&space, &here);
+            let good = |t: &Token| fit(&core, &space, t) == Fit::Good;
             let fresh = || {
-                let again = given.iter().find(|t| active.contains(*t));
+                let again = given.iter().find(|t| active.contains(*t) && good(t));
                 again.copied().unwrap_or_else(|| {
                     let t: Token = random_bytes();
                     new.push(t);
@@ -1585,8 +1858,7 @@ pub(crate) fn kept_current(
 
 /// What this device has written in a set, if it is a space.
 pub fn written_here(d: &Daemon, space: &SpaceId) -> Vec<EntryId> {
-    let mine = d.core().entries_by(space, &d.keys.key());
-    mine.into_iter().map(|(id, _)| id).collect()
+    d.core().entry_ids_by(space, &d.keys.key())
 }
 
 /// Two people have just reconciled a space: what this device wrote in it so
@@ -1611,60 +1883,137 @@ pub(crate) fn going_to(d: &Daemon, host: [u8; 32]) -> Option<Going<'_>> {
     claim(&d.mailbox.going, host)
 }
 
+/// [`going_to`], waiting for what uses the host now; `None` where that takes
+/// longer than anything done there may.
+pub(crate) async fn turn_at(d: &Daemon, host: [u8; 32]) -> Option<Going<'_>> {
+    let until = tokio::time::Instant::now() + AT_HOST_WITHIN;
+    loop {
+        let going = going_to(d, host);
+        if going.is_some() || tokio::time::Instant::now() >= until {
+            return going;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 fn claim(going: &Mutex<HashSet<[u8; 32]>>, host: [u8; 32]) -> Option<Going<'_>> {
     // Lazily: a guard made and dropped here would take the lock held here.
     lock(going).insert(host).then(|| Going { going, host })
 }
 
-/// Where to try the hosts in `reach`.
-pub(crate) fn addresses(reach: &[Reach]) -> Vec<(&Reach, SocketAddr)> {
-    let hosts = reach.iter().take(MAX_REACH);
-    hosts
+/// Where to try the hosts in `reach`: with `names` false, the addresses
+/// they give, which are dialled first; with `names` true, what their host
+/// names resolve to beyond those, dialled only when none of them answered
+/// (`hosts.md#grants`, D142).
+pub(crate) async fn addresses<'a>(
+    d: &Daemon,
+    reach: &'a [Reach],
+    names: bool,
+) -> Vec<(&'a Reach, SocketAddr)> {
+    let hosts = || reach.iter().take(MAX_REACH);
+    let endpoints = |r: &'a Reach| r.endpoints.iter().take(MAX_REACH);
+    let first: Vec<(&Reach, SocketAddr)> = hosts()
         .flat_map(|r| {
-            let endpoints = r.endpoints.iter().take(MAX_REACH);
-            endpoints
-                .filter_map(|e| e.socket_addr())
+            crate::resolved::literal(endpoints(r))
+                .into_iter()
                 .map(move |a| (r, a))
         })
-        .collect()
+        .collect();
+    if !names {
+        return first;
+    }
+    let tried: Vec<SocketAddr> = first.iter().map(|(_, a)| *a).collect();
+    let mut out = Vec::new();
+    // A host in session here answered already: its names are not looked up.
+    for r in hosts().filter(|r| dialable(d, r)) {
+        for a in d.names.looked_up(endpoints(r), &tried).await {
+            out.push((r, a));
+        }
+    }
+    out
 }
 
-/// Opens a session with a host of someone else's, with their token. It says
-/// nothing of who is asking, and is good for one space. A contact wrote where
-/// this goes, so it must not be this device, or one it has a session with,
-/// which this would end.
-async fn at_host(d: &Daemon, r: &Reach, addr: SocketAddr) -> Option<Session> {
+/// Whether a host in a reach node is one to dial with its token: not this
+/// device, nor one it has a session with.
+pub(crate) fn dialable(d: &Daemon, r: &Reach) -> bool {
     let here = *d.keys.link.public_key().x25519();
-    if r.host == here || d.session_kind(&r.host).is_some() || d.rendezvous.holds(&r.host) {
+    let relaying = lock(&d.mailbox.relay_hosts)
+        .get(&r.host)
+        .is_some_and(|(s, _)| !s.is_closed());
+    !(r.host == here
+        || d.session_kind(&r.host).is_some()
+        || d.rendezvous.holds(&r.host)
+        || relaying)
+}
+
+/// Opens a session with a host of someone else's, with their token, good for
+/// one space. With `prove`, its device proof names this person: a host
+/// serves the token's space only to a current member's device (D150).
+/// Without, it says nothing of who is asking, which is all a deposit needs
+/// (`link.md#identity-binding`, `hosts.md#what-a-mailbox-learns`, D156).
+/// A contact wrote where this goes, so it must not be this device, or one
+/// it has a session with, which this would end.
+pub(crate) async fn at_host(
+    d: &Daemon,
+    r: &Reach,
+    addr: SocketAddr,
+    prove: bool,
+) -> Option<Session> {
+    if !dialable(d, r) {
         return None;
     }
     let secret = derive(Purpose::Token, &r.token);
-    let target = |c: CarrierKind| Target::invitation(addr, c, r.host, &secret[..]).anonymous();
+    let target = |c: CarrierKind| {
+        let t = Target::invitation(addr, c, r.host, &secret[..]);
+        if prove {
+            t
+        } else {
+            t.anonymous()
+        }
+    };
     d.dial(target).await.ok()
 }
 
 /// Fetches a space from a member's host, with the member's log, which what
 /// they write there is judged by. A session with a token is the only way this
 /// person hears of their devices.
+///
+/// Only a device of the member's own is told who asks: it serves the space
+/// to a member it knows (D150). A contact's device that stores for them goes
+/// by the token alone, and is not to learn who is in the space
+/// (`hosts.md#serving-a-spaces-members`, D332).
 async fn pull(d: &Arc<Daemon>, space: &SpaceId, member: &[u8; 32], reach: &[Reach]) -> bool {
-    for (r, addr) in addresses(reach) {
-        let Some(_going) = going_to(d, r.host) else {
-            continue;
-        };
-        let Some(s) = at_host(d, r, addr).await else {
-            continue;
-        };
-        let fetching = async {
-            let log = identity_log_label(member);
-            net::reconcile_as(d, &s, log, Access::Other(*member)).await?;
-            net::reconcile_as(d, &s, *space, Access::Full).await
-        };
-        let done = tokio::time::timeout(AT_HOST_WITHIN, fetching).await;
-        s.close("fetched");
-        match done {
-            Ok(Ok(())) => return true,
-            Ok(Err(e)) => tracing::debug!("fetching from a host: {e:#}"),
-            Err(_) => tracing::debug!("fetching from a host: it took too long"),
+    // The addresses first, and the names only when none answered (D142).
+    for names in [false, true] {
+        for (r, addr) in addresses(d, reach, names).await {
+            let Some(_going) = going_to(d, r.host) else {
+                continue;
+            };
+            let theirs = d.core().is_device_of(member, &r.host);
+            for prove in [theirs, true] {
+                let Some(s) = at_host(d, r, addr, prove).await else {
+                    break;
+                };
+                let fetching = async {
+                    let log = identity_log_label(member);
+                    net::reconcile_as(d, &s, log, Access::Other(*member)).await?;
+                    // their log may say only now that it is a device of theirs
+                    if !prove && d.core().is_device_of(member, &r.host) {
+                        return Ok(false);
+                    }
+                    net::reconcile_as(d, &s, *space, Access::Full).await?;
+                    anyhow::Ok(true)
+                };
+                let done = tokio::time::timeout(AT_HOST_WITHIN, fetching).await;
+                s.close("fetched");
+                match done {
+                    Ok(Ok(true)) => return true,
+                    Ok(Ok(false)) => continue,
+                    Ok(Err(e)) => tracing::debug!("fetching from a host: {e:#}"),
+                    Err(_) => tracing::debug!("fetching from a host: it took too long"),
+                }
+                break;
+            }
         }
     }
     false
@@ -1719,47 +2068,136 @@ async fn pull_all(d: &Arc<Daemon>) {
 /// Takes `envelopes` to the first host in `reach` that will have them, and
 /// says which were left.
 async fn leave(d: &Arc<Daemon>, reach: &[Reach], envelopes: &[(EntryId, Vec<u8>)]) -> Vec<EntryId> {
-    for (r, addr) in addresses(reach) {
-        let Some(_going) = going_to(d, r.host) else {
-            continue;
-        };
-        let Some(s) = at_host(d, r, addr).await else {
-            continue;
-        };
-        let mut left = Vec::new();
-        let leaving = async {
-            for (id, envelope) in envelopes {
-                let ask = Record::new()
-                    .with(0, OP_DEPOSIT)
-                    .with(1, r.token)
-                    .with(2, envelope.clone());
-                match call(&s, Service::MAILBOX, ask).await {
-                    Ok(reply) if reply.get(0).and_then(Value::as_uint) == Some(OP_DEPOSIT) => {
-                        left.push(*id);
-                    }
-                    other => {
-                        tracing::debug!("a host took no envelope: {other:?}");
-                        break;
+    // The addresses first, and the names only when none answered (D142).
+    for names in [false, true] {
+        for (r, addr) in addresses(d, reach, names).await {
+            // they may be there, and be reached through it any moment
+            crate::rendezvous::until_asked(d, &r.host).await;
+            let Some(_going) = going_to(d, r.host) else {
+                continue;
+            };
+            let Some(s) = at_host(d, r, addr, false).await else {
+                continue;
+            };
+            let mut left = Vec::new();
+            let leaving = async {
+                for (id, envelope) in envelopes {
+                    let ask = Record::new()
+                        .with(0, OP_DEPOSIT)
+                        .with(1, r.token)
+                        .with(2, envelope.clone());
+                    match call(&s, Service::MAILBOX, ask).await {
+                        Ok(reply) if reply.get(0).and_then(Value::as_uint) == Some(OP_DEPOSIT) => {
+                            left.push(*id);
+                        }
+                        other => {
+                            tracing::debug!("a host took no envelope: {other:?}");
+                            break;
+                        }
                     }
                 }
+            };
+            let _ = tokio::time::timeout(AT_HOST_WITHIN, leaving).await;
+            s.close("delivered");
+            if !left.is_empty() {
+                return left;
             }
-        };
-        let _ = tokio::time::timeout(AT_HOST_WITHIN, leaving).await;
-        s.close("delivered");
-        if !left.is_empty() {
-            return left;
         }
     }
     Vec::new()
+}
+
+/// How long after a write to a member in touch this device makes sure it
+/// arrived: long enough for what is written together to go together.
+const SURE_AFTER: Duration = Duration::from_secs(3);
+
+/// Of one space and one member in touch, [`make_sure`]'s.
+enum Sure {
+    /// It is being done.
+    Now,
+    /// It was tried and did not go through, with these entries and on these
+    /// sessions: not again until either changes.
+    Tried(Vec<[u8; 32]>),
+}
+
+/// The open sessions with a member's devices that carry a space: a
+/// contact's, those linked for the space alone, and for the person themself
+/// those with their own other devices.
+fn sessions_for(d: &Daemon, space: &SpaceId, member: &[u8; 32]) -> Vec<Session> {
+    if d.core().me() == Some(*member) {
+        return d.own_sessions();
+    }
+    let mut out = d.sessions_of(member);
+    let linked = d.member_sessions(space).into_iter();
+    out.extend(linked.filter(|(m, _)| m == member).map(|(_, s)| s));
+    out
+}
+
+/// Makes sure that a member in touch has what this device wrote in a space.
+/// A new entry goes to them as a notice, which nothing acknowledges, so it
+/// counts as with them only after a reconcile. Without one the device took
+/// it for undelivered once they left, and looked for them, or left them an
+/// envelope, for nothing.
+fn make_sure(
+    d: &Arc<Daemon>,
+    space: &SpaceId,
+    member: &[u8; 32],
+    unsent: impl Iterator<Item = EntryId>,
+) {
+    let key = (*space, *member);
+    let mut what: Vec<[u8; 32]> = unsent.collect();
+    let sessions = sessions_for(d, space, member);
+    what.extend(sessions.iter().map(Session::handshake_hash));
+    what.sort();
+    {
+        let mut sure = lock(&d.mailbox.sure);
+        match sure.get(&key) {
+            Some(Sure::Now) => return,
+            Some(Sure::Tried(before)) if *before == what => return,
+            _ => sure.insert(key, Sure::Now),
+        };
+    }
+    let d = d.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(SURE_AFTER).await;
+        let (space, member) = key;
+        let mut done = false;
+        for s in sessions_for(&d, &space, &member) {
+            // a message is made sure of as it is sent
+            let mine = written_here(&d, &space);
+            done = d.mailbox.not_sent(&space, &member, mine.clone()).is_empty();
+            if !done && net::reconcile(&d, &s, space).await.is_ok() {
+                d.mailbox.mark_sent(&space, &member, &mine);
+                done = true;
+            }
+            if done {
+                break;
+            }
+        }
+        if done {
+            lock(&d.mailbox.sure).remove(&key);
+            // what was written meanwhile
+            d.bump();
+        } else {
+            lock(&d.mailbox.sure).insert(key, Sure::Tried(what));
+        }
+    });
 }
 
 /// Delivers what this device wrote in a space to a member it has no session
 /// with. A member counts as having something only once a deposit or a
 /// reconcile says so: a session that merely looks open may be gone.
 async fn deliver_to(d: &Arc<Daemon>, space: &SpaceId, member: &[u8; 32]) {
-    let mine = d.core().entries_by(space, &d.keys.key());
-    let unsent = d.mailbox.unsent(space, member, mine);
-    if unsent.is_empty() || d.people_in_touch().contains(member) {
+    let mut unsent = written_here(d, space);
+    let not_sent = d.mailbox.not_sent(space, member, unsent.clone());
+    unsent.retain(|id| not_sent.contains(id));
+    if unsent.is_empty() {
+        return;
+    }
+    // a member in touch through a host of theirs that is their own device
+    // hears of it there, as a contact in session does (`crate::members`)
+    if d.member_in_touch(member) || d.people_in_touch().contains(member) {
+        make_sure(d, space, member, unsent.into_iter());
         return;
     }
     let reach = d.core().reach_of(space, member);
@@ -1778,42 +2216,76 @@ async fn deliver_to(d: &Arc<Daemon>, space: &SpaceId, member: &[u8; 32]) {
     // message, to fetch from whoever has it: this person's host, or
     // another member's (`hosts.md#mailbox`), or from this device when the
     // two next meet.
+    let unsent = d.core().sealed_of(space, unsent);
     let sealed: Vec<_> = unsent
         .iter()
-        .map(|(id, entry)| (*id, seal(&epoch, &key, &entry[..])))
+        .map(|(id, entry)| {
+            let signatures = d.core().signature_bytes(space, id);
+            (*id, seal(&epoch, &key, &entry[..], Some(signatures)))
+        })
         .collect();
     let (carry, told) = to_carry(sealed);
     let left = leave(d, &reach, &carry).await;
-    d.mailbox.mark_sent(space, member, &left);
+    if d.mailbox.mark_sent(space, member, &left) {
+        d.bump();
+    }
     if told.is_empty() {
         return;
     }
     let mut ids = d.core().heads(space);
     ids.truncate(MAX_HEADS);
     let heads = Message::Heads { label: *space, ids };
-    let notice = (told[0], seal(&epoch, &key, to_value(&heads)));
-    if !leave(d, &reach, &[notice]).await.is_empty() {
-        d.mailbox.mark_sent(space, member, &told);
+    // a heads message longer than the larger envelope is not sent by
+    // mailbox (D189); one of at most 16 ids always fits
+    let Some(heads) = seal(&epoch, &key, to_value(&heads), None) else {
+        return;
+    };
+    let notice = (told[0], heads);
+    if !leave(d, &reach, &[notice]).await.is_empty() && d.mailbox.mark_sent(space, member, &told) {
+        d.bump();
     }
 }
 
-/// Of entries sealed into envelopes, in log order: those to carry inside
-/// envelopes, the newest that fit, at most [`LEAVE_AT_ONCE`], still in log
-/// order; and those a heads message tells of instead, the ones too long
-/// for an envelope and anything older that fits but is not carried.
-fn to_carry(sealed: Vec<(EntryId, Vec<u8>)>) -> (Vec<(EntryId, Vec<u8>)>, Vec<EntryId>) {
-    let (mut carry, mut told): (Vec<_>, Vec<_>) = sealed
-        .into_iter()
-        .partition(|(_, envelope)| envelope.len() <= MAX_ENVELOPE);
+/// Makes sure that another device of this person's has what this one wrote
+/// in the spaces of applications, while one is in touch: their windows say
+/// where it is not so (`apps.md#a-window-for-every-application`).
+fn deliver_own(d: &Arc<Daemon>) {
+    let Some(me) = d.core().me() else { return };
+    if d.own_sessions().is_empty() {
+        return;
+    }
+    for space in crate::apps::spaces_seen(d) {
+        let unsent = d.mailbox.not_sent(&space, &me, written_here(d, &space));
+        if !unsent.is_empty() {
+            make_sure(d, &space, &me, unsent.into_iter());
+        }
+    }
+}
+
+/// Of entries sealed into envelopes, in log order (`None` where one fits
+/// no envelope): those to carry inside envelopes, the newest that fit, at
+/// most [`LEAVE_AT_ONCE`], still in log order; and those a heads message
+/// tells of instead, the ones too long for an envelope and anything older
+/// that fits but is not carried.
+fn to_carry(sealed: Vec<(EntryId, Option<Vec<u8>>)>) -> (Vec<(EntryId, Vec<u8>)>, Vec<EntryId>) {
+    let mut carry = Vec::new();
+    let mut told = Vec::new();
+    for (id, envelope) in sealed {
+        match envelope {
+            Some(e) => carry.push((id, e)),
+            None => told.push(id),
+        }
+    }
     let older = carry.len().saturating_sub(LEAVE_AT_ONCE);
-    told.extend(carry.drain(..older));
-    (carry, told.into_iter().map(|(id, _)| id).collect())
+    told.extend(carry.drain(..older).map(|(id, _)| id));
+    (carry, told)
 }
 
 /// Delivers what this device wrote to each member it has no session with.
 async fn deliver(d: &Arc<Daemon>) {
     keep_own_entry(d);
     crate::presence::keep(d);
+    deliver_own(d);
     let shared = d.core().shared_spaces();
     for (space, members) in shared {
         // Before anything else, since it holds for a space this person
@@ -1843,7 +2315,7 @@ async fn collect(d: &Arc<Daemon>) {
     let me = d.keys.key();
     let mut after = 0;
     loop {
-        let (page, more) = lock(&d.mailbox.store).fetch(&me, after, now());
+        let (page, more) = lock(&d.mailbox.store).fetch(&me, after, d.elapsed.now_secs());
         let Some(last) = page.last().map(|h| h.sequence) else {
             return;
         };
@@ -1899,7 +2371,7 @@ pub(crate) async fn collect_at(
             let held = Held {
                 sequence,
                 token,
-                at: now(),
+                at: d.elapsed.now_secs(),
                 envelope: envelope.to_vec(),
             };
             after = after.max(sequence);
@@ -1949,18 +2421,33 @@ async fn take_in(d: &Arc<Daemon>, held: &Held) -> Taken {
     // The space itself may be on its way here from another of the owner's
     // devices.
     let Some((space, key)) = found else {
-        return Taken::NotYet;
+        // left under the token of a code to help someone come back, which
+        // no space has: nothing of it is read (D343)
+        return match crate::helped::is_help_token(d, &held.token) {
+            true => Taken::Done,
+            false => Taken::NotYet,
+        };
     };
     // The key may be in an entry too long for an envelope.
     let Some(key) = key else {
         pull_for(d, &space).await;
         return Taken::NotYet;
     };
-    let Some(notice) = open_envelope(&held.envelope, &key) else {
+    let Some(opened) = open_envelope_sized(&held.envelope, &key) else {
         tracing::debug!("dropping envelope {}: it does not open", held.sequence);
         return Taken::Done;
     };
-    match notice {
+    if let Notice::Entry(entry) = &opened.notice {
+        // of the size the rule gives for it, counting its signature
+        // records, or malformed (D203 #4); one this device cannot open
+        // yet is judged when it can, by its ingest
+        let signatures = d.core().sealed_signature_bytes(&space, entry);
+        if signatures.is_some_and(|s| !opened.sized_right(Some(s))) {
+            tracing::debug!("dropping envelope {}: not of its size", held.sequence);
+            return Taken::Done;
+        }
+    }
+    match opened.notice {
         Notice::Heads(ids) => {
             let lacks = |d: &Daemon| ids.iter().any(|id| !d.core().has(&space, id));
             if lacks(d) {
@@ -2005,7 +2492,7 @@ async fn take_in(d: &Arc<Daemon>, held: &Held) -> Taken {
 }
 
 fn pull_every() -> Duration {
-    std::env::var("CARDINAL_TEST_PULL_SECS")
+    std::env::var("CARDINAL2_TEST_PULL_SECS")
         .ok()
         .and_then(|s| s.parse().ok())
         .map_or(PULL_EVERY, Duration::from_secs)
@@ -2016,6 +2503,8 @@ fn pull_every() -> Duration {
 /// else's that does not answer.
 pub fn start(d: Arc<Daemon>) {
     crate::hosting::start(d.clone());
+    crate::storing::start(d.clone());
+    crate::stays::start(d.clone());
     let collecting = d.clone();
     tokio::spawn(async move {
         let mut changed = collecting.changed.subscribe();
@@ -2073,6 +2562,12 @@ mod tests {
     use cardinal_space::grant::Endpoint;
     use cardinal_space::EpochKey;
 
+    /// A host's endpoints, written as `cardinal2 host --address` writes
+    /// them.
+    fn at(a: &str) -> Vec<Endpoint> {
+        vec![Endpoint::parse(a).unwrap()]
+    }
+
     const T: Token = [1; 16];
     const OTHER: Token = [2; 16];
     const PHONE: KeyId = [3; 32];
@@ -2085,8 +2580,8 @@ mod tests {
             label: [3; 32],
             ids: ids.clone(),
         };
-        let envelope = seal(&[7; 16], &[8; 32], to_value(&heads));
-        assert!(envelope.len() <= MAX_ENVELOPE);
+        let envelope = seal(&[7; 16], &[8; 32], to_value(&heads), None).unwrap();
+        assert_eq!(envelope.len(), ENVELOPE_SIZES[0]);
         assert_eq!(open_envelope(&envelope, &[8; 32]), Some(Notice::Heads(ids)));
     }
 
@@ -2094,7 +2589,7 @@ mod tests {
     /// anything older past what one look leaves, is told of by a notice.
     #[test]
     fn the_newest_that_fit_are_carried_and_the_rest_told_of() {
-        let entry = |n: u8, len: usize| ([n; 32], vec![0; len]);
+        let entry = |n: u8, len: usize| ([n; 32], (len < 2000).then(|| vec![0; len]));
         let (carry, told) = to_carry(vec![entry(1, 100), entry(2, 2000), entry(3, 200)]);
         let ids: Vec<EntryId> = carry.iter().map(|(id, _)| *id).collect();
         assert_eq!(ids, vec![[1; 32], [3; 32]]);
@@ -2118,7 +2613,7 @@ mod tests {
         };
         let op = relationship::set_reach(&[3; 32], &[reach.clone(), reach]);
         let body = op.record().encode();
-        assert!(body.len() < MAX_ENVELOPE / 2, "{} bytes", body.len());
+        assert!(body.len() < 512, "{} bytes", body.len());
     }
 
     #[test]
@@ -2218,12 +2713,20 @@ mod tests {
     #[test]
     fn an_envelope_opens_only_with_its_key() {
         let (epoch, key) = ([7; 16], [8; 32]);
-        let envelope = seal(&epoch, &key, &b"an entry"[..]);
+        let envelope = seal(&epoch, &key, &b"an entry"[..], Some(100)).unwrap();
         assert_eq!(epoch_of(&envelope), Some(epoch));
         let opened = open_envelope(&envelope, &key).unwrap();
         assert_eq!(opened, Notice::Entry(b"an entry".to_vec()));
         assert_eq!(open_envelope(&envelope, &[9; 32]), None);
         assert_eq!(open_envelope(b"not an envelope", &key), None);
+    }
+
+    /// An envelope of the smaller size whose bytes start with `tag`: what
+    /// the store holds is opaque to it, but its size is one of two (D189).
+    fn env(tag: &[u8]) -> Vec<u8> {
+        let mut e = tag.to_vec();
+        e.resize(ENVELOPE_SIZES[0], 0);
+        e
     }
 
     fn store() -> (tempfile::TempDir, Store) {
@@ -2236,9 +2739,9 @@ mod tests {
     #[test]
     fn a_deposit_needs_an_active_token() {
         let (_dir, mut s) = store();
-        assert_eq!(s.deposit(&OTHER, b"x", 1), Err(Refused::NotPermitted));
-        assert_eq!(s.deposit(&T, b"x", 1), Ok(1));
-        assert_eq!(s.deposit(&T, b"y", 1), Ok(2));
+        assert_eq!(s.deposit(&OTHER, &env(b"x"), 1), Err(Refused::NotPermitted));
+        assert_eq!(s.deposit(&T, &env(b"x"), 1), Ok(1));
+        assert_eq!(s.deposit(&T, &env(b"y"), 1), Ok(2));
     }
 
     #[test]
@@ -2246,16 +2749,180 @@ mod tests {
         let (_dir, mut s) = store();
         s.revoke(&T);
         assert!(!s.register(&T), "stale views cannot undo a revocation");
-        assert_eq!(s.deposit(&T, b"x", 1), Err(Refused::NotPermitted));
+        assert_eq!(s.deposit(&T, &env(b"x"), 1), Err(Refused::NotPermitted));
     }
 
+    /// D189 (`hosts.md#envelopes`): a host takes an envelope of 3,141 or
+    /// 4,165 bytes and refuses any other size with error 4.
     #[test]
     fn an_envelope_has_a_size() {
         let (_dir, mut s) = store();
-        assert_eq!(s.deposit(&T, b"", 1), Err(Refused::Malformed));
-        let long = vec![0; MAX_ENVELOPE + 1];
-        assert_eq!(s.deposit(&T, &long, 1), Err(Refused::Malformed));
-        assert!(s.deposit(&T, &long[1..], 1).is_ok());
+        for n in [0, 1, 1024, 3140, 3142, 4164, 4166] {
+            assert_eq!(
+                s.deposit(&T, &vec![0; n], 1),
+                Err(Refused::Malformed),
+                "{n}"
+            );
+        }
+        for n in ENVELOPE_SIZES {
+            assert!(s.deposit(&T, &vec![0; n], 1).is_ok(), "{n}");
+        }
+    }
+
+    /// D189: an envelope's plaintext is the payload and zero bytes, to
+    /// 3,072 or 4,096: the smaller that holds the payload and, for an
+    /// entry, the payload less its signature records plus 2,560. Encoded
+    /// it is 3,141 or 4,165 bytes. An entry that fits neither goes as
+    /// heads; padding not zero, or of another size, is dropped.
+    #[test]
+    fn an_envelope_is_padded_to_one_of_two_sizes() {
+        let (epoch, key) = ([7; 16], [8; 32]);
+        let small = seal(&epoch, &key, &[1u8; 100][..], Some(100)).unwrap();
+        assert_eq!(small.len(), 3141);
+        // a short entry with short signatures: the reserve takes it up
+        let reserved = seal(&epoch, &key, &[1u8; 700][..], Some(100)).unwrap();
+        assert_eq!(reserved.len(), 4165);
+        // one with long signatures needs no more than itself
+        let big = seal(&epoch, &key, &[1u8; 3500][..], Some(3000)).unwrap();
+        assert_eq!(big.len(), 4165);
+        // and one too long for the reserve goes as heads
+        assert!(seal(&epoch, &key, &[1u8; 3500][..], Some(100)).is_none());
+        assert!(seal(&epoch, &key, &[1u8; 4100][..], Some(100)).is_none());
+        assert_eq!(
+            open_envelope(&reserved, &key),
+            Some(Notice::Entry(vec![1u8; 700]))
+        );
+        // padding that is not zero, or a plaintext of another size
+        let payload = Record::new().with(0, PAYLOAD).with(1, &b"x"[..]).encode();
+        let nonce = [5u8; 24];
+        let sealed = |plain: &[u8]| {
+            Record::new()
+                .with(0, ENVELOPE)
+                .with(1, epoch)
+                .with(2, nonce)
+                .with(3, xchacha20poly1305_encrypt(&key, &nonce, &[], plain))
+                .encode()
+        };
+        let mut good = payload.clone();
+        good.resize(3072, 0);
+        assert_eq!(
+            open_envelope(&sealed(&good), &key),
+            Some(Notice::Entry(b"x".to_vec()))
+        );
+        let mut bad = good.clone();
+        bad[3071] = 1;
+        assert_eq!(open_envelope(&sealed(&bad), &key), None);
+        assert_eq!(open_envelope(&sealed(&payload), &key), None);
+        let mut odd = payload.clone();
+        odd.resize(2048, 0);
+        assert_eq!(open_envelope(&sealed(&odd), &key), None);
+    }
+
+    /// D203 #4: the owner checks the plaintext is the size the rule
+    /// gives, the smaller whenever it serves, not only one of the two.
+    #[test]
+    fn an_envelope_of_the_larger_size_where_the_smaller_serves_is_malformed() {
+        let (epoch, key) = ([7; 16], [8; 32]);
+        let sealed = |payload: Record, size: usize| {
+            let mut plain = payload.encode();
+            plain.resize(size, 0);
+            let nonce = [5u8; 24];
+            Record::new()
+                .with(0, ENVELOPE)
+                .with(1, epoch)
+                .with(2, nonce)
+                .with(3, xchacha20poly1305_encrypt(&key, &nonce, &[], &plain))
+                .encode()
+        };
+        let heads = Message::Heads {
+            label: [1; 32],
+            ids: vec![[2; 32]],
+        };
+        let payload = Record::new().with(0, PAYLOAD).with(1, to_value(&heads));
+        assert!(open_envelope(&sealed(payload.clone(), 3072), &key).is_some());
+        assert_eq!(open_envelope(&sealed(payload, 4096), &key), None);
+        // an entry: its signature records count
+        let entry = Record::new().with(0, PAYLOAD).with(1, vec![1u8; 700]);
+        let small = open_envelope_sized(&sealed(entry.clone(), 3072), &key).unwrap();
+        let large = open_envelope_sized(&sealed(entry, 4096), &key).unwrap();
+        assert!(small.sized_right(Some(2000)) && !large.sized_right(Some(2000)));
+        assert!(!small.sized_right(Some(100)) && large.sized_right(Some(100)));
+    }
+
+    /// D189, `suites/space-2.md#sizes`: a space suite 2 sealed entry
+    /// pads to the sizes the rule gives, and the same entry in suite 1 and
+    /// in suite 2 makes an envelope of the same size: a mailbox host cannot
+    /// tell the suites apart by it. Entries whose ops run from nothing to
+    /// past what fits, each written in both suites.
+    #[test]
+    fn a_host_cannot_tell_the_suites_apart_by_envelope_size() {
+        use cardinal_space::{EpochKey, SealedEntry, SpaceEntryBuilder, SpaceOp};
+        let device = cardinal_crypto::SigningKey::from_seed(&[4; 32]);
+        let epoch = EpochKey::from_bytes([6; 32]);
+        let (one, two) = (
+            cardinal_identity::suites::space_suite_1(),
+            cardinal_identity::suites::space_suite_2(),
+        );
+        let key = [8u8; 32];
+        let mut sizes = std::collections::BTreeSet::new();
+        let mut both_fit = 0;
+        for text in (0..2400).step_by(37) {
+            let envelope = |suite: &[u8; 32]| {
+                let op =
+                    SpaceOp::from_record(Record::new().with(0, 40u32).with(1, vec![b'x'; text]));
+                let e = SpaceEntryBuilder::new([1; 32], &[[2; 32]], [3; 32], [5; 32], epoch.id())
+                    .op(op)
+                    .time(1_765_000_000_000)
+                    .in_suite(*suite)
+                    .sign(&device)
+                    .unwrap();
+                let sigs: usize = e
+                    .signed()
+                    .signatures()
+                    .iter()
+                    .map(|s| s.to_record().encode().len())
+                    .sum();
+                let sealed = SealedEntry::seal(&e, &epoch, None).unwrap().encode();
+                (
+                    sigs,
+                    seal(&[7; 16], &key, &sealed[..], Some(sigs)).map(|v| v.len()),
+                )
+            };
+            let ((s1, e1), (s2, e2)) = (envelope(&one), envelope(&two));
+            assert_eq!((s1, s2), (103, 2460), "signature records, encoded");
+            assert_eq!(e1, e2, "ops of {text} bytes");
+            if let Some(n) = e2 {
+                assert!(ENVELOPE_SIZES.contains(&n));
+                sizes.insert(n);
+                both_fit += 1;
+            }
+        }
+        // both sizes are met, and past them the entry goes as heads in both
+        assert_eq!(sizes.len(), 2, "{sizes:?}");
+        assert!(both_fit > 10);
+    }
+
+    /// Someone hosted here could register tokens without end, each written
+    /// down and tried at every handshake. Past a limit none is taken, all
+    /// of what is asked for at once or nothing; those active are still
+    /// revoked, and revoking what was never registered adds nothing.
+    #[test]
+    fn a_contact_registers_only_so_many_tokens() {
+        let (_dir, s) = store();
+        let mut s = s.until_collected();
+        let all = |n: usize| -> Vec<Token> { (0..n).map(|_| random_bytes()).collect() };
+        let first = all(MOST_TOKENS - 2); // `T` is active already
+        assert_eq!(s.register_theirs(&first).unwrap().len(), first.len());
+        assert_eq!(s.register_theirs(&all(2)), None);
+        assert_eq!(s.active().len(), MOST_TOKENS - 1);
+        assert_eq!(s.register_theirs(&first[..1]).unwrap(), first[..1]);
+        s.revoke(&first[0]);
+        assert!(!s.is_active(&first[0]));
+        assert!(s.register_theirs(&first[..1]).unwrap().is_empty());
+        s.revoke_all(&all(10));
+        let known = s.saved.active.len() + s.saved.revoked.len();
+        assert_eq!(known, MOST_TOKENS);
+        assert_eq!(s.register_theirs(&all(1)), None);
     }
 
     #[test]
@@ -2263,10 +2930,10 @@ mod tests {
         let (_dir, mut s) = store();
         s.register(&OTHER);
         for _ in 0..OUTSTANDING {
-            s.deposit(&T, b"x", 1).unwrap();
+            s.deposit(&T, &env(b"x"), 1).unwrap();
         }
-        assert_eq!(s.deposit(&T, b"x", 1), Err(Refused::Full));
-        assert!(s.deposit(&OTHER, b"x", 1).is_ok());
+        assert_eq!(s.deposit(&T, &env(b"x"), 1), Err(Refused::Full));
+        assert!(s.deposit(&OTHER, &env(b"x"), 1).is_ok());
     }
 
     #[test]
@@ -2274,35 +2941,68 @@ mod tests {
         let (_dir, mut s) = store();
         s.fetch(&PHONE, 0, 1);
         for _ in 0..PER_DAY {
-            let sequence = s.deposit(&T, b"x", 1).unwrap();
+            let sequence = s.deposit(&T, &env(b"x"), 1).unwrap();
             s.ack(&PHONE, sequence, 1);
         }
-        assert_eq!(s.deposit(&T, b"x", 1), Err(Refused::Full));
-        assert!(s.deposit(&T, b"x", 1 + DAY).is_ok());
+        assert_eq!(s.deposit(&T, &env(b"x"), 1), Err(Refused::Full));
+        assert!(s.deposit(&T, &env(b"x"), 1 + DAY).is_ok());
     }
 
     #[test]
     fn it_all_survives_a_restart() {
         let (dir, mut s) = store();
-        s.deposit(&T, b"kept", 1).unwrap();
+        s.deposit(&T, &env(b"kept"), 1).unwrap();
         let mut again = Store::load(dir.path().join("mailbox"));
         assert!(again.is_active(&T));
         let (page, _) = again.fetch(&PHONE, 0, 2);
         assert_eq!(page.len(), 1);
-        assert_eq!(page[0].envelope, b"kept");
+        assert_eq!(page[0].envelope, env(b"kept"));
         assert_eq!(page[0].token, T);
-        assert_eq!(again.deposit(&T, b"next", 2), Ok(2));
+        assert_eq!(again.deposit(&T, &env(b"next"), 2), Ok(2));
     }
 
     #[test]
     fn sequences_never_repeat_after_everything_is_collected() {
         let (dir, mut s) = store();
         s.fetch(&PHONE, 0, 1);
-        let sequence = s.deposit(&T, b"x", 1).unwrap();
+        let sequence = s.deposit(&T, &env(b"x"), 1).unwrap();
         s.ack(&PHONE, sequence, 1);
         assert!(s.held.is_empty());
         let mut again = Store::load(dir.path().join("mailbox"));
-        assert_eq!(again.deposit(&T, b"y", 2), Ok(2));
+        assert_eq!(again.deposit(&T, &env(b"y"), 2), Ok(2));
+    }
+
+    /// The count of the numbers given out was saved after the envelope, and
+    /// lost with a crash between the two: the next envelope took the same
+    /// number, and the place of the one before.
+    #[test]
+    fn a_number_is_not_given_again_where_the_count_was_lost() {
+        let (dir, mut s) = store();
+        let state = dir.path().join("mailbox").join("state.json");
+        let before = std::fs::read(&state).unwrap();
+        assert_eq!(s.deposit(&T, &env(b"one"), 1), Ok(1));
+        std::fs::write(&state, before).unwrap();
+        let mut again = Store::load(dir.path().join("mailbox"));
+        assert_eq!(again.deposit(&T, &env(b"two"), 2), Ok(2));
+        let (page, _) = again.fetch(&PHONE, 0, 2);
+        let held: Vec<_> = page.into_iter().map(|h| h.envelope).collect();
+        assert_eq!(held, [env(b"one"), env(b"two")]);
+    }
+
+    /// Where the count cannot be saved, nothing is taken in: a number
+    /// given out and forgotten would be given to another envelope after a
+    /// restart, which a device that has the first never fetches.
+    #[test]
+    fn nothing_is_taken_in_that_cannot_be_counted() {
+        let (dir, mut s) = store();
+        let state = dir.path().join("mailbox").join("state.json");
+        std::fs::remove_file(&state).unwrap();
+        std::fs::create_dir(&state).unwrap();
+        assert_eq!(s.deposit(&T, &env(b"one"), 1), Err(Refused::Full));
+        assert!(s.fetch(&PHONE, 0, 1).0.is_empty());
+        std::fs::remove_dir(&state).unwrap();
+        assert!(s.deposit(&T, &env(b"one"), 1).is_ok());
+        assert_eq!(s.fetch(&PHONE, 0, 1).0.len(), 1);
     }
 
     #[test]
@@ -2310,7 +3010,7 @@ mod tests {
         let (_dir, mut s) = store();
         s.fetch(&PHONE, 0, 1);
         s.fetch(&LAPTOP, 0, 1);
-        let sequence = s.deposit(&T, b"x", 1).unwrap();
+        let sequence = s.deposit(&T, &env(b"x"), 1).unwrap();
         s.ack(&PHONE, sequence, 2);
         assert_eq!(s.fetch(&LAPTOP, 0, 3).0.len(), 1);
         s.ack(&LAPTOP, sequence, 4);
@@ -2323,7 +3023,7 @@ mod tests {
         s.fetch(&LAPTOP, 0, 1);
         let later = 1 + RETENTION;
         s.fetch(&PHONE, 0, later);
-        let sequence = s.deposit(&T, b"x", later).unwrap();
+        let sequence = s.deposit(&T, &env(b"x"), later).unwrap();
         s.ack(&PHONE, sequence, later);
         assert!(s.held.is_empty());
     }
@@ -2331,11 +3031,43 @@ mod tests {
     #[test]
     fn an_envelope_nobody_collects_goes_in_the_end() {
         let (_dir, mut s) = store();
-        s.deposit(&T, b"old", 1).unwrap();
-        s.deposit(&T, b"new", 1 + RETENTION).unwrap();
+        s.deposit(&T, &env(b"old"), 1).unwrap();
+        s.deposit(&T, &env(b"new"), 1 + RETENTION).unwrap();
         let (page, _) = s.fetch(&PHONE, 0, 1 + RETENTION);
         assert_eq!(page.len(), 1);
-        assert_eq!(page[0].envelope, b"new");
+        assert_eq!(page[0].envelope, env(b"new"));
+    }
+
+    /// D165 (`hosts.md#a-persons-own-host`): an own host's mailbox waits
+    /// 30 days, as a contact's host does: an envelope waits for each owner
+    /// device that fetched within the last 30 days, a device silent longer
+    /// holds nothing up, and an envelope nobody collects goes after 30
+    /// days.
+    #[test]
+    fn an_own_hosts_mailbox_waits_30_days() {
+        let (_dir, mut s) = store();
+        assert_eq!((s.retention, s.fetchers_within), (Some(30 * DAY), 30 * DAY));
+        s.fetch(&LAPTOP, 0, 1);
+        s.fetch(&PHONE, 0, 1);
+        let first = s.deposit(&T, &env(b"x"), 1).unwrap();
+        s.ack(&PHONE, first, 2);
+        // the laptop fetched within 30 days: it is waited for
+        s.fetch(&PHONE, 0, 30 * DAY);
+        assert_eq!(s.waiting(), 1, "the laptop has not collected it");
+        // silent 30 days, it holds nothing up
+        let later = 1 + 30 * DAY;
+        s.fetch(&PHONE, first, later);
+        s.ack(&PHONE, first, later);
+        assert_eq!(s.waiting(), 0);
+        // and what nobody collects goes after 30 days, whoever fetched
+        let none = s.deposit(&T, &env(b"y"), later).unwrap();
+        s.fetch(&PHONE, none, later + 30 * DAY - 1);
+        assert_eq!(s.waiting(), 1);
+        s.fetch(&PHONE, none, later + 30 * DAY);
+        s.deposit(&T, &env(b"z"), later + 30 * DAY).unwrap();
+        let (page, _) = s.fetch(&PHONE, 0, later + 30 * DAY);
+        assert_eq!(page.len(), 1, "the one never collected went");
+        assert_eq!(page[0].envelope, env(b"z"));
     }
 
     #[test]
@@ -2343,7 +3075,7 @@ mod tests {
         let (_dir, mut s) = store();
         s.fetch(&PHONE, 0, 1);
         s.ack(&PHONE, 1000, 1);
-        s.deposit(&T, b"x", 1).unwrap();
+        s.deposit(&T, &env(b"x"), 1).unwrap();
         assert_eq!(s.fetch(&PHONE, 0, 2).0.len(), 1);
     }
 
@@ -2351,7 +3083,7 @@ mod tests {
     fn a_page_says_when_there_is_more() {
         let (_dir, mut s) = store();
         for _ in 0..FETCH_PAGE + 1 {
-            s.deposit(&T, b"x", 1).unwrap();
+            s.deposit(&T, &env(b"x"), 1).unwrap();
         }
         let (page, more) = s.fetch(&PHONE, 0, 2);
         assert_eq!(page.len(), FETCH_PAGE);
@@ -2377,13 +3109,13 @@ mod tests {
         let (_dir, mut s) = hosted_store();
         s.fetch(&LAPTOP, 0, 1);
         s.fetch(&PHONE, 0, 1);
-        let first = s.deposit(&T, b"x", 1).unwrap();
+        let first = s.deposit(&T, &env(b"x"), 1).unwrap();
         s.ack(&PHONE, first, 2);
         assert_eq!(s.waiting(), 1, "the laptop has not collected it");
         // still waiting for anyone after the retention of an own host
         let later = 1 + RETENTION + DAY;
         assert_eq!(s.fetch(&PHONE, 0, later - FETCHER_GONE + 10).0.len(), 1);
-        let next = s.deposit(&T, b"y", later).unwrap();
+        let next = s.deposit(&T, &env(b"y"), later).unwrap();
         s.ack(&PHONE, next, later);
         assert_eq!(s.waiting(), 0, "the laptop, silent 30 days, held it up");
     }
@@ -2394,7 +3126,7 @@ mod tests {
         let (_dir, mut s) = hosted_store();
         s.fetch(&LAPTOP, 0, 1);
         s.fetch(&PHONE, 0, 1);
-        let sequence = s.deposit(&T, b"x", 1).unwrap();
+        let sequence = s.deposit(&T, &env(b"x"), 1).unwrap();
         s.ack(&PHONE, sequence, 2);
         assert_eq!(s.waiting(), 1);
         s.keep_fetchers(&HashSet::from([PHONE]), 3);
@@ -2408,33 +3140,42 @@ mod tests {
         let (_dir, mut s) = hosted_store();
         s.register(&OTHER);
         let limits = (Some(2), Some(3));
-        assert!(s.deposit_within(&T, b"x", 1, limits).is_ok());
-        assert!(s.deposit_within(&OTHER, b"x", 1, limits).is_ok());
+        assert!(s.deposit_within(&T, &env(b"x"), 1, limits).is_ok());
+        assert!(s.deposit_within(&OTHER, &env(b"x"), 1, limits).is_ok());
         assert_eq!(
-            s.deposit_within(&OTHER, b"x", 1, limits),
+            s.deposit_within(&OTHER, &env(b"x"), 1, limits),
             Err(Refused::Full)
         );
-        assert_eq!(s.deposit_within(&T, b"x", 1, limits), Err(Refused::Full));
+        assert_eq!(
+            s.deposit_within(&T, &env(b"x"), 1, limits),
+            Err(Refused::Full)
+        );
         // collected, there is room again within the day's count
         s.fetch(&PHONE, 0, 1);
         s.ack(&PHONE, 2, 1);
-        assert!(s.deposit_within(&T, b"x", 1, limits).is_ok());
+        assert!(s.deposit_within(&T, &env(b"x"), 1, limits).is_ok());
         s.ack(&PHONE, 3, 1);
         assert_eq!(
-            s.deposit_within(&OTHER, b"x", 1, limits),
+            s.deposit_within(&OTHER, &env(b"x"), 1, limits),
             Err(Refused::Full)
         );
-        assert!(s.deposit_within(&OTHER, b"x", 1 + DAY, limits).is_ok());
+        assert!(s
+            .deposit_within(&OTHER, &env(b"x"), 1 + DAY, limits)
+            .is_ok());
         // an own host's store counts each token alone
         let (_d2, mut own) = store();
         own.register(&OTHER);
-        assert!(own.deposit_within(&T, b"x", 1, (Some(1), None)).is_ok());
-        assert!(own.deposit_within(&OTHER, b"x", 1, (Some(1), None)).is_ok());
+        assert!(own
+            .deposit_within(&T, &env(b"x"), 1, (Some(1), None))
+            .is_ok());
+        assert!(own
+            .deposit_within(&OTHER, &env(b"x"), 1, (Some(1), None))
+            .is_ok());
     }
 
     /// `vectors/mailbox.json`: built by hand from `hosts.md` rather than by
     /// `seal`, then opened by the code a device runs. Rewrite it after an
-    /// intentional change with `CARDINAL_WRITE_VECTORS=1`.
+    /// intentional change with `CARDINAL2_WRITE_VECTORS=1`.
     #[test]
     fn mailbox_vectors() {
         let epoch_key = EpochKey::from_bytes([0x41; 32]);
@@ -2442,7 +3183,10 @@ mod tests {
         let nonce = [0x42; 24];
         let envelope = |notice: Value| {
             let payload = Record::new().with(0, 7u64).with(1, notice).encode();
-            let ciphertext = xchacha20poly1305_encrypt(&key, &nonce, &[], &payload);
+            // padded with zero bytes to 3,072 (D189)
+            let mut plain = payload.clone();
+            plain.resize(3072, 0);
+            let ciphertext = xchacha20poly1305_encrypt(&key, &nonce, &[], &plain);
             let sealed = Record::new()
                 .with(0, 11u64)
                 .with(1, epoch)
@@ -2474,21 +3218,29 @@ mod tests {
         };
         let op = relationship::set_reach(&[0x48; 32], &[reach]);
 
+        // an encoding's text rendering, for people, beside its hex
+        let tx = |b: &[u8]| cardinal_encoding::decode(b).unwrap().to_string();
         let vectors = serde_json::json!({
             "description": "Mailbox (hosts.md#envelopes, profiles.md#reach). \
                 Envelopes use XChaCha20-Poly1305 with empty associated data. \
+                The plaintext is the payload followed by zero bytes to 3,072 \
+                bytes (D189), so each envelope is 3,141 bytes encoded. \
                 Inputs are fixed bytes, not secrets.",
             "epoch_key": hex::encode(epoch_key.bytes()),
             "epoch_id": hex::encode(epoch),
             "mailbox_key": hex::encode(&key[..]),
             "nonce": hex::encode(nonce),
             "entry_envelope": {
-                "payload": hex::encode(entry_payload),
-                "envelope": hex::encode(entry_sealed),
+                "payload": hex::encode(&entry_payload),
+                "payload_text": tx(&entry_payload),
+                "envelope": hex::encode(&entry_sealed),
+                "envelope_text": tx(&entry_sealed),
             },
             "heads_envelope": {
-                "payload": hex::encode(heads_payload),
-                "envelope": hex::encode(heads_sealed),
+                "payload": hex::encode(&heads_payload),
+                "payload_text": tx(&heads_payload),
+                "envelope": hex::encode(&heads_sealed),
+                "envelope_text": tx(&heads_sealed),
             },
             "token_session": {
                 "token": hex::encode(token),
@@ -2496,17 +3248,18 @@ mod tests {
             },
             "reach_node": hex::encode(cardinal_space::reach_node_id(&[0x48; 32])),
             "reach_node_set": hex::encode(op.record().encode()),
+            "reach_node_set_text": op.record().to_string(),
         });
         let text = serde_json::to_string_pretty(&vectors).unwrap() + "\n";
-        // CARDINAL_VECTORS names the folder where a test runs away from
+        // CARDINAL2_VECTORS names the folder where a test runs away from
         // the source (on another system).
-        let path = std::env::var_os("CARDINAL_VECTORS")
+        let path = std::env::var_os("CARDINAL2_VECTORS")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| {
                 std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../vectors")
             })
             .join("mailbox.json");
-        if std::env::var_os("CARDINAL_WRITE_VECTORS").is_some() {
+        if std::env::var_os("CARDINAL2_WRITE_VECTORS").is_some() {
             std::fs::write(&path, text).unwrap();
             return;
         }
@@ -2523,6 +3276,7 @@ mod tests {
         me: [u8; 32],
         here: [u8; 32],
         bo: crate::core::Core,
+        bo_words: String,
         _dirs: [tempfile::TempDir; 2],
     }
 
@@ -2532,7 +3286,7 @@ mod tests {
             let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
             let (paths, config) = crate::testing::set_up(dirs[0].path());
             let d = Daemon::start(paths, config).await.unwrap();
-            let (paths, _) = crate::testing::set_up(dirs[1].path());
+            let (paths, _, bo_words) = crate::testing::set_up_words(dirs[1].path());
             let keys = crate::keys::Keys::load_or_create(&paths.device_key()).unwrap();
             let mut bo = crate::core::Core::load(&paths, Arc::new(keys)).unwrap();
             let me = d.core().me().unwrap();
@@ -2553,12 +3307,13 @@ mod tests {
                 me,
                 here,
                 bo,
+                bo_words,
                 _dirs: dirs,
             }
         }
 
         fn hosts(&self) {
-            crate::host::enable(&self.d, &["203.0.113.5:7171".to_owned()]).unwrap();
+            crate::host::enable_at(&self.d, at("203.0.113.5:7171")).unwrap();
         }
 
         /// The router gives this device `at` outside, and it names itself
@@ -2687,6 +3442,30 @@ mod tests {
         );
     }
 
+    /// A person's own always-on device passes on enough for calls with a
+    /// contact who may reach them directly, as its settings say; for a group,
+    /// or a contact reached through hosts only, what it passes on for anyone.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_contact_met_directly_has_an_allowance_for_calls() {
+        use crate::hosting::RELAY_BYTES;
+        use crate::rendezvous::token_relay_bytes;
+        let h = Home::new().await;
+        h.hosts();
+        h.trusts_bo(true);
+        write_reach(&h.d, &h.rel).await.unwrap();
+        let token = h.named(&h.rel)[0].token;
+        assert_eq!(token_relay_bytes(&h.d, &token), 5_000_000_000);
+        h.d.config().relay_mb_a_day = 200;
+        assert_eq!(token_relay_bytes(&h.d, &token), 200_000_000);
+        h.trusts_bo(false);
+        assert_eq!(token_relay_bytes(&h.d, &token), RELAY_BYTES);
+        h.trusts_bo(true);
+        let g = h.group();
+        say_reach(&h.d, &g, true).await.unwrap();
+        let token = h.named(&g)[0].token;
+        assert_eq!(token_relay_bytes(&h.d, &token), RELAY_BYTES);
+    }
+
     /// D72. Where the list is empty, it was the person's no: a device that
     /// named itself does not add itself there, in a relationship either.
     #[tokio::test(flavor = "multi_thread")]
@@ -2705,8 +3484,8 @@ mod tests {
         ));
         assert_eq!(h.endpoints(&h.rel), ["203.0.113.5:60001"]);
 
-        // In a group of trusted contacts it joins a list that names a host,
-        // and not one that names none.
+        // Not in a group, of trusted contacts too (D166): whoever joins it
+        // later would read the list. A no stays a no.
         let h = Home::new().await;
         let g = h.group();
         say_reach(&h.d, &g, false).await.unwrap();
@@ -2715,7 +3494,7 @@ mod tests {
         assert!(h.named(&g).is_empty(), "it filled in a no");
         let g2 = h.group();
         write_reach(&h.d, &g2).await.unwrap();
-        assert_eq!(h.endpoints(&g2), ["203.0.113.5:60001"], "joining names it");
+        assert!(h.named(&g2).is_empty(), "named in a group unasked");
         // and not where someone is not trusted
         let h = Home::new().await;
         h.trusts_bo(false);
@@ -2725,8 +3504,10 @@ mod tests {
         assert!(h.named(&g).is_empty(), "named among the untrusted");
     }
 
-    /// D72. Where a member stops being trusted, a device that named
-    /// itself gives no new address there: it takes itself out instead.
+    /// D72, D170 #2. Where the contact of a relationship stops being
+    /// trusted, a device that named itself there unasked takes itself out
+    /// at once, and gives no new address: the list left empty, its token
+    /// ends.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_device_that_named_itself_leaves_a_space_no_longer_trusted() {
         let h = Home::new().await;
@@ -2734,15 +3515,18 @@ mod tests {
         write_reach(&h.d, &h.rel).await.unwrap();
         assert_eq!(h.endpoints(&h.rel), ["203.0.113.5:60001"]);
         h.trusts_bo(false);
-        // nothing new: the entry stays, the person's agreement stands
+        // at once, with nothing new to say
         keep_own_entry(&h.d);
-        assert_eq!(h.endpoints(&h.rel), ["203.0.113.5:60001"]);
+        assert!(
+            h.named(&h.rel).is_empty(),
+            "still named to a contact no longer trusted"
+        );
+        assert!(h.active().is_empty(), "a token is left");
         h.router_gives("198.51.100.7:7171");
         assert!(
             h.named(&h.rel).is_empty(),
             "a new address went to the untrusted"
         );
-        assert!(h.active().is_empty(), "a token is left");
     }
 
     /// D72. A new address is written where the device is named, newest
@@ -2883,6 +3667,75 @@ mod tests {
         assert_eq!(h.active(), Vec::<Token>::new());
     }
 
+    /// `hosts.md#delivery-tokens`: refusing someone ends the tokens they
+    /// hold in every space, not only the relationship: a group they are in
+    /// too, at once.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn refusing_ends_the_tokens_of_a_group_they_are_in() {
+        let h = Home::new().await;
+        h.hosts();
+        let g = h.group();
+        write_reach(&h.d, &h.rel).await.unwrap();
+        say_reach(&h.d, &g, true).await.unwrap();
+        let in_group = h.named(&g)[0].token;
+        assert!(h.active().contains(&in_group));
+        h.refuses_bo();
+        assert!(
+            !h.active().contains(&in_group),
+            "the group's token Bo holds still serves"
+        );
+        assert_eq!(h.active(), Vec::<Token>::new());
+    }
+
+    /// D163 (`hosts.md#delivery-tokens`): refusing someone gives a fresh
+    /// token in every space they share with others, named in this host's
+    /// entry there in place of the one they held; in the relationship with
+    /// them it only revokes, since a fresh token there would go straight
+    /// back to them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn refusing_gives_a_fresh_token_where_others_share_the_space() {
+        let h = Home::new().await;
+        h.hosts();
+        // a third person in the group, who is not refused
+        let dir = tempfile::tempdir().unwrap();
+        let (paths, _) = crate::testing::set_up(dir.path());
+        let keys = crate::keys::Keys::load_or_create(&paths.device_key()).unwrap();
+        let cy = crate::core::Core::load(&paths, Arc::new(keys)).unwrap();
+        let cy_id = cy.me().unwrap();
+        let cy_log = cy.identity.as_ref().unwrap().all_entries();
+        h.d.core().ingest_other(cy_id, &cy_log).unwrap();
+        let g = {
+            let shown = [
+                (h.bo.me().unwrap(), "Bo".to_owned()),
+                (cy_id, "Cy".to_owned()),
+            ];
+            h.d.core().create_group("Choir", "Ana", &shown).unwrap()
+        };
+        write_reach(&h.d, &h.rel).await.unwrap();
+        // Cy is no contact: naming the host there is the person's to say
+        say_reach(&h.d, &g, true).await.unwrap();
+        let old = h.named(&g)[0].token;
+        let theirs = h.named(&h.rel)[0].token;
+        h.refuses_bo();
+        keep_own_entry(&h.d);
+        let active = h.active();
+        assert!(!active.contains(&old), "the token Bo holds still serves");
+        assert!(!active.contains(&theirs), "the relationship's still serves");
+        let fresh = h.named(&g);
+        assert_eq!(fresh.len(), 1, "{fresh:?}");
+        assert_ne!(fresh[0].token, old);
+        assert!(
+            active.contains(&fresh[0].token),
+            "no fresh token in the group"
+        );
+        // and none in the relationship with Bo
+        let in_rel = h.named(&h.rel);
+        assert!(
+            in_rel.iter().all(|r| !active.contains(&r.token)),
+            "{in_rel:?}"
+        );
+    }
+
     /// R4. What is left under a token the list names no longer is opened
     /// like anything else: the token is active, so the host took the
     /// envelope and its sender counts it delivered.
@@ -2909,8 +3762,8 @@ mod tests {
         let said = relationship::create_message(conversation, "are you there?");
         let (_, entry) = h.bo.write_entry(&h.rel, vec![said]).unwrap();
         let (epoch, key) = h.bo.envelope_key(&h.rel).unwrap();
-        let envelope = seal(&epoch, &key, &entry[..]);
-        let left = lock(&h.d.mailbox.store).deposit(&old, &envelope, now());
+        let envelope = seal(&epoch, &key, &entry[..], Some(100)).unwrap();
+        let left = lock(&h.d.mailbox.store).deposit(&old, &envelope, h.d.elapsed.now_secs());
         assert!(left.is_ok(), "the host does not take it");
         collect(&h.d).await;
         let texts = || -> Vec<String> {
@@ -2921,7 +3774,7 @@ mod tests {
         };
         assert_eq!(texts(), ["are you there?"]);
         let device = h.d.keys.key();
-        let (waiting, _) = lock(&h.d.mailbox.store).fetch(&device, 0, now());
+        let (waiting, _) = lock(&h.d.mailbox.store).fetch(&device, 0, h.d.elapsed.now_secs());
         assert!(waiting.is_empty(), "it is still held");
     }
 
@@ -3026,7 +3879,8 @@ mod tests {
         let h = Home::new().await;
         h.hosts();
         let g = h.group();
-        write_reach(&h.d, &g).await.unwrap();
+        // named by the person's yes: in a group nothing is unasked (D166)
+        say_reach(&h.d, &g, true).await.unwrap();
         let named = h.named(&g);
         assert_eq!(named.len(), 1);
         revoke(&h.d, &named[0].token);
@@ -3042,7 +3896,7 @@ mod tests {
         let h = Home::new().await;
         h.hosts();
         let g = h.group();
-        write_reach(&h.d, &g).await.unwrap();
+        say_reach(&h.d, &g, true).await.unwrap();
         let was = h.named(&g)[0].token;
         revoke(&h.d, &was);
         keep_own_entry(&h.d);
@@ -3092,6 +3946,85 @@ mod tests {
         let core = h.d.core();
         let sp = core.spaces[&h.rel].space.as_ref().unwrap();
         relationship::presence_of(sp.state(), &h.me)
+    }
+
+    /// D347: a device of Bo's is removed, and knew Ana's presence secret.
+    /// While he names no host and is not in touch she keeps it, or two who
+    /// have only this to find each other by would lose each other. Once he
+    /// can be told she makes a new one, once, and gives it him under a new
+    /// epoch, which the removed device cannot open.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_contacts_removed_device_ends_the_presence_secret_he_was_given() {
+        let mut h = Home::new().await;
+        let words = cardinal_crypto::RecoveryPhrase::parse(&h.bo_words);
+        let root = words.unwrap().root_signing_key();
+        let hears = |h: &Home| {
+            let log = h.bo.identity.as_ref().unwrap().all_entries();
+            h.d.core().ingest_other(h.bo.me().unwrap(), &log).unwrap();
+        };
+        // the phone he will lose, there when the secret is given
+        let phone = cardinal_identity::DeviceKeys::generate();
+        let power = cardinal_identity::Power::Device;
+        let him = h.bo.me().unwrap();
+        {
+            let ident = h.bo.identity.as_mut().unwrap();
+            let ask = phone.request(&him, power).unwrap();
+            let e = ident.log.add_key(&root, &ask, ident.enc.first()).unwrap();
+            ident.record_own(&e).unwrap();
+            h.bo.identity_updated();
+        }
+        hears(&h);
+        crate::presence::keep(&h.d);
+        let first = crate::presence::current(&h.d.core()).unwrap();
+        assert_eq!(given(&h), [first]);
+        let epoch = |h: &Home| {
+            let core = h.d.core();
+            let sp = core.spaces[&h.rel].space.as_ref().unwrap();
+            let v = sp.state().reach_values(&h.me, relationship::PRESENCE);
+            sp.entry(&v[0].entry).unwrap().epoch()
+        };
+        let before = epoch(&h);
+        {
+            let ident = h.bo.identity.as_mut().unwrap();
+            let e = ident.log.remove_lost_key(&root, &phone.key()).unwrap();
+            ident.record_own(&e).unwrap();
+            // with a new encryption key, as every removal has
+            let new = cardinal_crypto::HybridKeyPair::generate();
+            let e = ident.log.set_encryption_key(&root, &new, &ident.enc);
+            ident.record_own(&e.unwrap()).unwrap();
+            ident.enc.insert(0, new);
+            h.bo.identity_updated();
+        }
+        hears(&h);
+        assert!(h.d.core().told_to_a_removed_device(&first));
+        crate::presence::keep(&h.d);
+        assert_eq!(given(&h), [first], "he could not be told");
+        // he names a host
+        let host = Reach {
+            endpoints: at("203.0.113.9:7171"),
+            host: [9; 32],
+            token: [8; 16],
+            extra: Default::default(),
+        };
+        let all: Vec<Vec<u8>> = {
+            let core = h.d.core();
+            let sp = core.spaces[&h.rel].space.as_ref().unwrap();
+            sp.sealed_entries().map(|(_, s)| s.encode()).collect()
+        };
+        h.bo.ingest_space(h.rel, &all).unwrap();
+        let op = relationship::set_reach(&him, &[host]);
+        let (_, sealed) = h.bo.write_entry(&h.rel, vec![op]).unwrap();
+        h.d.core().ingest_space(h.rel, &[sealed]).unwrap();
+        crate::presence::keep(&h.d);
+        let second = crate::presence::current(&h.d.core()).unwrap();
+        assert_ne!(second, first);
+        assert_eq!(given(&h), [second]);
+        assert_ne!(epoch(&h), before, "under an epoch his phone has not");
+        assert!(!h.d.core().told_to_a_removed_device(&second));
+        let n = h.entries(&h.rel);
+        crate::presence::keep(&h.d);
+        assert_eq!(h.entries(&h.rel), n, "once");
+        assert_eq!(crate::presence::current(&h.d.core()), Some(second));
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -3248,12 +4181,13 @@ mod tests {
         let named = h.named(&h.rel);
         assert_eq!(named.len(), 1, "the host did not name itself");
         assert_eq!(named[0].host, h.here);
-        // In a group too, where the person made it among contacts.
+        // Not in a group, made among contacts too (D166): there the
+        // person is asked.
         let g = h.group();
         let empty = relationship::set_reach(&h.me, &[]);
         h.d.write_and_push(&g, vec![empty]).unwrap();
         write_reach(&h.d, &g).await.unwrap();
-        assert_eq!(h.named(&g).len(), 1);
+        assert!(h.named(&g).is_empty(), "named in a group unasked");
     }
 
     /// D75. A host taken out by hand stays out: the account says "not
@@ -3289,7 +4223,8 @@ mod tests {
     }
 
     /// D75. Whoever made a group, with no host to name, leaves the list
-    /// unset, not empty; a host they take up later names itself there.
+    /// unset, not empty; a host they take up later is named there only
+    /// when they say so, as they are asked (D166).
     #[tokio::test(flavor = "multi_thread")]
     async fn a_group_with_no_host_to_name_is_left_unset() {
         let h = Home::new().await;
@@ -3304,6 +4239,9 @@ mod tests {
         assert!(!h.d.core().reach_is_set(&g, &h.me));
         h.hosts();
         write_reach(&h.d, &g).await.unwrap();
+        assert!(h.named(&g).is_empty(), "named in a group unasked");
+        assert!(h.d.core().telling(&g).ask());
+        say_reach(&h.d, &g, true).await.unwrap();
         assert_eq!(h.named(&g).len(), 1);
     }
 

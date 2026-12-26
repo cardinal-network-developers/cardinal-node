@@ -1,4 +1,4 @@
-//! Packet formats (`link.md#packets`): sizes, offsets, `mac1` and `mac2`.
+//! Packet formats (`link.md#packets`): sizes, offsets and `mac1`.
 //! Integers are little-endian. Type 3, the cookie reply, is retired
 //! (D103): one is dropped as any packet of a type nobody defined.
 
@@ -9,21 +9,18 @@ pub const MAX_DATAGRAM: usize = 1232;
 /// Initiation packet length.
 pub const INITIATION_LEN: usize = 1216;
 /// Response packet length.
-pub const RESPONSE_LEN: usize = 1180;
+pub const RESPONSE_LEN: usize = 1164;
 /// Header of a data packet, authenticated as associated data.
 pub const DATA_HEADER_LEN: usize = 16;
 /// AEAD tag length.
 pub const TAG_LEN: usize = 16;
 /// Smallest data packet: a header and an empty ciphertext.
 pub const DATA_MIN_LEN: usize = DATA_HEADER_LEN + TAG_LEN;
-/// Largest ordinary data packet (`link.md`: data is 32–1200 bytes).
-pub const DATA_MAX_LEN: usize = 1200;
-/// Largest data packet this implementation sends: only a packet carrying
-/// nothing but a `rekey` frame exceeds [`DATA_MAX_LEN`], because an
-/// ML-KEM-768 public key does not fit in 1200 bytes. 1224 bytes plus the
-/// 8-byte relay header is exactly [`MAX_DATAGRAM`]. See DEVIATIONS.md.
-pub const DATA_MAX_LEN_REKEY: usize = MAX_DATAGRAM - RELAY_HEADER_LEN;
-/// Largest plaintext of an ordinary data packet.
+/// Largest data packet (`link.md#packets`, D135): every packet that is not
+/// itself relayed is at most 1224 bytes, so that with the 8-byte relay
+/// header it is exactly [`MAX_DATAGRAM`].
+pub const DATA_MAX_LEN: usize = MAX_DATAGRAM - RELAY_HEADER_LEN;
+/// Largest plaintext of a data packet.
 pub const MAX_PLAINTEXT: usize = DATA_MAX_LEN - DATA_MIN_LEN;
 /// Relay header length (`hosts.md#relay`).
 pub const RELAY_HEADER_LEN: usize = 8;
@@ -59,10 +56,11 @@ pub mod init {
     pub const KEM_CT: usize = 48;
     /// Encrypted static key.
     pub const STATIC: usize = 1136;
+    /// Encrypted empty payload: the proof that the initiator holds the
+    /// static key it names (D336).
+    pub const PROOF: usize = 1184;
     /// mac1.
-    pub const MAC1: usize = 1184;
-    /// mac2.
-    pub const MAC2: usize = 1200;
+    pub const MAC1: usize = 1200;
 }
 
 /// Field offsets of a response.
@@ -79,8 +77,6 @@ pub mod resp {
     pub const EMPTY: usize = 1132;
     /// mac1.
     pub const MAC1: usize = 1148;
-    /// mac2.
-    pub const MAC2: usize = 1164;
 }
 
 /// Reads a little-endian u32.
@@ -93,10 +89,18 @@ pub fn read_u64(b: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(b[at..at + 8].try_into().expect("8 bytes"))
 }
 
-/// `m1 = H("cardinal 1 mac1" || static)`, the mac1 key of the packet's
+/// The label of the mac1 key.
+pub const MAC1_LABEL: &[u8] = b"cardinal 2 mac1";
+
+/// `m1 = H("cardinal 2 mac1" || static)`, the mac1 key of the packet's
 /// receiver.
 pub fn mac1_key(receiver_static: &[u8; 32]) -> [u8; 32] {
-    hash_parts(&[b"cardinal 1 mac1", receiver_static])
+    mac1_key_under(MAC1_LABEL, receiver_static)
+}
+
+/// `H(label || static)`: [`mac1_key`] under another line's label.
+pub(crate) fn mac1_key_under(label: &[u8], receiver_static: &[u8; 32]) -> [u8; 32] {
+    hash_parts(&[label, receiver_static])
 }
 
 /// `first16(BLAKE3.keyed_hash(m1, bytes))`.
@@ -104,26 +108,16 @@ pub fn mac1(key: &[u8; 32], bytes: &[u8]) -> [u8; 16] {
     keyed_hash(key, bytes)[..16].try_into().expect("16 bytes")
 }
 
-/// Fills in mac1 and mac2 of a handshake packet whose mac1 starts at
-/// `mac1_at` (mac2 follows it and ends the packet). mac2 is 16 zero bytes
-/// (`link.md#silence`): it was for cookie replies, which are not used.
-pub fn seal_macs(packet: &mut [u8], mac1_at: usize, m1: &[u8; 32]) {
+/// Fills in mac1 of a handshake packet, which starts at `mac1_at`.
+pub fn seal_mac1(packet: &mut [u8], mac1_at: usize, m1: &[u8; 32]) {
     let m = mac1(m1, &packet[..mac1_at]);
     packet[mac1_at..mac1_at + 16].copy_from_slice(&m);
-    packet[mac1_at + 16..mac1_at + 32].fill(0);
 }
 
 /// Checks mac1 of a handshake packet.
 pub fn check_mac1(packet: &[u8], mac1_at: usize, m1: &[u8; 32]) -> bool {
     let m = mac1(m1, &packet[..mac1_at]);
     ct_eq(&m, &packet[mac1_at..mac1_at + 16])
-}
-
-/// Whether mac2 of a handshake packet whose mac1 starts at `mac1_at` is
-/// 16 zero bytes, as it must be: a packet with anything else there is
-/// dropped (`link.md#silence`).
-pub fn mac2_is_zero(packet: &[u8], mac1_at: usize) -> bool {
-    packet[mac1_at + 16..mac1_at + 32].iter().all(|&b| b == 0)
 }
 
 /// The relay header `5, 0, 0, 0, channel (u32)`.
@@ -166,12 +160,15 @@ mod tests {
 
     #[test]
     fn layout_sums() {
-        assert_eq!(init::MAC2 + 16, INITIATION_LEN);
-        assert_eq!(init::STATIC + 48, init::MAC1);
+        assert_eq!(init::MAC1 + 16, INITIATION_LEN);
+        assert_eq!(init::PROOF + TAG_LEN, init::MAC1);
+        assert_eq!(init::STATIC + 48, init::PROOF);
         assert_eq!(init::KEM_CT + 1088, init::STATIC);
-        assert_eq!(resp::MAC2 + 16, RESPONSE_LEN);
+        assert_eq!(resp::MAC1 + 16, RESPONSE_LEN);
+        assert_eq!(resp::EMPTY + TAG_LEN, resp::MAC1);
         assert_eq!(resp::KEM_CT + 1088, resp::EMPTY);
-        const { assert!(DATA_MAX_LEN_REKEY + RELAY_HEADER_LEN <= MAX_DATAGRAM) };
+        const { assert!(DATA_MAX_LEN + RELAY_HEADER_LEN == MAX_DATAGRAM) };
+        assert_eq!(DATA_MAX_LEN, 1224);
         const { assert!(INITIATION_LEN + RELAY_HEADER_LEN <= MAX_DATAGRAM) };
     }
 
@@ -179,12 +176,8 @@ mod tests {
     fn macs() {
         let mut p = vec![1u8; INITIATION_LEN];
         let k = mac1_key(&[5u8; 32]);
-        seal_macs(&mut p, init::MAC1, &k);
+        seal_mac1(&mut p, init::MAC1, &k);
         assert!(check_mac1(&p, init::MAC1, &k));
-        assert_eq!(&p[init::MAC2..], &[0u8; 16]);
-        assert!(mac2_is_zero(&p, init::MAC1));
-        p[init::MAC2 + 15] = 1;
-        assert!(!mac2_is_zero(&p, init::MAC1));
         p[3] ^= 1;
         assert!(!check_mac1(&p, init::MAC1, &k));
     }

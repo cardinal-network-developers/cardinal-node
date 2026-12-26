@@ -11,18 +11,19 @@ devices, one synced folder).
 
 | What | Where |
 |---|---|
-| data (keys, logs, chunks) | `$CARDINAL_HOME`, else `$CARDINAL_DATA_DIR` (set by the systemd unit), else `$XDG_DATA_HOME/cardinal`, else `~/.local/share/cardinal` |
-| settings | `config.toml`, table `[daemon]`, in `$CARDINAL_HOME`, else `$CARDINAL_CONFIG_DIR`, else `$XDG_CONFIG_HOME/cardinal`, else `~/.config/cardinal`. `[update]` belongs to `cardinal-update`; saving keeps the other tables and their comments |
-| control socket | `$CARDINAL_SOCKET`, else `$XDG_RUNTIME_DIR/cardinal.sock` (or `cardinal-<dir>-<hash>.sock` when `CARDINAL_HOME` is set, so two devices can run on one machine), else `<data>/control.sock`; mode 0600 |
-| mount | `~/Cardinal` by default (`[daemon] mount`; `""` for none, which `cardinal unmount` saves). Without a usable `/dev/fuse` (containers) the daemon says so once and syncs without a mount |
+| data (keys, logs, chunks) | `$CARDINAL2_HOME`, else `$CARDINAL2_DATA_DIR` (set by the systemd unit), else `$XDG_DATA_HOME/cardinal`, else `~/.local/share/cardinal` |
+| settings | `config.toml`, table `[daemon]`, in `$CARDINAL2_HOME`, else `$CARDINAL2_CONFIG_DIR`, else `$XDG_CONFIG_HOME/cardinal`, else `~/.config/cardinal`. `[update]` belongs to `cardinal-update`; saving keeps the other tables and their comments |
+| control socket | `$CARDINAL2_SOCKET`, else `$XDG_RUNTIME_DIR/cardinal.sock` (or `cardinal-<dir>-<hash>.sock` when `CARDINAL2_HOME` is set, so two devices can run on one machine), else `<data>/control.sock`; mode 0600, and on Linux a connection of another login, root too, is told so and ended, on every local socket |
+| what the app says of its interfaces | the file `$CARDINAL2_INTERFACE_KINDS` names, where it is set (the Android app): a line `cellular NAME` for each interface of a mobile carrier's network, `vpn NAME` for each VPN's, rewritten as networks change and read whenever this device's addresses are judged, its word taken over the name rules (`addresses.rs`, D316). None set, or the file not there yet: the names decide |
+| mount | `~/Cardinal Dev` by default (0.1.x's is `~/Cardinal`) (`[daemon] mount`; `""` for none, which `cardinal unmount` saves). Without a usable `/dev/fuse` (containers) the daemon says so once and syncs without a mount |
 
 In the data directory:
 
 - `format` — which format the store is: one decimal number and a newline,
-  `2` for this version (`format.rs`). It is written when a store is made
+  `3` for this version (`format.rs`). It is written when a store is made
   (`init`, pairing in, restoring), before anything else. A directory that
   holds an identity, a space or an object and has no marker is format 1,
-  what 0.1.13 and earlier wrote. The daemon, and `init`, refuse a store of
+  what 0.1.12 and earlier wrote; format 2 is what 0.1.13 to 0.1.31 wrote. The daemon, and `init`, refuse a store of
   another format before reading or writing anything in it, and every
   command then says so instead of only that no daemon is running.
   `cardinal clear` (`clear.rs`) removes what the node wrote here, whatever
@@ -35,8 +36,11 @@ In the data directory:
   (`api::PROGRAM`), and nothing after it. `cardinal store` writes the same
   record, or to a terminal its text rendering.
 - `device.key` — the Ed25519 signing seed and the hybrid link key, JSON
-  hex, **mode 0600**. Keeping them in the desktop keyring (Secret Service)
-  or a TPM is future work.
+  hex, **mode 0600**, under the device's key where it has one (see
+  "Secrets at rest").
+- `secrets` — where the device's key is, when its secrets are kept under
+  one: one line, `secret-service <id>`, `dpapi <hex>` or `stdin`. No
+  secret.
 - `identity.log` — the identity entries, an append-only file of
   length-prefixed records (`applog.rs`; a torn tail is cut on open).
 - `spaces/<space id>/entries.log` — each space's sealed entries, likewise.
@@ -47,10 +51,15 @@ In the data directory:
   encryption key (its fingerprint), and whom it knew to be frozen. The
   next write starts a new epoch when one of those has changed since
   (`spaces.md#when-to-rotate`).
+- `freezes.json` — for each identity this device has learned is frozen,
+  the members of each space it held them in when it learned of it: whom
+  that member adds afterwards is given no new epoch (D146, amended).
 - `blobs/` — `FsStore` (chunks and indexes), `Fsync::Deferred`.
 - `staging/` — files being written through the mount, before they are
   encoded as blobs. Large files are never held in memory: writes go to
   the staging file, reads come from it or stream from the blob store.
+  Beside each, `<name>.place` says where it belongs, for a start after a
+  crash. `fetch-*` are contents being downloaded to be changed.
 - `link.json` — the link's initiation counter (restored with a margin of
   1024) and confirmed counters per peer, saved every 30 s and on every new
   session (`Endpoint::{last_counter, set_confirmed_counter, ...}`).
@@ -62,6 +71,70 @@ The recovery phrase is never stored: `cardinal init` shows it once and asks
 for two of the words back (unless `--yes`). The identity encryption key is
 not stored either: it is opened from the wrap in the identity log with the
 device's link key on every start.
+
+## Secrets at rest
+
+`secrets.rs`, D147 (`crypto.md#secrets-at-rest`). The files that hold a
+secret are `device.key`, `recovering.json` (the new recovery words of a
+recovery through guardians under way), and each space's `light.bin` and
+`initial-state.bin` (a state in the clear, with the discovery and presence
+secrets and the keys of blob references in it), in the data directory and
+in the stores of the recovery helper and guardian personas inside it.
+Epoch keys and the identity encryption key are only ever wrapped on disk.
+
+At start the service keeps all of them under one random key of the
+device, kept by the platform:
+
+| Where | The key is kept | When it cannot be |
+|---|---|---|
+| Linux | in the Secret Service of the desktop session (GNOME Keyring, KWallet, KeePassXC), over D-Bus with zbus; nothing prompts | no session bus, no Secret Service, or the keyring locked, as for a service started at boot: owner-only files |
+| Windows | wrapped by DPAPI for this user, in `secrets` | — |
+| Android | by the app, from the Android Keystore, given on standard input (`CARDINAL2_SECRETS=stdin`: 64 hex digits and a newline, within 30 s) | the app gives none: owner-only files |
+| elsewhere | — | owner-only files |
+
+A file under the key is `cardinal secret\x01`, a 24-byte nonce, and its
+XChaCha20-Poly1305 ciphertext, bound to its file name. `CARDINAL2_SECRETS`
+(`platform`, `files`, `stdin`), else `secrets` in `[daemon]` (`platform`
+by default), chooses; files chosen are files, and a store under a key goes
+back to them. Kept as files, for whatever reason, `status` says why under
+`secrets`, and whether the disk the data directory is on appears to be
+encrypted (dm-crypt under its mount, through LVM and other stacked
+devices, or eCryptfs; otherwise `not encrypted`, or `unknown` off a block
+device), and `cardinal status` prints it. A store kept as files is moved
+under a key at the first start where the platform keeps one, file by file
+(a move cut short goes on at the next start). A store under a key whose
+key is missing or wrong does not start, and says why; one whose keyring
+does not answer yet waits for it, every 5 s.
+
+A device set to start before anyone signs in keeps owner-only files, as
+D147 (amended again 2026-12-09) asks, until a key its platform opens
+without a person, such as a TPM's, is built: a keyring stays locked for a
+service started at boot, so after a power cut it could not start until
+someone signed in. It is known by `starts_at_boot = true` in `[daemon]`,
+never by whether it helps others now (plugged in, unmetered): a laptop on
+its charger still travels. `cardinal install` sets it when the user
+service it installs starts at boot, which is when the user lingers
+(`loginctl enable-linger`); and the installed service, told to start at
+boot, has its login linger, so that it does, and goes on at logout
+(`stays.rs`, D376). It asks `loginctl` with `--no-ask-password`, notes in
+`turned_lingering_on` that it was off before, and undoes only that. Refused,
+nothing is changed. Cleared while the login goes on lingering for something
+else, `off_though_lingering` keeps `cardinal2 install` from setting it again.
+`status` says `stops_at_logout` where this device is a
+host or set to start at boot and its login does not linger, looked at once a
+minute on such a device and on no other. A service run any other way, by
+hand or as a system unit, touches no login. `CARDINAL2_LOGINCTL` names a
+program to ask in place of `loginctl`, for tests: it also takes the service
+for the installed one. The person sets or clears it with `cardinal
+starts-at-boot on|off` (request `starts-at-boot`, `on`), and that moves a
+store under a key back to files at once, with the key the service holds.
+`status` says why, `starts at boot`. Cleared, they move under a key at
+once where a store answers, and otherwise at the next start that finds one.
+A key the app gives on standard input is kept either way. Set by hand in
+`config.toml` while the service is under a key, the next start moves them
+out, and waits for the keyring once to do it.
+Tests set `CARDINAL2_SECRETS=files`, or a store in memory, and never ask the
+machine's keyring.
 
 ## Processes and threads
 
@@ -196,10 +269,10 @@ D-Bus (`bluez.rs`, through zbus) and the kernel's L2CAP sockets, used
 only with the controller's privacy on (`Privacy = device` under
 `[General]` in `/etc/bluetooth/main.conf`, then restart bluetoothd):
 without it the computer would send its fixed address. On
-Android the app drives it, over the socket `CARDINAL_BLE_BRIDGE` names
+Android the app drives it, over the socket `CARDINAL2_BLE_BRIDGE` names
 (`contact/src/ble/bridge.rs`, in records declared with the interface's;
 an app of another version is refused, saying so); tests set
-`CARDINAL_TEST_BLE_ETHER` to a directory where simulated radios meet.
+`CARDINAL2_TEST_BLE_ETHER` to a directory where simulated radios meet.
 
 ## The mount
 
@@ -221,10 +294,16 @@ committed. Each inode maps to a space node once created there.
   writes its content, so editors' atomic saves (write temp, rename over)
   are edits of the file, with history and conflict detection, not a
   delete and a create.
-- Deleting a conflict copy settles the conflict on the main version;
-  renaming a conflict copy onto the file's name keeps that version;
-  editing the main file settles too. Conflict copies are read-only;
-  moving one elsewhere returns `EXDEV`, so `mv` copies it.
+- Of a file in conflict (D383), each version is a file of its own: saving,
+  deleting, renaming or moving one leaves the others as they are, and the
+  last one left has the file's name. A save of the file goes to the main
+  version, also where a program saves by moving the old file aside and
+  putting a new one in its place. Renaming a copy onto the file's name puts
+  its version in the place of the one there. A copy moved to another space,
+  or to a name that stays on this device, returns `EXDEV`, so `mv` copies it.
+  Which versions a file has is told from its history
+  (`cardinal-space`, `versions.rs`), since what a save leaves is written
+  again beside it.
 - Changes from other devices are applied when they arrive; local
   uncommitted changes win over them in the view. A local edit or delete
   is written as concurrent with any change to the same file (or beneath
@@ -276,7 +355,7 @@ Copies: 3 — this device, saint-joseph, nuc (files older than an hour, spot-che
   counts, with the time it was last checked. Results are kept in
   `copies.json`: after a restart nothing is shown as unchecked that was
   checked before.
-- `CARDINAL_TEST_CHECK_INTERVAL_MS` and `CARDINAL_TEST_CHECK_MIN_AGE_MS`
+- `CARDINAL2_TEST_CHECK_INTERVAL_MS` and `CARDINAL2_TEST_CHECK_MIN_AGE_MS`
   shorten the interval and the age (tests).
 
 ## Paths kept on this device
@@ -332,7 +411,7 @@ Copies: 3 — this device, saint-joseph, nuc (files older than an hour, spot-che
   deleted, least recently used first, beyond `on_demand_budget` (2 GiB).
 - **Forever** is history retention: the placement says so, for the other
   devices.
-- `CARDINAL_TEST_FREE_INTERVAL_MS` and `CARDINAL_TEST_FREE_MIN_AGE_MS`
+- `CARDINAL2_TEST_FREE_INTERVAL_MS` and `CARDINAL2_TEST_FREE_MIN_AGE_MS`
   shorten the hour and the age (tests).
 
 ## Speed test
@@ -347,7 +426,7 @@ person's own devices, one test at a time, for a length the serving
 device sets (it resets a test that runs over), and at most two minutes
 of tests in any ten. A device without it (0.1.3 and earlier) resets the
 stream, which `cardinal speedtest` reports as an older version.
-`CARDINAL_TEST_SPEEDTEST_MS` shortens each phase (tests).
+`CARDINAL2_TEST_SPEEDTEST_MS` shortens each phase (tests).
 
 The result is what Cardinal can move, which is often less than the
 network can: the link encrypts every packet of about 1,150 bytes on its
@@ -393,6 +472,7 @@ never a name or the start of an id, which only text names. Inside, such a
 ref is held as NUL and the hex (`api::EXACT`, `api::reference`), and text
 that begins with NUL is malformed.
 Requests: `status`, `devices`, `remove-device`,
+`starts-at-boot` (`on`; answers `on` and `secrets`),
 `recovery-check` (`words`; changes nothing), `free-space` (`dry_run`; or
 `unnamed`, with `delete`),
 `keep-old` (`keep`), `peer-add/remove/list`,
@@ -433,7 +513,11 @@ marker, keeps the position privately in the account instead and answers
 `unread` counts from both), `conversations` and `contacts` (each person
 with `nearby`: a direct session with one of their devices on the local
 network, never from a tag; and in `conversations` `reach`: `{shared,
-waiting, said_no, named}`, `named` by the device names `no-host` takes),
+waiting, said_no, named}`, `named` by the device names `no-host` takes;
+`contacts` with `seen` lists after them everyone else this device has
+seen, each `not_contact`, with `seen_in`, the groups they are in,
+`introduced`, who introduced them and through which group, and `heard`,
+the names they gave themselves, D148; `names` answers of each),
 `speedtest` (one device, by
 name or key), `reload` (after `init` while the daemon runs), `flush`
 (commit now), `stop`. `status` includes `identity` (its first 16 hex digits, to show) and `identity_id` (all 64), and `copies`: per device meant to
@@ -600,11 +684,20 @@ to}]}`, who moved the group here, when by their clock, when this device
 first held it, and what that changed; null otherwise), `did_not_stand`
 (successors this person's devices made that another took the place of,
 by id: they do again what each was for) and `did_not_stand_changes`
-(the same, each `{group, taken_out, roles}`, as `moved` says them). `group-members` lists whoever was taken out too, by
+(the same, each `{group, taken_out, roles}`, as `moved` says them, with
+`lost` and `waits` where a lost device made it and it waits for the
+person's review). `group-members` lists whoever was taken out too, by
 the name the others saw, with `taken_out` true, `role` `taken out` and
 `left` false (they did not leave);
 what they wrote before shows them by that name. A reader's `say`,
 `edit-message`, `delete-message` and `react` in a group fail, saying so.
+
+In a group this person owns, `delete-message` of a message somebody else
+wrote takes it down for everyone, with the copies of its files in the
+group's folder, and `delete-message` with `back` true puts it back. A
+message taken down is listed where it stood with `taken_down` true, whose
+it was, and none of its text, attachments or reactions. Its writer cannot
+put it back, and nobody but the owner can take one down.
 
 A device posts again, in the group that stands, what it wrote that the
 new group did not carry: a message written before it heard. It does so
@@ -645,7 +738,7 @@ guards against accident, not against a program running as the person
 ## Logs
 
 `tracing` to stderr; under systemd (journald) without timestamps or
-colours. `CARDINAL_LOG` or `RUST_LOG` sets the filter (`info` by default;
+colours. `CARDINAL2_LOG` or `RUST_LOG` sets the filter (`info` by default;
 `cardinald=debug` for sync details). `cardinal log` runs
 `journalctl --user -u cardinal`.
 

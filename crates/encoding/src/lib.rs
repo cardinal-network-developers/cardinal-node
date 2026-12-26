@@ -33,11 +33,23 @@ pub use codec::{check_record, decode, decode_prefix, validate, Cursor, Head, Maj
 pub use error::{DecodeError, Error, SchemaError};
 pub use kind::Kind;
 pub use signed::{
-    object_id, signing_message, ObjectSignature, SignedObject, SIGNATURE_DOMAIN,
-    SIGNING_MESSAGE_LEN,
+    object_id, object_id_of, signing_message, ObjectSignature, OtherSignature, SignedObject,
+    SIGNATURE_DOMAIN, SIGNING_MESSAGE_LEN,
 };
 pub use value::{Int, Record, Value};
 pub use varint::{read_varint, varint, write_varint};
+
+/// The most bytes of UTF-8 a name that travels holds: a name someone
+/// suggests for themselves, wherever it goes, a device's name, and a name
+/// an introducer or an admin gives (`identity.md#display-names`, D181). A
+/// longer one is malformed, never cut short. Petnames, which never travel,
+/// have no bound.
+pub const MAX_NAME_BYTES: usize = 256;
+
+/// Whether `name` is a name that may travel: at most [`MAX_NAME_BYTES`].
+pub fn name_fits(name: &str) -> bool {
+    name.len() <= MAX_NAME_BYTES
+}
 
 /// A stored object: its original bytes together with the decoded record.
 ///

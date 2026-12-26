@@ -540,17 +540,18 @@ impl ObjectStore for FsStore {
         }
         let path = self.path_of(id);
         match fs::symlink_metadata(&path) {
-            Ok(m) if m.len() == bytes.len() as u64 => {
+            Ok(_) if fs::read(&path).is_ok_and(|held| held == bytes) => {
                 // Stored again (identical content): as new as if just stored,
                 // so freeing old versions does not take it from under a
-                // commit that names it. Damage of the same length is found
-                // when the chunk is read, which checks it against its id.
+                // commit that names it.
                 let _ = self.touch(id);
                 return Ok(false);
             }
             Ok(m) => {
                 // Cut short, as a power cut under an older version could
-                // leave it: replaced, never reused.
+                // leave it, or damaged since: replaced, never reused. (It is
+                // read to know that: whoever stores a piece again relies on
+                // it from here on, and may be the only one who still can.)
                 self.replace(&path, bytes)?;
                 self.bytes.fetch_add(bytes.len() as u64, Ordering::Relaxed);
                 self.bytes.fetch_sub(m.len(), Ordering::Relaxed);
@@ -848,11 +849,19 @@ pub(crate) mod tests {
                 fs::write(&path, &a[..100]).unwrap();
             }
             let s = FsStore::open(&dir, policy).unwrap();
-            assert!(!s.put(&id, &a).unwrap(), "it was counted already");
-            s.sync().unwrap();
-            assert_eq!(s.get(&id).unwrap().unwrap(), a, "{policy:?}");
-            assert_eq!(fs::read(s.path_of(&id)).unwrap(), a);
-            assert_eq!(s.usage().bytes, 5000);
+            let whole = || {
+                assert!(!s.put(&id, &a).unwrap(), "it was counted already");
+                s.sync().unwrap();
+                assert_eq!(s.get(&id).unwrap().unwrap(), a, "{policy:?}");
+                assert_eq!(fs::read(s.path_of(&id)).unwrap(), a);
+                assert_eq!(s.usage().bytes, 5000);
+            };
+            whole();
+            // or changed on the disk, as long as it was
+            let mut bad = a.clone();
+            bad[4000] = 0;
+            fs::write(s.path_of(&id), &bad).unwrap();
+            whole();
             fs::remove_dir_all(&dir).unwrap();
         }
     }

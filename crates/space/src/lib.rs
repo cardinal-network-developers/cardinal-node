@@ -14,18 +14,25 @@
 
 pub mod account;
 pub mod application;
+pub mod card;
+pub mod copy;
 pub mod entry;
 pub mod epoch;
 mod error;
 pub mod files;
 pub mod grant;
 pub mod group;
+pub mod journal;
 pub mod light;
+pub mod looks;
+pub mod picture;
 pub mod relationship;
+pub mod shared;
 pub mod space;
 pub mod state;
 pub mod succession;
 pub mod validity;
+mod versions;
 
 pub use entry::{
     NodeId, NodeKind, Profile, SealedEntry, SpaceEntry, SpaceEntryBuilder, SpaceId, SpaceOp,
@@ -34,6 +41,6 @@ pub use entry::{
 pub use epoch::{EpochId, EpochKey, Keyring};
 pub use error::Error;
 pub use files::Files;
-pub use space::{Checked, LightParts, LightStatus, Space, Stale};
+pub use space::{Checked, LightParts, LightStatus, Space, Stale, Successor};
 pub use state::{reach_node_id, Arrived, Node, State, ROOT};
 pub use validity::{Judge, Member, Validity};

@@ -16,7 +16,8 @@ spaces as far as a group's succession goes. What still differs:
 - **No migration.** The formats changed and nothing converts what was
   written before: an id now covers who signed, a genesis names its own
   author with `add_member`, an entry no longer names a membership, and op
-  4 is `leave`. Nothing 0.1.13 or earlier wrote is valid here. Such a data
+  4 is `leave`. Nothing 0.1.12 or earlier wrote is valid here (nor, since
+  the fresh start, anything 0.1.31 or earlier wrote). Such a data
   directory is refused whole and left as it is, and has to be set up
   again ([The store's format](#daemon-mount-and-cli-cardinald-cardinal),
   `docs/install.md`, "Upgrading").
@@ -25,27 +26,166 @@ spaces as far as a group's succession goes. What still differs:
   their person's work it did not carry, and move to the successor that
   stands when two
   conflict ([Succession](#succession-specspacesmdsuccession), below,
-  which says what is still missing: above all, nothing keeps a
-  succession made by a device that is then removed, and a relationship
-  is never succeeded).
-- **A member who can no longer be trusted.** A frozen identity's entries are
-  judged like anyone's, devices open no session with it, it is left out of
-  the next epoch this device starts, and this device starts one rather
+  which says what is still missing). A fresh start (`group-start-fresh`,
+  D294), a group handed on to a member who agrees (`group-hand-on`,
+  `group-take-on`, D293), and what of a removed device's work a
+  successor carried (`remove-device` 6, D295) are written since node
+  round 1217f ([After a loss](#after-a-loss-d241d247-d252), near its
+  end). A relationship is never
+  succeeded, as D106 has it; it moves to a stronger suite by a new
+  genesis instead (D188, `contact-move`).
+- **A member who can no longer be trusted.** A frozen identity's entries
+  citing a head past its cut are held (D146; [Spaces](#spaces-specspacesmd),
+  "An ambiguous author"), devices open no session with it, it is left out
+  of the next epoch this device starts, and this device starts one rather
   than write under an epoch the frozen member began, or one that reached
-  it before it learned of the freeze. But a new epoch is still wrapped for
-  whoever a frozen admin added, heard of before the freeze or not, nothing
-  offers the owner a succession without it (`group-remove` writes one when
-  asked), and nothing shows the members it added.
-- **A conversation shows its messages in log order.** `profiles.md` now has
-  a device show messages in the order they became valid on it, so that one
-  written with old parents appears when it arrives and not among what was
-  already read. `relationship::messages` still sorts by log order.
+  it before it learned of the freeze. The owner is told, in `status`, to
+  succeed each space they own without it (`succeed_without`), but nothing
+  writes the succession by itself (`group-remove` writes one when asked).
+  A new epoch is wrapped for no one a frozen member added whom this
+  device did not hold as a member when it learned of the freeze (D146,
+  amended; `Core::withheld`): it notes, when it first finds an identity
+  frozen, the members of each space it holds them in (`freezes.json`),
+  and `refresh` names those it leaves out so. **Readings:** an addition
+  counts for someone where any valid `add_member` of theirs does, so one
+  also added by a member not frozen is wrapped for; whom a genesis names
+  is never withheld; a space first held after the freeze was learned held
+  no one then, so everyone the frozen member added there is withheld; a
+  device that already knew of a freeze when it first ran this version
+  notes what it holds then. A member's notice that they are locked out
+  offers no yes where they are withheld, as for one frozen or contested.
+  `groups` gives each group's frozen members
+  who have not left (`frozen`), with whom each added and whether they own
+  it, to every member, the owner included.
+  A frozen identity has no current encryption key (D154; the vendored
+  `current_key` needs `not frozen`), so nothing is sealed to it: making a
+  group or a relationship with them, `group-add` and an application's
+  share are refused, by this person's name for them ("Ben can no longer
+  be trusted: ... Nothing can be sealed to them"; `Core::encryption_key_of`).
+  **Reading:** a succession carries no one this device knows to be frozen,
+  whoever the owner names (`group-remove` of someone else, a lowered role,
+  a recovery's undoing): they are among its `left_out`, as the owner
+  succeeding without them (`nothing_is_sealed_to_a_frozen_identity`).
+  Before, the successor was sealed to the frozen member's latest key.
+  D154 amended: while this person's own identity is frozen (by its own
+  log), their devices make no new space (a group, a relationship, an
+  application's space, a successor: `Core::no_new_space_while_frozen`)
+  and start no new epoch (`rotation_due` is false; a locked-out member's
+  rotate is refused). What they have stays readable, and the frozen
+  sentence of `writes_wait` says so
+  (`a_frozen_person_makes_no_new_space_and_starts_no_new_epoch`).
+- **The order a conversation was shown in** (`profiles.md#relationship`,
+  D53). A device shows messages in the order they became valid on it, and
+  what became valid together in log order. The order is kept for spaces of
+  the relationship and group profiles only, as the entry ids in turn in
+  `shown.bin` beside the space's entries, appended as they come and not
+  synced on each append: what a crash loses of its end becomes valid again
+  together, in log order, as on a first sync. An entry a light holder holds
+  back takes its place when it is applied. A message with no place (none
+  should be left) comes last, in log order.
 
 The specification then answered what building this found (decisions D59 to
 D61, and the commits beside them): what an id covers, a reach node that is
 never created, and when to rotate. This implementation follows those
 answers now, and the readings it had to choose in doing so are recorded
 below, each under its section.
+
+## The fresh start (D116 to D128, branch `fresh-start`)
+
+`../core` branch `freeze` holds the author's base-1 freeze decisions, D114
+to D129. This branch builds the parts the outside review of the
+post-quantum suite cannot change, and does not ship. Each decision is in
+its section below:
+
+- **D116, every genesis names the zero base**, a space's as well as an
+  identity's ([Spaces](#spaces-specspacesmd)).
+- **D118, a genesis of a base this software does not know is held
+  unjudged**, whatever its signature records hold ([Encoding](#encoding-specencodingmd)).
+- **D119, guardian kinds 12 to 17** ([Guardians](#guardians-specidentitymdrecovery-personas-spechostsmdrestore)).
+- **D121, account kinds 8 and 9** are not written (12 is, since D164)
+  ([Other people](#other-people-speccontactmd-specprofilesmdrelationship)).
+- **D124, bundles cut** ([Sync](#sync-specsyncmd)).
+- **D125, an invitation is used once**
+  ([Accepting an invitation](#accepting-an-invitation-contactmdaccepting)).
+- **D126, the proof of possession names the suite, and a hybrid key holds
+  two keys** ([Cryptography](#cryptography-speccryptomd)). The texts that
+  go into `derive()` already began `"cardinal 1 "`, and a seal's context
+  names the suite through `derive("seal", ...)`, as `crypto.md#derivations`
+  says: neither changed (`proposals/fresh-start-notes.md`, question 3).
+- **D128, four readings**, all held already; the registry of core kinds
+  now names 14 and says 15 to 63 are never used.
+- **D136, a space names its suite, and a device lists its space keys**
+  (branch `base-suite`). Every space genesis written here names space
+  suite 1 by its draft name, `BLAKE3("cardinal draft space suite: 1")`,
+  in protocol record field 3; one of this base without field 3, or with
+  one that is not 32 bytes, is malformed
+  (`a_genesis_with_no_space_suite_is_malformed`); one naming any other
+  suite is held unjudged as one of an unknown base is, opened as far as
+  the envelope, with the same words
+  (`a_genesis_of_an_unknown_suite_is_held_whatever_its_signatures_hold`,
+  `a_successor_of_a_suite_this_software_does_not_read_is_not_followed`).
+  `add_space_key`, identity op 11, is read and judged as
+  `identity.md#space-keys` says (`add_space_key_is_read_and_judged`), and
+  every listing is kept in the evaluated state with the space key each key
+  has at each head (`space_keys_are_kept_one_for_each_suite`). This
+  software reads space suites 1 and 2 (round 1214a): each device lists a
+  space key of both, each alone in its entry, at creation, after pairing,
+  at restore, on a recovery and at each start where its log lacks one
+  (D187, `Daemon::list_own_space_key`). Its suite 2 key is ML-DSA-44 whose
+  seed is derived from its suite 1 key's Ed25519 seed
+  (`suites::space_2_key_of`), an implementation's choice: nothing new is
+  stored, and whoever breaks Ed25519 learns the scalar, not the seed. A
+  space entry, of either suite, is checked before it is stored (D207,
+  round 1214b): against the key its record names as its author's log held
+  here lists it; one that fails is rejected, and one whose key that log
+  does not list is not stored (`Error::KeyNotListed`): it leaves the
+  holder's set, the author's log is reconciled with the peer, and where
+  that log has more the space is reconciled again, which brings the entry
+  again (`net::ingest_from`). It is also kept in memory, at most 1 MiB a
+  space, and tried again whenever the identity logs change
+  (`Holder::retry_unchecked`, `Core::take_late`): entries that came by a
+  path that does not reconcile again, as a recovery's given-back sets, or
+  whose peer offers them no more, would otherwise wait for good. Entries
+  are checked against any listing in the log held, valid or not
+  (`IdentityState::space_key_held`): one whose listing is not valid is its
+  author's, stored, and stands for no key. Its bytes stay in the append-only file and
+  are checked again at each start. A whole history read at a start is
+  checked against the logs held (`Space::receive_against`) and judged at
+  once. A contact's members' logs are synced before their spaces
+  (`Core::labels_with`). An author whose log is held unjudged lists no key
+  here, so their entries are not stored until the log is judged (a
+  reading: see round-1214b.md). A space's genesis is checked against its
+  author's listed key as any entry is (D216, `Holder::rebuild`): until
+  the author's log lists it the space is not opened (what came is held
+  as it came, and the log is asked for); the space opens, and is told as
+  taken late, when the logs change; a genesis whose signature fails is
+  dropped. `CARDINAL2_TEST_NO_SPACE_SUITE_2` makes the service stand for
+  software without the suite. An identity
+  has no space suite (D136, amended 2026-12-09): under this base, an
+  identity genesis whose protocol record has field 3 is malformed and
+  rejected, and a `set_protocol` whose record has one is read as an op not
+  written as its table says, allowed to no key, so its entry is invalid
+  and stays in the log, as `identity.md#operations` says of the others.
+  That is this base's rule (D153): a record naming a base this software
+  does not know is read for its base alone, field 3 unread, so such a
+  genesis is held unjudged, and such a `set_protocol`, where it counts,
+  holds the whole log as any naming that base does
+  (`an_identity_protocol_record_naming_a_suite_is_malformed`). Before, the
+  genesis was rejected whatever base it named, and the `set_protocol` was
+  invalid.
+
+**Nothing from before is read, and nothing here is read there.** The
+store is format 3 (`format.rs`): 0.1.31 and earlier wrote format 2, which
+this build refuses before reading anything, in words, and leaves as it
+was; they refuse format 3 likewise. Across the fresh start, pairing fails
+saying why on this build's side (a proof that verifies only under the
+text `"cardinal add key"` is named as from before the fresh start), and
+an invitation makes nothing on either side. Where this build is the
+inviter it logs why at WARN; where it is the invitee, the release before
+ends the session over a log it cannot check, and this side says only that
+they did not go on. The release before refuses this build's proofs as it
+refuses any bad proof.
+The versions tests say so (`crates/cardinal/tests/versions.rs`).
 
 ## The simplified specification (D102 to D113)
 
@@ -55,8 +195,8 @@ what it reads, and what it keeps for data written by 0.1.29 and before:
 
 - **D102, no public spaces.** Nothing is public, and nothing written before
   was: what 0.1.29 wrote reads as it did ([Spaces](#spaces-specspacesmd)).
-- **D103, nothing for strangers.** No cookie replies, mac2 zero and
-  checked, core kind 10 retired, no front door; restore is the only
+- **D103, nothing for strangers.** No cookie replies, core kind 10
+  retired, no front door; restore is the only
   handshake a host takes from an unknown key without a secret
   ([Link](#link-speclinkmd)).
 - **D104, no extensions.** The identity and space rules, and the model
@@ -91,8 +231,10 @@ what it reads, and what it keeps for data written by 0.1.29 and before:
 - **D110, whom an invitation was meant for.** `invite` takes `meant_for`
   (`cardinal invite --for NAME`), kept in field 3 of the invitation node
   and never sent. When the invitation makes a contact, the inviter's
-  device records them by that name, with the name they suggest in field
-  12, and `watch` tells `new contact` with both. `invitations` shows it
+  device records that name as the petname, with the name they suggest in
+  field 12, and `watch` tells `new contact` with both, so the person can
+  keep it or clear it on seeing whom they reached (`contact.md#accepting`,
+  step 6). Without one, no petname is recorded. `invitations` shows it
   ([Accepting an invitation](#accepting-an-invitation-contactmdaccepting)).
 - **D113, rateless reconciliation with push.** Sync ops 6 and 7 are the
   one way to reconcile; ops 1 and 5 are retired, ignored without ending the
@@ -106,20 +248,59 @@ what it reads, and what it keeps for data written by 0.1.29 and before:
 
 ## Encoding (`spec/encoding.md`)
 
-- **Spec ambiguity: how nesting depth is counted.** "Nesting depth MUST NOT
-  exceed 32" does not say what depth a scalar has. Chose: a scalar has
-  depth 0, and a list or record has depth one more than its deepest item.
-  So 32 nested lists around an integer are accepted and 33 are rejected
-  (`vectors/encoding.json`, "depth 32 (maximum)" and "depth 33").
-- **Spec ambiguity: whether a signed object's body must itself be
-  canonical.** The table says the body is "the canonical encoding of the
-  inner record". Chose: reading a signed object rejects it unless the body
-  decodes as exactly one canonical record. An empty signature list is
-  structurally valid; whether the signers suffice is the caller's question.
+- **How nesting depth is counted**, as `encoding.md#limits` now says it
+  (D128): a scalar has depth 0, and a list or record one more than its
+  deepest item, and 1 when it holds none. So 32 nested lists are accepted
+  and 33 are rejected, whatever the innermost holds
+  (`vectors/encoding.json`, "depth 32 (maximum)" and "depth 33"; the
+  encoding crate's tests for empty innermost lists).
+- **A signed object's body is one canonical record**, as
+  `encoding.md#signed-objects` now says it (D128): reading a signed object
+  rejects it unless the body decodes as exactly one canonical record. An
+  empty signature list is structurally valid; whether the signers suffice
+  is the caller's question.
+- **A genesis of a base this software does not know** (D118). A signature
+  record's lengths, 32 and 64, are suite 1's. Reading an identity entry or
+  the inner entry of a sealed space entry, this implementation reads the
+  body first: a genesis whose protocol record names a base it does not
+  know is held unjudged, whatever its signature records hold, and its
+  signatures are not verified. Such an object's id is computed by this
+  base's rule over the signature keys' bytes, whatever their lengths
+  (`proposals/fresh-start-notes.md`, question 2;
+  `the_id_rule_holds_over_keys_of_any_length`). Anything else whose
+  signature records are not suite 1's is malformed, as before.
+- **What is read of what is held unjudged** (D131, the locks). Of an
+  identity log held unjudged, its genesis's kind, that field 1 is absent,
+  and its protocol record; of each later entry, its kind, field 1 and
+  field 2 (one or more parents), whatever its signature records hold,
+  even where it would be a well-formed entry of suite 1: its ops are not
+  read (`a_held_log_is_read_by_its_frame_alone`). Of a space genesis held
+  unjudged, the sealed entry's fields 0 to 4, the nonce, and of the inner
+  entry its kind, field 7 against the sealed field 1, field 8 against the
+  hash of the sealed field 4, and its `start`'s protocol record; one whose
+  field 7 or 8 does not answer is malformed
+  (`a_held_genesis_is_read_by_the_envelope_alone`). Each later sealed
+  entry of such a space is read the same way (round 1216e,
+  `SealedEntry::read_held`, `Holder::check_held`): opened with the epoch
+  key a wrap among the space's entries carries to this device (wraps
+  only: a `rotate`'s earlier keys are an op, not the envelope), its nonce
+  checked, its inner kind 4 and fields 7 and 8 against the sealed fields
+  1 and 4. One that does not answer is malformed: it leaves the set, and
+  is neither served nor counted as held (its bytes stay in the
+  append-only file and are read and dropped again at each start). One
+  whose epoch key no wrap here gives yet waits as it came, and is checked
+  when a wrap brings the key (D216). Nothing else of any of them is read
+  (`a_later_entry_of_a_held_space_is_read_by_the_envelope_alone`,
+  `a_held_spaces_later_entries_are_opened_and_checked`).
 - **An object with several signers.** Who signs is settled before anyone
   does (`encoding.md#signed-objects`): `SignedObject::sign_with` takes all
   the keys at once and replaces whatever signatures were there, and there
   is no way to add one signer to an object and keep its id.
+- **What fails a check is dropped** (D346). Its sealed id is remembered in
+  memory, 4096 for each space, the oldest forgotten first, so a restart
+  fetches such an entry once more, which is also when software whose checks
+  changed looks again. The bytes stay in the space's log file until the file
+  is next rewritten: it is only ever added to.
 - **Reading: where a signature that does not verify is refused.** "A
   device that can check it rejects it." Entries and grants are checked
   when they are decoded, so an object with a bad signature is never held
@@ -128,26 +309,17 @@ what it reads, and what it keeps for data written by 0.1.29 and before:
 
 ## Cryptography (`spec/crypto.md`)
 
-- **Spec ambiguity: "96 bytes of `derive(...)`" when `derive` outputs 32
-  bytes.** Chose the BLAKE3 extended output of the same derivation: the
-  first 96 bytes of `BLAKE3.derive_key(context, material)` read as an XOF.
-  Its first 32 bytes equal `derive`'s output (`vectors/derive.json`,
-  `derive_96`).
-- **Spec ambiguity: how the root Ed25519 key is "generated from" the root
-  key seed.** Chose: the 32-byte seed is the RFC 8032 private key (the
-  "secret" that is hashed with SHA-512 and clamped), so any standard
-  library reproduces it.
-- **Spec ambiguity: unknown fields in a hybrid public key record.** Chose to
-  preserve them; they are part of the encoding and therefore of the
-  fingerprint.
-- **Spec ambiguity: validation of ML-KEM encapsulation keys.** Chose to
-  apply the FIPS 203 encapsulation-key input check (every coefficient less
-  than q) when a hybrid public key is parsed, and to reject keys that fail.
-- **Spec ambiguity: low-order X25519 points.** The spec does not say whether
-  an all-zero X25519 output must be rejected. Chose not to reject it inside
-  `seal`/`open` (the ML-KEM secret and the AEAD still protect the result);
-  `x25519::is_all_zero` is available for protocols that need contributory
-  behaviour, such as the link handshake.
+- **Readings the specification now makes its own**, as chosen here, and so
+  no longer listed: a longer `derive` output is BLAKE3's extended output
+  (`crypto.md#derivations`); the root key seed is the RFC 8032 private key,
+  and a phrase is taken in any case and with any spacing, its checksum
+  always required (`identity.md#recovery-phrase`); an ML-KEM encapsulation
+  key gets the FIPS 203 check when it arrives (`crypto.md#hybrid-public-keys`);
+  `seal` and `open` need not reject an all-zero X25519 result, and a link
+  handshake may (`crypto.md#sealing`).
+- **A hybrid public key holds only keys 1 and 2** (D126): a record with
+  any other key is malformed. Up to 0.1.31 unknown fields were kept, and
+  entered the fingerprint.
 - **The Ed25519 vectors** (`vectors/ed25519.json`,
   `crypto.md#signature-verification`). ZIP-215's 196 published cases are
   kept as signatures to reject, marked `zip215_alone`: each has a key of
@@ -159,10 +331,112 @@ what it reads, and what it keeps for data written by 0.1.29 and before:
   order. The check for a key of small order is in `verify`, so it holds
   for every signature: entries, grants, device proofs, proofs of
   possession, and release manifests.
-- **Spec ambiguity: recovery phrase input.** Chose to accept any whitespace
-  between words and to ignore ASCII case when parsing a phrase; the
-  checksum is still required. Output is lowercase words joined by single
-  spaces.
+- **Secrets at rest** (D147, `crypto.md#secrets-at-rest`,
+  `implementing.md#secrets-under-one-platform-key`; `cardinald/src/secrets.rs`).
+  Readings chosen:
+  - *Which files are secrets.* `device.key` (signing seed, link key),
+    `recovering.json` (the new recovery words of a recovery under way),
+    `recovery-words.json` (those words from its finish until the person
+    says they wrote them down), and
+    each space's `light.bin` and `initial-state.bin`, which hold a state in
+    the clear and so the secrets in it (the discovery and presence secrets,
+    the keys of blob references, a persona's entropy); the same files in
+    the recovery helper's and each guardian persona's store inside the data
+    directory, under the same key. The identity's encryption key and the
+    epoch keys are never written in the clear (opened from their wraps on
+    every start), nor is any chunk or entry. Not counted as secrets, and
+    left as they were: a host's mailbox tokens (`mailbox/*/state.json`,
+    which let someone leave mail and open nothing), envelopes (sealed),
+    and the person's own files (`staging/`, `local/`, `pictures/`), which
+    the folder shows in the clear anyway; disk encryption is their answer.
+    One list names the secret files (`SECRET_FILES`, `SPACE_FILES`); a file
+    not on it cannot be written or read as a secret.
+  - *Recovery words that cannot be read.* A move made by an earlier build
+    left them behind. They are put right at a start where a key that opens
+    them can be found in the platform's store. Otherwise the device starts,
+    and `recover` (field 28, `words_unreadable`) and `recover-finish` say
+    that they are here and cannot be read; no answer says there are none.
+  - *The key and its store.* One random 32-byte key per device. The file
+    `secrets` (one line: the store, and what finds the key there; no
+    secret) says where it is: `secret-service <id>` (an item in the
+    desktop keyring's default collection, attributes `application` =
+    `cardinal` and `cardinal-secrets` = id, over D-Bus with a `plain`
+    session), `dpapi <hex>` (the key wrapped by DPAPI for this user, with
+    a fixed entropy), or `stdin` (the app that starts the service gives
+    the key on standard input, 64 hex digits and a newline: the seam for
+    the Android Keystore). No derivation: the key is used as it is.
+  - *A file under the key* is `cardinal secret\x01`, a random 24-byte
+    nonce, and the XChaCha20-Poly1305 ciphertext, with the magic and the
+    file's name as associated data. A local file format, not on the wire.
+  - *Where the platform cannot keep a key*, the device keeps owner-only
+    files, as before: no session bus or no Secret Service (a service
+    started at boot), a locked keyring, an OS with neither (macOS and
+    others: none is built), or the person's choice (`CARDINAL2_SECRETS=files`
+    or `secrets = "files"` in `[daemon]`). `status` gains `secrets` (40):
+    `key_in`, or `why` and `disk` (`encrypted`, `not encrypted` or
+    `unknown`: dm-crypt under the data directory's mount, followed through
+    LVM and other stacked devices, or eCryptfs, on Linux; elsewhere
+    `unknown`), and the command line says it whenever secrets are files.
+  - *Moving.* At start, secrets kept as files are moved under a key
+    wherever a store answers, so a store set up at boot moves the first
+    time its service starts in a session; a store under a key moves back
+    to files when files are chosen. Each file is written whole before the
+    next, and a move cut short is finished at the next start. The old
+    blocks of the plain files are not scrubbed (nor could they be on an SSD
+    or a copy-on-write file system), and a backup made before still holds
+    them.
+  - *Strict.* A store under a key does not start when its store answers
+    without the key, gives a key that does not open `device.key`, cannot be
+    asked here (a store moved to another OS, or `stdin` without the key),
+    or when a file is under a key and `secrets` is missing; each says why.
+    Only a store that does not answer yet (a keyring not unlocked) is waited
+    for, every 5 s, as `implementing.md` says ("a start that waits on the
+    platform"): a store moved under the keyring and then started at boot
+    waits for its person to sign in.
+  - *A device that starts at boot keeps files* (D147, amended again
+    2026-12-09). "Set to start before anyone signs in" is a setting of
+    this device alone, `starts_at_boot` in `[daemon]` of `config.toml`,
+    read before anything is opened; a value that is not `true` or `false`
+    refuses to start, as any setting there does. Whether the device helps
+    others now (its device node's field 3) has nothing to do with it.
+    `cardinal install` sets it when the systemd user service it installs
+    starts at boot, which it does only when the user lingers (`loginctl
+    show-user` says `Linger=yes`), before it starts the service, and
+    restarts a running one so that it moves its secrets out; it never
+    clears it. A user service without lingering starts in its person's
+    session, where the keyring opens. On Windows the window starts the
+    service in its person's session, and on Android the app gives the key
+    on standard input: neither starts before anyone signs in, and neither
+    sets it. A service the person makes start at boot otherwise (a system
+    unit, lingering turned on later) is theirs to say so: `cardinal
+    starts-at-boot on|off`, the request `starts-at-boot` (17,
+    `on`), which answers whether it is set and the *secrets* record.
+    Of the installed service it also turns lingering on, and off again if
+    it had turned it on (D376); where that is refused nothing is changed.
+    Set, a store under a key moves back to owner-only files at once, with
+    the key the service holds, while nothing reads or writes a secret
+    file; status says why, `starts at boot`. Cleared, the secrets move
+    under a key at once where the person did not choose files and a store
+    answers, as the start-time move does: a new key in the store, the
+    `secrets` file, then each file whole before the next, while nothing
+    reads or writes a secret file (`Secrets::to_key`, round 1216e). A
+    store that does not answer leaves them files until a start finds one;
+    a move that fails is undone, and one cut short is finished by the next
+    start. A key the
+    app gives on standard input stays: the app gives it with nobody signed
+    in. Set by hand in `config.toml` while secrets are under a key, the
+    next start must still open the key to move them out, and waits for the
+    keyring once to do it. `cardinal clear` leaves it, as it leaves the
+    rest of `config.toml` (`secrets = "files"` among it): clearing the data
+    does not change how the service starts. The item stays in the keyring,
+    as after `cardinal clear`.
+  - *Nothing prompts.* A locked keyring is not asked to unlock with a
+    prompt; it is waited for. Removing a store (`cardinal clear`) removes
+    `secrets` but leaves the item in the keyring.
+  - *Not built:* a TPM (on Linux, systemd's `LoadCredentialEncrypted=`
+    would give a service started at boot a key the TPM opens), after which
+    a device that starts at boot would keep its secrets under that key, and on
+    Android the app's side of the seam (the node is ready).
 
 ## CPace (`spec/crypto.md`, `spec/contact.md#pairing`)
 
@@ -235,37 +509,40 @@ what it reads, and what it keeps for data written by 0.1.29 and before:
   - A record that only looks like a reference is fetched like one, and
     stays wanted for as long as nobody has it. In the account space
     nothing is looked for.
+- **What waits is live** (`blobs.md#retention`, D340, `core/waiting.rs`). In
+  each space, for every author and not only this person: what an entry that
+  awaits its author's review names, what a contested author wrote past the
+  cut, and what builds on either and is not applied. It is kept, dropped,
+  counted for copies, fetched by a device that keeps everything, and stored
+  by a host as what is current is; every op is searched at any depth. What a
+  review leaves out is an old version from then on, and goes after
+  `keep_old`. Before, a device's own store kept what waited, unasked and for
+  good, whatever the review said, while a host that stored for the person was
+  told to let go of it once `keep_old` was up.
+  **Reading:** a succession is one thing here too: where the review of
+  either space left it out, neither half waits.
 - **Shared files come from the two people's own devices, while online.**
   A device with full retention keeps every file of a shared folder and every
   attachment as they arrive, and one on demand keeps images up to 16 MiB, so
   a person's always-on device soon holds what they were sent. A host keeps no
-  copy for someone else, and `storage` `allow` is not used. Their chunks are
-  never freed, by `free-space` or otherwise. A media type comes from the
+  copy for someone else, and `storage` `allow` is not used. Their chunks go
+  only for want of room, on a device that keeps files on demand. A media type comes from the
   file's ending.
-- **Spec ambiguity: the gear table's range.** "for `i` in `0..255`" reads
-  as 255 entries, but the table is indexed by a byte. Chose all 256 byte
-  values, `i` in `0..=255` (`vectors/blob.json`, `gear_table_blake3`).
-- **Spec ambiguity: the level of an index above level 0.** "otherwise the
-  level of the indexes they name" would give an index naming level-0
-  indexes level 0, the same as one naming chunks. Chose one more than the
-  level of the indexes it names, which agrees with the reference's
-  "levels = top index level + 1".
-- **Spec ambiguity: "plaintext length" of an entry naming an index.**
-  Chose the number of blob bytes beneath that index, not the length of the
-  index's own encoding: it is what a reader needs to seek without fetching
-  every lower index. Readers reject a tree whose lengths do not add up to
-  the parent's (and to the reference's `size`) or whose levels do not
-  match their position.
-- **Spec ambiguity: the empty blob.** The chunking loop yields no chunks
-  for empty content. Chose: an empty blob is one empty chunk (its
-  ciphertext is the 16-byte tag), `size = 0`, `levels = 0`
-  (`vectors/blob.json`, `empty_blob_reference`). Content under 1 KiB
-  should be inline anyway.
-- **Spec ambiguity: the key of an index.** "Encrypted and identified the
-  same way as a chunk" is read as: the index's canonical encoding is the
-  plaintext `m`, with `k = keyed_hash(convergence secret, m)`, zero nonce,
-  empty associated data, `id = BLAKE3(c)`, under the writer's current
-  epoch, even when its entries reuse chunk references of an older epoch.
+- **Readings the specification now makes its own**, as chosen here, and so
+  no longer listed: the gear table has all 256 byte values
+  (`blobs.md#chunking`); an empty blob is one empty chunk, `size = 0`,
+  `levels = 0` (`blobs.md#chunking`); an index above level 0 is one more
+  than the level of the indexes it names, an entry naming an index gives
+  the blob bytes beneath it, and an index is keyed and identified as a
+  chunk is, under the writer's current epoch (`blobs.md#index`).
+- **Reading: which chunks an edit reuses** (`blobs.md#encryption`). A
+  commit reuses the chunks of the content the edit replaces, and no other
+  file's or version's. It finds them from that content's indexes alone, by
+  each new chunk's key under every epoch's convergence secret the device
+  holds, the current one first, rather than by a table of plaintext hashes
+  (`implementing.md`, "Finding a chunk you already have"). An unchanged
+  chunk is then not encrypted again in the same epoch either. What of the
+  indexes is not held here is not reused.
 - **Reading: index validation.** An index must hold 1 to 3,000 entries;
   unknown fields of indexes and references are ignored. References with
   more than 8 levels are rejected (8 levels of 3,000 exceed 2^92 chunks).
@@ -293,8 +570,17 @@ what it reads, and what it keeps for data written by 0.1.29 and before:
   symbols it needs by its estimate of the difference, at least half as
   many again as it has, at least 64, plus a round trip) against `my ids`
   and `your ids`, and asks for a list once it has taken four times the two
-  sets' counts in symbols. The opener sends at most 4 × its count +
-  4,096 symbols in all (or 2^20); asked for more, it resets.
+  sets' counts in symbols, whether or not the turn has ended. The opener
+  sends at most 4 × its count + 4,096 symbols in all; asked for more, it
+  resets.
+- **Reading: what is checked where an id is peeled.** "Peeled on the wrong
+  side" is checked at every peel, and so is that the id goes into the
+  symbol it was found in, which the text does not name: a symbol that is
+  pure with an id that belongs elsewhere is malformed. Both are checked
+  each time a symbol becomes pure, not only when it is peeled. Without the
+  first check two ids, each placed where only the other goes, put each
+  other back for ever; with both, there are at most as many peels as
+  symbols received (`riblt.rs`, `Decoder::decode`).
 - **Reading: symbols are not kept.** The daemon codes a set's symbols for
   each exchange (`implementing.md` allows keeping them; the bench keeps
   them, `--kept`). On a LAN with large sets that costs the time D113's
@@ -366,25 +652,31 @@ what it reads, and what it keeps for data written by 0.1.29 and before:
   across devices too: peers fetching the same new entries from one slow
   device ask it for different ones first, and get the rest from each
   other as notices and exchanges show them held. **Reading: when objects
-  are taken in.** Taking in rebuilds a space, so a worker takes in what
-  came once nothing more is to be asked just then, or 16 MiB has come, not
-  after every `want`; it reconciles again for missing parents only once
-  its exchange has ended.
+  are taken in.** What comes together is taken in together: what becomes
+  valid of it is shown in log order (D53), and the state is worked out
+  again once at most. So a worker takes in what came once nothing more is
+  to be asked just then, or 16 MiB has come, not after every `want`; it
+  reconciles again for missing parents only once its exchange has ended.
 - **Spec ambiguity: "list of object bytes".** Chose a list of byte strings,
   each the stored encoding of one object (objects travel as their
   original bytes, `encoding.md#unknown-fields`). An `objects` message is
   packed up to 64 KiB; an object larger than that travels alone.
-- **Spec ambiguity: bundle contents.** Chose: field 1 is a list of
-  `objects` message records embedded as records; the sealed form seals
-  the canonical encoding of that same list (a top-level list value).
-  Bundles holding any other message are rejected.
+- **Bundles are cut** (D124). Core kind 12 is retired, the `"bundle"`
+  seal context with it; this implementation's partial bundles and their
+  vector `bundle_plain` are gone.
 - **Notices reach only the devices in touch.** `sync.md#notices` is
   implemented for a person's own devices, which are all a device has
   sessions with here, and to the contacts' devices it has sessions with
   that are entitled to the set: its neighbours among them (see Hosts).
-  Deposits for offline members wait for sharing and hosts.
-  Notices that would reach a mailbox go nowhere, and a device that was
-  offline catches up by reconciling when it returns.
+  For a member with no device in touch, what this device wrote is
+  deposited in that member's mailbox at the hosts their reach node names
+  (`mailbox.rs`, `deliver`): the newest entries that fit, one envelope
+  each, and one heads message for the rest. A device that was offline
+  catches up by reconciling when it returns.
+- **Reading: deposits for every member offline.** `sync.md#members-who-are-offline`
+  asks for a deposit for each member believed offline while they are few,
+  about eight, and beyond that for about eight chosen at random. Here every
+  member believed offline gets one, however many there are.
 - **Reading: how long news waits.** `sync.md#notices` lets a device wait a
   moment. Chose 30 ms, long enough to gather what arrives together. A notice
   covering news from two peers goes to both, since each lacks the other's.
@@ -436,18 +728,39 @@ what it reads, and what it keeps for data written by 0.1.29 and before:
   `model/scenarios.py` and fuzzer histories through both Python and Rust
   and compares every reported relation, for the `space` program as well,
   which nothing but tests runs ([Spaces](#spaces-specspacesmd)).
-- **Model gaps: ops the model does not name.** `world.py`'s `ALLOWED` has
-  no `wrap` or `endorse`. Chose: `wrap` may be signed by admin and root keys
-  (as the op table says) and has no effect on the rules; `endorse` may be
-  signed by any key of the guardian and has no effect. A malformed op, or an
-  op number this implementation does not define, may be signed by no key, so
-  its entry is invalid but stays in the graph.
-- **Spec ambiguity: what an invalid proof of possession does.** "Verifiers
-  MUST reject an `add_key` without a valid proof." Chose: the op reads as
-  one no key may sign, so the whole entry is invalid (rather than dropping
-  the entry from the graph, which would strand its descendants). The same
-  applies to an `add_key` of a device or admin key without a link key, of a
-  root without a recovery public key, or with a power outside 1–3.
+- **Ops not written as their table says** (D171). `world.py` now names
+  `wrap` (admin and root) and `endorse`; neither has an effect on the
+  rules. `endorse` and `confirm` are allowed only at root power (D186): a
+  guardian's persona signs them with its root, which every device of the
+  guardian holds through the persona node (`guardians.rs` `act`). A malformed op, or an op number this
+  implementation does not define, may be signed by no key, so its entry is
+  invalid but stays in the graph. Read as malformed: a field the op's row
+  gives and does not say when it is absent, every list included (an empty
+  list where there is nothing to list, which this software always wrote),
+  so `set_recovery` without its threshold or delay is not read as 0; a
+  `set_recovery` field 5 present but not a key; a field 5 with no field 6
+  (only a policy with no data recovery leaves field 6 out).
+- **Checking the keys a device opens** (`identity.md#the-identity-encryption-key`,
+  "Checking"). A device opens every wrap made to it in a valid entry, and
+  takes one only where it is the key its fingerprint names; then the key
+  chains of every key it holds. A chain record carries no name, so it is
+  taken only where it opens to the key a `set_encryption_key` in its
+  entry's causal past sets. A seal made to a key the device holds that
+  does not open counts as wrong too. **Reading: the repair.** Where a seal
+  was wrong and the current key is not held, or does not reach every key
+  held through chains that are right, an admin device writes a fresh key
+  whose chain carries every key it holds, the current one where it holds
+  it, as D172 allows ("MAY list older keys"). Every other new key chains
+  every tip (D172): each key set in its causal past that no other set
+  there follows, the loser of a concurrent change included, where the
+  writer holds it (`IdentityLog::key_tips`). A tip the writer does not
+  hold, a loser whose wrap never reached it, it does not wait for (D196):
+  an admin device that holds the current key and a key the current key's
+  chain does not reach writes the next key the same way, chaining every
+  key it holds (`HeldKeys::holds_unreached_tip`). Once it is written the
+  check finds nothing to repair, so it is written once. **Telling the person** is a warning in the log
+  only: the local interface has no event or status field for it. Recovery
+  wraps are not checked here (recovery is not in this round).
 - **A malformed ML-KEM public key makes its entry invalid** (designer,
   2026-11-22). A hybrid public key whose ML-KEM part fails the FIPS 203
   input check, or has the wrong length, makes the op that carries it
@@ -455,15 +768,20 @@ what it reads, and what it keeps for data written by 0.1.29 and before:
   `set_encryption_key`, a policy's guardian key, a `recover`'s link or
   recovery key. Its entry is invalid, and stays in the graph
   (`log.rs`, `a_malformed_ml_kem_key_makes_its_entry_invalid`).
-- **Spec ambiguity: the proof message for a key without a link key.** Roots
-  have no link key; chose to append nothing for "encoding of link key".
-- **Spec ambiguity: contexts in the genesis entry.** Wraps, recovery wraps,
-  and key chains use `"..." || identity id`, but the genesis entry's id
-  depends on them. Chose, as the proof of possession does, the genesis root
-  key in place of the identity id for seals made in the genesis entry.
-- **Spec ambiguity: the wrapped "encryption private key material".** Chose
-  the hybrid key pair's 96-byte secret: X25519 private key then the ML-KEM
-  seed `d || z` (`HybridKeyPair::secret_bytes`).
+- **The proof message for a key without a link key** (settled by the
+  spec: a root's proof ends at `varint(power)`). A root `add_key` that
+  carries a link key, a device or admin `add_key` that carries a recovery
+  public key, a `recover` without its link key or recovery public key, and
+  a `set_recovery` whose records and commitments differ in number read as
+  malformed, allowed to no key (D137).
+- **Readings the specification now makes its own**, as chosen here, and so
+  no longer listed: an `add_key` without a valid proof is an op no key may
+  sign, so its entry is invalid and stays in the log
+  (`identity.md#operations`); what the genesis seals ends its context in
+  the genesis root key, as the proof's binding does
+  (`identity.md#operations`); the sealed encryption private key material is
+  the 96 bytes of the X25519 private key then the ML-KEM seed `d || z`
+  (`crypto.md#hybrid-public-keys`).
 - **No extensions** (D104, `evolution.md#anything-new-is-named-by-hash`).
   An op whose key 0 is not an integer, 32 bytes or anything else, is an op
   nobody defined, and makes its entry invalid whatever key signs it. The
@@ -475,18 +793,23 @@ what it reads, and what it keeps for data written by 0.1.29 and before:
   `inspect-identity` sends `stalled` always empty.
 - **A base this software does not know** (D112,
   `evolution.md#a-base-a-device-does-not-know`). This software knows one
-  base, the draft's, 32 zero bytes. A genesis with no protocol record
-  speaks it, and is valid now; a genesis written here still names it,
-  since 0.1.29 refuses a genesis without one. A log whose genesis, or a
+  base, the draft's, 32 zero bytes. No genesis is implicit: one with no
+  protocol record is malformed, in a draft and after the freeze
+  (`proposals/fresh-start-notes.md`, question 1;
+  `a_genesis_with_no_protocol_record_is_malformed`), and a genesis
+  written here always names the zero base (D116). A log whose genesis, or a
   `set_protocol` in an entry that is valid or in effect by the rules,
   names any other base is evaluated to nothing: no entry valid, no key,
   root or encryption key in effect (`IdentityState::unknown_base`). Its
   entries are kept and served as before, and an entry its keys signed in
   a space waits, as for an author whose log is not here. No session opens
   with its devices. `contacts` gives such a contact's `unreadable` as
-  "Update to check Ben's identity", by this person's name for them, in
-  place of what their devices sent. Where it is this person's own log, the
-  device writes nothing ("Update to check your identity"), and `status`
+  "This app can't check Ben's identity: it uses a format this app doesn't
+  read", by this person's name for them, in place of what their devices
+  sent (D132: it says what this app cannot do, and asks no update). Where
+  it is this person's own log, the device writes nothing ("This app can't
+  check your identity: another of your devices moved it to a format this
+  app doesn't read"), and `status`
   does not call it removed (`a_base_this_software_does_not_know`,
   `an_identity_of_a_base_this_software_does_not_know`).
 - **Reading: which `set_protocol` counts, and the concurrent ones.** Only
@@ -494,16 +817,25 @@ what it reads, and what it keeps for data written by 0.1.29 and before:
   is judged with the others), counts: one a device key signs is invalid,
   and changes nothing. One that names another base takes the whole log,
   the entries before it included, since a log is never read in part.
-  With one base known, two concurrent `set_protocol`s naming different
-  bases always name one this software does not know, so the log is held
-  unchecked by the first, and a later one that settles them on this base
-  does not bring it back: what was written under the other base between
-  them cannot be checked here. Nothing tells the person which of their
-  own devices did it.
-- **Not built: a guardian's log on an unknown base.** A guarded log is
-  evaluated together with its guardians' logs, and a confirmation from a
-  guardian whose log names an unknown base still counts there; only the
-  guardian's own state is held unchecked.
+  Two concurrent `set_protocol`s naming different bases hold the whole
+  log as well (D152, `IdentityState::base_undecided`), until one whose
+  causal past holds both settles them; then, every base named being
+  known, the whole log is judged again from its genesis. With one base
+  known, two naming different bases always name one this software does
+  not know, so the log is held by that, and a later one that settles them
+  on this base does not bring it back: what was written under the other
+  base cannot be checked here. The undecided case is reached only with a
+  second base known, which this crate's tests stand in for on their own
+  thread (`two_bases_at_once_hold_the_whole_log_until_settled`); a
+  contact's `unreadable`, and what this person's own device refuses to
+  sign, say it in words of its own. Nothing tells the person which of
+  their own devices did it.
+- **A guardian's log on an unknown base** is built (round 1216e, D271):
+  a confirmation from a guardian whose log, over the confirmation's own
+  causal past, names a base this software does not know is
+  `confirm_held`, and the guarded log is held unjudged as a whole; see
+  "A guardian whose own log names a base this software does not know",
+  in [Guardians](#guardians-specidentitymdrecovery-personas-spechostsmdrestore).
 - **Not checked: wrap completeness.** "`set_encryption_key` MUST include a
   wrap for every device and admin key effective in the entry's causal past"
   is not a validity rule in `model/rules.md`; it is not enforced on
@@ -527,7 +859,8 @@ guardian through an invitation with field 9 in a relationship of its
 own, a recovery proposed by a guardian's device and signed by the new
 device, the `recover` and every guardian's acts carried between the
 guardians by the new device, endorsements, the wait, confirmations with
-shares, one recovery of a person shown at a time, starting over, and the
+shares (each act signed by the persona's root, D186), one recovery of a
+person shown at a time, starting over, and the
 new device taking the identity up from what the guardians hold, keeping
 none of the old devices; guardians acting through personas (D78, D79),
 burned once spent; and the guardians keeping a sealed copy of the
@@ -549,9 +882,9 @@ differs or was read:
   is under way that the person has not objected to; an `object` on a
   change is how the person tells their guardians it is given up. The
   person's `cardinal guardians` shows each change under way with a
-  **five-word fingerprint** (this implementation's: BIP-39 words from
-  `BLAKE3("cardinal change fingerprint" || entry id || commitments)`, the
-  spec has one for `recover` only), and `cardinal guardians object FP`
+  **five-word fingerprint** (`identity.md#how-guardians-act`: BIP-39 words
+  from `BLAKE3("cardinal change fingerprint" || entry id || each
+  commitment)`), and `cardinal guardians object FP`
   objects to it. Only well-formed changes signed by a key in effect are
   shown or counted, eight at most. The guardians in office confirm with
   `cardinal guarding confirm-change NAME [FINGERPRINT]` (needed when more
@@ -563,40 +896,77 @@ differs or was read:
   marks the new guardians (those named whose relationship holds the
   persona they gave), gives them the account, takes it back from the
   others (deleting their held copy node), and only then notes it done
-  (`"guardians: applied "`); each step is done again harmlessly after a
-  stop. The first guardians go through the same steps at once. The
+  (`"guardians: applied "`, a journal setting since node round 1217h,
+  D301: a note of this software's, never in the account; where the
+  journal is not here yet the steps are done again, harmlessly, until it
+  is); each step is done again harmlessly after a stop. The first guardians go through the same steps at once. The
   personas the new policy no longer names are burned. The same serves for
   the new root's first `set_recovery` after a recovery: the personas that
   acted are never burned while the policy naming them is the current one,
   since "the guardians who just acted confirm it", and `finish` asks the
-  person to name guardians again. **Reading of the chain rule:** a
-  guardian confirms no decision under a policy unless every decision it
-  confirmed under it is in the new one's past, and once it confirmed a
-  change not in effect it confirms no other change under that policy; the
-  "dead" part, which lets a guardian move on from a split vote, is not
-  built. So a guardian who confirmed a change that stalls (given up, or
-  short of its threshold) can confirm no recovery that does not descend
-  from it either, and guardians' proposals leave changes not in effect out
-  of a recovery's parents: such a guardian sits the recovery out. **Not
-  built:** a change back to naming no guardians, and the alerts.
+  person to name guardians again. **The chain rule** (whole since round
+  1216e): a guardian confirms no decision under a policy unless every
+  decision it confirmed under it is in the new one's past, and each of
+  those that is a change of the policy is **dead**: more than n − t of
+  the policy's guardians have confirmed decisions under it concurrent with
+  that change (`IdentityLog::is_dead`, `chain_allows`). Who confirmed what
+  is read from the guardians' acts held under the person's label and the
+  guardian's own persona log, after syncing the guardian's own devices; a
+  guardian whose view lacks the others' acts waits, saying why. The
+  stricter rule this replaces (once a change not in effect was confirmed,
+  no other change under that policy) is gone, so a split between two
+  concurrent changes resolves as the spec says: once each is dead, a
+  guardian may confirm a decision that descends from both. Guardians'
+  proposals still leave changes not in effect out of a recovery's
+  parents, so a guardian who confirmed a change that is not dead sits
+  that recovery out
+  (`a_change_is_dead_once_more_than_n_minus_t_confirmed_others`,
+  `a_change_confirmed_must_be_dead_before_the_chain_goes_on`).
+- **A change back to naming no guardians** (round 1216e).
+  `guardians-set` (151) with no `who`, or an empty one (`cardinal2
+  guardians set --none`), writes a `set_recovery` changing the policy in
+  effect, naming no guardians, whose field 8 is the current root, signed
+  by this device's key: a decision the guardians in office confirm, as
+  any change. The account's guardians node for it names nobody, so that
+  once it is in effect the person's devices take the account back from
+  every guardian (`tend_person`). Refused with no guardians named, while
+  another change is under way, and while the identity is contested or
+  frozen, when guardian software would refuse to confirm it anyway
+  (`a_change_back_to_no_guardians_names_the_current_root`).
+- **A guardian whose own log names a base this software does not know**
+  (round 1216e). A confirmation counts only where the guardian's log can
+  be judged as of it (`identity.md#guardian-decisions`). Where the
+  guardian's log, over the confirmation's own causal past, has a genesis
+  or a valid or in-effect entry whose protocol record names a base this
+  software does not know, the confirmation is `confirm_held`, as for a key
+  of an algorithm the device lacks (`model/rules.md`, D211): the guarded
+  log is held unjudged as a whole, not judged without that vote
+  (`evolution.md#a-base-a-device-does-not-know`: "never judges it in
+  part"). The model knows one base, so real entries naming another are
+  marked in the model's world (`World::mark_unknown_base`), and the held
+  check (`held_for_base`) mirrors `held_base` for a log of its own. A
+  guardian whose log moved only after it confirmed is judged as of the
+  confirmation, and counts
+  (`a_guardian_whose_log_names_an_unknown_base_holds_the_guarded_log`).
+  A guardian log whose genesis names such a base is never attached at all
+  (as before). The words shown are the algorithm case's.
 - **Reading: asking someone to be a guardian.** `cardinal guardians ask
-  NAME` writes a guardian request in the relationship (kind 67, this
-  implementation's); `cardinal guarding` shows it until a guardian persona
+  NAME` writes a guardian request in the relationship (kind 13, D119); `cardinal guarding` shows it until a guardian persona
   node of this person's is newer, and `cardinal guarding accept NAME`
   answers it. Accepting without a request works too.
-- **Was not built until this round: changing guardians.** Only the first
-  guardians, under a policy naming none, could be named. A `set_recovery` under a policy naming
-  guardians is a decision the guardians confirm; guardian software here
-  confirms recoveries only, so `cardinal guardians set` refuses once there
-  are guardians. With it go the "dead" part of the chain rule (which only
-  concerns changes), asking a new guardian to accept the role
-  ("SHOULD still ask"), and the `set_recovery` with a new guardian key and
-  shares that the new root SHOULD append after a recovery.
-- **Not built: alerts.** "Each guardian's software alerts the person's
-  devices" is not a message of its own: the person's devices hold the
-  `recover` and the guardians' acts in their own log's set, and
-  `cardinal guardians` shows a recovery under way as a warning, with how
-  many endorsed and confirmed. Contacts are not shown it.
+- **Changing guardians is built** (see "Reading: changing guardians",
+  above): `cardinal guardians set` under a policy naming guardians,
+  asking a new guardian to accept the role (`cardinal guardians ask`),
+  and the new root's first `set_recovery` after a recovery, and a change
+  back to naming no guardians (round 1216e).
+- **Alerts** are built (D292, node round 1217f; carried in the
+  relationship where none of the person's devices is in touch, D298,
+  D300, node round 1217g): see "Guardians alert the person's devices",
+  in [After a loss](#after-a-loss-d241d247-d252). The person's devices hold
+  the `recover` and the guardians' acts
+  in their own log's set, `cardinal guardians` shows a recovery under way
+  as a warning, with how many endorsed and confirmed, and `guardians`
+  gives its `pending`. Contacts are not shown it.
 - **Reading: personas and their services (D78, D79).** A persona's
   service is a second service inside the device's, with its own data
   directory, its own device keys and an identity, on a runtime of its own,
@@ -618,11 +988,90 @@ differs or was read:
   key is the service's, under `personas/<id>`; the account keeps a persona
   node (kind 16: purpose `guardian`, the entropy, the id, `for` NAME), and
   the relationship with NAME a guardian persona node (kind 12: the id and
-  the log). **Not built:** a guardian's other devices running the persona.
-  Only the device that accepted runs it, and endorsing, confirming and
-  inviting are refused elsewhere, saying so; the spec has each device add
-  a device key of its own to the persona's log. Its encryption key is
-  opened with the root's entropy. The policy's commitments and sealed
+  the log). Its encryption key is opened with the root's entropy.
+- **Every device of the guardian acts as the persona** (D265, D266,
+  round 1216f, `personas.rs`). Each device whose account holds the
+  persona node and that does not run the persona yet makes its root from
+  the entropy, and adds a device key of its own service to the persona's
+  log at admin power, signed by that root, with a wrap of the persona's
+  encryption key, on the log as it holds it (carried by the person's
+  devices, below, or else the guardian persona node in the relationship);
+  then it runs the persona's service, and `guarding`, `guarding-invite`,
+  `guarding-endorse`, `guarding-confirm`, `guarding-confirm-change` and
+  accepting a recovery invitation work on it as on the device that
+  accepted. No spaces are made for it: the persona's account comes from
+  the person's other devices, as a paired device's does. How the
+  persona's devices meet is D274's (round 1217a): over the person's own
+  sessions, never between the persona's services.
+  - **The persona's log travels between the person's own devices**, under
+    the persona's label, held as a log of someone else's is
+    (`Core::own_personas`, `other_of_label`, `sync_all` for own devices):
+    each device keeps the log its service holds, sends what is new to
+    its own devices in touch, and gives its service what they carried.
+    That is how a device's own `add_key` reaches the persona's other
+    devices, which then take it for one of theirs. An identity log under
+    its own label from one of the person's devices is never taken for a
+    space, even before the account names the persona.
+  - **The persona's account and the spaces its purpose makes** (its
+    relationships with the person it guards and with recovery helpers:
+    every space its service has opened) travel the same way, each under
+    its own label (`personas::carry_spaces`, every tending round, 1 s):
+    each device holds them sealed among its person's spaces, which its
+    own keys do not open, so its own devices' sessions reconcile them as
+    any of the person's spaces, and contacts never get them (nothing
+    names them to anyone). What the service holds that the device lacks
+    is taken in and sent to the person's devices in touch; what the
+    device holds that the service lacks is given to the service. A space
+    held sealed that the service does not hold yet is given to it where
+    the service's keys open it (`Core::could_open`: its genesis wrapped
+    to the persona's key, or an entry adding it), tried again whenever
+    the device holds more of it. So a device that never was on with the
+    one that accepted gets the persona's account from any device of the
+    person that carried it, whether or not that one acts as the persona.
+    There is no setting saying where a device's persona listens, and no
+    dialing: a `persona device <persona id> <device key>` setting written
+    by round 1216f is ignored.
+  - **Which key is whose** is said nowhere (D279, round 1217b): a
+    `person device <key>` setting that round 1217a wrote in a persona's
+    account is ignored.
+  - **The chain rule's sync** (`identity.md#guardian-decisions`, "MUST
+    sync the guardian's own log"): before confirming, the device
+    reconciles its own log and account with its devices in touch (as
+    before), then carries the persona's log and spaces, reconciles the
+    persona's log and the persona's account with its own devices in
+    touch, 10 s each at most, waiting for none it cannot reach, and
+    carries again.
+  - **A removed device** (its key no longer in effect in the person's
+    log) stops and removes every persona service it runs, and nothing
+    more (D279): its key stays in each persona's log, since it holds the
+    entropy, and so the root (the person is told to renew their
+    guardians after a loss, D247). The other devices go on counting it
+    in `persona_devices`. A device
+    whose key a persona's log no longer names stops that persona too, and
+    one whose persona another device burned stops and removes it, and
+    drops what it held sealed of the persona's spaces that its service
+    held.
+  - **The recovery proposal** (profiles.md kind 16, "the persona, once,
+    on meeting the helper"): only the device whose persona wrote the
+    helper's contact in the persona's account proposes, though the
+    persona's other devices hold the relationship too. One that met the
+    helper and went off before proposing proposes when it is back; the
+    helper can meet the persona again through another invitation.
+  - `guarding` (154) gives each person guarded `persona_devices` (16):
+    how many devices act as the persona, as its log held here names them
+    (every key in effect but the root); `cardinal guarding` says "Your
+    persona for them acts from N of your devices, this one among them",
+    or that it does not run on this device yet.
+  - **Not built:** nothing makes a device a new account for the persona
+    if no device of the person holds one. A device that never runs the
+    persona keeps what it carried of the persona's spaces after the
+    persona is burned (only a device whose service held them drops
+    them). A device removed before what it said of its key reached another
+    device (a tending round or two after it first acts as the persona)
+    keeps its key in the persona's log. A device that stops a persona
+    another device burned keeps the
+    sealed copies it held for the person until it burns one itself. The
+    policy's commitments and sealed
   records name the persona; `cardinal guardians set` refuses a contact
   with no guardian persona node for this person ("has not accepted"). The
   person is asked out of band. `cardinal guarding` lists those accepted
@@ -633,9 +1082,9 @@ differs or was read:
   which, `persona:policy`, in `guarding.json`), never from a record that
   failed to open for another reason. Nothing else ends it: a persona
   that acted in a recovery stays while the policy naming it is current,
-  however long (D79's "burned once a recovery it acted in is in effect"
-  is not built; the 30 days after a recovery that ended one before are
-  gone). Burning reads what is held for the person first, writes `leave`
+  however long, as D81 has it (D81 withdrew D79's "burned once a recovery
+  it acted in is in effect"; the 30 days after a recovery that ended one
+  before are gone). Burning reads what is held for the person first, writes `leave`
   in the persona's recovery relationships, sets account persona field 5,
   stops the service and removes its directory, and drops the copies held
   for the person, unless another persona of this person's still guards
@@ -654,30 +1103,25 @@ differs or was read:
   `guarding.json` until this person guards them again; `cardinal
   guarding` prints it. `cardinal guarding accept` repairs a relationship
   that lacks the persona's node.
-- **Reading: how a relationship is marked "recovery for" the person.**
-  The spec says guardian software shows it so, never as a contact, but
-  gives the account's contact node no field for it. Chose: contact field
-  13, the identity recovered (32 bytes), written by both sides when the
-  contact is recorded from an invitation with field 9; on a guardian's
-  side the contact is in the persona's service, never the guardian's own
-  account. Such a contact is trusted (sessions open) and takes no
-  introductions, and is left out of `contacts`, `conversations`, lookups by
-  name, the one folder and calls. Neither side may be the person
+- **How a relationship is marked "recovery for" the person**
+  (`profiles.md#account`, "Recovery contacts", which now says it as chosen
+  here): contact field 13, the identity recovered (32 bytes), written by
+  both sides when the contact is recorded from an invitation with field 9;
+  on a guardian's side the contact is in the persona's service, never the
+  guardian's own account. Such a contact is trusted (sessions open) and
+  takes no introductions, and is left out of `contacts`, `conversations`,
+  lookups by name, the one folder and calls. Neither side may be the person
   recovered, nor already a contact. The persona **retires** a relationship
   (refuses its helper: no sessions, no calls, its delivery tokens revoked,
   nothing carried into it) once the guardian said never to its `recover`,
   or once another recovery of that person is in effect; one whose
   `recover` has not arrived yet is not retired, since it may be the one in
   effect.
-- **Reading: what travels through a recovery relationship.** The spec
-  says the `recover` and the endorsements travel through the
-  relationships, not how. Chose two relationship node kinds of this
-  implementation's, both author-owned and read as their author created
-  them, numbered past the spec's relationship kinds (which reach 11) and
-  apart from the account's (which reach 16): 64, a **recovery proposal**
-  by the guardian's persona (`1: identity recovered; 2: parents; 3:
-  policy`), and 65, a **carried entry** (`1: identity recovered; 2: an
-  identity entry`), one identity
+- **What travels through a recovery relationship.** The relationship
+  kinds are the spec's (D119, since the fresh start; 0.1.31 and earlier
+  wrote 64 to 68): 16, a **recovery proposal** by the guardian's persona
+  (`1: identity recovered; 2: parents; 3: policy`), and 17, a **carried
+  entry** (`1: identity recovered; 2: an identity entry`), one identity
   entry each, written by either side, in entries of at most 32 KiB, and
   only where its writer has not carried the same entry there already (what
   the other side carried counts as theirs). On meeting a helper, the
@@ -731,15 +1175,17 @@ differs or was read:
   the identity id, which the new device learns from a guardian's
   invitation used first, or from `--identity ID` (a guardian's `guarding`
   shows it).
-- **Reading: an invitation before the identity is known.** A new device
+- **An invitation before the identity is known** (`contact.md#invitations`,
+  which now says it as chosen here). A new device
   that has used no guardian's invitation yet can still make one (`cardinal
   recover invite`): field 9 then holds 32 zero bytes, "for whomever the
   guardian names", and the guardian, taking it up, names the person from
   their own contacts (`cardinal accept CODE --for NAME`); their device
   checks it guards them, as for any recovery invitation, and the persona
   meets the helper as usual. The new device learns whom it recovers from
-  that persona's proposal (field 1). The spec gives field 9 as the
-  identity; the person rarely knows it, and the sheet does not hold it.
+  that persona's proposal (field 1), and then sets the helper's contact
+  record's field 13 to that identity in place of the zeros, as the
+  persona's side recorded it from the start (D263).
 - **Reading: what a window is shown.** Errors of the guardians' and
   recovery requests start with a capital letter and name no command; the
   CLI adds its own. `guardians` lists who was asked and who is ready to be
@@ -750,7 +1196,7 @@ differs or was read:
   `guarding` shows them named in the change, not "not named yet". The
   `recovered` text carries the date this device first saw the policy
   (`seen-policies.json`), since identity entries carry no time.
-  `CARDINAL_TEST_GIVE_NO_ACCOUNT`, in debug builds only, makes a guardian
+  `CARDINAL2_TEST_GIVE_NO_ACCOUNT`, in debug builds only, makes a guardian
   give back no account, to test going on without it.
 - **Reading: no probing.** Only the person's own `accept` (and a helper,
   for a guardian's invitation) takes an invitation with field 9; an
@@ -770,8 +1216,8 @@ differs or was read:
 - **Reading: the sealed account copy (D80).** "Give each guardian's
   persona a sealed copy of the account space ... keep it current through
   the relationship": the person's devices write, in the relationship with
-  each guardian named, a **held copy** node (relationship kind 66, this
-  implementation's: `1: label`, author-owned), naming the account space;
+  each guardian named, a **held copy** node (relationship kind 14: `1: label`,
+  author-owned), naming the account space;
   the guardian's own devices then hold that space's sealed entries, never
   opened, as a space they cannot open, synced with the person over
   sessions as contacts (an invitation's session reaches only the
@@ -784,7 +1230,7 @@ differs or was read:
   relationship. A person's devices give the account only to contacts the
   account marks as guardians now. Chunks are left out. A guardian whose
   copy reaches the cap says so once in the relationship (a held copy full
-  node, kind 68, this implementation's), and the person's `cardinal
+  node, kind 15), and the person's `cardinal
   guardians` names them. The persona's service is given fresh copies only
   while it has helpers, and only when a set changed since it was last
   given to each helper relationship; every helper is told of every set
@@ -799,15 +1245,18 @@ differs or was read:
   fresh as the last sync.
 - **Reading: the fingerprint.** "Five words from the BIP-39 English list,
   the first 55 bits of `BLAKE3("cardinal recovery fingerprint" || field 1
-  || field 3)`": field 1 is the root's 32 bytes; field 3, a hybrid public
+  || field 3)`": field 1 is the new root key, whole, its 64 bytes (until
+  round 1215v the node hashed the root's 32-byte fingerprint here, from
+  when a root was a 32-byte key); field 3, a hybrid public
   key record, is its canonical encoding (the bytes `encode` gives, as the
   sealed share's link key is), and nothing when absent. The 55 bits are
   read most significant first and cut into five 11-bit word indexes in
   order, as BIP-39 maps bits to words; shown joined by single spaces.
   The guardian types what the person reads: case and separators do not
   matter, and four letters or more of a word stand for it (they tell every
-  BIP-39 word apart). The spec does not say how "||" encodes a record
-  field, nor the bit order.
+  BIP-39 word apart). How "||" writes a record (`crypto.md#derivations`)
+  and the bit order (`identity.md#how-guardians-act`) are the spec's now,
+  as chosen here.
 - **Reading: one recovery at a time, and starting over.** A guardian's
   device shows, of a person's recoveries under the policy it guards, one
   in effect if there is one, else the first it saw (`guarding.json` keeps
@@ -864,8 +1313,20 @@ differs or was read:
   (mode 0600) until `cardinal recover finish` succeeds, which shows the
   words; the spec says nothing about keeping it. `finish` marks it
   `finishing` before it makes the device the person's: if it stops after
-  that and before the end, the next `cardinal recover` shows the words
-  once, then removes the file and the helper.
+  that and before the end, the next `cardinal recover` shows the words,
+  then removes the file and the helper. Once the device is the person's,
+  the words are kept as a secret (`recovery-words.json`) and
+  `recover-finish` gives them back until `recover-words-written` (176,
+  `cardinal recover words-written`) says they were written down; then they
+  are forgotten. Said before the finish, they are not kept after it (D199).
+- **A contact met through a device since removed** (D178, D199). The
+  device met is read as the signer of the contact's first entry in the
+  relationship their record names. `contacts` gives `met_device_removed`
+  where that key is no longer in effect in their log, however the log came,
+  and that entry no longer counts (witnessed or kept by nobody), so a
+  device retired in the ordinary way does not mark them. Nothing repoints
+  a contact's record at a new invitation's relationship yet, so the mark
+  clears only where the record names one.
 - **Reading: what the new device does on finishing.** Once the log the
   guardians carried shows the recovery in effect, the device makes, on
   that log and signed by the new root, one entry adding itself as admin
@@ -874,11 +1335,18 @@ differs or was read:
   policy's field 6) and one `set_encryption_key` with a fresh key whose
   chain carries the current one, and takes up the sets the guardians gave
   back: the account and their relationships with the person, opened with
-  that chain. Every entry of them was written by keys the recovery
-  removed, so all of it is set aside until kept: the device keeps it whole
-  (a `keep` per removed key, of all it wrote there), since the spec says
-  contacts, spaces and settings come back; what a thief wrote with a
-  stolen device before the copy was last synced comes back with it. With
+  that chain, the account first, then the guardians' own logs, then the
+  relationships, so that each guardian's entries come after the log that
+  lists their keys (D207; before, a guardian's entries came first, were
+  not stored, and what the person wrote on them was never kept: the
+  regression `a_kept_move_is_followed_with_nothing_more_arriving`). Every
+  entry of them was written by keys the recovery removed, so all of it is
+  set aside until kept. The account is kept whole (a `keep` per removed
+  key, of all it wrote there), since the spec says "and so does the
+  account the guardians give back, whole, with their contacts and
+  settings"; what a thief wrote in it with a stolen device before the copy
+  was last synced comes back with it. The relationships are the person's
+  to review (D212, below), their geneses kept at once. With
   no account among them, new account and files spaces are made, as
   `cardinal init` makes them, and only on the person's word
   (`--without-account`): otherwise `finish` refuses until a guardian has
@@ -887,10 +1355,8 @@ differs or was read:
   store, keeps them and makes the spaces if need be, and only then shows
   the words and drops the helper. What the removed devices wrote
   elsewhere is set aside, as after any recovery that kept none of them,
-  and `finish` lists each with how much, and asks when they were lost:
-  `keep-work DEVICE --up-to TIME`, by that device's own clock, or
-  `--lost-at` at once (D77: "a device and a time"); the account and
-  relationships given back stay kept whole. The words for the new root are shown, and
+  and `finish` lists each with how much, and points to `cardinal2
+  review`. The words for the new root are shown, and
   "Pair your other devices again" with the devices the account remembers
   (else the keys removed), which `cardinal recover` keeps showing from
   `recovered.json`. Other spaces, the files space among them, come back
@@ -909,53 +1375,103 @@ differs or was read:
   record carries `recovered_seen` (that time, in ms) and
   `recovered_new_guardians` beside the text (`interface.md`, contact fields 15
   and 16).
-- **Reading: keeping a lost device's work after a recovery.** A recovery
-  that kept none of the old keys leaves everything they wrote unwitnessed,
-  every space's genesis included; the spec lets the person keep "those
-  the person recognizes, up to the point they choose". `cardinal
-  keep-work DEVICE` lists that device's set-aside entries with the time
-  each says it was written, and `--up-to TIME|all` writes, in each space,
-  a `keep` listing the latest of those written by then, on every head of
-  the graph, valid or set aside (with nothing valid there is nothing else
-  to build on), sealed under the current epoch or a head's. Only a device
-  or admin key the person's own log named and has removed, and only the
-  person's own entries, can be kept. The point is the device's own clock,
-  which a thief controls: entries with no time are kept only with `all`.
-  `cardinal status --json` gives per space how many entries are valid and
-  set aside.
+- **After a loss the person reviews each space** (D212,
+  `spaces.md#after-a-loss-the-person-reviews-each-space`; `review.rs`,
+  `Core::to_review`, `Core::review_keep`). After a lost device's removal,
+  and after a recovery by guardians, `review` (177) lists each space held
+  where the person's entries by keys their log has removed are set aside
+  (`validity().unwitnessed`, their own) and no `keep` of theirs marked
+  reviewed names that key there, with the latest of those entries, each
+  as a *message* (one that wrote no message says what it did: "Left",
+  "Added someone", "Changed something"). Their successions are left out
+  of it (a `succeed` nothing keeps, what descends from it, and a successor
+  begun by a removed key): they are kept only as the rules of successions
+  say. After a recovery by guardians, for a week (`ASKING_FOR`), the
+  spaces the account lists that are not here yet are listed too, `held`
+  false. Of a relationship each gives `6 who` (D300, node round 1217g,
+  gtk2-9 node 3), the start of the contact's identity as
+  `contacts` gives `identity`, so that a window opens the conversation by
+  id; none for any other space. Nothing is written until the person says so: `review-keep` (178)
+  writes, in one entry, for each removed key with work there awaiting
+  review, a `keep` marked reviewed (field 3) listing the latest of what it
+  keeps, even where that is nothing: everything but each entry of
+  `not_me` and what of the removed keys descends from it. `not_me` takes
+  entry ids, or a message's id as `messages` and `review` give it (the
+  entry that created that node). A space reviewed is listed no more. A
+  conversation (`messages`, of a contact or a group) shows the messages
+  set aside in place (D230): each after the last message that counts
+  whose entry is in its past, those at one place in log order, each
+  `unconfirmed`, or
+  `not_theirs` once a reviewed `keep` of their author names the key that
+  signed it; their edits and reactions are not shown. The CLI:
+  `cardinal2 review`, `--keep SPACE`, `--not-me ID`. Replaced:
+  `keep-work` (169) and `recover-lost-at` (166) are no longer answered,
+  `recover-finish`'s `lost_at` is no longer read, and nothing is kept by
+  a time: the timed keep after a recovery, the keep of every `leave`
+  (`keep_leaves`), and the keep of the relationships given back whole.
+- **Late work of a removed key** (D347). A `keep` marked reviewed names in
+  field 5 what the person left out (`Space::left_out_by`); whatever of a
+  removed key is in neither list awaits review, also after a review. Such an
+  entry of a `keep` from before field 5 awaits it once more. **Keep all**
+  names in field 5 a succession that waited where its owner has moved the
+  group on since (`Core::moved_on`), and what rests on it.
+- **What others rest on, kept at once** (D338, "The genesis and the
+  members first"; `core/for_others.rs`, `recovering::keep_for_others`).
+  After a loss of any kind, for each key of the person's their log has
+  removed: the genesis of each space it started, but not a successor's
+  (D334), and each entry that only adds members, in one `keep` with field 4
+  (`alone`) for each key. A removing device does it before it writes
+  anything else, any other device when it learns of the removal, and
+  either as a space first held since arrives. Readings:
+  - *Once* is kept in `kept-for-others.json`, the keys gone through by
+    space. A space first held since comes in pieces, so there the once
+    lasts until nothing new has come in it for 60 s, or a restart. A
+    genesis has no such limit, where the account lists the space.
+  - A device that has the removal from before this software goes through
+    the spaces it holds on its first start.
+  - A device that learns of a removal cannot tell a lost device from one
+    retired: it does the same for both, and what a retired one wrote is
+    kept already.
+  - Not where the person's review has named the key there, so nothing it
+    left out comes back, nor where another device's `keep` like it counts.
+  - *Shown*: `recover` gives `kept_members` (29), `remove-device` the lost
+    device's own (9), and `recover-kept-seen` dismisses them (`members`).
+    Whom the genesis named is among them, and a relationship's two are
+    not. A space that has moved on is followed: one who was taken out is
+    listed no more. The device that wrote the removal lists them.
+  - *Until the keep arrives* nobody is in such a space, and the members'
+    devices would take nothing of it from each other, the `keep` least of
+    all. So whoever was in it, by its genesis and its admins' additions, is
+    still answered on it (`Core::waits_for_keep`), until it stands again or
+    the owner's review leaves its genesis out.
+- **An entry under an epoch not held** is asked about at once, of whoever
+  sent it, once for each such entry: the entry that begins an epoch is too
+  long to push, so what is written under it can arrive first
+  (`sync.md#notices`). Before, it waited for the next sync, up to three
+  minutes.
 - **After a recovery, as each space arrives** (`recovering.rs`,
-  `recovered.json`). The keys the recovery removed, and the time lost if
-  given, are kept past `finish`; for a week after it (`AFTER_FINISH`,
-  `finished_ms`), each time new entries arrive, a lost device's work up to
-  that time is kept there too, not only in the spaces held at the moment
-  it was said (`recover-lost-at` sets it later); after the week only
-  `keep-work` keeps more, since a thief sets the clock those entries give.
-  **Successions nothing kept fall; those kept before the loss stand**
-  (D81, and the designer, 2026-11-22): a `succeed`, or a successor's
-  genesis and everything in that successor, that a removed key wrote is
-  never kept by the new device on its own, neither as spaces arrive nor by
-  `keep-work`. But a `keep` another of the person's devices wrote before
-  the loss (when they confirmed the succession there, or with a retired
-  device's work) is the person's work: the new device keeps every entry of
-  theirs, by a removed key, that holds a `keep`, whenever written
-  (`Core::keep_earlier_keeps`, as each space arrives, before the rest), and
-  what it kept stands again. So the old space's `succeed` counts, the
-  device follows the successor from the trail's genesis though that
-  genesis is still set aside (its cut is checked under the genesis's own
-  epoch), keeps the earlier `keep` of the genesis there, and the successor
-  stands. Nothing is asked: what nothing kept falls, the old space stands
-  again, whoever followed returns to it, and the person redoes the change
-  by hand if it was theirs (`core.rs`,
-  `a_succession_kept_before_the_loss_stands_after_a_recovery`, both ways).
-  **Each group change so kept is listed to undo** (D84): `recover` gives
-  `kept_changes`, every succession of a group a removed key of the
-  person's signed whose `keep` this device wrote again, with what it
+  `recovered.json`). The keys the recovery removed are kept past
+  `finish`; each time new entries arrive, however late, what others rest
+  on of what a removed key wrote is kept in each space the account lists
+  (the next item).
+  **A succession waits for the review; a hand-on kept before the loss
+  stands** (D334, [Succession](#succession-specspacesmdsuccession)): no
+  key is left whose entries vouch, so a `succeed` that a removed key wrote
+  counts for nobody until the person's review keeps it. A `keep` another
+  of their devices wrote before the loss (when they confirmed a hand-on
+  there, or with a retired device's work) is the person's work: the new
+  device writes every such `keep` again (`Core::keep_earlier_keeps`, as
+  each space arrives, after the geneses), and what it kept stands again
+  (`core.rs`, `a_hand_on_kept_before_the_loss_stands_after_a_recovery`).
+  **Each group change of theirs that stands is listed to undo** (D84,
+  D334): `recover` gives `kept_changes`, every succession of a group that a
+  removed key of the person's signed and that stands, with what it
   changed and what undo does, until `recover-kept-seen` dismisses it.
   `recover-undo` moves the group on again as its owner, adding back whoever
   it left out with the role they had and giving back each role it changed,
   to whoever still has the one it gave. A group handed on is refused: its
   new owner holds it. Nothing is asked or held back (`core.rs`,
-  `a_change_kept_after_a_recovery_is_listed_and_can_be_undone`). Whoever
+  `a_change_another_device_followed_survives_the_phone_that_made_it`). Whoever
   undo adds back is offered the group, as an addition is: nothing they
   hold leads to it. The undo is kept as soon as the group has moved on,
   and asked again it answers the group it made; one added back whose
@@ -968,12 +1484,12 @@ differs or was read:
   the offer's failure ("space not held") failed the undo after the group
   had moved on, so that it was never noted, asking again found nothing
   left to undo, and the one added back was never offered it. A successor the person started with a removed key
-  counts for nobody on the new device until it writes the keep again, so
-  it is synced with those its genesis names, who hold that keep
-  (`guardians.rs`, `a_move_confirmed_before_the_loss_stands_after_a_recovery`).
+  counts for nobody on the new device until their review keeps it, so
+  it is synced with those its genesis names (`own_fallen_with`).
   A contact gives a recovered device a successor by the narrow path only
-  where an entry there of the person's, by a removed key, keeps its
-  genesis. **What a contact gives a recovered
+  where a `succeed` of the person's that counts, their review having kept
+  it, names it: the `keep` of its genesis can then reach the contact
+  (`the_narrow_path_after_a_recovery_takes_only_what_the_person_started`). **What a contact gives a recovered
   person** (`hosts.md#restore` says only that spaces "come back as their
   other holders are reached"; sync.md lets only members name a space, and
   after a recovery that kept no old key nothing the person wrote counts,
@@ -987,20 +1503,20 @@ differs or was read:
   no time limits it. **What a recovered device asks for:** of each
   contact, with reconciles it starts, which take what comes and serve
   nothing, their relationship if the account lists it and it is not
-  here, and the spaces its own offers in that relationship name (its own
-  signed entries, kept), not here, but none it asked for that came
+  here, the spaces its own offers in that relationship name (once the
+  person's review kept them), and every space the account lists that is
+  not here, but other contacts' relationships (the account, kept whole,
+  lists the groups; the offers, by removed keys, count only once
+  reviewed), not here, but none it asked for that came
   (`got`), so that one the person lets go of since stays gone, nor one
   they said no to; for a week after the finish (`ASKING_FOR`), and of
   each contact until a round of asks all went through with nothing left
   to ask (`answered`): a contact whose device answers this one as the
   person's knows of the recovery, so what it gives nothing of it has
-  refused. **The person's leaves are kept** (`Core::keep_leaves`), every
-  `leave` of theirs a removed key signed, whenever written and however
-  late its space comes, beside the keep up to the time lost: unkept, the
-  person is in every group they left again, and its members serve it to
-  them. A keep of a leave keeps what that key wrote before it there too,
-  and `keep-work` keeps leaves past its point. Without this, the old group in the test stood for nobody: bo's
-  copy was all set aside, and cy never heard of the recovery. **Not
+  refused. A review that keeps something asks every contact again (it may
+  have made offers count). A `leave` a removed key wrote is kept only by
+  the person's review now (D212); until then they are in that group again
+  for those who hold their new log. **Not
   yet:** a contact who is not a guardian refuses the recovered device's
   sessions ("unknown device") until it holds the person's new log, which
   it gets only from someone else who shares a space with the person, at
@@ -1043,6 +1559,122 @@ differs or was read:
   entry, which no longer exists.) What the comparison cannot catch is a
   wrong reading of an op, since the rules program is given the same
   reading: which op is a reader's is tested case by case instead.
+- **An ambiguous author, from its cut** (D146, `spaces.md#authors`). The
+  identity program finds the cut of a contested or frozen identity, and
+  `IdentityState::past_cut` holds the heads past it; the native judge counts
+  no signature citing one (`signs_at`), and lists the entry in
+  `Validity::held`, kept and synced but not applied. A change of the
+  author's log judges their entries again, so a recovery releases what the
+  keys it kept wrote, on the person's own devices as on anyone's. The
+  random histories the native judge is compared on fork a root now and
+  then, freezing that identity. Readings:
+  - *The cut is the last agreed state.* For guardians who decided under a
+    policy a change in the decision's own past had replaced, the cut is
+    that decision alone, as identity.md and `model/rules.md` now say: the
+    change is agreed, and what the person wrote on it stands. Two decisions
+    under one policy, neither an ancestor of the other, are both in the
+    cut; a contest's cut is the replacements that forked. The vendored
+    rules do this; `a_late_decision_cuts_alone_and_what_was_written_on_the_change_stands`
+    builds the case from real entries.
+  - *The person's own devices.* What they write is held as anyone's is.
+    The reach entry a device keeps in each space is not written while its
+    own identity is contested or frozen (`own_entry_due`): it would be due
+    again on every round. Other writes are made, and held: an invitation
+    made meanwhile is neither listed nor answered, on any device, until a
+    recovery releases it. `status` tells the person (`writes_wait`), and
+    the command line prints it; nothing else does.
+  - *Ephemeral messages.* A signal from a device of someone else who is
+    contested or frozen is dropped unread, with nothing sent back; a call's
+    frames from such a member's devices are not taken. Signals between the
+    person's own devices still pass while their identity is contested.
+  - *A stolen admin device* (D146, amended 2026-12-09). Only a root
+    removes an admin, and a contested root's entries wait, so
+    `remove-device` of an admin device while the person's identity is
+    contested is refused before the words are asked for, lost or not,
+    with a message that only the guardians' recovery removes it and that a
+    stolen one is a reason to ask them now (`cardinal recover start`, on a
+    new device). Frozen as well as contested, as where no guardians can
+    settle a contest, it says nothing can remove it. The contested status
+    text (`writes_wait`) says the same in one sentence. No number
+    changed. A device that is not an admin is still removed by an admin
+    device; while the identity is ambiguous that writes the removal alone,
+    and no new encryption key, which would not count and would be wrapped
+    to every root in effect, a thief's among them. Before, the removal was
+    written and the new key then failed ("a sealed key is not the key it
+    claims to be"), since the key this device holds newest is not the one
+    from before the cut. The other places that write a fresh key do the
+    same while the identity is contested or frozen: guardians who come
+    into office are not tended until it is settled (`tend_person`; before,
+    it wrote a key wrapped to the thief's root, or failed),
+    `replace_root` without `apart_from` writes the replacement alone
+    (before, it failed after writing it), and neither naming the first
+    guardians nor putting a wrong seal right writes one
+    (`guardians_in_office_during_a_contest_take_no_fresh_key`,
+    `someone_contested_is_left_out_of_new_keys_and_their_offers_wait`).
+  - *Root entries wait only while contested* (D146, amended 2026-12-09:
+    ambiguity is how others treat an identity, not a rule on its own log).
+    The model already says so (`suspended` needs `contested`). Frozen and
+    not contested, as when guardians decided both ways, the recovery words
+    are taken again: they add and remove devices and admin devices in the
+    person's own log, where it counts, and none of it counts for anyone
+    else, being past the cut. Before, the words were refused while frozen.
+    The person is told before giving them: where the service asks for the
+    words (`needs_words`), it adds that the identity is frozen and that
+    what is changed now counts on their own devices and not for their
+    contacts (`recovery::frozen_note`). Words given without being asked
+    for are taken without a note; `status` says it is frozen
+    (`writes_wait`). Frozen as well as contested, root entries wait, and
+    the words are refused with the frozen text
+    (`a_frozen_identitys_words_still_act_on_its_own_log`,
+    `a_contested_identitys_words_wait`).
+  - *Shown.* `contacts`, `conversations` and `group-members` say of
+    someone known here to be contested or frozen what is said of it
+    (`untrusted`), and which (`contested`, `frozen`): `contacts` since
+    round 1216, *conversation* 15/16 and *member* 19/20 since round 1217b
+    (D276), from the same function, so the three always agree. Someone
+    contested or frozen who used one of this person's invitations is told
+    to a window by the `invitation refused` event (5), kept for the next
+    window as `reached` is, as well as in the log.
+  - *The words* (D275, round 1217b). The sentences the service hands a
+    window to show as they are say "is contested: two people hold their
+    recovery words and each replaced them; their guardians are to decide
+    which is *name*", "can no longer be trusted: what comes from their
+    devices may not be from them", and of the person's own, "You are
+    contested: ..." and "Your contacts can no longer trust what comes from
+    you: ...", without "identity", "keys", "epoch" or "admin device"
+    (said "a device that manages the others"). "Contested" stays: it is
+    plain English and the word the lists show (clients.md). A new epoch is
+    "a new key for a space", as the command line has said all along.
+  - *A real contest or freeze in tests* (round 1217b). In debug builds
+    only, `CARDINAL2_TEST_CONTEST=contested` or `=frozen` on the service
+    makes a typed `recovery-check` (the command line's `recovery check`)
+    with the person's words, while one root is in effect, write what a
+    thief and the person's answer would: two replacements of that root,
+    apart (`recovery::test_contest`), sent to the person's devices and
+    contacts like any change to their log. With guardians named that is a
+    contest, without them a freeze: `contested` first names two stand-in
+    guardians nobody holds where none are named, and `frozen` refuses
+    where some are. Any other value is refused. Set at the start, it also
+    acts on the check the command line makes before every request that
+    takes the words, so a test names guardians first and restarts the
+    service with it. While it is set, `recovery-check` by name says
+    "unknown command", so that a debug build's check beside the typed
+    answer does not answer it twice (the second would find the words
+    replaced). `tests/contests.rs` drives both, and what a contact's
+    lists then say.
+  - *Events 6 and 7 in tests* (node round 1217e, gtk2-7 node 4). In debug
+    builds only, `CARDINAL2_TEST_EVENTS=6`, `=7` or `=6,7` on the service
+    has it tell `watch` event 6 (`space key refused`, suite 1, of the
+    contact's first device in effect) and event 7 (`moved at once`) of
+    each contact whose log it holds, once each while it runs, the first
+    time that contact's log changes or is read in (the hook of
+    `tell_refused_space_keys`). Nothing is written or refused: only the
+    events are told, for a window's captures and drives, since neither
+    can be brought about on purpose between two real services.
+  - *Telling the owner.* `status` lists, for each space this person owns
+    that has not ended, the members known here to be frozen who have not
+    left (`succeed_without`), with the space's name; held entries are
+    counted per space (`held`). No event says so when it changes.
 - **What an entry costs** (`tests/cost.rs`, optimized, on one laptop, three
   runs after ids came to cover the signer and nonces the whole signed
   object). In a two-person space, taking an entry that builds on
@@ -1099,11 +1731,6 @@ differs or was read:
 - **A reader's one op.** A `set` whose node is `reach_node_id(author)`
   (`validity.rs`, `class`), of any field, in any profile, an account space
   included.
-- **Spec ambiguity: who owns a personal space.** `profiles.md` says an
-  account space has "one identity: yourself" and a files space "usually
-  yourself", and gives neither a role. Chose: the genesis names its author
-  as owner, so that the person alone can add someone to a files space and
-  succeed either.
 - **Spec ambiguity: "reserved".** Entry field 9 is reserved, and nothing
   says what a device does on meeting one. Chose: a field this
   implementation does not know, accepted, ignored and kept. (Control op 3,
@@ -1121,9 +1748,11 @@ differs or was read:
   ([State](#state-specstatemd-specprofilesmd), Light holders). Where a node id belongs and something else stands,
   the op is read as one nobody defined too: it is a writer's op either
   way, and its entry is not accepted for state either way.
-- **Spec ambiguity: a `leave` with fields.** `leave` has none. Chose: one
-  that carries any is still a `leave`, and they are kept like any unknown
-  field. (What 0.1.13 wrote as `remove_member` reads this way.)
+- **A `leave` with fields** is still a `leave`, its fields kept like any
+  unknown field, as `spaces.md#control-operations` now says. (What 0.1.12
+  and earlier wrote as `remove_member` reads this way.) The owner of an
+  account or files space is its author, whom its genesis names owner, as
+  the profile table now says ("its owner: yourself", `profiles.md`).
 - **Model mapping of space ops.** `rotate` and every profile op (32 and up,
   known or not) but the author's own reach node count as `app` (writers and
   up); control ops this implementation does not define, `set_policy`
@@ -1133,22 +1762,28 @@ differs or was read:
   with a role above admin is allowed to no role, whether it names an owner
   or a role there is not (`rules.md` says so only of an owner; `world.py`
   of both).
+- **Space ops are strict** (D197). A space op, control or state, is that
+  op only with every field its row gives, of the row's type: a `succeed`
+  without field 2 (the empty list where it leaves out nobody) or field 4,
+  a `create` without its name or fields, a `move` without its name, a
+  `rotate` or `keep` without its list, a successor's `start` whose logs
+  judged with lack their heads, is an op nobody defined (below 32 its
+  entry is invalid; 32 and up it violates the profile). What may be left
+  out: a boolean, a retired field, a `start`'s fields 3, 4, 6 and 8 where
+  it succeeds none, `add_member` 3, `set` 3, and a checkpoint's fields
+  (`state.md#checkpoints` says each may be left out; D197 names only the
+  frontier). Every writer writes every field, empty where empty.
 - **Writing into a space that has ended** (`spaces.md#ending-a-space`).
   Once an entry on the valid heads would be closed, `Space::write` refuses
   anything but an entry with no ops, or with `keep` ops only. A space with
   no owner never ends: a `succeed` there is allowed to no role (D106), and
   the model's `quorum` is gone (`a_space_with_no_owner_never_ends`).
 - **Not yet witnessed** (`spaces.md#authors`, `Space::has_unwitnessed`).
-  What ends or begins a space is left out of the answer, though it too is
+  A hand-on is left out of the answer, though it too is
   not yet witnessed until a `keep` lists it: the answer decides whether a
-  device being retired writes an empty entry, which keeps none of those,
-  and the `keep` for each succession it made is not written yet
-  ([Succession](#succession-specspacesmdsuccession)).
-- **Spec ambiguity: what else changes an entry later.** "Only a signature
-  changes an entry later": an identity log, a witness, a `keep`. A `keep`
-  can also be held before an entry it lists, and then that entry arriving
-  is what makes its ancestors count. It is handled, and is one more thing
-  that reaches an entry from outside its causal past.
+  device being retired writes an empty entry, which does not keep it;
+  the `keep` for each hand-on it made is written apart
+  (`keep_hand_ons_of`, [Succession](#succession-specspacesmdsuccession)).
 - **Parents are the valid heads.** A new entry's parents are each valid
   entry that no other valid entry descends from, kept as entries arrive; an
   entry held to be invalid is never one. With nothing valid to build on,
@@ -1170,8 +1805,136 @@ differs or was read:
   `Space::open_genesis` refuses it (`Error::UnknownBase`), so it is held
   as sealed entries that do not open, as an invitation's genesis is
   refused, until the software is updated
-  (`a_space_of_a_base_this_software_does_not_know`). Nothing here writes
-  field 5.
+  (`a_space_of_a_base_this_software_does_not_know`). Every genesis written
+  here, a successor's too, names the zero base in field 5 (D116; up to
+  0.1.31 a space genesis left it out,
+  `every_genesis_written_here_names_the_zero_base`). A genesis whose
+  `start` has no field 5, or that has no `start`, is malformed
+  (`proposals/fresh-start-notes.md`, question 1): `SpaceEntry` refuses
+  it, opened or not, and a `start` with no record is no `start`.
+- **A member who cannot open an epoch** (D144,
+  `spaces.md#a-member-who-cannot-open-an-epoch`, `core/locked_out.rs`,
+  `locked_out.rs`). Readings:
+  - *Which entry starts it.* From outside, a sealed entry that starts an
+    epoch and one that adds a member under it look alike: wraps under an
+    epoch with no key here. Either counts. A key of a superseding epoch
+    held here would carry this one's, so once everything is held there is
+    nothing more to check.
+  - *When.* A device in the middle of a sync can hold an addition under a
+    new epoch before the entry that started it. It takes itself to be
+    locked out only once a reconciliation of the space has ended with
+    everything it learned of fetched; what arrives otherwise (a push, a
+    mailbox) may only end it. A rotation pushed to it is therefore seen at
+    the next reconciliation, every three minutes on an open session.
+  - *The person's own log first.* An epoch that does not open may be
+    wrapped for a key of the person's own that this device has not heard
+    of: another of their devices removed one, and what that wrote in the
+    space came before the log. So before it takes itself to be locked out,
+    the device reconciles that log with the peer it had the space from and
+    with the person's own devices in session, all at once, and judges
+    again; after 10 s without an answer it judges all the same. The entry
+    itself cannot say so: which keys its writer knew (D354) is inside the
+    encryption. Without this the notice it wrote, still trusting the lost
+    device, witnessed what a thief had done with it, which then stood
+    without the person being asked (found 2026-12-24). In debug builds,
+    while the file `CARDINAL2_TEST_OWN_LOG` names says `asked`, the log is
+    taken only at that asking, and while it says `never`, not at all
+    (`tests/removal.rs`).
+    *Known limit, not mended:* where the only peer in reach holds the new
+    epoch but not yet the newer log of the person, asking brings nothing,
+    and after the 10 s the device still writes that notice, which then
+    vouches for what a removed device wrote before it. The person is not
+    asked about that. The same holds for any routine entry one of their
+    devices makes between the two, by D20.
+  - *The newest such epoch.* Nothing outside an epoch's entries orders it,
+    and none of them opens, so the newest is the one whose entry came to
+    this device last. "Since when" is when this device first found itself
+    locked out, kept with the space (`locked-out.json`), across a newer
+    epoch too.
+  - *Writing it.* Under the current epoch of what opens, on the valid
+    heads, and starting no epoch even where one is due by this device's
+    record: what it holds may be what the writer's rotation was for. It
+    is cleared in an ordinary write, once the device holds the key of
+    every epoch the field names. Not written where it would be the
+    person's acceptance, nor in a space that has ended.
+  - *Left out.* A device of a person who left, and one of a space that
+    names a successor, is not judged locked out: the successor says who it
+    leaves out.
+  - *Another space's first entry.* The trail keeps a successor's sealed
+    genesis in the old space's set, and by the letter it is a sealed entry
+    with wraps under an epoch this device has no key of. It is no epoch of
+    this space, so one that a `succeed` of the owner's names by its sealed
+    id is not looked at, whether that `succeed` counts or not. Before, a
+    member a lost device had taken out of a group was said to be locked out
+    while the change waited for the review, and for good after "Not me"
+    (found 2026-12-24; 0.2.5-trial.3 does so). A notice that names such an
+    epoch is not listed either, and the device that wrote it clears it once
+    it looks again.
+  - *An owner who steps out.* The successor the member they asked made
+    names them nowhere, and no `succeed` names it while the device they
+    asked from is off. The owner's own devices, and no other member's,
+    leave out the one that member's answer names, where the ask says the
+    owner steps out. Before, their other devices said they were locked out
+    until that device was back.
+  - *An ended space's notices* are not listed: nothing is written there
+    any more, so nothing could answer or clear them.
+  - *Who answers.* Every member sees the notices (`locked-out`); one who
+    may not write `rotate` is told why, and the owner's spaces come first.
+    `refresh` is the yes: an ordinary `rotate`, refused only to a reader
+    (and where the space has ended or is not joined). A writer may ask for
+    one at any other time too, notice or not (`spaces.md`, "A writer MAY
+    also rotate at any other time"); where every notice is of a member
+    known to be frozen or contested, it still goes ahead and `left_out`
+    names them. Nothing starts one by itself.
+  - *Counted in `status`* (D276, round 1217b): `locked_out_notices`, how
+    many notices `locked-out` would list (one per member and epoch named,
+    as it lists them), computed when asked. A notice comes and goes only
+    with a space's entries, whose arrival is already a change to `watch`,
+    so nothing else was needed for that.
+  - *A member locked out in tests* (round 1217b). In debug builds only,
+    `CARDINAL2_TEST_LEAVE_OUT=<the start of a member's identity, hex>` on
+    a service makes each `refresh` it answers leave that member's wrap out
+    of the epoch it starts (`Core::test_leave_out`), as a writer's mistake
+    would: the member's device finds itself locked out and says so, and
+    the others list the notice (`tests/contests.rs`).
+  - *Their own yes* (D145). A writer whose own device is locked out may
+    `refresh` too, by their person's choice: a `rotate` on the entries it
+    can open, wrapped for every member a new epoch goes to, itself
+    included, carrying the keys of the epochs current in its past. Nothing
+    starts one by itself; `locked-out` on the command line says it may be
+    done. Another member's next write descends from both epochs and is
+    under the later in log order: where that is theirs, the cut-out
+    writer opens it, but it waits there for its parents under the epoch
+    it lacks, as does everything else written there, until a `rotate`
+    that descends from both carries that epoch's key.
+- **Asking the device that started the epoch** (D138,
+  `spaces.md#a-contest`, `contest.rs`). Over a session already open, or,
+  with none, by reaching it as the node reaches any device: at the
+  addresses known for it and those its hosts' grants give, then, for a
+  trusted contact, through the hosts their reach node names in the space
+  this person shares with them (the reach used for calls). The two
+  together have 20 seconds; then the writer rotates. Readings:
+  - *Whose devices are dialled.* Only this person's own and those of
+    trusted contacts. A member who is not a trusted contact has no
+    session with this device (connections follow trust, D50), so their
+    device is taken to be unreachable and the writer rotates, at the
+    cost of one rotation out and one back in.
+  - *A write meanwhile.* A writer's other writes are not held back while
+    the device is asked (D145): a write made meanwhile starts the epoch
+    that leaves the member out at once, since the contest makes one due,
+    without waiting for the answer.
+
+**The size of a space** (D345). `successor_size` counts what a successor's
+genesis would take, naming everyone and whoever is being added, and
+`room_to_remove` keeps 16 KiB of the 256 KiB free. Readings:
+
+- Everyone named is counted as having written, with one head of their log
+  each where this device has none, since they soon will have.
+- A group is not started larger than that either.
+- Measured in a test: with names of 17 letters a group takes 173 members, whose
+  successor's genesis is 241,901 bytes, about 1.4 KB each.
+- An error for a removal that does not fit says that it would with more
+  people taken out at once.
 
 ## Succession (`spec/spaces.md#succession`)
 
@@ -1186,54 +1949,271 @@ tokens), and end to end in `cardinal/tests/groups.rs`
 member away during it, a file and the conversation carried, a lowering,
 and a member added to the successor afterwards).
 
-What is not built:
+- **Suite moves** (D190, `spaces.md#moving-to-a-stronger-suite`). Space
+  suite 2 replaces space suite 1 (`suites::space_suite_replaces`). M1-M3
+  are in `Space::successor`, from what the spaces that succeed a space say
+  of themselves (`Space::set_successors`, `Successor`: the rules'
+  `succ_genesis`, `succ_owner`, `s_leads`), which `Core::refresh_successors`
+  works out before each round of following, from the successors held and
+  every successor genesis in a space's trail, judged with the logs held.
+  `Core::move_to_suite` writes a move: every member as they are, the cut
+  the valid heads less any `succeed`, a `succeed` in the old space where it
+  is still open, the genesis in its trail either way. Following's
+  condition 2 reads "some valid `succeed`", and a move needs none
+  (`succession::verdict_as`); D175's wait does not hold a move back
+  (`following::may_succeed`). M4 is the rule as it was: a `keep` counts in
+  its own space. `validity::by_rules` knows both suites and that 2
+  replaces 1; it supplies no `succ_genesis`, `succ_owner` or `s_leads`.
+  `group-move` (91) asks for one (D206); `group-create` and `invite` take
+  a `suite`, and left out this service chooses suite 1 (the author,
+  2026-12-14). The suite an `invite` asked for is written in its
+  invitation node, field 12, by the hash of its document (D217), so
+  whichever of the person's devices answers makes the relationship in it,
+  after a restart too; left out, nothing is written and the answering
+  device chooses. A field 12 that is not 32 bytes makes the invitation one
+  this software does not answer.
 
-- **A succession by a device that is later removed**
-  (`spaces.md#a-succession-by-a-device-that-is-later-removed`).
-  `Core::keep_succession` writes, on the person's word, the `keep` of a
-  `succeed` (on it) and of the successor's genesis that another of their
-  devices made, and a device retired (not lost) has its successions kept
-  so with its work (`keep_successions_of`). **Not built:** nothing shows the
-  person on their other devices what one device's successions did, so no
-  request asks to confirm one yet (the tests call it), and nothing shows a
-  lost device's successions before its removal. After a recovery, those
-  nothing kept fall, and those kept before the loss stand (see
-  Guardians). Validity already says that an unkept one by a removed
-  key does not count; a device then finds that no successor stands, takes
-  the old space for current again and counts there what it wrote in the
-  successor, for its person to send again. Tested after a recovery (`guardians.rs`,
-  `a_recovery_undoes_the_lost_devices_successions`): the old group stands
-  again for the person, for the member who followed, and for the one
-  taken out.
+- **Relationship moves** (D188, `contact.md#moving-a-relationship`).
+  `contact-move` (51, `contacts::contact_move`) makes the new space at
+  once and the invitation (for the contact alone), whose node says so
+  (field 11, D208), so any of the person's devices answers it with that
+  space's genesis, after a restart too. The invitation goes in a message
+  (kind 2) in its `invitation` field (4), with no text (D218); the
+  contact's device uses, on its own, an invitation in that field of a
+  message of theirs in the space its record names, made for this person
+  alone (`take_moves_offered`, at most once a minute each). Text is never
+  read as an invitation. Such a message, having no text, is not listed by
+  `messages`: the conversation's `parts` say where it moved. Crossing moves
+  (D209): same suite, the smaller id, though the record names the own
+  move; a suite that replaces the record's is taken; any other crossing
+  is told by `watch` event 7, `moved at once` (D219), which the CLI's
+  `cardinal2 watch` prints in words.
+  Standing nodes (`contacts::carry_standing`): the device that takes a
+  move sets its reach node in the new space and writes again, where the
+  new space has none of its person's yet, its host offer that stands (the
+  same grant bytes) and its guardian persona nodes (the persona's log as
+  its service here holds it now, else as the old node holds it); a held
+  copy (14) of the person's while the guardian policy in effect names the
+  contact, and the person's guardian request (13) not yet answered (D223).
+  A read marker is not written again: what was read before the move is
+  told from the old space's markers, and a marker of a member in a later
+  space covers every message shown of the earlier ones (D224); marking
+  read where the new space holds nothing unread from them writes a marker
+  there naming no message, and nothing is written in the old space (with
+  read markers off, the account's position for each old space moves).
+  Unread counts (`conversations`) count every part.
+  A yes to the contact's offer to host is written again under their offer
+  once it is in the new space, by whichever of the person's devices sees
+  it first (`carry_standing_after`, after a space changed). What was held:
+  each device notes, in the old space's notes, how many of its entries had
+  become valid there when it took the move, or, on the person's other
+  devices, when it first saw the record name the new space
+  (`Core::note_moved`, `note_moves_seen`); `messages` shows each space the
+  relationship moved from, oldest first, with only the messages among
+  those, then the new one, and pages across them; its `parts` (D225) say
+  each space, its suite, its first message shown, and, for an old one,
+  when this device took the move or first saw it (noted then).
+- **Group calls in a space of space suite 2** (D192, D202,
+  `calls.md#call-keys`). Built in `calls` over `callkeys`: a device whose
+  person calls, answers or joins makes its first call key (sequence: the
+  time in seconds) and sends its statement on every link; a new link gets
+  every statement held whose window is open, own first, then voices heard
+  in the last half second, before the presence frame that answers the
+  `join`; statements taken are passed once to every other link; the next
+  key's statement 18 s after the current began signing, the switch 2 s
+  later. Frames, pictures, viewports and camera words carry the key byte
+  and are signed by the call key; a frame under no key held goes nowhere
+  and is no forgery; a failing one, or a failing statement, lets its link
+  go. A statement whose listing is not held is kept (16, 30 s) and tried
+  again each two seconds. Members' voices in such a space are `first8` of
+  their suite 2 keys' fingerprints; when the members change, the keys of
+  voices no longer a member device's go. A device that comes back to a
+  call within 10 s of its last statement keeps its key and sends that
+  statement again (kept in memory 10 s after the call is let go here).
+  Contacts' `ephemeral` messages are read up to 2,700 bytes, a `key`'s
+  most; every other signal is still held to 192 once read.
+
+Readings, and what is not built:
+
+- **A succession by a device that is later removed** (D334,
+  `spaces.md#a-succession-by-a-device-that-is-later-removed`).
+  - *Vouching.* `Core::follow` ends with `vouch_for_own`: for each space
+    and successor held open here where the successor stands, was checked,
+    and would be followed, where the `succeed` or the genesis, by another
+    device of the person's, is not yet witnessed: an empty entry in the
+    successor and one on the `succeed`, but none on a half it wrote itself
+    or on already.
+    So a second device of the person's writes nothing once one has vouched
+    for both, and vouches when the one that did is removed
+    (`a_third_device_vouches_once_the_one_that_did_is_lost`).
+    **Reading:** a new owner's other devices vouch for the genesis the
+    device that took the space on wrote; the `succeed` there is the old
+    owner's. Nothing is written while the person's identity is contested,
+    in a space they left, or for a succession they declined.
+  - *The review.* A `succeed` that nothing vouched for is among what
+    `review` lists, in `changes`, and spaces with one come first.
+    `review-keep` keeps the other half too, in the same call
+    (`Core::keep_other_halves`), or as the successor arrives where it is
+    not here yet. Where the review of either space leaves a succession
+    out, neither half awaits a review any more, nor does anything else of
+    the person's in that successor. **Reading:** a successor whose only
+    work awaiting review is its genesis is not listed beside the old space;
+    one with more is listed after it, since its messages are a space's own
+    to review. `latest` leaves out a `succeed` and empty entries where
+    there is anything else.
+  - *Until the genesis is kept.* The review keeps the `succeed` in the old
+    space and the genesis in the successor, and a member's device may have
+    the first before the second: the old space then leads to a successor
+    nobody is in, which only a member of it can bring the `keep` for.
+    **Reading:** a successor that the `succeed` that stands names, whose
+    genesis is set aside, is synced meanwhile with those its genesis names
+    (`Core::waits_for_keep`), a member reached with a token among them. The
+    text does not say who may name that set. The device asks for it as the
+    old space comes to lead there, since what was offered of the successor
+    before was not taken.
+  - *The old group meanwhile.* The account of a device that followed names
+    the successor alone, and "the genesis first" speaks of the spaces the
+    account lists, so after a recovery the old group's genesis would wait
+    for the review too, and its members would be in no group until then.
+    **Reading:** a space that a listed one came after, by `succeed`s of the
+    person's, is listed through it, and its genesis is kept at once
+    (`Core::keep_geneses`).
+  - *A review while the space arrives.* What a removed key signed that
+    arrives after the space was reviewed is left out for good (field 3
+    names the key), and a `succeed` is often the last of a group to
+    arrive, waiting for the log of the member it takes out: "Keep all"
+    pressed a moment early would leave the change out. **Reading:** a space
+    of which something held here still waits (for what it builds on, a log
+    or a key) is one "this device does not hold yet": `review` gives it
+    with `held` false, and `review-keep` refuses it, for at most a minute
+    from when this device began holding it
+    (`CARDINAL2_TEST_ARRIVING_MS`), as what waits may never be complete.
+    What comes later still is left out, and nothing tells the person; the
+    text does not speak of it.
+  - *What a `keep` is written on.* A `keep` that covers a `succeed` is
+    written on it. Any other goes on the valid heads; **reading:** where
+    nothing is valid, on the latest entries set aside that neither end the
+    space nor follow such an entry, where `spaces.md#authors` says all the
+    heads held. Written on a `succeed` left out, everything built on the
+    `keep` after would be closed if the succession were kept later.
+  - *Which device hands on.* **Reading:** where a member said yes to the
+    owner's ask, "the owner's device then writes the `succeed`": here only
+    the device the owner asked from (`Core::asked_from_here`), once it is
+    on. Any device of theirs did before, so a thief's ask from a stolen
+    phone would have been carried out by the laptop at home, and stood
+    with nobody having confirmed it.
+  - *A hand-on.* It carries field 5, and a successor whose owner is not
+    the one its `succeed` says is neither followed nor offered. `to_confirm`
+    asks on the person's other devices, on the group it was handed on as.
+    **Reading:** that is an offer to the old owner too, and an offer has no
+    `to_confirm`: until one of their devices takes it up, `groups` tells of
+    the hand-on by the offer's `handed_on` alone, and
+    `group-confirm-move` with `group` the old group confirms it already. It keeps the `succeed`
+    alone. One that fell with a lost device is in
+    `did_not_stand_changes`, with `handed_to`, `to` and `waits` false, and
+    is confirmed with `group` and `moves` the group it left. **Reading:**
+    a yes is refused where the group has moved on to another since: kept,
+    it would take the group from where its members are.
+  - *Undo.* `kept_changes` gives every group change by a device removed as
+    lost, or by a recovery, that stands, latest first. **Reading:** the
+    device that removed the lost one lists them (`recovered.json`, `lost`),
+    since the log does not say a removal was of a lost device; `review` and
+    `did_not_stand_changes`, read from what counts, are the same on each.
+    One that left nobody out and changed no role has nothing to undo, and
+    says so.
+  - *The narrower fallback.* Where the owner did the same again before
+    reviewing (Cy taken out of the old group a second time), keeping the
+    first change gives the old group two successors, and the rules say
+    which stands (`spaces.md#ending-a-space`): a "Keep all" may move the
+    group back to the first. Nothing here warns of it yet.
 - **Relationships, and spaces with no owner** (D106). Nothing here writes
   a `succeed` in one, and no request asks to. One written anyway, by
   0.1.29 or anyone, is allowed to no role: the space never ends, and
-  nothing follows from it.
-- **Offers.** A successor handed on, written by an owner
-  this device knows to be frozen, or that does not match the space it
-  ends is not followed, as the specification says, and is shown only as
-  the group's `ended` reason: not as an offer that can be accepted.
-- **Fresh starts.** Nothing writes a successor marked a fresh start (one
-  that arrives is followed, and nothing is counted as not carried there).
-- **History** (`spaces.md#what-comes-across`, "History"). The old space
-  is kept as any space is; nothing keeps it until every member named has
-  written in the successor, or drops it after, and the old history is not
-  shown behind the successor's (what the cut carried is in the
-  successor's state, which is what clients show). `start` field 7 is
-  retired (D106): not written, and read as an unknown field where
-  0.1.29 wrote it. A member added to a successor later reads its initial
-  state and nothing of the history before.
+  nothing follows from it. That is the spec's rule, not a gap: a
+  relationship moves to a stronger suite by a new genesis instead (D188,
+  `contact-move`).
+- **Offers** (`spaces.md#following`, "Handed on", "A frozen owner").
+  A successor handed on, or written by an owner this device knows to be
+  frozen, is checked as any successor is (conditions 2 and 3) and, where
+  it names this person, held and offered: `groups` lists it among
+  `offers` (its `from` is whoever added them there, the new owner for a
+  space handed on), it takes the old group's place in the list, and
+  `group-join` or `group-decline` answers it. Joining writes the
+  account's node for it as following does (field 4, local name,
+  placements), where the person had joined the old one
+  (`Core::joining_ops`). A frozen owner's successor is joined although
+  offers from someone frozen are otherwise refused: it is no new
+  membership. The offer says so in `handed_on`, in words ("Ana handed
+  Garden club to Ben", "… on, with no owner", or "Ana moved Garden club
+  here, and can no longer be trusted", clients.md's row for the group
+  joined, since round 1217b), and names the group it takes the
+  place of in `was`. A hand-off that is the person's own doing (they own the
+  old space, or made the successor) is followed without asking. One
+  handed on that does not name this person is told as left out. A
+  device that followed before it learned the owner was frozen stays,
+  and `Core::moved_by_frozen` says so, which `groups` gives as the
+  group's `moved_by_frozen`. One
+  that does not match the space it ends is not followed, and is shown
+  only as the group's `ended` reason.
+- **Handing a group on** (`profiles.md#group`, D293). A member makes a
+  successor of the group as its owner (`Core::make_handed`), naming the
+  old owner below owner so that they can open it and check it, and its
+  sealed genesis goes in the old group's set. The owner's devices list
+  such groups (`Core::hand_on_offers`), and `Core::hand_on` checks one as
+  a member's device would (conditions 2 and 3) and ends the group with a
+  `succeed` naming it. The requests are `group-hand-on` (92) and
+  `group-take-on` (93), since node round 1217f ("A group handed on to a
+  member who agrees", in [After a loss](#after-a-loss-d241d247-d252)); the
+  owner's device hands the group on as it follows
+  (`Core::hand_on_asked`), not reconciled first as `group-remove` is:
+  the successor is the member's, written already.
+- **A `leave` said again** (`spaces.md#what-the-successor-does-not-carry`).
+  A member who had left the old space, and whom the successor names,
+  writes `leave` again there when its device follows, with the emptied
+  reach list leaving writes. Tokens the host gave for the old space are
+  not revoked again for it (that is done by the daemon when the person
+  leaves, and was done then).
+- **Fresh starts.** `group-start-fresh` (94, D294, node round 1217f)
+  writes one, reconciled first as any succession; see "A fresh start", in
+  [After a loss](#after-a-loss-d241d247-d252). One that arrives is followed,
+  its state at the cut
+  computed without what was deleted there, and nothing is counted as not
+  carried there.
+- **History** (`spaces.md#what-comes-across`, "History"). No device
+  drops a group's history, and a light holder never trims a space that
+  has ended, so the old space is kept for good, which covers "until
+  every member the successor names has written". A file's versions are
+  shown with those of the history of each space it succeeds behind them,
+  as one numbering (`file_history::versions_behind`, used by `history`,
+  `restore` and `save`); a space's history is the causal past of the
+  `succeed` that names the next, so what arrived there outside it is not
+  shown. Messages are not: what the cut carried is in the successor's
+  state, which is what clients show, and an edited message's earlier
+  texts are not shown anywhere. Deleted files (`deleted`) are the
+  successor's alone. `start` field 7 is retired (D106): not written, and
+  read as an unknown field where 0.1.29 wrote it. A member added to a
+  successor later reads its initial state and nothing of the history
+  before.
 - **Light holders** ask nobody for the state at a cut: a succession is
   one of the things a light holder fetches its whole history for, and it
   follows once that is here ([State](#state-specstatemd-specprofilesmd),
-  Light holders). **Storage
-  labels** at hosts are not carried (the old space's chunks stay under
-  its label; the successor's entries get one as any space does).
+  Light holders).
 - **Who was taken out** stays named: a group's member nodes are carried,
   so those taken out are listed (`group::taken_out`) by the name the
   others saw, and what they wrote before shows them by it. Display only.
-- **Carried over** is not shown: what a member who holds no space before
-  sees of a successor's initial state is shown as anything else is.
+- **Carried over** (`spaces.md#what-comes-across`, "State"). Where a
+  successor was opened unchecked, on an initial state fetched from
+  someone, `Core::carried_unchecked` gives each node it carried, with
+  the creator the state names, and who wrote the successor. `groups`
+  names that writer as the group's `carried_by`, and `messages` and
+  `files` mark what it carried `carried`; a message's `from` is the
+  creator the state names, on the writer's word. Once checked, nothing is
+  marked.
+- **Storage labels** (`profiles.md#account`, "A successor takes its
+  place"). Not built: account kind 8 is not in base 1, and storage at
+  hosts waits for R15. On a device, chunks are served and kept by id,
+  whatever space names them, so the old space's chunks serve the
+  successor there already.
 - **What is not counted is not shown.** An addition the cut did not
   carry is not shown to whoever made it, nor a `rotate` or `keep` left in
   the old space; and when a key is removed, nothing
@@ -1308,8 +2288,8 @@ Readings:
   with the lower role for whoever is lowered. A member who had left is
   not named, and is among those field 2 of the `succeed` lists as left
   out: the next key would not have been theirs either.
-- **What else the genesis says.** No policy (D111), no protocol record,
-  and no `start` field 7 (D106).
+- **What else the genesis says.** No policy (D111), the zero base's
+  protocol record (D116), and no `start` field 7 (D106).
 - **Not sent until the space is known to be open**
   (`spaces.md#ending-a-space`). The space is reconciled with every peer
   in touch that holds it before the `succeed` is written, not before it is
@@ -1321,8 +2301,9 @@ Readings:
 - **The trail.** A successor's sealed genesis is kept in the old space's
   set, so that reconciling the old space gives it. A `succeed` that came
   in a notice, without the genesis, which is too long for one, makes the
-  device reconcile the old space with its peers. The trail's `keep` ops
-  are not written (above).
+  device reconcile the old space with its peers. The trail's `keep`s are
+  written on the `succeed` (`Holder::write_keeps`), and what vouches for it
+  too (`Holder::write_vouching`).
 - **Following** checks conditions 1 to 4 in this order: the genesis names
   the old space and its cut is behind every valid `succeed` naming it;
   its writer is the old owner and it names them as owner; that owner is
@@ -1333,8 +2314,10 @@ Readings:
 - **The account.** A device that follows writes a space node for the
   successor, with field 4 naming the old space, and copies into it what
   the account had recorded for the old space: its local name, "no hosts
-  here", where the person had read up to, every placement and every "not
-  this host here" (`account::successor_ops`). Only where the person had
+  here", every placement and every "not this host here"
+  (`account::successor_ops`); and in the journal, where it holds no read
+  position for the successor, each of the old space's
+  (`journal::successor_position_ops`). Only where the person had
   joined the old space: following joins nothing that was not joined. Two
   devices that follow at once write two nodes, which say the same. Where
   the successor's node is there already, a device that follows sets on
@@ -1349,6 +2332,16 @@ Readings:
   offer, a token, names the successor that stands here
   (`Core::current`). A successor this device followed that no longer
   stands names the one that does, or the old space if none does.
+- **Added again after being taken out.** A successor left the person out,
+  and someone adds them to it later: they are asked, as anyone added is
+  (`spaces.md#holding-a-space`: following accepts a space as its owner made
+  it, and not being added to it again later). The genesis opens with the
+  key the addition brought, and is checked against the old space as one
+  followed is. Whether the addition itself counts is judged once the space
+  is open; one that does not count offers nothing. Before (0.2.4 to
+  0.2.5-trial.4), a device that held the space they were taken out of tried
+  the genesis's own wraps alone, found itself left out and stopped, so that
+  they were listed as a member and never got it (found 2026-12-24).
 - **Work not carried** (D106, `spaces.md#what-the-successor-does-not-carry`).
   Nothing is posted again on its own. What is counted, as `held_back` in
   `groups`, is each valid entry, accepted for state and holding work,
@@ -1360,6 +2353,23 @@ Readings:
   nobody's work. A successor whose cut cannot be worked out here (a
   pinned log missing) counts nothing. Where the person's role there no
   longer lets them write, the count is `not_posted` instead.
+  - *A successor that does not count, or not yet* (a device since lost made
+    it, and nobody of its person's kept that). Nothing in it is valid by
+    itself, so what this device wrote there is judged by the state as it
+    stood: with its maker's log as the genesis pins it, and everyone else's
+    as it is. It is counted while the change waits for the review and after
+    "Not me", in the space the devices went back to. What its entries name
+    is live on this device until it is sent again. Kept after it was sent
+    again, the successor has the first writing, and the second stays in the
+    old space, not counted. Before (0.2.4 to 0.2.5-trial.4) it was counted
+    nowhere, and nobody was shown it (found 2026-12-24).
+  - *Reading: as its author left it.* What was deleted since in the space
+    it was written in is not sent again, and a field its author set again
+    since goes as they last set it. The entries that did so are not counted.
+  - *What cannot be sent again*, since it changed what somebody else made
+    and the space that stands does not have, such as a new version of a file
+    of theirs, is counted in `not_posted` too, and stays counted. Before, it
+    was counted in `held_back`, and dropped without a word on sending.
   - **Reading: one device's work.** Each device counts and sends what it
     wrote itself, so that two of a person's devices never send one piece
     of work twice; the person sees all of theirs across their devices.
@@ -1410,9 +2420,18 @@ Readings:
     checkpoint and everything since, which is the same state), and again
     once 1024 entries have come since its checkpoint. Its frontier is its
     valid heads, as the table says (the entry's own parents). Field 3, the
-    state blob, is left out: no device here starts from a checkpoint it
-    cannot check, so none fetches one. Full devices write none; any holder
-    checks one against what it holds (`Space::check_checkpoint`).
+    state blob, is written (D140): one blob sealed under the checkpoint
+    entry's own epoch, its chunks in the device's store. Full devices
+    write none; any holder checks one against what it holds
+    (`Space::check_checkpoint`).
+  - **Starting from another device's checkpoint.** A device made light
+    first looks for a valid checkpoint of its own identity, by any of its
+    person's devices, with a root and a state blob and fewer than 1024
+    entries after it; it fetches the blob, checks it against the root and
+    starts there (`Space::go_light_from`). One that does not match or
+    cannot be had is not tried again until a restart, and the device
+    writes its own. A stale light holder still fetches the whole history
+    rather than asking for a newer checkpoint.
   - **A reader's checkpoint.** `checkpoint` is an application op, a
     writer's. A device whose person is a reader in a space keeps a
     checkpoint of its own there, written nowhere: the same frontier, root
@@ -1445,9 +2464,8 @@ Readings:
     sent, since the device writes its own once the history is here.
   - **Joining light.** A new device fetches every entry once, as a full
     one does, since it must open each to learn its id, parents and control
-    ops; then it starts from a checkpoint of its own as above. (The
-    library also starts from one of its person's checkpoints, checked:
-    `Space::go_light` with the checkpoint entry.)
+    ops; then it starts from one of its person's checkpoints, or one of
+    its own, as above.
   - **What it cannot show.** Old versions, deleted files and history
     views read entries, and a skeleton has no ops: before the checkpoint a
     light holder shows none of them. The state is the same. Content that
@@ -1547,33 +2565,81 @@ Readings:
   A `move` is accepted wherever it takes a node, a cycle aside, which the
   merge skips. Conflicts in nodes the folder does not show are not listed
   by `cardinal conflicts` or counted in `status`.
-- **File content and conflict copies.** The version "last in log order" is
-  the value whose writing entry is last in log order; same-name siblings
-  are ordered by the log position of their creating entry.
+- **File content and conflict copies** (D383, `crates/space/src/versions.rs`).
+  Which versions a file has, and which of them are copies, is told by going
+  through every entry that set its content, in log order, each time a value of
+  a file with several changes; what comes of it is kept while the values are
+  the same. A file with one value is that version, and its history is not gone
+  through. One with the same value set by one entry and by another beside it is
+  told from the history like any other. A light holder starts from its
+  checkpoint, so to it the versions there have no known writer: it shows
+  `name (conflict).ext` where a full holder shows a device's name. `conflicts`
+  and `status` leave out a file whose several values are one version.
+- **A copy in the mounted folder** (D383) is written to, truncated, saved over,
+  renamed and moved like a file, and has the mode of its file: a `chmod` of it
+  is refused with `EACCES`. Moved to a place that `.cardinalignore` keeps on
+  this device, or into another space, it is refused with `EXDEV`, so that `mv`
+  copies it. Some programs save by moving the old file aside, writing a new one
+  and deleting the old, or by deleting it first. Where the file has copies and
+  this happens within one burst, before anything is committed, it is taken for
+  the save it is; later, the copy goes with the file that was moved aside.
 - **Cost of state updates.** A valid entry that descends from every valid
   entry is applied incrementally, and one that is not valid changes nothing.
-  A valid entry concurrent with one already applied, and any change in
-  which entries are valid, recomputes the state from scratch: O(n log n)
-  plus O(n) per `delete`, since each delete replays positions in its causal
-  past and scans concurrent entries. `state.md#cost` asks for recomputation
-  "only for the nodes it touches"; that is not done yet. Validity itself is
-  not recomputed ([Spaces](#spaces-specspacesmd)).
+  A valid entry concurrent with one already applied is taken in touching
+  only the nodes it touches (`State::insert`): a create or a set directly;
+  a move by taking back the moves after it in log order and making them
+  again (each move applied is kept with what it replaced, which is memory
+  paid per move); a delete against the tree as it stood at its place. A
+  delete concurrent with the entry is left as it was where the entry names
+  nothing at or beneath that delete's node in the delete's past, which is
+  read from the tree as it stands where no node on the way up was ever
+  moved. The whole state is still recomputed, O(n log n) plus O(n) per
+  `delete`, where that cannot be told: a node on the way up was moved at
+  some time; the concurrent delete's entry also moves; the entry deletes
+  and an entry concurrent with it before it moves; it deletes or restores
+  and an entry after it in log order deletes or restores; it moves and an
+  entry after it restores. Entries that become valid late, as when their
+  author's log comes after them, up to 64 at once and with nothing valid
+  after them, are taken in the same way in log order; any other change in
+  which entries are valid, and any for a light holder, recomputes the
+  state. Validity itself is not recomputed
+  ([Spaces](#spaces-specspacesmd)).
 - **Written beside.** A `set` written beside adds its value and supersedes
   none; a `delete` written beside deletes nothing and flags the node delete
   conflict, and does nothing on a node that is already deleted. They are
   written for a local change of what came from elsewhere and was not shown
   yet
   ([Daemon](#daemon-mount-and-cli-cardinald-cardinal), "What a local change
-  has seen").
+  has seen"), and `set`s for the versions of a file that a save leaves (D383).
+- **Only folders, files and links have names** (D264,
+  `state.md#nodes`). One function decides it
+  (`cardinal_space::state::unnamed_kind`): every kind of the account,
+  relationship, group and journal profiles but the shared folder's folder,
+  file and link (5, 6, 7). Every entry the service writes goes through
+  `state::as_written`, which gives a `create` or `move` of such a kind the
+  empty name whatever the caller passed; the profiles' helpers still pass
+  labels, which never reach an entry. A `create` or `move` that gives one
+  another name is not accepted for state, as a whole. **Readings:** a
+  retired kind (account 12, 19, 20) and relationship kind 9 ("not used")
+  are read as kinds the profile does not define, so not held to it; an
+  application's document node (kind 0) is not held to it either, the
+  application not being one of the specification's profiles, and the
+  service writes its title there as before.
 ## Applications (`spec/profiles.md#applications-normative`, `spec/apps.md#the-application-interface`)
 
 Stage 3, first step: the application document, document nodes, approvals
 and the application interface at `api` 1 (a draft), driven by
 `cardinal-calendar`. What is not built, or was read one way:
 
-- **Not built:** `send` and real-time channels, `open` and `preview`,
-  `persona`, handlers and formats of plain files, the "accept without
-  asking" rule, and a sandbox of its own.
+- **Not built:** real-time channels, `open` and `preview` for
+  handlers (and with them the formats a program handles, approval field
+  7), and `persona`, which `apps.md` itself lists as not yet built, with
+  no number. The "accept without asking" rule of
+  `proposals/applications.md` is not in `apps.md` ("Offers are the
+  person's"): it was for families, which D105 removed. No sandbox of its
+  own is asked for: `apps.md#the-limit` asks a service to refuse a
+  program that is not sandboxed or say plainly that it can read
+  everything, and the questions say so.
 - **How a program is named** (`apps.rs`). On Linux by its executable
   (`/proc/<pid>/exe` of the peer, `SO_PEERCRED`); on Windows by the image
   its process runs (the pipe's client, `GetNamedPipeClientProcessId` and
@@ -1583,7 +2649,7 @@ and the application interface at `api` 1 (a draft), driven by
   socket is in the app's folder: a process of the app's own (this
   service's user) is named by its executable, one of another user is
   refused, and a program of another app comes through the app, over the
-  bridge (`CARDINAL_APP_BRIDGE`, `apps.rs`, The bridge), named as the app
+  bridge (`CARDINAL2_APP_BRIDGE`, `apps.rs`, The bridge), named as the app
   says, by its package and signing certificate, and isolated: `hello`
   says `isolated`, and its questions leave the sentence out. The bridge is
   this implementation's, between the service and its own app, as the
@@ -1593,14 +2659,27 @@ and the application interface at `api` 1 (a draft), driven by
   app container cannot open the pipe.
 - **Questions are in memory.** A program's `approve`, `new-space` or
   `share` waits on its connection until the person answers
-  (`cardinal approve`); a restart, or the program going, drops it.
+  (`cardinal approve`); a restart, or the program going, drops it. A
+  question's number is never given again, a restart included
+  (`asked.json`), so an answer to one that is gone answers no other.
 - **File handles** of `file-put` and of files a program was given are
   kept in memory: a handle from before a restart must be had again from
   `nodes`. `file-put` takes a path on the device's disk, as the person's
   `put` does.
-- **Joining** an offered space of an application writes the account's
-  space node only: the question of naming one's hosts there (D75) is not
-  asked, and the reach node is left unset.
+- **Joining** an offered space of an application (`app-join`, 225)
+  writes the account's space node and an entry in the space, which is the
+  joining (D162), and takes the window's answer about naming the person's
+  hosts there in `reach`, as `group-join` does (`apps.rs` `join`,
+  `groups::answer_reach`; D166, D182): left out, a no.
+- **Declining** an offered space (`app-decline`, 230, D282) writes the
+  account's space node for it with field 3 (declined), as `group-decline`
+  does: `app-offers` lists it no longer, on every device of the person's
+  once the account reaches it. Offered again, by the same person or by
+  another, it is still not listed (`Core::declined`, which also covers a
+  successor of a space declined), `app-join` finds nothing offered by
+  that id, and nothing is written in the space. A share's *app question*
+  carries `space_name` (8), the person's name for the space (the
+  account's), beside `name`, the program's.
 - **One document, one space at a time** (D105). A document with field 3,
   7 or 8, or a place that is not a kind of its own, is malformed, and a
   program that gives one in `hello` is refused. A program gives the
@@ -1608,45 +2687,363 @@ and the application interface at `api` 1 (a draft), driven by
   write in a space is checked against that space's document alone, and
   what it reads is typed by its own copy of the space's document, or else
   by the space's document node. No child document node is ever written.
-- **Approvals name a space** (D105). Field 4 of an account approval node
-  is the space's id. `approve` takes `application` (argument 3) and asks
-  the person which of their spaces of it, joined and not left, and not
-  approved as asked already, to approve; with none, nobody is asked and
-  nothing is answered. A program that sends only `family` (argument 1) is
-  answered nothing. `new-space` asks every time, and its yes approves
-  the new space, to change it. `hello` gives `approved` as `{2: change,
-  3: space handle}`, field 1 no longer used. An approval 0.1.29 wrote
-  names an application in field 4: it covers nothing, and `approvals`
-  says so in `covers`.
-- **The picker is the window's** (a reading; the interface's tables have
-  no field for it): `app-questions` gives a `space` question its choices
-  in `spaces` (*app space*: `name`, `space`), and `app-answer` names the
-  one picked in `space` (argument 5). A yes without `space` approves the
-  one space listed where there is only one, as a window made before this
-  sends; otherwise it is refused, saying to choose. `cardinal approve
-  --space`. The interface says `api` 4 for these.
-- **Not decided: the calendar's document.** `basics/calendar.md` on
-  `simplify` still gives the calendar's document a field 8 (`en`), which
-  D105 makes malformed. `cardinal-calendar` gives its document without
-  it, so its name changed: a calendar space started before is of an
-  application no program here implements, and is shown as one.
+- **What a program may have is asked once** (D366, `approvals.rs`,
+  `apps.rs` `may_have`). `approve` or `new-space` for an application the
+  person has not said of asks for it and for every other application given
+  in `hello` they have not said of, by title in alphabetical order; the
+  answer is written by `app-answer` itself, in one entry of the account,
+  before the program hears of it. A second connection of the same program
+  waits for that answer and takes it as its own. Readings and choices:
+  - The question's sentence lists titles after a colon, as written, at most
+    six and then how many more; a title is cut at 60 characters and a
+    sentence at 240, control characters taken out, as a program's name is.
+  - `approve` to change, of a program let only see, asks once more, and a
+    yes sets field 5. `new-space` needs any yes, one only to see included.
+  - The noes are in `asked.json`, on this device: two for one application,
+    since the last yes, and `approve` answers nothing and `new-space`
+    error 5 without asking. `approvals` lists them in `refused`. A question
+    that goes unanswered, as when its program goes, is no answer.
+  - A program sees only `allowed`, never whether that is all or a choice.
+  - `app-answer` and `approval-set` with `spaces` name the whole choice: a
+    space listed and not named is taken back. One this device does not
+    hold is not listed, and stays as it was.
+  - An approval for one space whose space is of an application turned off
+    for the program is listed `revoked`, though its own field 6 is not set.
+  - Fields 1 (`family`) of `hello`'s and `approve`'s *approval* are no
+    longer used. An approval 0.1.29 wrote names an application in field 4:
+    it covers nothing, and `approvals` says so in `covers`.
+- **The calendar's document** is the one `basics/calendar.md` gives
+  (checked against core `fresh-start` 41205af in round 1216e): fields 0,
+  1, 2, 4 (`{1: 1, 2: 0}`), 5 and 6, no field 8, the three kinds and
+  their fields as its table has them, none author-owned, and its words
+  byte for byte (`the_document_is_the_one_basics_describes` compares the
+  words with a core checkout). A calendar space started before field 8
+  was dropped is of an application no program here implements, and is
+  shown as one.
 - **Sequence numbers** count the entries this device took since the
   service started, above a base that rises with each start, so one from
   before a restart is answered whole.
+
+### What the suite needs (D318 to D322, node round 1220a)
+
+`api` stays 1 for the application interface and 5 for the person's:
+requests, fields and an event are only added. A window from before sees
+`unshare`, `set-role` and `propose` questions by their `what`, and can say
+yes or no to the first two; its yes to a `propose` is refused, since it
+names no conversation. A program from before is sent no `received` event
+unless it is approved for a space someone sends in.
+
+- **One handle per person** (D319). The account's handle key (kind 22)
+  is made by the first request that gives or takes a member's handle
+  (`spaces`, `members`, `nodes`, `write`, `share`, `unshare`, `set-role`,
+  a `received` event), written as `{1: 32 random bytes}`; of two, the one
+  with the smaller node id is read, and one whose field 1 is not 32 bytes
+  is none. Spaces and files stay handles per program and device, as
+  before. **A program that kept a per-space handle** from before finds it
+  names nobody: `write` refuses it ("no member of the space has that
+  handle") and `members` gives the new one. Nothing released depends on
+  them.
+- **What is recorded for a space holds for its successor**
+  (`profiles.md#account`, "A successor takes its place"): an approval, and
+  a space taken for programs, covers the space that stands now
+  (`Core::current`). The successor's handle is a new one, the handle of
+  its id; `unshare` and `set-role` answer it.
+- **Taken for programs** (D320). `app-join` writes the journal's node
+  (kind 6, `{1: space, 2: application}`) after the joining; where the
+  journal is not here it is logged, and the joining stands. It is given
+  to the programs with a yes for that application (D366): an approval for
+  it, to change where that says so, or, with none, one for a single space
+  held here whose profile is that application, to change where any such
+  says so; but not to one it was taken away from, by an approval for the
+  space that is revoked. `app-join` deletes such approvals.
+  `app-taken` (232) lists each space taken once, by the id it has now,
+  with the programs on this device it is given to; `app-taken-revoke`
+  (233) sets field 3 on every node naming that space, or one it goes on
+  from. A copy into a journal (two made one, started
+  again, the old taken in) carries each node not revoked that the new one
+  lacks; a revoked one gives nothing, and is not carried.
+- **`unshare` and `set-role`** (D321, 12 and 13) need a space the program
+  may change, and a member's handle, not the person's. Refused before the
+  person is asked: a member who left; `unshare`, or a lowering, by anyone
+  but the owner; a raise by a reader or writer. A role the member holds
+  already is answered done, nobody asked. On a yes, a raise is
+  `add_member` in place, and a lowering or a removal the owner's
+  succession (`following::succeed`, as `group-role` and `group-remove`).
+  The reply is `{2: done, 3: the space's handle now}`.
+- **`app-leave`** (234) leaves an application's space the person took, by
+  its id (8 hex digits at least, or bytes), as `group-leave` leaves a
+  group, D89's questions and all (`groups::leave_found`), and revokes
+  what took it for programs. Since D369 it deletes the space besides
+  (below).
+- **`leave`** (D367, 17) and the question it asks. `app-answer` itself
+  leaves the space, by `apps::leave` as `app-leave` does, before the program
+  hears; where that asks first or fails, the question goes on waiting. What
+  the question says (`what`, `leaving`, `choose_admins`, `relayed_for`) is made
+  each time `app-questions` is asked. **Readings:**
+  - "Nobody else is in it" counts someone offered it who has not taken it,
+    as D89's asking does here (`groups::Leaving`): while a share waits to be
+    taken the question is of leaving, and an owner is asked whom to choose.
+  - "Left by other means" is looked for at each change here, on this device
+    or arrived from another. The question then goes and the program is
+    answered done.
+  - A question asked of a space that was succeeded while it waited is of the
+    one in its place. One that ended for the person meanwhile is deleted
+    (D369).
+  - `gone` (event 4) is sent only on a watch begun with `gone` true, every
+    one of a look before its `changed` events. A space held and for the
+    moment not open here is not said to be gone.
+  - What a program had before a succession, for `was` in `spaces`
+    (`approvals::given_before`), is read from what the account keeps and by
+    the times of its entries: an approval for that one space or one before
+    it, or a yes for the application, or one that lets the program have what
+    was taken from an offer, which stood as it stands now before the account
+    was told of the successor. A yes since turned off and on again, or
+    narrowed and widened, does not show it. A device whose clock is wrong may
+    leave one out, or give a program the handle, which means nothing to it,
+    of one it never had.
+  - Nothing counts the noes, as nothing does for `share`.
+  - `relayed_for` was never given of an application's space before this:
+    only a group's passing on was noted (`Core::note_relayed`). It is noted
+    for both now, from when this version runs, so `app-leave` warns too.
+- **Copies** (D368, `basics/copies.md`): `send-copy` (18), the `copy` a
+  `share` may be answered with, and `copy-keep` (240). The form is
+  `cardinal_space::copy`, the rest `sent_copies.rs`. `app-answer` itself makes
+  and sends the copy, so it waits for photos that are not here. **Readings:**
+  - "As the program orders them" is by the time of the entry, then log order
+    and the order of the ops, in a copy and in `nodes` alike.
+  - Of a field set apart the value of the last entry by id goes, as a
+    message's text is read.
+  - Kept, everything is made in one instant, and a tie goes by an id, which
+    is chance. So the sender's service gives each thing of a kind with an
+    `order` field (`basics/looks.md`) a new place: its number in its list, as
+    everyone in that space sees it, in 11 hex digits and an `8`. It says
+    nothing of when a thing was made or moved, and leaves out how the sender
+    alone has the list stand. One thing sent alone gets none, and comes last
+    where it is kept; what is in it does get them. A kind with no such field
+    still stands by its ids.
+  - A copy is written in entries of at most 96 KiB. Things come first, and
+    then what names other things and what is over 16 KiB with its node, each in
+    a `set`. A whole space is listed in the account once all of it is there; a
+    device stopped before that has a space nobody sees. One thing is added
+    under one lock, but in more than one entry where it is large, so that
+    another device may for a moment have part of it.
+  - The journal setting is one node for each message, set again where a copy
+    is kept again. Where two devices wrote one each, the last that still
+    stands is shown.
+  - A message's `copy` is not given of one written with a key since removed
+    and not reviewed; it can be kept once it is.
+  - A whole copy, and one thing kept by itself, is written as taken for
+    programs (journal kind 6), as an accepted space is, and `app-taken` lists
+    it.
+- **`rename`** (19) and `app-rename` (244) (D370). Which of several names
+  counts is `account::space_names`. **Readings:**
+  - A question that waits is shown by the space's name as it is then where it
+    is of a share or a copy (`what`, `space_name`, `copy`), and of the others
+    `space_name` is. What a program may have lists the names as they were when
+    it was asked.
+  - A rename on one device beside a leave on another keeps the account's node
+    for the space, since a delete yields to a change beside it. The space was
+    left all the same, and no program or window lists it; but added again, a
+    person who had not written there would be in it without being asked. The
+    same is so of any other change of that node (a no to hosts, how many
+    copies).
+  - `new-space` still takes a longer name than `rename` does.
+- **The person's own window** (D372): `app-window` (246), `app-check` (247),
+  `look` (20) and `set-look` (21). A window is a connection whose program has no name
+  (`apps::WINDOW`), which no platform gives a program. What draws a look is
+  `crates/look`, with the applications, looks and fonts that come along, one
+  copy for every window; the service reads looks by it too. What a window
+  says and hears over the connection, for every platform, is
+  `crates/opens`. **Readings:**
+  - `spaces` gives this window alone the whole id of a space (`id`, 10): it
+    asks of a space in the person's interface by that.
+  - The document a space holds is parsed anew for each request that needs
+    it, as `nodes` and `write` do of a program's fields.
+  - `spaces` gives a space whose document is not there or is malformed,
+    without `title`. `look` of it is an empty reply, not a refusal, and it
+    has no things: `nodes` gives what fits nothing as `fits` false.
+  - Whose look counts is worked out on every read (`space::looks`), as
+    `basics/looks.md` says. In an application whose document has a kind for
+    it, a value whose entry this space does not have was carried by a
+    succession, and is taken as the word of the owner who made it.
+  - `look` gives one of those in its encoding, and `set-look` writes it as
+    text; where it is one that comes along, in that one's own words, so
+    that a program for lists knows it again by name.
+  - `set-look` changes the newest node where that is the owner's, and else
+    makes one, so that a program that takes the newest shows the same.
+  - A window's `was` names every space the one came in place of: there is
+    nothing it did not have.
+  - A question of the window's own waits in `app-questions` like a
+    program's, so another window of the same person's may answer it.
+  - A calendar or a game is a space like another here.
+- **Pages into a space with the help of an AI** (D373, `basics/import.md`):
+  `crates/import` makes the text and reads the answer, `opens::Bring` puts
+  what it made in a space, and `cardinal2 import` does the whole on Linux.
+  No window has it yet. **Readings:**
+  - What a document says of an import, it says by the names of its fields,
+    which `crates/import/src/form.rs` lists. An application without them is
+    asked for too, without repeats.
+  - It is written in lists of at most 100 things and 160 KiB. Until the last
+    of them the thing at the top is called "This is not whole. Delete it, and
+    import it again."; if one is refused, what there is is deleted.
+  - A PDF is made into pictures by `pdftoppm`, a program of its own, for two
+    minutes at most. Each page is cleaned as a person's picture is (D371),
+    and a photo that is stored lying on its side is refused, with why.
+  - Whether a row comes to as many stitches as it should is said only where
+    every word in it is known. A doubt is shown, and keeps nothing out.
+- **`propose`** (D318, 14). **Readings:** the kind is any 32 bytes, not
+  only the hash of a document given in `hello`: a Basic such as
+  `basics/links.md` is no application document a program can give there.
+  Fields are a record of keys from 1, not 15, its values as they are: a
+  conversation has no member or file a program could name by handle.
+  Files are paths on the device's disk, as `file-put`'s `from`, attached
+  to the message as `say` attaches them, each checked to be a file
+  before the person is asked; text and node together at most 64 KiB. The
+  choices are the conversations of contacts not refused whose
+  relationship is open here, and the groups joined, standing and not
+  left, where the person may write, by name. A yes names one of them,
+  even where only one is listed; with none at all, nobody is asked and
+  `sent` is absent. On a yes the message, its node (author-owned) and
+  its files are one entry, as `basic-set` with `text` writes them; where
+  that fails, `sent` is absent and the service logs why.
+- **`send` and `received`** (D322, 15 and event 2). The message is `{0:
+  the application, by its document's hash; 1: the space's id; 2: the
+  payload}`, at most 192 bytes encoded (`calls::MAX_SIGNAL`), so a payload
+  of at most 118; field 0 being bytes tells it from a call's signal
+  (`calls.md#signals`) and its name from the clipboard's. It goes in the
+  real-time class to the devices of the other members who have not left
+  and whose devices this one is in session with as a contact's; a member
+  who is no contact is not reached (G5: relaying is unsaid). Taken only
+  from a contact's device (or an invitation's, once proven): one larger
+  or not of three fields of those types is reset as malformed; the rest
+  is dropped in silence unless the space is held and joined here, of
+  that application, the sender is a member who has not left, the person
+  has not left, and the sender is not known to be contested or frozen.
+  Each `watch` of a program that may see the space is sent `{0: 2, 1:
+  space, 2: the sender's handle, 3: payload}`.
+
+### Deleted spaces (D369, `spaces.md#deleting-a-space`)
+
+What the account says is read in `core/deleted.rs`; counting the days and
+erasing are in `deleted.rs`, whose head gives the order of the steps.
+
+- **30 days**, `deleted::DAYS`. Looked at every ten minutes, a minute after
+  start, and whenever the account changed. Days are counted as old versions'
+  are, by `elapsed.rs`: `deleted/waits` holds since when for each space, and
+  is only this device's.
+- **Hidden** where `Core::is_joined` is asked, so from every program and
+  window; and from `app-offers`, `app-taken`, `space-usage` and the reviews
+  that wait. `status` still counts it among the spaces held, for diagnosis.
+- **What goes**: the space's folder, by one rename out of `spaces`; its
+  nodes in the account and the journal; its line in `config.toml`; the
+  tokens given in it; and its pieces. Every reference in any entry held is
+  looked at for that, older versions and entries set aside included.
+- **What waits**: a piece any other space held here names in any entry stays.
+  While a space held for this person, or an entry in one, cannot be read
+  here, or an index one names and the deleted one did too is not here, no
+  piece goes: its key is gone with the space, so it can be read no more, but
+  its room is not free. So do pieces stored or read in the last hour. What is
+  held sealed for a contact names nothing of this person's and is not waited
+  for.
+- **Whoever stores for the person** (`filling::erased`) is told once the
+  space is erased here, by the first of the person's devices to reach them,
+  and again by each other that erases it. Pieces another space of theirs
+  names stay. `deleted/erasing` keeps whom to tell, over restarts.
+- **Brought back while another device erases it**: `bring_back` sets the name
+  on the account's nodes for the space again, so that the other's deletes of
+  them yield; and a space is refused from the moment it is taken out, not
+  from the next look, so that it is asked for however soon that comes.
+- **Taken back**: a device that refused a space asks whoever is in touch for
+  it at the look after the deletion is gone, or the offer new, and not only
+  at the next round.
+- **Not known of a space a device does not hold** is whether it is an
+  application's. A deletion naming the files space, which only faulty
+  software writes, keeps a new device from taking that space until a device
+  that has it takes the deletion back, which it does at its next look.
+- **Added again after leaving a successor** (`spaces.md#holding-a-space`): in
+  a space the person ever left, `core::joined_in` counts no account node that
+  has field 4. A device that followed late can set field 4 on the node of a
+  person who joined again before the space opened for them; they are then
+  asked once more. It takes three things at once, and costs one tap.
+- **The name** of a deleted space, which its account node may no longer say,
+  is read in one place, `account::name_ever`, by the rule for names (D370)
+  over the deleted nodes too.
+- **How much one look at the clock counts for at most**, a week, is
+  `elapsed::MOST`, in no other place, for old versions as for this.
+- **What a window is told before it asks**, *leaving*, is filled in one place
+  (`groups::leaving_shown`), for `app-members` and for a question alike.
+  `days` is always `deleted::DAYS`, whole, since nothing is counting yet.
+- **A question about a deleted space** goes the next time questions are
+  listed or answered, not at the moment of the deletion: the program waits
+  for its no until then.
+- **A copy kept into a list** is checked against the lists it could go in
+  under the lock it is written with (`sent_copies::fill`). Where the list was
+  deleted while photos were fetched, those stored for it are named by
+  nothing, and go as such pieces do.
+- **One that went on while it was deleted** gets its account node when it is
+  brought back, with field 4, so `was` names what came before it.
+- **For tests**: `CARDINAL2_TEST_DELETED_MS`, how often it looks;
+  `CARDINAL2_TEST_RETENTION_DAY_MS` and `CARDINAL2_TEST_FREE_MIN_AGE_MS`
+  hold here as for old versions.
+
+### What the window and the suite found (node round 1220b)
+
+Proposed rows and text for the spec are in the round's report; until they
+are in, these are the node's own.
+
+- **A space left is not offered again** (`app-offers`): one this person
+  has left, until someone adds them again, as a group left is not theirs
+  to find. Before, leaving took the account's node for it away, and the
+  offer in the relationship showed again.
+- **`app-taken` after leaving.** *app taken* gains 7 `left` bool, absent
+  where the person has not left; since D369 one left is deleted with it, and
+  listed by `deleted-spaces` instead, so only one left before is so marked. Leaving takes the account's node for the
+  space away, and with it the person's name for it; `name` is then the
+  name it was offered to them by (of it, or of a space it succeeds).
+- **What leaving asks, as fields** (D89, D321). Error 1 to `app-leave`
+  and `group-leave` that asks first keeps its words and carries, as error
+  fields, 4 `choose_admins` [*someone*] (whom the person may name in
+  `admins`, by the name they see and the start of their id; *someone* is
+  1 `id` bytes, 2 `name` text) or 5 `relayed_for` [*relayed for*], which
+  `anyway` leaves all the same. No other error has them.
+- **`basic-nodes` in log order.** `interface.md` (D311 4) says "in order
+  of node id"; `basics/mail.md` takes "the first in log order" as a
+  letter's heading, which a window could not tell from that order. The
+  nodes come in the order they were made: those an initial state carried
+  first, as it ranked them, then by their creating entry's place in log
+  order, and within an entry by the order of its ops (`state.md`, field
+  10). Pages by `after` count in that order.
+- **`send` to the person's own other devices** (D322; round-1220a's
+  reading 2). Also to each own device in session on whose approvals (in
+  the account) the same program, by name, is approved for that space,
+  spaces taken for programs included; taken from an own device as from a
+  contact's, as from the person, so `received` names the person's own
+  handle. One cap for both, 192 bytes a message and 118 a payload, though
+  the base lets an own device send more. On the receiving device every
+  program that may see the space is told, as for a contact's: the message
+  does not name the program that sent it.
+- **A space that ended for the person** (G33). Where an application's
+  space has ended and nothing here stands in its place (the person was
+  left out of its successor, or did not follow), the program keeps it,
+  to read as it was (`spaces.md#what-a-member-left-out-keeps`): `spaces`
+  lists it with 6 `ended` text, why, as `groups`' `ended` says it, and
+  without `change`; `write` and the rest that change it are refused as
+  for a space the program may not change. `watch` tells it once per
+  connection, at the start or as it happens: event 3 `ended`, `{1: the
+  space's handle, 2: why}` (the person is told, "Left out"). It is not
+  dropped from `spaces` once seen: the spec has the member keep the old
+  space.
+- **A member's own name** (G27). The application interface's *member*
+  gains 6 `suggested` text: the last name the member gave themselves that
+  this person's devices saw (`names`' `self_given`, D148, D283), or a
+  contact's suggested name where none was seen; never of the person. Field
+  2 stays the person's own name for them, empty for someone who is not
+  their contact.
 
 ## Link (`spec/link.md`)
 
 Deviations:
 
-- **Deviation: a data packet carrying a `rekey` frame is up to 1224 bytes,
-  not 1200.** An ML-KEM-768 public key is 1184 bytes, so a `rekey` frame
-  encodes to 1190 bytes, which does not fit in the 1168 bytes of plaintext
-  a 1200-byte data packet allows. The packet carrying it holds nothing else
-  (at most a small ack) and is at most 1224 bytes, which with the 8-byte
-  relay header is exactly the 1232-byte carrier limit
-  (`packet::DATA_MAX_LEN_REKEY`). Every other data packet stays within
-  1200. The spec should either raise the data limit to 1224 or split the
-  key across two frames.
 - **Deviation: a device without an identity sends an empty `device proof`
   frame `{0: 14}` instead of omitting it.** The spec omits the proof in
   invitation sessions whose invitee has no identity; but a receiver cannot
@@ -1654,7 +3051,13 @@ Deviations:
   the following `rekey` travel in different packets, since together they
   exceed a packet). An empty proof is explicit, keeps "device proof first"
   true for every session, and is accepted only in sessions opened with a
-  secret (or the restore case) whose expectation names no identity.
+  secret (or the restore case) whose expectation names no identity. A
+  token holder that leaves its proof out (D156) sends it too. A real
+  proof after an empty one is a protocol error, as D156 has a proof after
+  one left out; an empty one again is a resend. A peer that truly omits
+  the frame and sends `rekey` first is still waited on for a proof: on
+  UDP, "sends another frame first" cannot be told from a proof whose
+  packet came late (listed for the spec).
 - **Stricter reading: application data waits for the first rekey.** The
   spec forbids frames other than proofs, rekey, ack, and padding until both
   proofs are verified. This implementation also holds streams and
@@ -1670,15 +3073,25 @@ Readings of ambiguous text:
 - **mac1 of a response.** `m1` is defined with `R.x25519`. Read as "the
   static key of the packet's receiver", as in WireGuard: a response's mac1
   is keyed with `H("cardinal 1 mac1" || I.x25519)`.
-- **No cookies** (D103, `link.md#silence`). mac2 is written as 16 zero
-  bytes, and an initiation or a response with anything else there is
-  dropped before anything else is looked at, from a key this device knows
-  as from any other. A packet of type 3, the cookie reply, is dropped as
-  any packet of a type nobody defined. Nothing counts initiations or
-  answers them under load (`tests/endpoint.rs`,
-  `a_handshake_with_a_mac2_is_dropped`). 0.1.29 sent a cookie reply only
-  past 200 initiations a second, and never to its own person's devices in
-  practice, so the two still meet.
+- **No cookies** (D103, `link.md#silence`). Nothing counts initiations or
+  answers them under load; a packet of type 3, the cookie reply, is dropped
+  as any packet of a type nobody defined.
+- **The proof of an initiation** (D336). Nothing is answered, and no counter
+  taken, before the tag of step 8 is checked
+  (`tests/endpoint.rs`, `a_name_without_its_private_key_is_met_with_silence`).
+  The last counter taken from a device is kept across a restart, of
+  contacts' devices as of the person's own: otherwise a recorded initiation
+  would be answered once more. *Reading:* the specification does not say so.
+- **An initiation overtaken by a later one** (D336). A device that tries two
+  paths at once may have its later initiation arrive first, and the earlier
+  is then dropped. The initiator makes a new one after a second on UDP, as
+  before, and after four over TCP and Bluetooth, where it used to wait for
+  good.
+- **Reading: the newer of two sessions** (`link.md#identity-binding`, rule
+  2). Of two that one device initiated, as when it tries several paths at
+  once, the newer is the one with the greater initiation counter, not the
+  one established last: that can differ between the two ends, and each then
+  closed the session the other kept (`endpoint.rs`, `supersede`).
 - **Data nonce.** "4 zero bytes ∥ counter": the counter is little-endian.
 - **Low-order points.** Any all-zero X25519 result in the handshake aborts
   it (contributory behaviour).
@@ -1695,12 +3108,13 @@ Readings of ambiguous text:
 - **Rekey timing.** "Every two minutes of activity": two minutes since the
   last rekey, provided at least one packet was sent or received since. The
   2^40 count is of ack-eliciting packets sent.
-- **Ack ranges.** Ranges are listed from the largest counter down. For
-  each `{1: gap, 2: length}`, `gap` is the number of unacknowledged
-  counters between the previous range (or, for the first range, the
-  largest counter plus one) and this range, and `length` the number of
-  acknowledged counters in it. Unlike QUIC, neither is stored minus one;
-  the first range always has gap 0.
+- **Ack ranges.** Ranges are listed from the largest counter down, and
+  written as in QUIC: `length` is one less than the number of acknowledged
+  counters in the range, and `gap`, after the first range, one less than
+  the number of unacknowledged counters between it and the range before.
+  QUIC has no gap before its first range, which starts at the largest
+  counter; here that range carries gap 0, and an ack whose first gap is
+  anything else is malformed (`frame.rs`, `ack_ranges_are_written_as_in_quic`).
 - **What is acknowledged.** Datagram frames are ack-eliciting but never
   retransmitted. Unknown frame types are acknowledged and ignored.
   Acknowledgements are sent after 32 ack-eliciting packets on reliable
@@ -1717,7 +3131,33 @@ Readings of ambiguous text:
   its service.
 - **`reset`** aborts the stream in both directions (there is no separate
   stop-sending frame). Dropping a stream handle whose sending side is not
-  finished resets it with reason 0.
+  finished resets it with reason 0. Reasons (D158): a stream of a service
+  this device does not serve is reset with 1; a first message too long or
+  not a record, a sync message that cannot be read, and a call's
+  malformed signal with 3; a call's signal between two people of a kind
+  not known with 2; every other refusal with 0. A
+  reason above 3 is read as 0. Hearing 1 or 2 on a stream this device
+  opened, or a call's signal of a kind not known, puts "<device> speaks
+  something this app doesn't" in the `unreadable` of `status` or
+  `contacts` until the device is seen under another link key; it is not
+  persisted across restarts, and nothing is dialled less often for it.
+- **Reading: one static key, two ML-KEM keys.** Nothing shows that a log's
+  owner holds the X25519 half of a link key it lists, so a contact can list
+  another's beside an ML-KEM half of their own, and `link.md` (Responder,
+  step 4) does not say which of the two is "the initiator's ML-KEM key".
+  This device's own person's log decides for its devices. Between contacts'
+  logs, the key of the last session whose device claim checked out is used,
+  and until there is one, each in turn, an identity at a time, for each
+  initiation (`directory.rs`). The initiator sends a new one each second
+  over UDP, so its session opens at the next.
+- **Reading: open streams.** `link.md` sets no limit on how many streams a
+  peer may have open. A session closes, as for any broken rule, when the
+  peer opens a stream with 4,096 of its own open already. A stream refused
+  instead has to be kept until its sender ends it, to count its data, so a
+  peer that ended none was kept without end. This device keeps to 1,024 of
+  its own: the peer may count some for a moment longer than their opener
+  does. The most seen in use was 52, by 64 programs reading files at once;
+  a folder of 20,000 files and group calls stay below ten.
 - **Session window.** The session limit counts, as QUIC's MAX_DATA, the sum
   over streams of the highest offset received. Windows are raised when
   half of the window has been consumed.
@@ -1744,8 +3184,8 @@ Readings of ambiguous text:
   same peer initiated by different sides are established within 10 seconds
   of each other; otherwise the newer session replaces the older (a
   reconnect).
-- **Reading: an invitation's session beside an ordinary one** (the spec
-  is silent; needs the author's word). Two contacts with a session open
+- **An invitation's session beside an ordinary one** (now
+  `link.md#identity-binding`, rules 3 and 4, as built here). Two contacts with a session open
   reach each other again by an invitation (D109): the invitee opens a
   second session with the inviter's device, with the secret. Where the
   open one was opened by the inviter within 10 seconds, the rule above
@@ -1769,12 +3209,50 @@ Readings of ambiguous text:
   `the_later_of_two_invitation_sessions_survives`,
   `contacts_with_a_session_open_reach_each_other_again`).
 - **Paths.** A packet that authenticates from a new path triggers a path
-  challenge there (retried up to 3 times, a second apart); the session
-  moves when the response arrives from that path. `observed address` is
+  challenge there (retried up to 3 times, a second apart). A session
+  keeps up to 4 paths, the current one included; a new one beyond that
+  replaces one not yet validated, else the oldest. `observed address` is
   sent once when the session is established and after each move.
+  - *When the session moves.* If the peer sent more than path challenges
+    and responses on the new path (it moved there, as QUIC's non-probing
+    packets), the session moves once the path validates. A path this
+    device adds itself (`Endpoint::add_path`), or one the peer only
+    probed, is kept beside the current one.
+  - *Lowest smoothed round trip.* Every path's round trip is measured the
+    same way, by its challenges (smoothed 7/8 old, 1/8 new; a retried
+    challenge counts from its first sending), not by acks, which on the
+    current path include the queue its own traffic builds. Traffic moves
+    when another validated path's is strictly lower; a new path is
+    compared once the current one has been measured too. Moving starts
+    congestion control afresh and takes the new path's round trip.
+  - *Keeping them current.* While a session has more than one validated
+    path, each is challenged again 5 seconds after it last answered, if
+    the session was in use since (something more than acks and path
+    frames sent or received): checks alone keep nothing open. A path that
+    leaves three challenges unanswered is given up, unless traffic is on
+    it. A path whose carrier closed is dropped; if it was the current one,
+    traffic moves to the best validated path left, and the session closes
+    only when none is left or being validated.
+  - *A current path that stops working.* After two probe timeouts in a
+    row, with other validated paths, the current path is challenged at
+    once; if it leaves three challenges unanswered, traffic moves to the
+    validated path with the lowest round trip and the dead one is given
+    up. Alone, a path is never given up this way: the idle and answer
+    timeouts decide, as before.
+  - *Real-time traffic duplicated.* A packet whose first traffic is of
+    the real-time class (a datagram or stream of priority 0) is sent, the
+    same bytes, on the current path and on the validated path with the
+    next lowest round trip (`SessionConfig::duplicate_real_time`, on by
+    default). The peer takes the first copy and drops the other as a
+    replay. The copy is not counted by congestion control, since
+    real-time traffic never waits on it, and is counted in
+    `packets_duplicated`. A peer that does not have the second path as
+    validated reads the copy as traffic from a new path, follows it there
+    once it validates, and comes back at the next check if it is slower.
 - **Idle and keepalive.** The idle timeout sends a `close` frame. The
   keepalive interval is a per-endpoint setting (off by default).
-- **Unanswered pings (the spec is silent).** A session with keepalive
+- **Unanswered pings** (`link.md#keepalive-and-idle` now allows it). A
+  session with keepalive
   closes when something that wants an answer has gone 10 seconds with
   nothing heard, asking again every second. The three-minute idle timeout
   alone left a device listed as online, and stopped it being dialled, for
@@ -1799,30 +3277,24 @@ Readings of ambiguous text:
   Background traffic stands back briefly every 30 seconds so a flow that
   started late does not take the queue for the path. Being delay-based, a
   session gives way to loss-based traffic sharing a deep queue.
-
-Not implemented yet (the next milestone):
-
-- Multiple simultaneous paths, choosing the path by smoothed RTT, and
-  duplicating real-time traffic across paths. A session uses one validated
-  path at a time.
-- Delivery tokens as a secret source, and the restore case beyond the
-  `allow_restore` switch (`prove` is not implemented at this layer). With
-  no public service (D103), restore is the one case where a host takes a
-  handshake from an unknown key with no secret (`Admission::Restore`).
-- Local radio carriers.
+- **The restore case** (`hosts.md#restore`). This layer gives only the
+  `allow_restore` switch and marks such a session `Admission::Restore`.
+  With no public service (D103), restore is the one case where a host
+  takes a handshake from an unknown key with no secret. `prove` is
+  answered above this layer, by the daemon's host (`host.rs`,
+  `is_unproven`, `prove`, `PROVE_WITHIN`; [Hosts](#hosts-spechostsmd),
+  "Storage ops").
 
 ## Contact (`spec/contact.md`, `spec/hosts.md#local-discovery`)
 
-- **Spec bug: the example code is not made of BIP-39 words.**
-  `4-amber-harbor-quiet`: "amber" and "quiet" are not in the BIP-39
-  English list (only "harbor" is). Codes here use only list words, e.g.
-  `4-anchor-harbor-quit`; the parser rejects other words. Parsing accepts
-  any case and spaces or hyphens between the parts.
+- **Reading a code.** Codes use only BIP-39 English words, as
+  `contact.md#pairing`'s `4-anchor-harbor-quick`; the parser rejects other
+  words. Parsing accepts any case and spaces or hyphens between the parts.
 - **The session identifier takes no address** (ASK 6 = b, now in
-  `contact.md`): each attempt starts with the typer's `{0: 4, 1: r}` and
-  the shower's answer, 16 random bytes each, and the session id is
-  `BLAKE3("cardinal 1 pair" || varint(channel) || shower's r || typer's
-  r)`, on every carrier. A start is no guess: the shower keeps the last 16
+  `contact.md`): each attempt starts with the typer's `{0: 4, 1: r, 2: 2}`
+  and the shower's answer, 16 random bytes each (field 2, D313, below),
+  and the session id is `BLAKE3("cardinal 2 pair" || varint(channel) ||
+  shower's r || typer's r)`, on every carrier. A start is no guess: the shower keeps the last 16
   starts, one per sender, answers a start sent again with the same value,
   and takes a share only from a sender whose start it answered. Before, the
   UDP addresses each side's datagrams carried went in, which broke on
@@ -1852,7 +3324,8 @@ Not implemented yet (the next milestone):
   neither sends a proof (a proof would let the other list your device in
   their own log). A typer must have an identity.
 - **Pairing info encryption.** XChaCha20-Poly1305 with a random nonce and
-  empty associated data. The info message (it carries a full link key) is
+  the sender's role as associated data, as `contact.md#pairing` step 5 says.
+  The info message (it carries a full link key) is
   about 1450 bytes, more than the link's 1232: it relies on the LAN's MTU
   or IP fragmentation.
 - **Retransmission.** Lost pairing datagrams are retransmitted every 300
@@ -1874,11 +3347,11 @@ Not implemented yet (the next milestone):
   `hosts.md#local-discovery`, `presence.rs`, `daemon.rs`
   `start_discovery`, `rendezvous.rs` `found_nearby`). On the LAN here;
   over Bluetooth in the next entry.
-  - **Spec gap: the purpose `presence`** is not in `crypto.md`'s table of
-    derivation purposes. It is used as `hosts.md` writes it,
-    `derive("presence", secret)`, context `cardinal 1 presence`, and is
-    left out of `Purpose::ALL` and the derivation vectors until the table
-    has it.
+  - **The purpose `presence`** is used as `hosts.md` writes it,
+    `derive("presence", secret)`, context `cardinal 1 presence`. It is in
+    `crypto.md`'s table, with `one-time` and `pairing channel`, and the
+    three are in `Purpose::ALL` and the derivation vectors
+    (`vectors/derive.json`), core's and this implementation's.
   - **Reading: the secret node's purpose** is the text `presence`, as the
     discovery secret's is `discovery`.
   - **When a secret is made.** When the person first has a trusted
@@ -1889,6 +3362,17 @@ Not implemented yet (the next milestone):
     one, in one entry. Each device does this on its own at its next look
     (the delivery loop), so two that act at once leave two, as the text
     allows.
+  - **When a device is removed**, by the person or by a recovery, both
+    the discovery secret and the presence secret are made anew by the
+    device that removes it (`recovering.rs` `after_removal`): the removed
+    device held them, and whoever has it could recognize the person's
+    other devices nearby. The text says nothing of it. What the person's
+    contacts gave them stays known to the removed device, until each
+    contact makes a new one, which a contact's device does once their
+    log says a device that knew it was removed (D347): it compares the
+    encryption key field 2 was sealed to with the one they have now. It
+    waits until every trusted contact can be told without being met
+    nearby, by a session or a host.
   - **Taken back.** Field 2 in the relationship with someone refused or
     no longer trusted is cleared (a `set` with no value), as well as the
     secret renewed. Whether someone holds a secret still in use is read
@@ -1961,8 +3445,8 @@ Not implemented yet (the next milestone):
   advertisement no longer shows whether its device has trusted contacts,
   or how many invitations are open. Readings:
   - **Purpose `one-time`** is used as `crypto.md` (draft) lists it,
-    context `cardinal 1 one-time`, and like `presence` kept out of
-    `Purpose::ALL` and its vectors until published.
+    context `cardinal 1 one-time`, in `Purpose::ALL` and its vectors
+    like `presence`.
   - **The service UUID is in the advertisement too**, as a 128-bit UUID
     list: scanners filter on
     it (BlueZ's discovery filter and Android's `ScanFilter` match the UUID
@@ -2050,7 +3534,7 @@ Not implemented yet (the next milestone):
     `carriers/ble.md`). The device showing a code advertises, with its
     other tags, one made from the channel alone, `k = derive("pairing
     channel", varint(channel))` (context `cardinal 1 pairing channel`,
-    kept out of `Purpose::ALL` and its vectors like `one-time`), so it
+    in `Purpose::ALL` and its vectors like `one-time`), so it
     says no more than `c=` on a LAN; the words never go into a tag. While
     the code shows, the first message on each channel opened to the device
     says what it carries: a record (header's low three bits 5) is pairing,
@@ -2076,8 +3560,7 @@ Not implemented yet (the next milestone):
   one field, as state keeps fields apart. A host entry's fields beyond
   1, 2 and 3 are kept as they came (`Reach::extra`) and written again
   with the entry.
-- **Invitations.** The `uses` field is omitted when it is 1 (the default).
-  Base32 is RFC 4648 lowercase without padding; decoding accepts any case
+- **Invitations.** Base32 is RFC 4648 lowercase without padding; decoding accepts any case
   and rejects non-zero trailing bits.
 
 ## Link implementation notes
@@ -2193,7 +3676,13 @@ Not implemented yet (the next milestone):
   while a daemon answers on that directory, says what is there first, and
   without `--yes` asks for the word `clear`. The marker goes first and the
   identity log last, so that an interrupted clear leaves a directory that
-  nothing opens and that clearing again finishes.
+  nothing opens and that clearing again finishes. Every name the node
+  uses in the data directory is in one list (`paths.rs`, `IN_HOME`), with
+  what a clear does with it, and no path is made there but from that list,
+  so nothing the node writes is left behind for want of a name. What the
+  device stores for contacts goes too, theirs or not: without the identity
+  it can neither give it back nor be asked for it. How much there is, and
+  for how many people, is said before.
   On Unix it leaves anything called `lock` there: the node never writes
   one (0.1.13 removed it, a folder too).
 - **A client that starts the service itself** (`bin/cardinald.rs`; not in
@@ -2223,32 +3712,108 @@ Not implemented yet (the next milestone):
   too high, and nothing is deleted, when a space is held and not open,
   when entries of a space cannot be opened yet, or when an index that an
   entry names is missing or unreadable. On a device that keeps files on
-  demand most indexes are missing, so there it can only count.
+  demand most indexes are missing, so there it can only count; making room
+  there drops them once keepers prove them ("Dropping a chunk").
 
-- **What a flush promises** (`profiles.md#mapping-to-a-disk-guidance`). An
-  `fsync` through the mount flushes the staging file and, the first time
-  or when anything recorded changed, appends a record to `staging/journal`
-  (the path, the staging file, the mode, the node and the versions it was
-  written over), flushed with the staging directory; `fsyncdir` writes the
-  journal again from where everything recorded is now. A mount starting up
-  takes up every staging file the journal names: as an edit of its node
-  over the recorded versions, so a version from elsewhere is kept beside
-  it, or as a new file at its path (`name (recovered)` if the name is
-  taken). It writes the journal again naming what it took up, and removes
-  staging files nothing names. An unmount that cannot commit names every
-  dirty staging file in the journal and keeps it. Staging file names carry
-  a random part, so a restart never reuses one. Writes never flushed are
-  lost in a crash, as on a disk. A crash between a commit and the journal
-  being written again can bring a new file back once more, as `name
-  (recovered)`: a duplicate, not a loss.
-- **Dropping a chunk** (`blobs.md#dropping-a-chunk`). Only this person's own
-  devices with full retention are checked, through the copy-check sessions
-  (`copies.rs`); storage hosts are not asked yet, so a person whose only
-  full holder is a host keeps everything on an on-demand device. The check
-  fetches each chunk back, 16 at a time. What could not be dropped is in
-  `cardinal status` under `old.only_here`, and `old.unchecked` says no full
-  holder was reachable; `cardinal free-space` says either. No client shows
-  them yet.
+- **What a flush promises, and what a crash leaves**
+  (`profiles.md#mapping-to-a-disk-guidance`, `fs/staging.rs`). Beside each
+  staging file lies one that says where it belongs, its place: the path,
+  the mode, the node, the versions it was written over, and whether it was
+  flushed. It is written with the first bytes, and a line is added when one
+  of these changes. An `fsync` through the mount flushes both and their
+  directory; `fsyncdir` says again where everything flushed is now. What a
+  commit leaves unsaved, because it failed or was not accepted, is flushed
+  the same way by the service. Staging file names carry a random part, so a
+  restart never reuses one.
+  A mount starting up takes up every staging file a run before it left, and
+  deletes none for not knowing it. One with the content its file has is
+  done. One that was flushed is an edit of its node over the versions it was
+  written over, and over any this device wrote itself, so that a version
+  from elsewhere is kept beside it; or a new file at its path. One that was
+  not flushed may be cut short: a new file is at its path, as on a disk, and
+  an edit is a file `name (recovered)` beside the one it was to change. One
+  whose place is lost is in the folder `Recovered files`. What was set aside
+  is so among the person's files, not in a folder of the service's own, so
+  that it cannot pile up unseen; `status` counts it (`recovered_files`)
+  until the next start.
+  A file deleted while an application has it open leaves the disk at once. A
+  staging folder of a shared space that is shown no longer is left as it is:
+  nobody is told of it yet.
+- **The folder while no files are shown in it** (not in the specification;
+  `fs/bare.rs`). What a program saved in the folder while the service was
+  stopped reached no other device, and kept the folder from being mounted
+  again, since only an empty one is mounted on. So the folder beneath the
+  mount is read-only for its owner from the first mount on, through a stop,
+  a kill and `cardinal2 unmount`: a program says at once that it cannot
+  save. `closed-folder` in the data directory names it, and `clear` leaves
+  that. It is made writable just before each mount, which `fusermount3` asks
+  for; for good once the files are shown in another folder, or Cardinal is
+  uninstalled; and before `cardinal2 update` puts an older version back,
+  which could not mount there. A folder that keeps no permissions is mounted
+  all the same, with a line in the log. A folder with something in it is
+  refused as before and not touched, and `status` names what is in the way
+  (`mount_unavailable`, a whole sentence now). Programs run by root can
+  still write there.
+- **Dropping a chunk** (`blobs.md#dropping-a-chunk`, D329, D330,
+  `dropping.rs`). Lock, prove, delete, for the content of every space
+  open here, not the files' alone: the text names no space, and the budget
+  is the device's. In this order, going further only while room is still
+  wanted: what others wrote, once two hold it; the person's own pieces this
+  device only viewed, with one keeper; own pieces it keeps, with N others;
+  what others wrote, with one; own ones kept, below N, with one keeper; and
+  last own ones that only a space's other members hold, with two and then
+  one. Within each, what was used least lately first, and an index only
+  after everything beneath it that is here. What could not be dropped is in
+  `cardinal2 status` under `old.only_here`, and `old.unchecked` says no
+  other keeper answered.
+  - **Reading: whom to ask about what was viewed.** "Some of the space's
+    other members", and this person's own devices and those that store for
+    them too. A member counts once, however many devices of theirs prove it;
+    each of the person's own devices counts by itself, as it does for N.
+  - **Reading: a device from before `prove`** resets the stream. A fetch of
+    the piece, checked against its id, is then the proof: a keeper's, where
+    the account says that device keeps everything, and else a viewer's. So a
+    household of two versions can still make room beside a full device.
+  - **Reading: "short of its person saying so".** There is no way yet for
+    the person to say "remove it anyway" of a last copy: it stays.
+  - **Reading: a piece nothing here reaches**, its index being gone, counts
+    against the budget. Whose it is cannot be told, so it goes only as a
+    piece this device keeps does, on keepers' proofs and never on members'
+    alone. The device also fetches the indexes that are not here, each once,
+    a few hundred a round, until it finds what such pieces belong to
+    (`spread.rs`). Earlier builds left them: they dropped a file's index
+    before its pieces.
+  - What was dropped is not fetched again in the background, as images on a
+    device that keeps files on demand otherwise are: `kept` notes it.
+- **Keepers and viewers** (`blobs.md#whose-copy-it-is`, `keeping.rs`). What
+  a device keeps is marked in the file `kept`, which never leaves it: what
+  it wrote, took up, had pinned, or held while it kept everything. A mark
+  stays when a pin or the setting goes, so nothing is let go without a
+  proof. A mark lost, or never made, makes a viewer, which is the safe thing
+  to say.
+  - **Reading: which device wrote a piece** is the signer of the entry that
+    set the value naming it. So a device updated from an earlier build keeps
+    what it wrote and only viewed the rest.
+  - **Reading: standing 3** is said only where every piece beneath was
+    looked at and is kept here and not locked; an index too big to look
+    through within one answer is said as 2.
+- **Taking up copies** (`blobs.md#taking-up-copies`, D330, `spread.rs`).
+  Rounds are every ten minutes, or a minute or so after a change; every six
+  hours the others are asked about everything again. The text gives no
+  numbers. **Reading: "room well beyond what it keeps free".** Copies are
+  taken up only while all this device keeps stays within three quarters of
+  its budget, and in the place of nothing but what was viewed; a gibibyte
+  of the disk stays free. Below N it drops only once it is over its whole
+  budget. So what it drops for want of room it takes up again only once a
+  quarter of its room is free. Of files with too few copies the order is
+  random; those with the fewest do not go first.
+  - **Reading: silence** ages after 7 days, as a passed check does.
+- **How many copies** (D329). Where the account says nothing this build
+  goes by 2, and 1 away. **Reading:** a space's own number takes the place
+  of `copies` for everything in that space, larger or smaller; content in
+  several spaces goes by the largest. `cardinal2 copies --space` is refused
+  for a space the account does not list. `copies` (143) is not in
+  `interface.md`.
 
 - **What its person may not change** (`profiles.md#mapping-to-a-disk-guidance`,
   `fs/tree.rs`, `fs/ops.rs`, `fs/commit.rs`). A node created author-owned
@@ -2274,9 +3839,8 @@ Not implemented yet (the next milestone):
     One that was behind such an entry and was not written, or in a commit
     that failed, stays and is written by the next.
   - **A conflict in a file that is someone else's to change** is not
-    settled from here: renaming the copy onto the file fails with
-    `EACCES`, as deleting the copy does, and the commit path leaves such a
-    settle out.
+    settled from here: renaming the copy, writing to it or deleting it
+    fails with `EACCES`, and the commit path leaves such a settle out.
   - **Not kept across a restart:** the count starts at zero, and what was
     flushed is written once more.
 - **A new folder and what is in it are one entry** (`fs/commit.rs`,
@@ -2312,19 +3876,50 @@ Not implemented yet (the next milestone):
   deletes the temporary node, so editors' atomic saves keep history and
   produce conflict copies. `profiles.md#files` does not say how renames
   onto an existing name map to ops.
-- **Settling a conflict of three or more versions.** Deleting one conflict
-  copy writes a `set` of the main version, which also drops the other
-  copies (they remain in history). A `set` cannot keep two of three values.
-- **Not implemented: `rotate_after`.** No epoch is started for the number of
-  entries written under one (`spaces.md#when-to-rotate`, a SHOULD).
+- **Deleting one version of a file in conflict**
+  (`profiles.md#mapping-to-a-disk-guidance`). The text says that deleting a
+  conflict copy settles the conflict, and nothing of deleting the main file,
+  which here once deleted every version. Here each name shown stands for its
+  version: deleting it, the main one or a copy, drops that version and no
+  other. It is one entry that descends from all versions: a `set` of one that
+  stays, and each other that stays written beside it
+  (`Files::without_versions`). The last in log order takes the file's name,
+  and with two or more left they stay a conflict. Deleting the last one shown
+  deletes the file; a version that arrived and was never shown stays. A
+  version written again to keep it is from then on by the device that wrote
+  it again, so its copy is named after that one. Moving a copy over the main
+  file drops the main one's version and shows the copy's in its place.
+- **An application's save over a file in conflict** (`write` on the local
+  interface). The text has an edit of the main file settle the conflict: in
+  the folder, the person sees the copies beside it. An application that
+  saves through the interface worked on one version and may not know of the
+  others, so its save replaces that one, and the others stay beside it.
+- **Names no disk can hold** (`profiles.md#mapping-to-a-disk-guidance`). A
+  node's name is any text, and a folder in which one name holds a slash
+  cannot be listed at all. The view shows such a name with `-` for each
+  slash and zero character, an empty one, `.` and `..` with `_` before, and
+  one longer than 255 bytes cut before its extension; the node keeps its
+  name. In the name of a conflict copy, `-` stands for whatever of the
+  device's name no file can have on some system (`/ \ : * ? " < > |` and
+  control characters), and it is cut to 64 bytes. Two versions by one device
+  are `(conflict, name)` and `(conflict, name 2)`.
+- **No `rotate_after`.** No epoch is started for the number of entries
+  written under one: D102 removed rotating by count, and
+  `spaces.md#when-to-rotate` no longer asks it.
 - **Retired and lost devices.** `cardinal remove-device` treats a device as
   retired (`spaces.md#authors`): it syncs with every device it can reach,
   the one going away first, and witnesses what that device wrote. With
   `--lost` it witnesses nothing, and the removal's parents leave out what
-  the key wrote that no other key built on (`identity.md`). Three things are
-  not implemented yet: showing the person those entries to choose from, the
-  `keep` op from the command line, and showing the keys a removed key added,
-  which identity.md requires when writing a removal.
+  the key wrote that no other key built on (`identity.md`). The reply says
+  what the removal leaves: the person's devices the removed key added,
+  which stay (`keys_added`), and the members it added to spaces held here,
+  by space (`members_added`), worked out before the removal is written.
+  It says so after the removal, not before. What of a lost key's work is
+  kept is not chosen before the removal: D212 has the person review each
+  space after it, and the review writes the `keep` (`review`, `review-keep`,
+  `cardinal2 review --keep SPACE --not-me ID`; [Guardians](#guardians-specidentitymdrecovery-personas-spechostsmdrestore),
+  "After a loss the person reviews each space").
+  `IdentityLog::remove_lost_key_keeping` is called with nothing to keep.
 - **Telling a removed device.** The spec does not say. The device doing the
   removal delivers the removal to it before closing the session, because
   nobody answers it afterwards and until then it can pass the news on. A
@@ -2351,17 +3946,22 @@ Not implemented yet (the next milestone):
   rotate; it could not tell, and its writes are held to the epoch it
   knows. A reader starts none. An addition made while one is due starts it
   in the same entry.
-  - **What one changed key costs.** A device records what *it* holds when
-    an epoch reaches it, not what the epoch's writer held. If the writer
-    wrapped for a member's new key and this device hears of that key only
-    afterwards, it starts another epoch for a change the current one
-    already has. Counted in a group of ten with one device each, where
-    one member's key changes and every device writes once after it hears
-    (`core.rs`, `what_one_changed_key_costs_in_epochs`, ignored): one
-    epoch of ten wraps where every device hears before the new epoch
-    reaches it; ten epochs, a hundred wraps, where the new epoch reaches
-    each device before it hears; and between two and eight epochs, seven
-    at the median, over twelve orders drawn at random.
+  - **What the entries say their writers knew** (D354,
+    `Space::keys_known_to_epoch`). Where a key listed by the entry that
+    started the epoch, or by one that added a present member under it, is one
+    of a member's in their log, the record's key for them is set to it, one they
+    have replaced before their current one. The comparison is then as above.
+    It is not asked of a member this device leaves out, nor of its own person
+    while it does not hold their current key. An entry from before D354, or
+    kept as a skeleton, says nothing.
+  - **What one changed key costs.** Counted in a group of ten with one device
+    each, where one member's key changes and every device writes once after it
+    hears (`core.rs`, `what_one_changed_key_costs_in_epochs`, ignored): one
+    epoch of ten wraps, whether every device hears of the key before the new
+    epoch reaches it or only after; and between one and six, three at the
+    median, over twelve orders drawn at random, where several start one before
+    any other's reaches them. Before D354 it was one, ten, and seven at the
+    median.
   - **Reading: "descends from the one that started the epoch".** An
     `add_member` in the entry that starts the epoch counts too, since that
     entry wraps the key for whom it adds; so does the genesis for everyone
@@ -2387,8 +3987,8 @@ Not implemented yet (the next milestone):
   placement, recording its own period. A blob the history of several
   spaces references stays as long as any of them keeps it. The hourly
   pass, and `history-empty` ("empty now", for one space or all), free what only history references in any
-  space, by references found by their shape; eviction under on demand
-  stays the files'. `space-usage` counts each space's live, history-only
+  space, by references found by their shape; what goes for want of room
+  under on demand is of every space too ("Dropping a chunk"). `space-usage` counts each space's live, history-only
   and log bytes for what this device holds; `full` there is the device's
   retention.
   The period counts from when this device first saw a blob stop being
@@ -2396,6 +3996,23 @@ Not implemented yet (the next milestone):
   devices' clocks. Only objects reachable from an expired blob and from
   no current or kept one are deleted; objects no blob names are left
   alone, and nothing stored or read in the last hour is deleted.
+  **By time this device has seen pass** (`elapsed.rs`,
+  `spaces.md#deleting-a-space`): this period, the 30 days and the week of mailboxes and
+  the days of retention of what is stored for a contact are counted by the
+  device's clock from one look at it to the next, and a week at most each
+  time (D369), so that a clock set right after years behind, or ahead by
+  mistake, does not make everything old at once. A device that was off for a
+  month counts a week of it, and keeps things that much longer.
+  A clock less than a minute behind the last look was only set right, as a
+  network does all the time: the count stands still until the clock has
+  passed that point (**reading** of "or back" in `spaces.md`, which names no
+  least). After a step of more than a day, or back by a minute or more,
+  `Elapsed::settled` is false until
+  the clock has gone on for half an hour, and what a week can end does not
+  end meanwhile: old versions, what is stored for a contact or let go at one
+  who stores, and a mailbox a week after hosting ended; nor a deleted space.
+  Another step before then counts from before the first. Mailboxes' own 30
+  days do not wait for it.
   `cardinal free-space` deletes every old version on this device now.
   Restoring a version first makes sure all of it is on this device,
   fetching what is missing, and refuses when no online device has it.
@@ -2409,14 +4026,13 @@ Not implemented yet (the next milestone):
   silently. A content edit of a file with a version it has not shown is a
   `set` beside, and so is its mode or modified time where such a version
   set that field too (elsewhere a beside `set` of the mode would leave the
-  mode in conflict with the value this device had seen, which a file shows
-  as no mode). A delete of something changed elsewhere unseen, or of a
+  mode in conflict with the value this device had seen; a file shows the
+  mode that all who set it agree on, and else none). A delete of something changed elsewhere unseen, or of a
   folder with something changed beneath it unseen, is a `delete` beside:
   it deletes nothing and flags the node delete conflict, whatever beneath
-  it was untouched (a delete that yields would have taken that). **Readings:**
-  where the version this device had seen is still a value beside the unseen
-  one (two that were in conflict), the `set` beside leaves it too, a
-  conflict of three. (Before, such ops went in an entry of their own with
+  it was untouched (a delete that yields would have taken that). Where the
+  version the edit was made over is still there beside the unseen one, the
+  edit replaces that one and keeps the other (D383). (Before, such ops went in an entry of their own with
   older parents, `Space::write_concurrent`, and were written normally, with
   a warning, where an epoch had begun since; that is gone, and
   `write_concurrent` is left to tests, which play another device with it.)
@@ -2459,11 +4075,21 @@ Not implemented yet (the next milestone):
 
 ## Other people (`spec/contact.md`, `spec/profiles.md#relationship`)
 
-The first step of sharing: two people connect and talk. Much of what the spec
-asks for around that is not built yet.
+Two people connect, talk, share and look after each other. What follows
+are readings and departures; what is still not built is said where it
+falls.
 
 ### Accepting an invitation (`contact.md#accepting`)
 
+- **An invitation is used once** (D125, `contact.md#invitations`). Field
+  6, `uses`, is retired, and field 5 with it (D107): neither is written,
+  and either is read as an unknown key. An invitation with a use recorded
+  under it (account kind 11) is no longer outstanding; while an exchange
+  under way on this device holds its use, no other exchange takes it. Two
+  of the inviter's devices apart may each take it once, and both uses
+  count: `invitations` gives `used` as the uses recorded, and `uses` as
+  1, always, so that no client's reading changes
+  (`an_invitation_is_used_once_whatever_field_6_says`).
 - **Reaching a contact again (D109).** No message is added: the genesis
   of step 4 carries the answer (`contact.md#reaching-a-contact-again`).
   The inviter's device, once it has the other's log, answers the `hello`
@@ -2489,8 +4115,7 @@ asks for around that is not built yet.
   record's space, with its reach node there set first, and reconciles the
   space once the inviter says `done`. The inviter that made a space takes
   that answer as a side with no record takes a genesis (below), records
-  them by the name the invitation was meant for or else the one they
-  suggest, counts the use, says `done`, and forgets the space it made:
+  them with the name the invitation was meant for as the petname, or with none, and the name they suggest, counts the use, says `done`, and forgets the space it made:
   taken off this device, and the tokens it registered at this person's
   hosts for it taken back (`Core::forget_space`, `mailbox::unmeet`). An
   inviter that has a contact takes no answer: where the invitee answers
@@ -2526,17 +4151,25 @@ asks for around that is not built yet.
   ends with nothing made. A `genesis` with field 2, which software between
   89a1fa4 and this change sent for the shared space, reads as a genesis.
 - **Whom an invitation was meant for (D110).** Field 3 of the invitation
-  node holds the name, trimmed; an empty one is not written. Whoever invites
-  is still not asked for a petname (below): their device records the name
-  the invitation was meant for, where it has one, and otherwise the name
-  the other suggests. Field 12 is what they suggest, either way. `watch`
-  tells event 3, `new contact`, on each device that ran the exchange, with
-  the name recorded, `suggested`, and on the inviter's `meant_for`; a
-  window shows "You meant this for Bob. They call themselves Thunder."
-  where the two differ. That event is kept as `reached` is (below):
-  `contacts`, with `own` and `suggested`, is what lasts, and it does not
-  say that the name came from the invitation. A contact reached again
+  node holds the name, trimmed; an empty one is not written. It is a
+  petname the person gave, so when the invitation makes a contact the
+  inviter's device records it as the petname (field 2, `own` true), and
+  field 12 is what the other suggests. `watch` tells event 3, `new
+  contact`, on each device that ran the exchange, with the name shown
+  (`contacts`' name), `own`, `suggested`, and on the inviter's
+  `meant_for`; a window shows "You meant this for Bob. They call
+  themselves Thunder." where the two differ. A name it was meant for that
+  is already another of the person's own petnames is kept, and the
+  event's `same_name` names the other (see "Same names" below). A person
+  who drops it clears the petname as any (`contact` with `name` empty, `cardinal contact Bob
+  name ""`): field 2 is written empty and the contact is shown by the
+  name they give themselves. Nothing else keeps it for the contact: not
+  `met`, and the event is kept only as `reached` is (below). An
+  invitation meant for nobody gives no petname. A contact reached again
   (D109) keeps its name.
+  - *Reading: the invitation node keeps field 3.* Dropping the petname
+    leaves the invitation's own node as it was, so `invitations` still
+    says "used, meant for Bob". It does not say who used it.
 - **Telling the person "Reached Ana again".** `watch` carries event 2,
   `reached`, with the contact's identity and the name this person sees
   them by, when it happens. One told while no window watched (no `watch`
@@ -2566,13 +4199,35 @@ asks for around that is not built yet.
   value of any node of that name says false. Off, no device of the
   person's creates or moves a marker, in a relationship or a group, and
   `mark-read` says why it wrote nothing. Markers written before stay.
-- **The private read position** (core 1a6f754): with markers off,
-  `mark-read` sets field 6 of the account's node for the space (made if
-  there is none) to the last message read, and answers `{marked: false,
-  kept, why}`. `unread`, in `conversations` and `groups`, counts from the
-  marker and from every value of field 6 together: a message is read if
-  either comes after it. A client withdraws a notice when another device
-  of the person's moves it, from the `changed` event and the new count.
+- **`group-members` gives one order** (round 1216e): those in the group
+  before whoever was taken out; of each, the person themselves first, then
+  by the name this person sees, ignoring case, then by id. Before, the
+  order followed the members' ids, so it differed from run to run
+  (`group_members_come_in_one_order`). `interface.md` says no order.
+- **The read position is the journal's** (D237, `profiles.md#read-positions`).
+  `mark-read`, markers on or off, sets the journal's `read position` node
+  for the space (kind 4, made if there is none) to each message from
+  someone else that no later one of theirs comes after, and answers
+  `kept`: in a relationship the last from the other side; in a group, two
+  members' messages said at once come after neither, so each is a
+  position, on a node of its own, the nodes held taking them in turn and
+  any left over the first (round 1216e: before, the one position at the
+  last message left the other unread for good;
+  `marking_a_group_read_covers_messages_said_at_once`); with markers on
+  it moves the person's marker there too, as a courtesy, and answers
+  `marked`, and brings a marker that lags the position up to it (as after
+  markers were turned on again). Off, it answers `{marked: false, kept,
+  why}`. `unread`, in `conversations` and `groups`, counts from the
+  journal alone: a message is read if any position for the space comes
+  after it (its entry is the named message's or before it), or a position
+  names none. The person's own marker is read only where the journal holds
+  no position for the space (D238: as after a recovery with no host), and
+  then, in a moved relationship, a marker of theirs in a later part that
+  the journal holds no position for covers the earlier parts as D224 says.
+  For an old part of a moved relationship, `mark-read` writes a position
+  naming no message. A client withdraws a notice when another device of
+  the person's moves it, from the `changed` event and the new count.
+  Account field 6 of a space node is not read or written any more.
 - The command line has no switch for it yet; clients set it.
 
 ### Names and pictures (D71, `profiles.md#account`)
@@ -2592,8 +4247,102 @@ asks for around that is not built yet.
   own name), and is not kept up to date afterwards from what is heard.
   Contacts made by 0.1.15 and earlier have none: they show the petname, or
   the start of the id where it is cleared.
-- **A contact made before field 12 was kept** is introduced, and offered to
-  a group, under the petname, which began as the name they suggested.
+- **A contact made before field 12 was kept** is introduced with no name of
+  theirs, and offered to a group under the start of their id, unless this
+  person saved a public name for them. The petname is never used (D143).
+- **D143, each name with who claims it.** `introduce` writes field 8, the
+  name the introduced person gives themselves (the contact's field 12),
+  and field 3 only as this person's own claim: the name given with
+  `introduce` (`name`, `cardinal introduce --name`), or else the public
+  name saved for them (contact field 14: `contact` with `public_name`,
+  `cardinal contact WHO public-name NAME`, "" clears it, listed in
+  `contacts`). Either is left out where there is none. Passing on the
+  other's yes writes the same of them; a group's admin, introducing its
+  members unasked, gives the group's name for them as field 3. A member
+  asking an admin to introduce them writes the group's name for the other
+  as field 3 of their request: whom they think they mean, their own claim
+  (`contact.md#introductions`).
+- **An introduction request is shown, and answered unasked.** A request
+  (an introduction node its introducer did not write) is listed to the
+  introducer in `introductions`' `requests` while it waits (not declined,
+  no invitation yet): the asker's field 3 as `asked_for`, beside this
+  person's own name for the identity field 2 names (`name`: the petname,
+  or else the name they give themselves, `own` false, or the group's
+  name for them, or the start of their id; `contact`), with a same-name
+  warning of whoever else `asked_for` matches. The command line says
+  "Ana asks you to introduce them in Family to "Mom" (Ana's name for
+  them). That is your contact "Jane Smith"". The device answers a
+  request in a group unasked, as `profiles.md#group` has it, only where it
+  names a member of that group who may be introduced: this person is the
+  group's admin, the group introduces, asker and named are both members
+  whose `introduce` is not false, and both are trusted contacts this
+  person takes introductions from. Any other request (naming a
+  non-member, or a member not to be introduced, or someone this person
+  does not introduce) is neither answered nor declined: it waits, listed,
+  for the person to decide. Before, it was declined at once. A yes
+  (`introduction-accept` of the request's id, node round 1217c) makes
+  the introduction as the group's would be made: in this person's space
+  with the one the request names, the group's name for the asker as
+  this person's claim, the asker's note, and the request's group (none
+  for a request naming no group); the device answers the request with the
+  other's invitation once they say yes. A yes where it is made already,
+  not refused, writes nothing more. It is made whatever the group says of
+  introducing either member: the person decides (`profiles.md#group`).
+  Only a contact of this person's who takes introductions can be
+  introduced, since an introduction is carried in this person's
+  relationship with each; a request naming a member who is not their
+  contact is refused with "*name* is not your contact, so you cannot
+  introduce *asker* to them: say no instead, or meet *name* first", and
+  only a no is left. **Proposed rows** (built, not in `interface.md`):
+  *introduction request* `11 introduced bool`, true while an
+  introduction of the asker this person made (by hand, by a yes, or
+  unasked) to the one it names is answered neither way: not said no to,
+  and not said yes to, its invitation not written (node round 1217e;
+  before, one said yes to counted, so that a request asked again after a
+  yes, D244, was said to be introduced, gtk2-7 node 1), and `12 refused
+  bool` (D286, node round 1217e), true where the one it names said no to
+  this person's introduction of the asker: the request is answered on
+  this side, a yes to it again is refused ("*name* said no to meeting
+  *asker*: this request is answered") and writes nothing, and the asker
+  is not told (nothing is written in their space);
+  *introduction* `10 contact_name text` and `11 contact_own bool`, where
+  `contact` is true, what this person calls them, as `contacts` gives
+  `name` and `own` (D257's "This is your contact Ana"). An introduction
+  carrying the other's yes (`introduced`) of someone who is this
+  person's contact already, naming no group, is listed only while that
+  contact is still to reach after a recovery by guardians here (D242,
+  `recovering::unreached_identity`): one answered both ways made them a
+  contact, or reached them, and is not listed again. Before, the second
+  to say yes saw it again, `contact` true.
+  `introduction-decline` takes a request's id too and declines it; of a
+  request `refused`, it writes nothing in the asker's space (node round
+  1217g, gtk2-9 node 2, D300): the journal's setting `introductions:
+  dismissed <id>` = true (D301, node round 1217h), `<id>` the request's
+  node in lower-case hex, so that none of the person's devices lists it
+  again and the asker sees no decline. The
+  command line says both under each request. Whether to answer a group's
+  requests unasked is the person's for each group (D167): the account's
+  field 7 on the group's space node, true if absent, and a false in any
+  value on any node for the group or what it succeeds is a no. The
+  service sets it (`groups::set_introduce_unasked`), as `group-set`
+  field 5 asks. Leaving a
+  group deletes the account's node for it (D75), and with it a no to
+  introducing unasked; a rejoin, or joining again when added back, writes
+  the no again where the node the last leave deleted (the latest made)
+  said no (D300, node round 1217g, gtk2-9 node 5, as D280 keeps a yes
+  to sharing). The asker's field 3 is kept as the
+  asker's claim (`asked_as`, source `asker` with `asker` set), never as
+  the introducer's, and is never passed on: the introduction the device
+  makes carries the group's name or the public name, and answering the
+  request writes only the invitation into it. Adding to a
+  group offers the public name, or else the name they give themselves, or
+  else the start of their id. `introductions` gives field 3 as `name`
+  (empty where none: an old one's field 3 reads the same way) and field 8
+  as `self_given`; the command line says whose each is. Saying yes to an
+  introduction records the contact as any invitation taken up without a
+  name: with no petname, shown by the name its maker gives themselves in
+  it, as theirs, never by a name the introduction carries. Field 14 is cleared by setting it to nothing, not
+  written empty.
 - **A picture is copied whole, not made smaller,** and at most 16 MiB. It is
   encoded with the account space's current epoch key, as an attachment is
   in its space, and the reference is field 11. Each device keeps a copy as
@@ -2607,6 +4356,22 @@ asks for around that is not built yet.
 - **Where windows are given a contact's name** they also get `own`,
   `suggested` and `picture`: `contacts`, `conversations`, and contacts among
   `group-members`; `call` and a group's `messages` give `picture`.
+- **People named by id** (D283, node round 1217d). A group's *message*
+  and *last message* carry `author`, the first 8 bytes of the writer's
+  identity, as `group-members` gives `id`, beside `from`; left out of the
+  person's own, and of a conversation with one contact. Every *member*
+  has `suggested`: a contact's as before, anyone else's (taken out too)
+  the last name they gave themselves that this device saw
+  (`core::last_self_given`, the people seen), none for the person's own
+  row; `names` with `group` gives the same as `self_given` of a member who
+  is no contact (before, nothing). `guardians` gives `asked_ids`,
+  `ready_ids` and `ids`, and `guarding` and its four answers `asked_ids`,
+  each the start of each identity in the order of the names beside it.
+  Every request that takes a person takes them by id (`ref` as bytes,
+  the identity whole or its first 8 bytes), but `inspect-identity` and
+  `recover-start`, which take the identity whole only; `app-answer`'s
+  `people` took 8 bytes only, read as hex text, and now takes either as
+  the others do.
 
 - **One call at a time.** A call needs a session with the other person, so
   someone reached through hosts only cannot be called, and a group call
@@ -2626,7 +4391,8 @@ asks for around that is not built yet.
   message that arrives in the moment between a client's last look and its
   `mark-read` therefore counts as read.
 - **A contact can ring five times in two minutes.** Past that a ring finds this
-  person busy, and nothing rings; `profiles.md#calls-guidance` sets no limit. A
+  person busy, and nothing rings; that is the reference value
+  `calls.md#timers-and-limits` lists. A
   ring from a contact gives way to a call this person makes, and refusing them
   ends it. Two people ringing each other at once each find the other busy.
 - **A message can read as `sent` with a very long backlog.** A reconcile that
@@ -2679,8 +4445,8 @@ asks for around that is not built yet.
     every field the last release's tables lack (requests' arguments and
     replies, the program's replies, records) to that, against a copy of
     those tables, `crates/interface/src/released-tables.md` (now
-    v0.1.27's), which moves forward with each release: written from the
-    released source with `CARDINAL_API_TABLES=<file> cargo test -p
+    v0.2.1's), which moves forward with each release: written from the
+    released source with `CARDINAL2_API_TABLES=<file> cargo test -p
     cardinal-interface --lib tables_for_the_specification` (before this
     crate, `-p cardinald`).
     A reply a client cannot read is
@@ -2751,10 +4517,11 @@ asks for around that is not built yet.
     languages generate their records from `crates/interface/interface.bin`,
     the declarations as one record in the base encoding (every request with
     its arguments, reply, paging, lists, whether a stream, gone or the
-    node's own; every record, event and frame; each field's number, name,
+    node's own, which is what interface.md marks † (D299: 29 requests,
+    the three no longer answered among them; node round 1217j); every record, event and frame; each field's number, name,
     type, whether optional and whether gone), with its text rendering by
     the export's own names beside it, `interface.txt`; both are written by
-    `CARDINAL_INTERFACE_EXPORT=write cargo test -p cardinal-interface --lib
+    `CARDINAL2_INTERFACE_EXPORT=write cargo test -p cardinal-interface --lib
     export`, and a test fails while they are not what the declarations
     give (`crates/interface/src/export.rs` says what they hold). Besides
     the requests and records, the export holds every status with its name,
@@ -2808,7 +4575,7 @@ asks for around that is not built yet.
     with what holds the clock still for it (`#[cfg(any(test,
     debug_assertions))]`): removing them is deleting those. `interface.md`'s tables of numbers are generated
     from `crates/interface/src/table.rs`
-    (`CARDINAL_API_TABLES=<file> cargo test -p cardinal-interface --lib
+    (`CARDINAL2_API_TABLES=<file> cargo test -p cardinal-interface --lib
     tables_for_the_specification`).
   - **Old oddities kept, to be fixed one by one.** No byte changes while a
     request is typed, even to something better. Kept so far, each with its
@@ -2825,9 +4592,7 @@ asks for around that is not built yet.
     admin of <group> can add themselves back"; and `group-member` without
     `shown`, for a member with no node of their own, writes the ref as the
     way by name held it as the name the others see: NUL and hex, for an id
-    given as bytes; `accept` with a `name` of spaces answers that name,
-    while the contact it made reads back by the name the invitation
-    suggests (a blank petname is none), not their own. One reply differs,
+    given as bytes. One reply differs,
     only from data this software never writes: a group's last call is
     noted with its ids in hex, and one not in hex failed `groups` by name
     in a debug build (and in a release build left the whole list of
@@ -2844,10 +4609,9 @@ asks for around that is not built yet.
     `cancel-invitation` takes either case. Error 4 for one item of
     `status` too large for a message names no `id` typed, where by name an
     item of `spaces` would have; a space's record is some 40 bytes, so it
-    cannot happen. A change of guardians names its entry by all 32 bytes in
-    `guardians` and by its first eight in `guarding`, in one record
-    (`guardian change`, field 11), so typed that field is bytes of any
-    length. `recover-start` names an `identity` given as bytes that is
+    cannot happen. A change of guardians names its entry by all 32 bytes,
+    in `guardians` and in `guarding` alike (D300, node round 1217g;
+    before, its first eight in `guarding`; the way by name kept in step). `recover-start` names an `identity` given as bytes that is
     not 32 of them NUL first ("\0<hex> is not an identity id"). `recover`
     is not answered twice where the tests run: asked after a finish cut
     short, it shows the words once and clears what was kept. A key, an
@@ -2927,19 +4691,20 @@ asks for around that is not built yet.
     (`Ask::ONE_PAGE`, in the export as `one_page`). `Pages::every_page`,
     `so_far` and `more` let a client read pages as they come and stop when
     it has enough (a conversation back from the newest).
-  - **The oldest service a client works with** is `MIN_SERVICE`, 0.1.27,
-    in the export as `min_service`, and `new_enough` compares `hello`'s
-    `version` with it strictly: three decimal numbers with no leading zeros
-    and nothing before them (`v0.1.27` is refused), then nothing or a
-    semver pre-release, which comes before its release (`0.1.27-rc1` is
-    older than 0.1.27); anything else is not new enough. The service says
+  - **The oldest service a client works with** is `MIN_SERVICE`, 0.2.0,
+    the 2 line's first (D194; round 1216e, from 0.1.27: nothing of the 1
+    line is read), in the export as `min_service`, and `new_enough`
+    compares `hello`'s `version` with it strictly: three decimal numbers
+    with no leading zeros and nothing before them (`v0.2.0` is refused),
+    then nothing or a semver pre-release, which comes before its release
+    (`0.2.0-rc1` is older than 0.2.0); anything else is not new enough. The service says
     its package's version, three numbers.
   - **What the last release always sent stays always sent.**
     `tests::what_the_last_release_sent_always_is_still_sent_always` holds
     every field of the last release's tables that is always sent to stay
     always sent, by the same number, name and exact type, against
     `crates/interface/src/released-always.txt` (written with
-    `CARDINAL_API_RELEASED=write cargo test -p cardinal-interface --lib
+    `CARDINAL2_API_RELEASED=write cargo test -p cardinal-interface --lib
     sent_always` from the release's source, as `released-tables.md` is,
     and moved forward with it): a client reads such a field strictly.
   - **Closed sets of text.** A text field whose values are a closed set
@@ -2982,9 +4747,13 @@ asks for around that is not built yet.
     `after` counts) and `id` (where its records have one): keys 2 and 3 of
     the error reply. A reply too large that is not paged says nothing more.
   - **A host's key is bytes** in `recovery-sheet`, `host` and `host-off`
-    (`host`'s field 4; field 2, text, is no longer used), and
-    `restore-from-host` takes it as bytes (argument 4); the command line
-    writes and reads it as the sheet does (`hosts.md#restore`).
+    (`host`'s field 4; field 2, text, is no longer used). Not
+    `restore-from-host`, which takes it as the sheet prints it (argument
+    3, text, D312): the service reads it as the sheet's reader does and
+    checks its 3 check bytes, refusing a slip with "that key has a slip in
+    it" before anything is dialled. Argument 4, the key in bytes, is no
+    longer used and is passed over, as any number no longer used is: a
+    request with only it has no key (`hosts.md#restore`).
   - **An inspected entry's signatures** carry the signature's bytes
     (`signature`'s field 3; field 2, its length, is no longer used).
   - **A speed test** gives round trips in whole microseconds
@@ -3012,21 +4781,36 @@ asks for around that is not built yet.
   device through rendezvous. Here the host is an inviter device itself, so the
   invitation names it as one, with no token. With no host, it names the device
   that made it. Front doors are gone (D103), and contact field 10's how = 4
-  is shown as `unknown`. Join requests and `for` are not implemented, and
-  `uses` is always 1. An invitation lasts 30 days, by the clock of the device
+  is shown as `unknown`. Join requests are retired (D107), and an
+  invitation is used once (D125). An invitation lasts 30 days, by the clock of the device
   that made it, which is this software's local policy.
 - **An invitation node also says how its user will be regarded**, in fields 6
   and 7 as a contact node does, which `profiles.md#account` does not list.
 - **Whoever invites is not asked for a petname.** `contact.md#accepting` has
-  each device ask its person. The inviter's device records the name the
-  invitation was meant for (D110), or else the name the other person gave in
-  `hello`, from their self node, as the petname, and the latter as field
-  12, and its person can change or clear it afterwards with `contact`. The
-  one accepting takes the invitation's suggested name as the petname unless
-  they give another (`cardinal accept --name`), so a contact starts with a
-  petname of the person's own (`own` true) either way. A new name another contact already has is
-  refused, where `contact.md#who-a-person-knows` asks for a warning, because the
-  command line finds people by name.
+  each device ask its person. The inviter's device runs the exchange
+  unattended, so it records the name the invitation was meant for as the
+  petname, where it has one, and otherwise none (field 2 written empty),
+  with the name the other gave in `hello` as field 12; its person gives
+  or clears one afterwards with `contact`. The one accepting has a
+  petname only if they give one (`accept` `name`, `cardinal accept
+  --name`); saying yes to an introduction gives none. Without one the
+  contact is shown by the name they give themselves, `own` false, in
+  `contacts` and in the replies and events of `accept`,
+  `introduction-accept`, `new contact` and `reached`, and the command
+  line says "(their name)" (step 6, D141). Contacts recorded before this
+  with the offered name as their petname keep it (`own` true): nothing
+  is changed in data already written.
+- **Same names: only another own petname is refused.** A petname the
+  person gives (`contact` `name`, `accept` `name`) that matches another of
+  their own petnames (NFC, default case folded, trimmed: D141) is
+  refused, as `contact.md#who-a-person-knows` allows; `accept` refuses it
+  before anything is sent. Any other match, such as the name a contact
+  with no petname gives themselves, is allowed and warned of. A name an
+  invitation was meant for becomes the petname with nobody asked, so it
+  is never refused: one that matches another own petname is kept and
+  named in `new contact`'s `same_name`, for the person to mend. Two
+  contacts named alike that way, or kept from before, are each found by
+  id only: the command line says "more than one contact is called".
 - **Both people must be online to connect.** A device finds a trusted
   contact's devices at addresses it has seen, and through the hosts their reach
   nodes name: every 30 seconds while any device in their log has no session with
@@ -3037,10 +4821,11 @@ asks for around that is not built yet.
   this person's devices at that many places every 30 seconds. Nobody can look
   for someone with no host, so they can be rung only while one of their devices
   holds the session it found, which their devices keep looking for.
-- **Spec gap: which identity's log comes first.** `contact.md#accepting` has
-  both sides reconcile logs before `genesis`. Here the inviter fetches the
-  invitee's log before creating the space, and the invitee fetches the
-  inviter's after receiving `genesis`.
+- **Which identity's log comes first** (`contact.md#accepting`: both sides
+  reconcile each other's logs, each fetching the other's itself). The
+  invitee fetches the inviter's log before `hello`, so that whatever comes
+  of the exchange, a silent refusal (D139) included, each side has the
+  other's; the inviter fetches the invitee's before creating the space.
 - **Spec gap: the conversation is not its creator's alone.** `profiles.md`
   makes messages, reactions and read markers author-owned, but not the
   conversation node, so a contact can delete it, which hides every
@@ -3048,11 +4833,77 @@ asks for around that is not built yet.
 - **Groups are made with an owner and writers only.** Nothing makes anyone
   an admin or a reader. A group is offered only
   to the creator's or an admin's contacts, since the offer goes in a
-  relationship space. Software does not warn when a refused identity is
-  added to a group with this person (`contact.md#who-a-person-knows`), and
+  relationship space. `groups` counts the people this person refuses in
+  each group they joined (`refused`), naming none; nothing tells them when
+  one is added (that needs a note, per space, of whom they were told of),
+  and an offer does not count them (`contact.md#who-a-person-knows`). And
   members who are nobody's contact here are shown by the name the group
-  gives them, with no warning when it matches someone else's. Groups are
-  not in the one folder.
+  gives them. Whether a name matches someone else's (D141: NFC, default
+  case folded, and trimmed here, against contacts, their public names, past
+  self-given names, group members and the names introductions carry, each
+  introducer's own, each passed on and each a request's asker's, D143),
+  each name's source, and the
+  self-given names seen before (the account's `seen as` nodes, D164) are
+  worked out (`core/names.rs`). The interface carries the warning as
+  `same_name`, each match with its identity's start, the name, its source
+  and, of a group's, an introducer's or an asker's, which: in the replies
+  of `accept`, `contact`, `introduction-accept`, `group-create` and
+  `group-add` (the names the group gives those added), in the `new
+  contact` and `reached` events, on each row of `contacts` (the name
+  shown), `group-members` (the name shown and the group's), and
+  `introductions` (the introducer's name and the one passed on, and a
+  request's `asked_for`). A list works out every remembered name once
+  (`Core::name_index`), not once a row. A contact renamed by renaming
+  their folder (`People/<name>`) has no reply to carry it: the service
+  logs each match and tells the `renamed` event (4), with the name and
+  `same_name`. A name they gave themselves before that is also their
+  name now is given once, as theirs now. `group-add` answers with a reply of
+  its own now, not `done`: its one field is optional, so an older client
+  reads it as before. Renaming a member within a group (`group-member`
+  `shown`) does not warn. `names` gives every name of one person, each
+  with its source (`Core::names_of`): this person's petname and public
+  name, the name they give themselves and those seen before (with when
+  first seen and how), each introducer's claim, each name passed on and
+  each asker's, with whose it is, the groups they are seen in with each
+  group's name for them, and how they met. It finds a contact, or with
+  `group` a member of that group; someone known here only by an
+  introduction is not found, since an *introduction* gives no identity to
+  ask by. A group member who is a contact is given with the public name
+  this person saved (`public_name`), which `clients.md` leads with in a
+  group. Groups are not in the one folder.
+- **Everyone seen** (D148). `contacts`, `locked-out` and `refresh` are
+  standard now, not marked as the node's own. `contacts` with `seen` (4)
+  lists, after the contacts, everyone this device remembers having seen
+  who is no contact (`Core::people_seen`): whoever gave themselves a name
+  it saw, every member of the groups it holds, left or not,
+  and everyone the introductions it holds name, introduced or asking;
+  never this person, nor anyone a contact record names, refused or not.
+  Each is marked `not_contact` (24) with where it saw them: `seen_in`
+  (25), the groups held here they are in, each with the group's name for
+  them, as `names` gives them; `introduced` (26), each introduction of
+  them held here as a *met* (`introduced`, `by`, `group`), each
+  introducer and group once, never a request; and `heard` (27), the names
+  they gave themselves that it saw, as `past_names`. Such a row is shown by the first group's name for them, else the
+  last name they gave themselves that this device saw (also
+  `suggested`), else a name passed on or claimed for them, else
+  "Someone", never as `own`; it is not `trusted`, takes introductions
+  (no contact record of theirs says otherwise), and has no category, picture,
+  `met` or public name. They come by name (matched as names are), then
+  identity, so pages keep one order. Members of spaces other than groups
+  (an application's, a shared folder's) are not counted, as `names` and
+  the same-name warning do not count them. `names` finds a contact,
+  refused or not, or a member of a named group, or anyone else listed
+  here, by the start of their identity (typed in hex or as bytes) or by
+  their identity whole as bytes, never by a name; of someone only seen
+  it gives `name` as the row does and `self_given` as the last name seen.
+  An id a contact also starts with, which did not find that contact,
+  finds no one seen. The application
+  interface lists no people: `members` gives a space's members only to a
+  program approved for that space, named as handles, and `share` asks the
+  person, whose window answers with `people` from `contacts`; the service
+  draws no picker of its own, and `share` takes only contacts, since an
+  offer goes in the relationship space. `cardinal contacts --seen` prints
+  them.
 - **A profile's members.** The rules judge every space alike, whatever its
   profile: a space offered as a group is taken as it is. One whose genesis
   names no owner is a group nobody can add to and that all its first
@@ -3092,6 +4943,18 @@ asks for around that is not built yet.
     and an offer always asks where there is a host to name and someone
     who is not a contact. A `leave` whose entry does not empty the reach node is a
     `leave` all the same.
+  - **A yes stands after a rejoin** (D280, round 1217b). `group-rejoin`
+    reads the person's answer from the group itself: the last list their
+    own valid entries set in their reach node, in log order, but for the
+    empty one each leave writes. Where it named hosts, the hosts are named
+    again at once (`share_reach`, as a yes by hand: a host not reached now
+    is kept as a yes that waits), and `shared` (or `waiting`) answers so.
+    An empty list, or none, stays a no. A yes kept on a device while no
+    host could be reached, and never written, is not seen and counts as
+    no answer.
+  - `group-rejoin` warns as `group-create` does (D283): its `same_name`
+    is whoever else this device remembers by the name the group gives
+    the person coming back, the only name a rejoin gives.
   - A token ended on leaving never comes back. Joining again sets the
     reach node again, with new tokens.
   - Someone who left still asks the others for the group when they meet,
@@ -3121,23 +4984,146 @@ asks for around that is not built yet.
 - **Which space is the account** (`profiles.md#account`, `Core::account`).
   The space with the account profile whose genesis this identity wrote,
   that counts, and that names it as owner and nobody else; the files space
-  is found the same way where the account does not name one yet. A space
+  is found the same way where the account does not name one yet.
+- **The journal** (D235–D238, `profiles.md#journal`, `core/journal.rs`).
+  Made with the account by the device that creates it (`setup`), listed
+  with a space node named `Journal` (no placement) and named by a journal
+  node (account kind 21). A device takes as the journal only a space a
+  journal node names, held and open here, whose genesis has profile 6,
+  was written by the identity and names it alone as owner. Two named at
+  once are both read; the next write to the journal (people seen, a read
+  position) first copies into the one the lowest journal node names what
+  it lacks of the others (a person's earlier first seen and later last
+  seen set on its lowest node, each name, group and read position it
+  lacks as a node of its own), then deletes the others' journal and space
+  nodes in the account, and forgets them here. Another device forgets a
+  journal of the person's once every space node the account has for it is
+  deleted. *Starting it again* (`Core::replace_journal`) is asked for by
+  `journal-replace` (229, D249; `cardinal2 journal-replace`), and done
+  by the service on its own (`journal::tend`, the software's choice) when
+  the journal's log holds more than `journal_replace_factor` (4) times the
+  entries a fresh copy of its state would write, and at least
+  `journal_replace_min_entries` (1000), no sooner than
+  `journal_replace_every_days` (30) after the journal it replaces was
+  started (its genesis time), and only while `conditions` says the device
+  is plugged in (a window's word, else Linux's power supplies). The three
+  are settings in the config file, not the spec's. An account that names no journal at all
+  (one made before this build) gets one at the service's first look after
+  it starts with the account held; a device that gets its account later,
+  by pairing, waits for the journal it names. What such an account holds
+  of the retired kinds 12, 19, 20 and field 6 is kept in its state and
+  read as nothing; the person's devices see those people again as they
+  meet them. After a recovery by guardians (D246) a new journal is
+  started at once, host or no host, named in the journal node in place of
+  the old, whose space node stays (`journal_after_recovery`); the old ones
+  are kept in the local recovery file. When one is held and open here
+  again (a host gave it back) and nothing of it awaits the person's
+  review (all of it was written by removed keys, so it counts only once
+  reviewed, D212), what the new one lacks of it is copied in, its space
+  nodes are deleted, and it is dropped (`absorb_old_journal`). Until then
+  (D258) its people seen, seen as and seen in are read with every entry
+  of the person's counted (`Core::old_seen`, worked out again only when
+  the journals change), added to what the journal holds, and marked where
+  the journal lacks them: `contacts` gives someone only seen `old_devices`
+  (*contact* 32) where the journal holds nothing of them, and a *past
+  name* `old_devices` (5) for a name only the old journal holds. Its
+  read positions are not read. `review` lists it as one line, "Your
+  journal", with no entries shown; `review-keep` takes it in at once. Until it
+  comes, `review` lists it unheld as "Your journal". A recovered device
+  never asks a contact for any journal. `status` gives a
+  journal's kind as `journal`; `review` names it "Your journal".
+  **Settings** (journal kind 5, D301, node round 1217h) are read as the
+  account's: `introductions: dismissed`, `take on: declined` (D311),
+  `recovery steps` and the node's
+  own note `guardians: applied`, each read from every journal read, and
+  nothing of them from the account (what an earlier build wrote there is
+  left as it is, and read as nothing). Every copy above carries them (two
+  journals made one, starting it again, the old journal taken in): a
+  name the journal written to lacks, with the value read where it comes
+  from (the latest written; for `recovery steps` the latest `begun`), and
+  `recovery steps` also where the one copied was begun after every one
+  the journal holds; a name it holds keeps its value there. So an old
+  journal taken in after a recovery by guardians never brings its earlier
+  recovery's steps over the new one's. **Reading:** the spec says only
+  "read as the account's are" for two values of one name across two
+  journals; this is that reading for a copy. A setting not of its shape
+  counts as not written (D311): an `<id>` that is not the id's bytes in
+  lower-case hex (16 for an introduction request's node, 32 for the
+  entry of a take-on ask), a flag whose value is not true, `recovery
+  steps` with no `begun` or a step set aside outside 5 to 7, or any
+  field of another type (`journal::flagged`, `recovering::Steps::read`).
+  A copy carries a malformed one as it is, still not read.
+- **The people seen are in the journal** (D164, amended 2026-12-12, moved
+  by D235, `profiles.md#people-seen`). Everyone listed above is kept as a
+  `person seen` node (journal kind 1), with a `seen as` node (2) for each
+  name they gave
+  themselves in a hello or an invitation that a device of the person's saw,
+  and a `seen in` node (3) for each group they are a member of that the
+  person is in (a group only offered, or one they left, is not held: an
+  offer writes nothing in the journal), with who added them (the author of
+  the earliest valid `add_member` of them in the log). A device writes a
+  node where the journal holds none of that identity, name or group, and
+  last seen (field 3) when something they wrote or sent arrives: a hello,
+  an invitation, or an entry of theirs, valid, in a group the person is
+  in, which the device had not held since it started looking at that group
+  (what a group holds when this device first looks at it after a start is
+  not new). Last seen is written at most once in 24 hours from the latest
+  the journal holds, first seen once. Two nodes for one identity are read
+  together (earliest first seen, latest last seen, the names and groups
+  under both, each name and each group once, at its earliest), and more
+  goes under the lowest. A node not written as its table says, a `seen as`
+  of a `how` other than 1 or 2 among them, is read as nothing. What is
+  kept for a space is worked out again only when whom it shows changes or
+  an entry arrives, and a device writes what is missing in as few entries
+  as it fits in. Someone forgotten (their node deleted) who is still in a
+  group the person is in is kept again the next time that group changes
+  or the device starts. `contacts` with `seen`, `names`, `past_names`,
+  `heard` and the same-name warning read these nodes; `seen_in` and
+  `introduced` still give the groups and introductions held on this
+  device, as `interface.md` says. A *past name*'s field 4 `space` is
+  marked no longer used in the interface table (D164, round 1216e): a
+  `seen as` holds none, so it was never given. The device's own file `names-seen`
+  is read once, on the first start with a journal: each name in it is
+  kept as a `seen as` node with its first seen and how, without its space,
+  the person first and last seen at the earliest and latest of those, and
+  the file removed. A name it took from the account's contact record (how
+  3 there) is left: it was not one this device saw, and the record still
+  holds it. The contact record's field 12 is no longer copied as a past
+  name: the device that heard the name keeps it. A space
   a contact offers with the account or the relationship profile is still
   fetched and held, as any offered space is until it is opened and its
   profile is known. It is then never shown as an offer, cannot be joined,
   and nothing is written in it; nothing removes it from the disk.
-- **Refuse is for contacts.** `member seen` nodes do not exist yet. Nothing
+- **Account kinds 8 and 9 are not in base 1** (D121,
+  `profiles.md#not-in-base-1`): `storage label` and `token`.
+  Nothing here writes them; a node of one, written elsewhere, is a node of
+  a kind this software does not know, kept in the state and read as
+  nothing (`account_kinds_outside_base_1_are_kept_and_read_as_nothing`).
+  Spaces at a host are kept under their ids, not under labels.
+- **Refuse is for contacts.** A `person seen` node has no refused field. Nothing
   warns when someone refused is added to a group with this person, except
   where their hosts are named there ([Hosts](#hosts-spechostsmd), "Whoever
   is added later, or refused while there"). A host revokes its tokens for someone
   refused as soon as the account space reaches it, wherever the refusal was
-  made, and gives them new ones if it is taken back.
+  made: those of the relationship and of every space the refused person is
+  a member of (`hosts.md#delivery-tokens`). Where others not refused are
+  members, the space gets a fresh token; the relationship gets new ones if
+  the person is taken back.
+- **A token being abused** (`hosts.md#delivery-tokens`, "it is being
+  abused: at once") is not detected, and so not revoked: nothing here says
+  what abuse is. What bounds a holder is the quota and the four sessions a
+  token may hold.
 - **A contact can fill a disk.** A device stores an entry before it judges it,
   so a contact, or a host someone fetches from, can send junk that is kept. A
   token holder cannot: a host takes no objects from one, and nor does a device
-  from someone using an invitation. The same goes for identity logs, and there
-  it costs more: junk in a log travels to its owner and their contacts, and
-  evaluating a log is quadratic in what it holds (a minute at 2000 entries).
+  from someone using an invitation. Identity logs are kept apart: an entry
+  that can never count, a `recover` its new root did not sign or one signed
+  by a key nothing in its past names, is refused before it is kept and
+  never passed on (`identity.md#refused-on-arrival`, D149), and what waits
+  for its parents is bounded. What else is stored before it is judged
+  still costs more there: junk in a log travels to its owner and their
+  contacts, and evaluating a log is quadratic in what it holds (a minute at
+  2000 entries).
 - **A log can name any link key.** `add_key` proves the signing key and not the
   link key, so a log can list a device it does not hold. It gains nothing: a
   handshake proves the static key and a device proof names the identity, so a
@@ -3156,12 +5142,428 @@ asks for around that is not built yet.
   from the owner's other devices free nothing and retention does. Nothing asks
   a host for envelopes yet except itself, which lets go of them one by one.
 
+### After a loss (D241–D247, D252)
+
+- **Contacts to reach again** (D242, `hosts.md#restore`). After a
+  recovery by guardians that removed the person's devices here (the local
+  recovery file), `contacts` gives every contact `unreached` true, with no
+  time limit, until a contact session (`PeerKind::Contact`) with one of
+  their devices opens on this device, or an invitation's exchange with one
+  of their devices ends with them reached, or the person refuses them.
+  `added_by` is given with `unreached` only: the account's name for the
+  device whose key wrote the contact node (a removed device's name too,
+  from its deleted device node).
+- **Reaching one again whose relationship never came back** (D242,
+  D253, D269). The invitee of a contact's invitation, after a recovery by
+  guardians here, whose record names a relationship this device does not
+  hold, or holds with a genesis that does not count, goes on as a side
+  with no record: it takes the genesis the other sends, and its record is
+  repointed at it. The side that has the recovered person as a contact,
+  whose record's relationship no longer counts only because their
+  recovery by guardians (in effect in their log) removed the key that made
+  its genesis, carries it (`Core::carried_after_their_recovery`): it
+  sends, or answers with, that genesis, and writes its reach node there
+  once the relationship counts, after the session's reconcile. The
+  recovered side takes it though its genesis is set aside (`TakenBack`
+  `carried`), keeps its genesis at once (`Core::keep_geneses`, as "the
+  genesis first" keeps every space's the account lists), sets its reach
+  node, and fetches it: it counts again for both, and both write in it at
+  once. The person's old messages there wait in `review`, shown marked
+  (`unconfirmed`, or `not_theirs` once left out) until then. There is no
+  fresh relationship where none of the old messages is kept (D269
+  withdraws it). A recovered inviter whose record names a relationship
+  not held here, with a contact still to reach, goes on as with no record
+  too: it sends a fresh genesis, and takes the old one the contact answers
+  with. Each side reconciles a record's relationship that is held and
+  does not count at an invitation session's start, so that a keep the
+  other wrote already decides.
+- **Reviews waiting** (D243). `status` `reviews_waiting` is
+  `Core::to_review` counted: the spaces held here with work of a removed
+  key awaiting the person's review, on whichever device asks. Spaces the
+  account lists that are not held yet (`review`'s `held` false) are not
+  counted. It changes only with entries arriving or written and keys
+  removed, each of which bumps `watch`.
+- **Asking to be introduced again** (D244, D256). `group-connect` (81)
+  with `via` (4, the contact asked) and `who` (a contact of the asker's),
+  no group, writes the request in the relationship with `via` (field 3
+  the asker's petname for them, no field 6). Both `group` and `via` given
+  is refused as malformed (error 2); neither, as a missing `group`. The introducer's devices never
+  make it unasked (only a group's are); the introducer introduces by hand
+  (`introduce`). The introduced person's `introductions` lists an
+  introduction naming no group even of someone who is their contact
+  already; their yes writes an invitation, which the asker's device uses
+  once (tried again a minute later where it did not reach them), reaching
+  them again in the same relationship. The typed *introduction* gives
+  `contact` (9) true where the one introduced is a contact already
+  (D257).
+- **Whom the person guards** (D247). On `remove-device --lost` and at a
+  recovery's finish the device notes, in a local file, the guardian
+  personas in the account not burned; `guarding` (154) gives, while any
+  of them is not burned, `lost_held` (whom, by what the person calls them)
+  and `lost_held_words`. Only the device that removed the lost one, or the
+  recovered device, tells: the log does not say a removal was of a lost
+  device, so another device cannot know.
+- **A succession that did not stand** (D334). `groups` gives each succession
+  of the person's that did not stand, a lost device's or one a
+  recovery undid among them, in `did_not_stand` and `did_not_stand_changes`,
+  which now carry `device` (the device of the person's that made it, not
+  this one) and `by`, beside `taken_out` and `roles`, and `waits`, true
+  until the person's review answers it: "Your lost laptop removed cy from
+  Garden club. That waits for you.", and then "That was undone." One kept
+  leaves the list. Each also carries `lost` (D282): true where
+  the entry that wrote the `succeed` is work of a removed key that was not
+  kept (the space's unwitnessed entries), which is a device removed as
+  lost or by a recovery; a retired device's work was kept first, and a
+  device still in use made one that fell for another reason. The log
+  does not say a removal was of a lost device; what was kept does. A
+  change of the person's own log (a removal written here) runs the
+  following again (`Daemon::identity_changed`), so a succession followed
+  here before the loss was learned falls and is noted at once, without
+  waiting for an entry to arrive (node round 1217c: it waited, and was
+  never noted where nothing more came).
+- **Pairing a device again** (D268, `contact.md#pairing`). `cardinal2
+  pair` on a device whose status says it was removed asks "Pair it
+  again?"; `pair --again` does it without asking, also on a device that
+  has not heard of its removal (the person's devices no longer answer it,
+  so it may never hear). Both ask `pair-again` (18, D273, args none, reply
+  `done`): the service takes the name its device node had (in config),
+  keeps its key's fingerprint in `removed-key`, writes a `pair-again`
+  mark in its data directory, and stops; the
+  process starts again in its own place with the same arguments (`exec`,
+  Unix only; elsewhere at its next start). At the start, before anything
+  reads them, a marked directory loses its identity log, `device.key` and
+  `link.json`, then the mark: new device, link and space keys are made,
+  and it is a device with no identity that shows a code as any. Every
+  space it holds, the logs of others, its blobs and its other settings
+  stay. Once the log adds it, the held spaces and logs are opened
+  (`Core::install_identity`), judged by the new log, in which its old key
+  is removed: its old work counts only where witnessed or kept in the
+  review. It serves them as any device of the person's does. As the
+  shower, it sends the kept fingerprint in field 6 of pairing step 5
+  (D270); a field 6 of another length, or one from the typer, ends the
+  attempt (`pairing.rs` `joined`). The admin device carries across the
+  node of that key, if its log has removed the key and the account has a
+  node for it (`pair.rs` `replaced_node`; of several, the one with the
+  lowest node id, D311), whatever its name: a node for
+  the new key with the old one's name and fields 4 to 6 (host, mailbox,
+  endpoints) and the restore point setting, not field 3, whether it helps
+  others, which only the device itself writes, when its conditions are
+  next read (node round 1217j, review N5), then the old one's
+  setting and every node of the old key deleted. Otherwise (a key still in
+  effect, no node, as after a removal, which deletes it, or no field 6)
+  the device is added as new, under a name none of the person's devices
+  has, and nothing else is written. Meanwhile the device paired again
+  writes no device node of its own while it keeps `removed-key`
+  (`ensure_placement`): the admin device writes one in either case. Once
+  a node of its new key is in the account, it forgets `removed-key`.
+- **A new device reached at once** (D312, node round 1218c). On the LAN
+  the admin device, once it has added a device, waits for the pairing
+  session to close and then dials the new device itself, at the address
+  pairing reached it at, whatever its conditions (`pair.rs`
+  `reach_once_closed`: five tries a second apart, until either side has a
+  session). Over Bluetooth `dial_again` already did. **Reading:** "as soon
+  as the pairing session closes" is read as the link session of step 6,
+  which closes once the new device has the log.
+- **A code on show can be stopped** (D315, node round 1219c).
+  `pair-stop` (19) and `cardinal2 pair --stop`. The service keeps the
+  code on show by a number given to each showing (`pair.rs` `OnShow`):
+  ending it aborts its task, which closes its socket and drops its LAN
+  advertisement, and clears the Bluetooth tag. A showing's task, at its
+  end, writes pairing's state, adds the pairing secret or follows on
+  Bluetooth only while it is still the code on show and pairing still
+  says `showing` (`shower_ended`), so one ended or replaced touches
+  nothing of a later one. `pair-show` ends the code on show first, and,
+  as it registers its own, any begun beside it. After a pairing `failed`,
+  `pair-stop` clears it: `pair-status` says `idle` and `status` gives no
+  `pairing` (D317, node round 1219h; before, the failure stood), and
+  `cardinal2 pair --stop` says it was cleared. A pairing `joined` is left
+  as it is. **Readings:** a restore
+  from a host (`restore-from-host`) ends a code on show as it says
+  `joining`, since the device is then being added. The command line
+  waiting on a code ends where pairing goes `idle` (it did already) or
+  shows another code.
+- **A recovery invitation's refusal** (node round 1220a, gtk2-18): where
+  an invitation between a recovery helper and a guardian has no address
+  to name, the refusal leaves out "give the address this device is
+  reached at": a guardian's is the persona's service's, at a port of its
+  own, which the person cannot know (`addresses::NONE_TO_OFFER_RECOVERY`).
+- **The addresses a device offers** (D316, node rounds 1219f and 1219h;
+  `addresses.rs`). Every interface's IPv4 address is judged loopback,
+  link-local, a mobile carrier's, a VPN's or a local network's: by the
+  platform's word where it gives one (Windows' interface type; the app's,
+  below), else carrier by name (`rmnet`, `ccmni`, `seth_`, `v4-`,
+  `clat`, `wwan`, `wwp`, `pdp`), VPN by the point-to-point flag or name
+  (`wg`, `tun`, `tap`, `utun`, `ppp`, `tailscale`, `zt`, `ipsec`),
+  carrier by range (100.64/10, 192.0.0.0/29) on any other, and a local
+  network otherwise. A code's `addrs`, an invitation with no host,
+  `cardinal2 host`'s suggestion and a guardian's persona `at` give local
+  networks' addresses, then VPNs'; of two local networks, first one whose
+  subnet holds a device in a direct session, then the default route's,
+  then the system's order. **Readings:** IPv4 only, since the service
+  listens on 0.0.0.0 unless told otherwise. A host an invitation names
+  is named at its grant's first address that is not loopback, link-local
+  or a carrier's by range, IPv4 first. Interface flags of 0 are taken as
+  not read (bionic), not as down. **The app's word** (node round 1219h):
+  where `CARDINAL2_INTERFACE_KINDS` names a file, the embedding app says
+  in it which interfaces are a mobile carrier's (`cellular NAME`) or a
+  VPN's (`vpn NAME`), one line each, and writes it again as its networks
+  change (on Android, from `ConnectivityManager`: the emulator's carrier
+  interface is `eth0`). It is read each time addresses are judged and
+  taken over the names and flags, never over loopback or link-local; a
+  file malformed is refused whole, said in the log, and the rules judge.
+  This is no request of the interface (`api` stays 5): it is the
+  platform's word to the service, as the Bluetooth bridge is. Not
+  changed: the rendezvous' own addresses, the LAN sweep and
+  `is_local_ip` still use the default route's source alone.
+- **Meeting Cardinal 0.1** (node round 1218c, the author's words of
+  2026-12-18; pairing by D313, node round 1218d). A pairing code shown by
+  a device of 0.1 and typed here, and an invitation made by one and taken
+  up here, are refused with "That is from Cardinal 0.1. Both devices need
+  Cardinal Contact." (`pair::BEFORE_FRESH_START`). **Pairing is D313's**:
+  each start says the labels it speaks, field 2 = 2; a shower that
+  answers without it is 0.1, and the typer ends the attempt at once,
+  before any share, so no attempt is spent (a mistyped code is three
+  attempts again); a start without it is answered with nothing and
+  counted as nothing. 0.1.31 reads a start with field 2 as any other and
+  answers it without one (its record reader passes over fields it does
+  not know), so a 0.1 code typed here is told at once. **Reading, not in
+  the spec:** a field 2 other than 2 — a start is answered with nothing,
+  as one without; an answer with one ends the attempt with "the device
+  showing the code speaks something this app doesn't"
+  (`ContactError::OtherLabels`), counted as nothing. **The invitation**
+  (reading, not in the spec): each line is silent to the other's
+  handshake, so an invitation that goes unanswered is tried once, over
+  UDP, with an initiation under 0.1's handshake labels from a key made
+  for it alone; a response whose mac1 holds under `cardinal 1 mac1` is
+  0.1 (`cardinal_link::line1`, 3 seconds at most, after the dial has
+  failed). Nothing is admitted either way. Where 0.1 is the one that
+  types or takes up, this line stays silent (`link.md#silence`), and the
+  0.1 device says what it says.
+- **Whether a move is possible** (D290, node round 1217e). *contact* 33
+  and *group* 29 `move_to`: the first suite this software implements
+  (`suites::space_suites`) whose list of replaced suites names the
+  space's suite, and for which every current member (not left) has a log
+  held here whose devices and admin devices in effect each list a space
+  key of it (`Core::move_to`). A member whose log is not held, or with
+  no key in effect, means none. Of a group, only where this person is its
+  owner. Left out where there is none.
+- **Conditions either alone, lapsing with the window** (D291, D300, node
+  round 1217e, 1217g). `conditions` takes `plugged_in` or `metered` alone; each
+  field is kept with the connection it was said on, and one left out
+  keeps what was said of it, on that connection or another, or else the
+  service's own reading (power as read, a network taken as not metered):
+  a window saying `metered` alone leaves a `plugged_in` another connection
+  said (gtk2-9, node 1). Each control connection is numbered (a
+  task-local while its requests are answered), and what was said on it
+  lapses as it closes (`Conditions::lapse`), field by field, back to the
+  service's own reading; a field another connection said since is that
+  connection's. What the service tells itself (a host, tests' switches)
+  does not lapse. The test
+  helper says `conditions` on a connection kept open per service, as an
+  open window would. *space usage* 9 `kind`, as `status`' *space*.
+- **A removed device is answered with its removal** (D287,
+  `link.md#identity-binding`, node round 1217e). The link lets a device
+  finish the handshake and make its claim where its X25519 static is the
+  link key of a key that a log this device holds once listed and has
+  since removed, this person's own or a contact's who may reach this
+  device (`PeerDirectory::removed_link_key`, `removed_device`;
+  `directory::removed_in`). Such a claim is accepted as the removed
+  device's, the session marked `peer_removed`, and the service does
+  nothing else with it (`Daemon::on_session`): no stream it opens is
+  served. It sends, on one sync stream, an `objects` message under the
+  claimed identity's label carrying the log as far as its removal (D296,
+  node round 1217f): the entries that removed the key (the `removal`
+  relation: a `remove_key` in effect, or an applied `recover` that keeps
+  it not) and their causal past, in log order; then, of the guardians'
+  logs held (attached under the label, this person's own, a contact's),
+  only the confirmations of a decision in that past, each with its causal
+  past in its own log (`IdentityLog::removal_past`). Nothing written
+  after the removal or concurrent with it, no guardian's endorsement
+  alone, no whole guardian's log. It then asks for the removal entry
+  until held, for at most 10 s, and closes the session ("removed"). Only
+  a device that dials is answered so: nothing dials a removed key. Its
+  person then sees `removed` in `status` and is offered to pair again
+  (D268); the work it did not see witnessed is set aside on it as on the
+  others. **Reading:** "the log entry that removed it" is sent with what
+  it rests on, the whole log, which is signed and no secret; the spec's
+  "only claim frames until both claims are checked" is read as kept, the
+  removed device's claim being checked, as removed.
+- **Guardians alert the person's devices** (D292,
+  `identity.md#how-guardians-act`, node round 1217f). A guardian's device
+  that holds a recovery of someone it guards with a threshold of
+  endorsements and not in effect, or a `set_recovery` changing their
+  policy not in effect, sends their devices the entries that show it:
+  each decision and its causal past in the person's log, with every
+  endorsement and confirmation of it held (attached, or this person's
+  persona logs), each with its causal past
+  (`IdentityLog::decision_evidence`), as an `objects` message under the
+  person's label. Sent to each of the person's devices in touch when the
+  person's log changes here, when this person endorses or confirms, and
+  whenever a device of the person's is reached
+  (`guardians::alert_soon`); once for each new set of decisions, where
+  none is in touch, the person's devices are dialled
+  (`Daemon::turned_to`). Where none of the person's devices is in touch
+  then (D298, node round 1217g), the same entries go as carried entry
+  nodes (kind 17, field 1 the person's id) in the relationship this
+  person shares with them, each entry once (`guardians::carry_alert`,
+  through `carry`), which reach the person's devices through their hosts
+  and mailbox as any entry there: an identity entry never fits an
+  envelope, so the person's devices fetch it from the guardian's host
+  (`hosts.md#envelopes`); a guardian with no host reaches no one this
+  way, a gap D300 accepts: a person kept to hosts only hears of it when
+  their devices and the guardian's meet. The person's devices take each
+  carried entry of their own log,
+  by the contact the relationship is with, as an entry of that log
+  delivered over a session (`guardians::take_alert`, on any arrival in a
+  relationship). Only the guardian's own identity carries: a persona has
+  no relationship with the person. On the person's devices `guardians`
+  gives each recovery's `pending` (*recovery* 12): a threshold endorsed
+  it and it is not in effect.
+- **A group handed on to a member who agrees** (D293, node round 1217f;
+  who is in it and the no, D311). `group-hand-on` (92) sets field 4
+  ("asked to take on", bool) of the member's member node, creating one
+  that names them where there is none; with `3 ask` false it clears it:
+  withdrawn (D298). Field 4 counts only as the group's owner set it
+  (`group::Member::asked_to_take_on`). The member's `groups` gives `32
+  take_on`, the owner's name, until answered; the owner's gives `33
+  asked_take_on` and `34 asked_take_on_ids`, whom it asked who have not
+  taken it on (D298, interface.md). `group-take-on` (93) yes makes the
+  group the member will own (`Core::make_handed`), every member who has
+  not left at their role (frozen ones too), the old owner as an admin,
+  as D311 has it; everyone, the old owner included, is offered it as any
+  space handed on. Its sealed genesis is kept in the
+  old group's set and reconciled with peers (a notice alone did not bring
+  a sealed genesis of another space). No is the journal setting `take
+  on: declined <id>` = true, the ask's entry id in hex (D311), read on
+  every device of the person (`Core::take_on_asked`; a setting not of
+  that shape counts as not written), and the owner is not told. The
+  owner's device, following, hands the group on to a group a member it
+  asked made from it, on its own (`Core::hand_on_asked`, then
+  `Core::hand_on`'s checks), and then holds the successor offered, as
+  every member's device does (D311; before node round 1218c it joined it
+  as its person's own doing): the old owner joins it as an admin, or
+  declines it. Refused: not the owner; not a member who has
+  not left; the owner themself; a member known frozen; take-on with no
+  ask standing. The ask is in the group's state, so every member's device
+  holds it.
+- **A fresh start** (D294, node round 1217f). `group-start-fresh` (94):
+  the owner succeeds the group with every member who has not left, at
+  their role, as D311 has it: members known frozen stay, for the owner to
+  remove, and whoever had left is not in it,
+  `start` field 9 set, the initial state the state at the cut without
+  every node deleted there and everything beneath one
+  (`State::without_deleted`: the canonical form counted again over what
+  is left, read back). Followers compute the state at the cut so for a
+  fresh start, and a successor whose initial state is otherwise fails
+  check 3. Reconciled first as any succession (D175).
+- **Additions after the cut, carried work** (D295, node round 1217f).
+  *group* 30 `not_added`, 31 `not_added_ids` (starts): in the group a
+  successor succeeds, held here, each `add_member` in a valid entry by
+  this person the cut did not carry, of someone the successor does not
+  name, counted when following (`Core::count_not_added`). `remove-device`
+  6 `carried`: in each group held that succeeds another held here, the
+  carried nodes, not deleted, whose creating entry in the old group was
+  signed by the removed key: messages by node id, the rest counted
+  (`Core::carried_from`).
+- **Four things a window needs** (D305, node round 1217i).
+  `remove-device` 4 `preview` answers `name`, `keys_added`,
+  `members_added` and `carried` as the removal would, and writes nothing:
+  refused as the removal is (this device; the log's own check,
+  `IdentityLog::check_removal_by`), but it neither syncs first nor keeps
+  the device's work, which a removal of a device not lost does before it
+  counts. It needs no words (D310, node round 1218a): where the removal
+  would ask for them (an admin, or from a device that is no admin) it is
+  checked as a root in effect would sign it, and refused as words naming
+  one would be (`recovery::root_in_effect`, contested); words given are
+  checked as the removal checks them. **Reading:** `dropped`, which a field always sent, is 0 in a
+  preview: what no longer counts is known only once the key is removed.
+  `group-not-added-seen` (231, typed only, as `group-refused-seen` is)
+  keeps whom `not_added` named then in the space's notes on this device
+  (`not_added_seen`, in hex), and `not_added` leaves them out; one added
+  again drops off as before, and one left out later is still given.
+  *guardian change* 19 `device`, in `guardians`: the name the account
+  gives the device whose key signed the change in the person's log, as
+  *group change* `device` names one (a removed device by its deleted
+  node), absent on the device that wrote it and where a root signed it.
+  **Reading:** not in `guarding`, whose row names the fields a guardian
+  is given, and whose device holds none of the person's device names.
+  *group change* 10 `fresh` is true wherever a *group change* is made
+  from a successor held here that is a fresh start (`moved`,
+  `to_confirm`, `did_not_stand_changes`), absent otherwise; a *kept
+  change* has no such field. The command line: `remove-device
+  --preview`, the carried work on a removal and a preview, and the
+  device that asked for a change of guardians.
+- **A successor's lists in byte order** (D307, node round 1217j). A
+  `start` whose cut, field 8's items (by identity id) or an item's entry
+  ids are not strictly ascending by their bytes (one twice among them)
+  reads as no `start`, and a genesis carrying it is refused when the
+  space is opened, "genesis without start" (`entry.rs` `ascending`). The
+  node writes them so: the cut from the sorted heads, `judged_with`
+  sorted by identity and by head.
+- **A Basic's nodes** (D297, node round 1217f). `basic-nodes` (52),
+  `basic-set` (53), `basic-delete` (54), typed only (no way by name). The
+  space is a group by name, a contact by name (their relationship), or a
+  space held by id; only a relationship or a group, and for set and delete
+  only as a writer who has not left. A kind not 32 bytes is "a kind the
+  base defines". `basic-nodes` gives nodes of the kind not deleted, by
+  node id, each value of each field but 15 as its encoding (a field in
+  conflict gives each value, each a *basic field* with the same key), in
+  pages by `3 after` and `4 limit`, answering `3 more` and `4 next`, as
+  `contacts` is paged (D311). `basic-set` without `node` creates one
+  under `parent` (or the root), name empty, field 15 = 1 and the fields
+  given; with `node`, sets each field given on a node of that kind this
+  person made (no `parent`). Field keys 1 to 2^60-1 but 15; each value
+  must decode. `basic-delete` deletes a node of a kind named by hash
+  this person made. `parent` names an existing node. With `6 text` (and
+  `7 reply_to`, a message in that space; D298, D300, node round 1217g) a new
+  node goes under a message this person writes now with that text, the
+  message first in the same entry and the node made under it by index
+  (`create_under`); the reply gives `3 message`. Refused with `node` or
+  `parent`, an empty text, a `reply_to` that names no message there, or
+  `reply_to` without `text`; where the two would not fit one entry,
+  refused after the write (never seen: a Basic's node is small).
+- **The recovery steps the service holds** (clients.md, "Recovery, step
+  by step", node round 1217e; D296, D300, and interface.md's rows, D299).
+  `recover` gives
+  `words` after a recovery here until `recover-words-written` (D199), and,
+  once enough guardians endorsed, `22 confirm_from_ms` and `23 now_ms`:
+  the policy's delay (doubled after an objection) after this device first
+  saw it, by its clock, noted in `recovering.json` (each guardian's own
+  wait runs from when they saw it). *pair again* `3 back`: a key whose
+  device node D270 carried to a new key, the old node deleted, is listed
+  back by the name the deleted node had. `179 recover-steps`: `1 step`
+  of 5 to 7 with `2 set_aside` (default true), or `3 device` (a key or
+  its start, any key the person's log ever named for a device) with
+  `4 had` (default false); reply `2 set_aside`, `3 no_longer_had`,
+  `4 still_had`. They are held in the journal (D301, node round 1217h;
+  before, in the account), a setting node (journal kind 5) named
+  `recovery steps`, its value a record `{1 begun (writer's clock, ms), 2
+  by the sheet, 3 the device that came back, 4 set aside [uint], 5 no
+  longer had [key], 6 still had [key]}`, written by the device that
+  recovered once the journal is here, deleting any before: after a
+  guardians' finish, in the new journal started at once; after
+  `restore-from-host`, once the journal arrives. The latest `begun`
+  counts; `recover-steps` sets the value on that node. `recover`
+  gives `24 set_aside`, `25 no_longer_had`, `26 still_had` (key starts)
+  and `27 restored` (the way back was the sheet) on every device of the
+  person's. `recover-steps` without such a node first writes it where a
+  recovery here has not yet (D300, node round 1217g: a slow account after
+  `restore-from-host` refused the person's first word), then applies the
+  word; with no recovery here, or the journal not here, it is refused
+  ("there is no recovery to carry on"); a step other than 5 to 7, or a
+  device that names none or more than one, likewise.
+- **Adding to a space with history** (D241). Every space has a history,
+  from its genesis on, so a window says it wherever it adds someone; the
+  command line says it before a `share` question's answer and with
+  `group add`.
+
 ### A group's settings (D101, `profiles.md#group`, `state.md#operations`)
 
 - **What does not count is still an op of its entry** when the entry is
   accepted for state or not: one that names a node that does not exist, a
   field key too large, or an author-owned node of somebody else's makes the
-  whole entry one that is not accepted, whether or not it would count.
+  whole entry one that is not accepted, whether or not it would count
+  (but for what the owner takes down, below).
 - **A `create` whose fields do not count** makes a node that is not
   author-owned either, as it has no field 15; and its field 3 (kind 1) does
   not count with the rest, though any `set` of it does.
@@ -3170,6 +5572,54 @@ asks for around that is not built yet.
 - **Of two member nodes for one person**, the one read is the one with the
   smaller id, as before. Nothing in the specification says which; a `move`
   must not change it.
+
+### What a group's owner takes down (D335, `state.md#what-the-owner-takes-down`)
+
+- **Where it is.** The state decides it for every space with an owner
+  (`State::takes_down`): the owner's `delete` or `restore` of an
+  author-owned node somebody else created. Such an op touches nothing,
+  takes part in no other delete or restore, and sets `Node::taken_down`
+  alone, by the last of them in log order. A `delete` of one written
+  beside puts its entry out of the state, as any op on somebody else's
+  node does: beside is for a delete that yields, and this one does not.
+- **What asks for it.** Only the interface's `delete-message`, of a message
+  in a group (`groups::delete_message`), with `back` (4) to put it back.
+  Removing a file from a folder, and an application's delete, are refused
+  for a node of somebody else's as before.
+- **What shows it.** *message* `taken_down` (17), the message with none of its
+  text, attachments, reactions, what it answers or whether it was edited.
+  A message taken down that its writer deleted too is still shown as taken
+  down (**reading**: "shows where it stood that the owner took it down").
+  It is not unread, not the message a group is listed by, and answering,
+  reacting to, changing or saving from it is refused with "the group's
+  owner removed that message". An application is given such a node as
+  deleted, with no fields.
+- **Its pictures and files** (**reading**). The files a message carries are
+  in the message, and go with it. The copies its writer's software put in
+  the group's folder are ordinary files, nobody's own, so the owner's
+  `delete-message` deletes them in the same entry, and `back` restores
+  those the owner deleted (`relationship::folder_copies`: the files made in
+  the message's entry with the content of one of its attachments, or in a
+  successor, where that entry is not held, by the same person at the same
+  moment). That deletion is an ordinary one: it yields to work beside
+  it, and any writer may restore the copy. The specification says nothing
+  of these copies.
+- **A message of a lost device, not kept yet.** A set-aside message is in no
+  state, so the owner's op on it is not accepted, and cannot take it down;
+  the owner can once it is kept. One taken down before it was set aside is
+  given emptied among the set-aside ones (`set_aside_messages`), so that
+  its writer does not bring it back by removing their device.
+- **Whose node it is in a successor** is field 15 as carried. A writer who
+  cleared it before a succession has a node that is nobody's own there,
+  carried as taken down, which the owner's `restore` no longer puts back;
+  and a member who becomes the owner of a group in which their own message
+  was taken down cannot put it back, since only what somebody else created
+  is. Both stay down, which is the safe side; the specification does not
+  say.
+- **Posted again** (`succession::send_again`): what an owner took down
+  after the cut is taken down again in a successor the same person owns,
+  and left out of the entry where somebody else owns it, since the entry
+  would not be accepted there.
 
 ### Calls with several people (D92 to D94, `profiles.md#a-group-made-for-a-call`)
 
@@ -3218,10 +5668,95 @@ Readings chosen where the specification is silent, and what is not built:
   nobody hears, a move over the live call, ringing a member who is not a
   contact, who may send what, the note for the one in the middle); leaving
   a call group by itself, which the specification leaves to software and
-  this service does not do; and what becomes of a call under way when its
-  group is succeeded, beyond noting it for the successor when it ends.
+  this service does not do. A call under way when its group is succeeded
+  is noted for the successor when it ends, which is all
+  `profiles.md#a-group-made-for-a-call` asks.
+
+## A person's card (`basics/card.md`, D371)
+
+`cardinal_space::card` and `cardinal_space::picture` are the form, and
+`cards.rs` the rest. The kind is the draft's name until the Basic is
+published. **Readings and choices:**
+
+- The person's own card in the account carries the name as well as the self
+  node does. Where the two differ, a device from before cards changed the
+  name: the self node's counts, as chosen when it was written.
+- Whether a contact has yet to get the card is looked at whenever something
+  changes and each minute, one contact at a time, 5 to 25 seconds apart,
+  also before the first. What of it another device chose is left to that one
+  for ten minutes, by the time of its entry.
+- "A name the person never went by" is looked for among the names the self
+  node has had, as far back as the account's log goes, and the names of the
+  person's devices. Whoever used an invitation that gives another, as `invite
+  --name` makes one, gets no card, however else the two have met since.
+- A relationship that moved shows the card of the space it moved from until
+  one is in the new one.
+- A contact's name goes to field 12 of their contact and to the journal as a
+  name they gave themselves, `heard` `card`. Of a contact with more than one
+  record all are set.
+- Pictures are kept as files in `pictures/cards/` of the service's own
+  folder, by the blob's id, and removed when no card names them, a minute
+  after they were made at the soonest. One that cannot be fetched is asked
+  for again at growing intervals, and at once when its owner is next in
+  touch. One that is none a card holds is not asked for again until the
+  service starts anew.
+- What a person puts on their card is refused, with nothing written, for the
+  reasons `picture.rs` gives: among them colours stored for print and
+  arithmetic coding, which few programs draw.
+- Of the services this one runs for the person's personas and for a recovery
+  somebody else asked help with, none gives a card or takes one.
+- An application is given no picture, a contact's or anyone's: `members`
+  gives names alone.
+
+## Calls (`spec/calls.md`)
+
+Calls 1 (D129) is built in `cardinald/src/calls.rs` and `mesh.rs`. The
+readings that concern calls with several people are under [Calls with
+several people](#calls-with-several-people-d92-to-d94-profilesmda-group-made-for-a-call),
+and the limit on rings from one contact under the daemon's
+(`calls.md#timers-and-limits` lists it as the reference value). Besides:
+
+- **None taken** (`calls.md#formats`). The service rings for any `ring`,
+  whatever formats it offers: which formats a device takes is its client's
+  to say, in `call-answer`, and the service holds no list of them. A
+  client that takes none of those offered is left to say that someone
+  called and it cannot take the call.
 
 ## Hosts (`spec/hosts.md`)
+
+**What a member in touch has.** A new entry goes to a member in touch as a
+notice, which nothing acknowledges. Three seconds after the device finds one
+not noted as with them, it reconciles the space with them and notes it (`make_sure`). One that does not go through is tried again only
+when there is more to send, or on another session. Without this, what was
+written in touch counted as undelivered once they left, and they were looked
+for, or left an envelope, for nothing.
+
+- **Error codes by refusal (D163 #1).** Rendezvous, relay and mailbox
+  answer a known op the requester is not one to ask (a token holder's
+  `present`, `fetch` from anyone but the owner) with 1, and an op the
+  service does not have with 3, the rest as the table says. A mailbox
+  that does not serve now (`outside::serving` false) answers 1.
+- **How many tokens a hosted contact may have.** Not in the text. A
+  serving device remembers at most 8,192 for a contact, revoked ones
+  among them (`mailbox.rs`, `MOST_TOKENS`), and answers a `register` that
+  would pass it with error 2, taking none of it. Each costs memory and a
+  look at every handshake, and a revoked one is never forgotten.
+- **An envelope's sequence is never given twice.** A deposit is answered
+  once the envelope is on disk and the count of sequences given out
+  before it; where the count cannot be saved it is refused with error 2.
+- **Refusing someone (D163 #2)** revokes every token this host gave in
+  the relationship with them and in every space they are in; where
+  others not refused are members, `keep_own_entry` then names this host
+  there with a fresh token, and in the relationship with them it gives
+  none (`refusing_gives_a_fresh_token_where_others_share_the_space`).
+- **Local addresses (D163 #3)** go to a token holder only where its
+  observed IP address is the owner device's, the port aside
+  (`rendezvous::same_router`); to a contact asking `connect`, none.
+- **Addresses first across a list (D163 #4).** Leaving envelopes,
+  fetching from a member's host and looking for a contact at their hosts
+  dial every host's addresses before looking up any host's name. Dialling
+  one of the person's own devices tries its addresses, then its names,
+  device by device: those are devices, not a list of hosts.
 
 - **Known paths** (D86, `hosts.md#known-paths`; `known.rs`). The address
   of a path is kept across restarts in `peers.json`, as other addresses
@@ -3253,26 +5788,40 @@ Readings chosen where the specification is silent, and what is not built:
   field 4, a host; field 5, a mailbox; field 6, its endpoints
   (`account::own_host_ops`). Nothing grants itself. Each device reads
   them as a grant its person's devices stand for (`Core::own_hosts`),
-  with the identity log's link key. A grant to itself that 0.1.29 wrote
-  is read the same way while its device's node has no endpoints, and the
-  device itself writes its node from it, and deletes it, at start
-  (`host::migrate_own_grant`; written once, nothing after). It holds spaces as any of the person's devices does, under
+  with the identity log's link key. A grant to itself, as 0.1.29 wrote,
+  is no grant (D107): it is not read, and names no host. It holds spaces as any of the person's devices does, under
   their space ids, not random labels, and it can read them. Hosts that
-  cannot read what they store are not implemented.
+  cannot read what they store are not implemented: storage for others
+  waits for R15, and its record in the account, kind 8, is out of base 1
+  (D121).
+- **Envelopes are padded** (D189, `hosts.md#envelopes`). The plaintext is
+  the payload and zero bytes to 3,072 or 4,096, the smaller that holds the
+  payload and, for an entry, the payload less its signature records (the
+  sum of each record's encoding) plus 2,560; 3,141 or 4,165 bytes encoded.
+  A host refuses any other size (error 4). An entry that fits neither goes
+  as heads, and a heads message that fits neither is not left. The owner
+  drops a plaintext of another size, or padding that is not zero; it does
+  not check that the smaller size was the one chosen. A page of `fetch` is
+  14 envelopes, which a reply of at most 64 KiB holds.
 - **A host's mailbox has one quota, set in the code:** 256 envelopes
-  waiting and 1024 deposits a day per token, kept 30 days. A grant to a
-  contact carries its one quota in field 9 (D107); one 0.1.29 wrote, with
-  classes in field 4, is read with its first class as the quota, and
-  field 4 is never written. `register` sends no class. `usage` is served
+  waiting and 1024 deposits a day per token, kept 30 days: at most about
+  4.1 MB waiting and 4.2 MB a day per token, at 4,165 bytes each. A grant to a
+  contact carries its one quota in field 9 (D107); field 4, retired, is
+  never written and is read as any unknown key, so a grant whose only
+  quota is classes in field 4 has none. `register` sends no class. `usage` is served
   and nothing asks for it.
 - **A host collects its own mailbox.** It is one of the owner's devices, and
   what it takes in reaches the others by sync, so they do not poll it, which
   costs a device on a metered connection nothing. `fetch` and `ack` are served
   for the day a host is not its owner's, and nothing else uses them yet.
-- **An envelope says nothing of who left it, but its session has a key.** A
-  depositor sends no device proof, so a host does not learn the identity. It
-  does see the device's static key, the same each time, so a host run by
-  someone else could link deposits. This matters only once such hosts exist.
+- **A depositor says nothing of who it is (D156).** A session a device
+  opens with a token to leave envelopes, or to `connect` or `relay`
+  (`rendezvous.rs`), carries no device proof: the host learns the token
+  and the session's static key, not the identity. One to fetch the
+  token's space carries the proof, since a host serves that space only to
+  a current member's device (D150). The proof left out is sent as the
+  empty proof `{0: 14}` (see Link), and a proof after it closes the
+  session as a protocol error.
 - **Tokens do not rotate with epochs.** A device removed from one person keeps
   the other's token, until that person refuses and restores them. A deposit is
   bounded by the token's quota, and it can open nothing.
@@ -3292,8 +5841,8 @@ Readings chosen where the specification is silent, and what is not built:
   account: kind 2 field 5, "no hosts here", and kind 14, "not this host
   here", under the space's node.
   - **The person's no** (`contact NAME no-hosts`, `group-reach` with
-    `share` false, `group-join` with `reach` false, or joining with a
-    host and no yes) is noted on the device (`pending-no.json` beside
+    `share` false, `group-join` with `reach` false or none, `app-join`,
+    which has no field for it, where the person has a host) is noted on the device (`pending-no.json` beside
     the mailbox), then recorded in the account, then the empty list
     written, and the note taken out. A write that fails, or a crash,
     leaves the note, and the next look finishes the no. Where the
@@ -3305,6 +5854,16 @@ Readings chosen where the specification is silent, and what is not built:
     every "not this host here" for the space, then names every host it
     can. Reading: a yes names all the person's hosts, so it clears the
     record for all of them, those it cannot reach now included.
+  - **Joining always writes an entry (D162).** `group-join` and
+    `app-join` write, where the list said nothing and no entry of this
+    person's counts there yet, an entry with no ops in the space
+    (`groups::accept_with_an_entry`): the other members see the person
+    accepted, and the account node for the space is written as before.
+    A space not open here yet gets none then: whenever a space brings
+    new entries, the device writes the joining it owes in every space
+    open, recorded as joined in the account, where the person has a role
+    and no entry yet (D170 #6). Accepting an invitation writes one in
+    the relationship too, where nothing else is said there.
   - **Taking one host out by hand** (`contact NAME no-host DEVICE`,
     `group-reach` with `share` false and `host`; `cardinal group reach G
     keep --host DEVICE`) records "not this host here" for its static key
@@ -3339,11 +5898,13 @@ Readings chosen where the specification is silent, and what is not built:
     list set since by a yes is never emptied. This is the record emptying
     a list, which it otherwise never does, read as the person's own no
     carried across.
-  - **Unasked, a host names itself** where the person is in the space,
-    every other member is a contact (a trusted one, for a device that
-    named itself, D72), and the account says neither "no hosts here" nor
-    "not this host here" for it: in a relationship or a group alike, and
-    to an empty list too. A list never set is the joining, and names
+  - **Unasked, a host names itself** only in a relationship (D166) the
+    person is in, with a contact (a trusted one, for a device that named
+    itself or a contact's serving device), where the account says
+    neither "no hosts here" nor "not this host here" for it, and to an
+    empty list too. In any other space the person is asked as they join
+    or accept it if they have a host, among contacts too, and no answer
+    is a no. A list never set is the joining, and names
     every host of theirs not recorded as a no. No device adds another to
     a list already set.
   - **The list says which record it rests on**
@@ -3512,8 +6073,8 @@ Readings chosen where the specification is silent, and what is not built:
     turns the account's switch on and this device's too. There is no
     separate switch for asking without naming. `cardinal host --off`
     also forgets what the device named itself at, so it names itself
-    again only from the next address, and only where every other member
-    is trusted.
+    again only from the next address, and unasked only in a relationship
+    with a trusted contact (D166).
   - **Only on the person's networks** (D76, `networks.rs`). A network is
     its default gateway's hardware address, read from `/proc/net/route`
     and `/proc/net/arp`; where the neighbour table has no complete entry
@@ -3553,21 +6114,23 @@ Readings chosen where the specification is silent, and what is not built:
       `router` in `status` gives `this_device`, `everywhere` and `network`
       too.
     - **Tests** name the router's address with
-      `CARDINAL_TEST_ROUTER_MAC` (or `none`), beside
-      `CARDINAL_TEST_GATEWAY`.
+      `CARDINAL2_TEST_ROUTER_MAC` (or `none`), beside
+      `CARDINAL2_TEST_GATEWAY`.
   - **Told apart by an account setting** (a reading; D107 leaves no
     field for it). The device node says only that a device is a host;
     a host by the person's act also has the account setting `restore
     point <device key in hex>`, true, written and deleted with it, and is
     read as serving storage. A host without it is one that named
-    itself: named unasked only among trusted contacts, by whichever
+    itself: named unasked only in a relationship with a trusted contact
+    (D166), by whichever
     device sets the list, and not on the recovery sheet. A grant 0.1.29
     wrote tells them apart as it did, by storage. Needs the author's
     word: the specification keeps both kinds and no longer says how a
     device tells another of its person's apart.
   - **"Never where its person said no"** (D75) is the account's record:
-    a device that named itself adds itself unasked wherever every other
-    member is trusted and the record says no no, to an empty list too.
+    a device that named itself adds itself unasked in a relationship with
+    a trusted contact (D166) where the record says no no, to an empty
+    list too.
   - **When it takes itself out** of a list it leaves empty, that is no
     no: named again, it names itself there again.
   - **The month is kept on the device** (`outside.json`): the addresses it
@@ -3588,10 +6151,13 @@ Readings chosen where the specification is silent, and what is not built:
     not (Windows, Android), from the first device to answer, and only
     the hold and the day bound what that can do. What a router says of
     its own address outside is believed.
-  - **Not in the text: where a member stops being trusted,** a device that
-    named itself gives that space no new address or token: where it
-    would, it takes itself out instead. While nothing changes its entry
-    stays, as the person's agreement does.
+  - **Where the contact of a relationship stops being trusted** (D163
+    #5, D170 #2), a device that named itself there takes itself out at
+    once, and gives no new address or token. In a group it named itself
+    only by the person's yes (D166), and is kept current as any host is.
+    Reading: in a relationship this device cannot tell a naming the
+    person asked for from one made unasked, and takes itself out either
+    way (listed in round-1212.md).
   - **A mapping where another of the person's devices is reached** (a
     host's grant endpoints, or an address in the peer book) is given back
     with lifetime 0, and one other port outside is asked for, the same
@@ -3606,8 +6172,29 @@ Readings chosen where the specification is silent, and what is not built:
   `grant.rs` `Endpoint`, contact `EndpointAddr`) is held as the record it
   came in and written again as it is. An entry of an endpoint list that is
   no record is dropped, which the text does not speak of.
-  - **A host name is kept and shown, and never dialled** from a grant or a
-    reach list: only `cardinal restore` resolves one.
+  - **Addresses first, names after** (D142). Wherever a host's endpoints
+    are dialled (a host's own device node, a reach list, a grant), the
+    addresses in the list are dialled first, and a name is looked up only
+    when none of them answered, giving what was not tried already. An
+    invitation has one endpoint: an address is dialled, and a name, in one
+    written before D142, is looked up. The machine's own resolver is
+    asked, at most once a minute for a name and 5 s at most; what cannot
+    wait (`status`, which address a router's port leads to) reads what the
+    name gave last (`resolved.rs`, `Names`). **Reading:** the addresses of
+    every host in a reach list come before the names of any of them; a
+    host this device already has a session with is not looked up.
+  - **A name is never written alone** (D142). `cardinal host` given a
+    name writes the addresses it resolves to after it, and refuses a name
+    that resolves to none ("… does not resolve to an address here … give
+    its address too"). What the person gave is kept (`config.host_given`),
+    and the host looks its names up again every 5 minutes and writes its
+    endpoints again when they give other addresses; a name that resolves
+    to nothing then leaves the list as it is. A list another device wrote
+    before D142 that names its host only by names is copied (into a reach
+    node, a grant this device signs, the grants it serves under) with what
+    the names last gave here, or not copied at all. An invitation names a
+    host by an address, IPv4 first, and where its grant gives only names
+    and nothing is known for them, names this device instead.
 - **A new host does not tell contacts it is there** unless a mailbox of theirs
   can carry the reach node. Someone through hosts only who had no host when
   they were invited stays out of reach of the other until then.
@@ -3618,46 +6205,105 @@ Readings chosen where the specification is silent, and what is not built:
 - **A host named by DNS** (D107, `implementing.md#a-host-named-by-dns`).
   What a name this device dials resolved to is kept, with when, in
   `resolved.json` (256 names at most), and tried when the name does not
-  resolve or gives nothing (`resolved::lookup`): for addresses the person
-  gave by name, and for `restore-from-host`. Names in a host's endpoints
-  are still not dialled ([above](#hosts-spechostsmd)).
+  resolve or gives nothing (`resolved::lookup`, `Names`): for every
+  name looked up after a list's addresses, for addresses the person gave by
+  name (manual peers, also only after the addresses), and for
+  `restore-from-host`.
 - **Rendezvous and relay with a token are a host's, for its own person.**
   Every device of a person offers both to the others, host or not, as D49 has
   it, and a host serves trusted contacts with the token their reach node gives.
-  Trusted contacts are not hosts for each other: there are no grants to another
-  identity.
-- **Rendezvous and relay answer with codes the spec does not list.**
+  A trusted contact's devices that help others may host them under a grant
+  their relationship holds (`hosts.md#hosting-a-contact`, D87, `hosting.rs`);
+  no other grant to another identity exists (R15).
+- **Which error code rendezvous and relay give is a reading.**
   `hosts.md#service-messages` has 1 not permitted, 2 full, 3 unknown and 4
-  malformed. Here 4 means a device that is not present, and 5 one that will
-  not relay (on battery) or a token holder asking again within a second, and a
-  request missing a field is answered 3.
-- **A token's relay counts nothing.** There is one quota, so relayed bytes
-  count against no limit. What bounds a holder is the four sessions a token may
-  hold, and a device's agreement.
+  malformed, and says no more of when each is due. Here a device that is not
+  there, or did not agree (`hosts.md#relay`, "refused as one that is not
+  there"), is 3; a device that will not relay now (on battery) and a token
+  holder asking again within a second are 2; a request missing a field it
+  needs is 4.
+- **A token's relay bytes count** (`hosts.md#relay`). A person's own host
+  gives each token 50 MB a day, the quota it sets itself
+  (`#a-persons-own-host`), and one given to a contact who may reach the
+  person directly 5,000 MB, or what `relay_mb_a_day` in its `config.toml`
+  says; a contact's host counts all of the person's
+  tokens together against the grant's field 9.3. **Reading:** a token with
+  nothing left today is refused with 2, full, rather than given a channel
+  that carries nothing. A person's own devices relaying for each other, and
+  to a contact's device they have a session with, count nothing.
 - **A trusted contact may use a token on the session it has.** The link keeps
   one session between two devices, so a contact connected to the host directly
   asks there, with the token in the request, instead of opening another.
+- **`connect` names the device to reach** (D151, `rendezvous.rs`
+  `connect_asks`, `named_devices`). A device asks a helper once for each
+  device it wants, at once, field 2 that device's signing key (with field
+  3 for a contact's). Served without a token, a request with no field 2,
+  or one not 32 bytes, is malformed (4); otherwise the helper tells the
+  device named, if it is there and not the asker, and replies with it or
+  with an empty list. **Reading:** software from before D151 sends its own
+  key there, so a helper of this version finds nothing for it; the other
+  way round works, the older helper answering for every device present.
 - **Which devices refuse to relay.** `hosts.md#help-from-a-persons-own-devices`
   asks a device on battery or a metered connection to. Here one on battery
   does. Nothing here can tell that a connection is metered.
-- **One path at a time.** A relay is meant to be another path of a session,
-  abandoned when a direct one validates. Here a direct session replaces the
-  relayed one, which `link.md#identity-binding` allows, and a device looks for
-  one once a minute.
-- **A host's address must be a literal to be used day to day.** Devices dial
-  the addresses in a grant, but never a name in one: names are for the
-  recovery sheet. A device that reaches none of its own devices, because they
-  have all moved, waits to meet one on a local network.
-- **Storage ops.** Only `prove` (op 5). `drop` and `list` are answered
-  with error 3, unknown, and so are ops 3 and 4, retired (D103). A host
-  serves its sets and chunks to its owner's devices only.
+- **A relay is a path beside a direct one.** Told an address for a device
+  it reaches through a relay (`connect`, `incoming`), a device adds it as a
+  path of that session (`Endpoint::add_path`), beside the relay, and
+  traffic moves there once it validates with a lower round trip, keeping
+  the session's streams. A direct session made another way (a dial to a
+  known address) still replaces the relayed one, which
+  `link.md#identity-binding` allows. A session over Bluetooth alone is
+  still replaced, not moved.
+- **A group call answered on another device counts as rung for** (`calls.rs`
+  `settled_elsewhere`). `calls.md#how-a-persons-devices-stop-ringing` says
+  so of `declined`, and of `join` only that a device ringing stops. A `join`
+  from this person's own device can come before the ring, which is on its
+  way over another session. **Reading:** both count the call as rung for, so
+  a ring that comes after does not ring, unless its caller rings this person
+  by name.
+- **A look that went without is made once more** (D86, `rendezvous.rs`
+  `look_again`). A device that does not help dials nothing on a timer, and
+  looks for a contact new to it once. Where none of its person's devices
+  was in session to be asked then, or the contact's space was not here yet
+  or named no host, that look is made again when there is one. **Reading:**
+  this is the same turning to them, not a timer: nothing is sent to find
+  out, and a look that had both is not repeated.
+- **A relay is between two devices, not two sessions.** `hosts.md#relay`
+  has the host check that a channel belongs to the address a packet came
+  from, and does not say what becomes of it when one of the two makes a
+  newer session with the host (as one that came by a token does when it
+  comes back as a contact). **Reading:** the channel goes on over the newer
+  session, and the budget it was given with it; a device whose way to its
+  host changed so sends through it by the new way. It ends with a session
+  that ended for any other reason, a token revoked among them.
+- **A token session fetches its space for a current member only** (D150,
+  `hosts.md#storage`, `Core::token_member`, `net.rs` `access`). Each
+  request is judged against the space that stands in place of the token's
+  (the successor, where it was succeeded): the session's device proof must
+  name an identity whose log here has that device with the session's
+  static key, with a role there, not left, not frozen or contested, and
+  not withheld ([D146, amended](#behind-the-specification-a-space-only-grows)).
+  Otherwise the owner's identity log alone. **Reading:** "not removed" is
+  read as having a role in the space that stands now, so one a succession
+  left out is served neither it nor the old one.
+- **Storage ops.** A person's own device answers `prove` (op 5) alone; one
+  that stores for a contact also `drop`, `list` and `allow`
+  ([Storing for a contact](#storing-for-a-contact-spechostsmdstorage-to-restore-d331-to-d333)).
+  Ops 3 and 4, retired (D103), are answered with error 3, unknown.
 - **Restore step 5 differs.** A restoring device does not list labels and
   open sets itself. Once it has added itself to the log it reconnects as one
   of the person's devices, and the host's ordinary sync brings every set.
-  That needs a host that is one of those devices.
+  That is for a host that is one of those devices; from a contact's
+  the steps are the text's.
 - **A session that proves the root key** may sync only the identity log,
   though `hosts.md#restore` calls it an owner session: that is all the steps
   need, until the device reconnects as itself.
+- **The restore binding** (D350, `Session::restore_binding`): kept from the
+  session's first rekey, apart from `ck`, and none before it. A `prove` that
+  came before it would be answered as a failed one.
+- **Releases signed twice** (D350) are this project's own matter:
+  `docs/releasing.md`. No second key is made yet, so builds need the first
+  signature alone.
 - **Reading: a failed `prove`** is answered with error 1, not permitted, and
   the session stays open until `PROVE_WITHIN` (30 seconds) passes. Any other
   request before a proof closes it, as the spec says.
@@ -3672,6 +6318,174 @@ Readings chosen where the specification is silent, and what is not built:
   that a mistyped key is caught at once instead of looking like a host that
   is down. Reading ignores case and separators, and takes `o` as 0 and `i`
   and `l` as 1.
+
+## An invitation used from far away (`spec/contact.md#an-invitation-used-from-far-away`, D348)
+
+`helped.rs` picks the friend's host and keeps the token, as it does for a
+code; `contacts.rs` makes the invitation and uses it (`dial_help`). The
+readings are in D351 of the specification; here is what else was chosen.
+
+- **Which friend.** The first, in the order the account gives them, whose
+  device hosts this person, relays, is in direct session now and gives an
+  address that is none of a local network's. A device of the person's own with
+  such an address is what keeps a friend from being named; whether anyone
+  outside has reached it is not asked.
+- **The tokens** are in `help-tokens.json` with the codes'. Each device notes
+  those of every invitation in the account that names a host, so any of them
+  can revoke one, and forgets it 40 days after. One whose maker stopped
+  between registering the token and writing the invitation is revoked at the
+  next start.
+- **The wait** is the command's: `cardinal2 accept` looks again every 20
+  seconds, and gives up after five looks in a row that failed for another
+  reason. The graphical windows do not wait yet, nor offer `from_afar`.
+- **A gap, as with any invitation.** Which host reaches Ana is written into
+  the new conversation within about a second. If the session ends before that
+  has crossed, and neither can be reached otherwise, Bo has no way to her but
+  another invitation.
+
+## Coming back with a contact's help (`spec/hosts.md#with-a-contacts-help`, D341, D342)
+
+`helped.rs` is both sides of the help, `old.rs` and `core/old.rs` the old
+account that turns up later. Requests 237 `help-back` and 238
+`restore-with-help`. The readings are in D342 of the specification; here is
+what else was chosen.
+
+- **How long a code lasts.** Until it is used, its screen is closed, three
+  proofs were wrong, or an hour has passed. It is in memory only, so it ends
+  with the service too. A new one for the same person takes its place.
+- **Whom a device can help.** One whose identity log it holds. One whose
+  identity is contested or frozen it refuses at once, and it says why to the
+  person helping; the device that proves is told only error 1.
+- **The hosts told of** are at most 16, this person's own storing devices
+  first. One with no usable address is left out. Each address is tried in
+  turn, 25 seconds for an answer and two minutes for the account.
+- **A stop partway.** The log, the removals, the fresh encryption key and the
+  account are written in that order, and each is done again or passed over
+  when the same words and a code are given again. The devices removed are
+  noted as lost before the first is removed, since the log does not say it.
+  The encryption key is set anew each time until there is an account.
+- **Asking for the old account.** Only a device of an account that was
+  started again asks, each contact's device it has a session with, ten times
+  at most in one run of the service and a minute apart: one that stores says
+  no until it has the person's log as it is now. Nothing is dropped from a
+  device that stores before what it keeps has been brought.
+- **Third people's words** in what comes back are held and not shown until
+  their log comes, as for any return from one who stores (below).
+- **Two copies of the old files.** If two devices copy them at once in spite
+  of the wait (D342), each entry of a name twice in `Old files` is shown as
+  any two files of one name are.
+- **A helper who is far away** (D343, D344). `passing_host` picks the host
+  when the code is made and keeps to it: a host that goes away while the code
+  is on the screen is not replaced, and showing the code again picks anew. An
+  address counts as reachable from outside where it is none of a local
+  network's; whether anyone outside has reached it is not asked. A device
+  that is a host itself names no other, since its own address is in the code.
+- **Not offered: the yes by hand** that would name a friend's host to a
+  contact this person does not trust. The code then works only nearby.
+- **The new device's tries.** The address in the code and Bluetooth first;
+  after four seconds the host too, asked three times at most. The first to
+  answer is used and the others are dropped.
+- **The code's token** is noted in `help-tokens.json` before the host is asked
+  to take it, and revoked by the loop that looks after hosting, every ten
+  seconds and at once when a code ends. Where the host cannot be reached the
+  loop goes on trying; one that is this person's host no longer is not asked.
+
+## Storing for a contact (`spec/hosts.md#storage` to `#restore`, D331 to D333)
+
+`storing.rs` is the agreement, `stored.rs` what a device keeps for a
+contact, `filling.rs` how the person's own devices fill such a device and
+drop from it, `allowing.rs` and `through.rs` the members of a space reading
+there, `returning.rs` coming back from one by the recovery words.
+
+- **Reading: whose identity logs a contact's device keeps.** "Identity logs,
+  under their identity log label" are among the sets, and the offer says the
+  device never learns who is in a space. Logs of a space's other members
+  would tell it exactly that, so none is sent: it keeps the log of the one
+  it stores for, which it holds as their contact, and serves that to their
+  token holders. **What follows:** a person who comes back from a friend by
+  the words has everything they and that friend wrote, and the names and
+  geneses of the rest; what a third person wrote is held and not shown until
+  that person's log comes, from a device of theirs or of a member's.
+- **Reading: what counts against the storage bytes** is everything on the
+  disk for that person, what they dropped and is waiting out its days
+  included. Otherwise a device that drops and fills over and over would fill
+  the disk of whoever stores.
+- **Reading: "a device sends entries first".** While pieces are sent, a
+  sixteenth of the room is left for entries, so that what is written
+  tomorrow has a place. Where entries find no room, the device says so in
+  its log and tries again each hour, or when the limit is raised.
+- **Reading: what the host asks for.** In an exchange opened by an owner
+  device it asks for the entries it lacks, as any device does. Of the pieces
+  it asks for none: which go, and in what order, only the owner's devices
+  know. A held piece damaged on its disk leaves its set, so that it is sent
+  again.
+- **Reading: a space the one stored for offered the host's person**, not
+  joined yet: what comes of it is taken both ways, and the host says it
+  lacks an entry until both sides of it hold it.
+- **Reading: an end by losing trust.** "The days count from when an owner
+  device first heard of the end from this host", but where the host's person
+  trusts the other no longer, their devices get no session to hear it in.
+  The days count then from when the host learns of it. The end is written
+  too, from either side, as for hosting.
+- **The numbers an offer gives.** An offer gives from 1 to 36,500
+  days of retention, 30 if the person says nothing, and 1 GB a day for the
+  members of the other's spaces.
+- **Reading: how many copies away a device counts.** Only those of contacts'
+  devices in session now, caught up with and compared in this session, as
+  the text says of any count of theirs. So two friends who store and are
+  never on at once may each be given a piece where M is 1.
+- **Reading: metered networks.** Entries are sent on one, pieces are not.
+- **Reading: "no longer live, by its retention".** A piece says nothing of
+  which space it was in, so what nothing live names waits as long as the
+  longest time any space's old versions are kept here, from when this device
+  first saw it so, and is then dropped; never where any are kept for good.
+  Nothing is dropped while a space the account lists is not open here or an
+  index is missing, since then what is live is not known.
+- **Reading: `allow` is one answer for all it names.** With one label that is
+  not a space of theirs stored there, or a token not active, nothing of it is
+  taken. Once the storing ended it is answered "not permitted".
+- **Reading: a token is judged from where it was given.** The text
+  speaks of "a succession that leaves nobody out". A token carried through
+  one that left someone out, and then through one that did not, is still
+  known to them, so it is replaced whichever succession since left someone
+  out; and so it is where it was written again since, as it is whenever
+  anything else in the list of hosts changes. A device that cannot tell,
+  because it does not hold the space the token came from or holds the
+  history as a light holder, allows nothing, and leaves it to one that can.
+  A person's own host goes by the same: in a successor that left someone out
+  it gives a new token, and not one they know, also where the list was
+  written again there first.
+- **Reading: "active there".** Tokens are registered with a mailbox, so only
+  a device that hosts the person for reach too, with a mailbox, can serve
+  the members of their spaces.
+- **Reading: a grant whose quota gives no relay bytes** gives token holders
+  nothing, as it relays nothing (D87).
+- **Not possible by the text: a member who is the storing person's contact.**
+  Two devices keep one session, and theirs is a contact's, not one opened
+  with a token. So that member gets no pieces and no space from it, though
+  a stranger with the token does. Nothing here improvises a way.
+- **Pieces at a member's host are fetched without saying who asks**
+  (`link.md#identity-binding`): only when no device in session holds them,
+  from the hosts named by members nobody of whom is in touch.
+- **Reading: who may come back from a device that stores.** One that keeps
+  anything for a contact answers a restore handshake, as a restore point
+  does; `prove` then finds the contacts it keeps things for, and its own
+  person only where it is a restore point of theirs too. Until the new
+  device is in the log it gets the log alone. From then on it is a contact's
+  device as any. Where the connection ends before everything came, the same
+  words, address and key go on from there.
+- **What the two share is asked for as from a contact.** The conversation
+  with the friend who stores, and the groups both are in, are not among the
+  sets stored: that device holds them as a member's. The new device asks it
+  for them on the same session, as D228 has a recovered device ask its
+  contacts.
+- **A member's device names itself at a member's own device only.** Where a
+  space is fetched at a host that is not a device of that member's, the
+  session carries no device claim, so that a contact who stores does not
+  learn who is in the space.
+- **Reading: the address on the contact's own screen.** For a device nothing
+  outside reaches, the addresses it has on the networks it is on now: for a
+  new phone in the same house.
 
 ## Counting copies (`spec/blobs.md#counting-copies`)
 
@@ -3726,7 +6540,29 @@ Readings chosen where the specification is silent, and what is not built:
   laptop), and status gives its time. Results are persisted
   (`copies.json`), so a restart neither drops offline holders nor shows
   them as unchecked.
-- **Only the files space.** Checks sample it alone: what its folder
+- **Copies on devices that keep a part** (D330, `spread.rs`). Each of the
+  person's own files, versions in conflict and pictures counts by itself.
+  Who keeps it is what each device last said of its top piece; one from
+  before `held` counts for every file while the account says it keeps
+  everything and it passes its checks. A file some device keeps in part is
+  counted piece by piece, by the piece with the fewest copies, where all its
+  indexes are here. Where they are not it is said to be short, and not
+  that no copy is known. Files
+  younger than an hour are not said to be short. `status` has it in
+  `copies.tally`, `copies.partly`, `copies.wanted` and `copies.wanted_away`,
+  not in `interface.md`; `copies.count` and `copies.holders` stay the
+  devices meant to keep everything.
+  - A device that keeps a part is asked for four pieces of files it said it
+    keeps whole, every ten minutes: to prove those that are here too, to
+    send the others. One it cannot give takes back what it said of that
+    file, and it is asked about everything again.
+  - Each hour a device that helps others reads through a part of its own
+    store, all of it in about a month, and deletes what no longer matches
+    its id, which is then fetched again.
+  - **What a target costs in room** (`experience.md`) can only be told for
+    this device: no message says how much room another has. `tally` gives
+    the bytes still to be copied and the room here.
+- **Only the files space, for devices meant to keep everything.** Checks sample it alone: what its folder
   shows, and whatever else its current state references. Checks ask for chunks and indexes only: content under
   1 KiB lives in entries, which every device holds.
 

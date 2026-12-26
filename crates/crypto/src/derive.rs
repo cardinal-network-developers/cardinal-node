@@ -5,7 +5,7 @@ use zeroize::Zeroizing;
 
 /// Every `purpose` string the specification uses with [`derive`](fn@crate::derive)(fn@derive).
 ///
-/// The context string is `"cardinal 1 " || purpose`.
+/// The context string is `"cardinal 2 " || purpose`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Purpose {
     /// `seal`: hybrid sealing key (crypto.md).
@@ -27,17 +27,13 @@ pub enum Purpose {
     /// `discovery`: LAN discovery MAC key (hosts.md).
     Discovery,
     /// `presence`: the key of a `c=` tag, from a presence secret
-    /// (hosts.md#local-discovery, D74). Not in crypto.md's table yet, so
-    /// not in [`Purpose::ALL`] or its vectors.
+    /// (hosts.md#local-discovery, D74).
     Presence,
     /// `one-time`: the key of a Bluetooth tag from an invitation's
-    /// one-time secret (carriers/ble.md). In crypto.md's table on
-    /// the draft, but kept out of [`Purpose::ALL`] and its vectors with
-    /// `presence` until those are published.
+    /// one-time secret (carriers/ble.md).
     OneTime,
     /// `pairing channel`: the key of a Bluetooth tag from a pairing code's
-    /// channel number alone, which anyone can make (carriers/ble.md). Kept
-    /// out of [`Purpose::ALL`] and its vectors, as `one-time` is.
+    /// channel number alone, which anyone can make (carriers/ble.md).
     PairingChannel,
     /// `invite`: invitation keys (contact.md).
     Invite,
@@ -45,17 +41,25 @@ pub enum Purpose {
     Token,
     /// `pair`: pairing channel key (contact.md).
     Pair,
+    /// `pair typer key`: the typer's key for the ML-KEM half of its link
+    /// key, sent in pairing (contact.md, D169).
+    PairTyperKey,
+    /// `pair shower key`: the shower's, likewise.
+    PairShowerKey,
     /// `handshake`: link handshake key schedule (link.md).
     Handshake,
     /// `rekey`: link post-quantum rekey (link.md).
     Rekey,
+    /// `restore`: what a restore `prove` signs, after the mandatory rekey
+    /// (hosts.md).
+    Restore,
     /// `hybrid key`: hybrid key pair from a seed (crypto.md).
     HybridKey,
 }
 
 impl Purpose {
     /// All purposes, in the order of the specification's table.
-    pub const ALL: [Purpose; 15] = [
+    pub const ALL: [Purpose; 21] = [
         Purpose::Seal,
         Purpose::RootKey,
         Purpose::RecoveryKey,
@@ -65,11 +69,17 @@ impl Purpose {
         Purpose::ReachNode,
         Purpose::Mailbox,
         Purpose::Discovery,
+        Purpose::Presence,
+        Purpose::OneTime,
+        Purpose::PairingChannel,
         Purpose::Invite,
         Purpose::Token,
         Purpose::Pair,
+        Purpose::PairTyperKey,
+        Purpose::PairShowerKey,
         Purpose::Handshake,
         Purpose::Rekey,
+        Purpose::Restore,
         Purpose::HybridKey,
     ];
 
@@ -91,39 +101,45 @@ impl Purpose {
             Purpose::Invite => "invite",
             Purpose::Token => "token",
             Purpose::Pair => "pair",
+            Purpose::PairTyperKey => "pair typer key",
+            Purpose::PairShowerKey => "pair shower key",
             Purpose::Handshake => "handshake",
             Purpose::Rekey => "rekey",
+            Purpose::Restore => "restore",
             Purpose::HybridKey => "hybrid key",
         }
     }
 
-    /// The BLAKE3 key-derivation context: `"cardinal 1 " || purpose`.
+    /// The BLAKE3 key-derivation context: `"cardinal 2 " || purpose`.
     pub const fn context(self) -> &'static str {
         match self {
-            Purpose::Seal => "cardinal 1 seal",
-            Purpose::RootKey => "cardinal 1 root key",
-            Purpose::RecoveryKey => "cardinal 1 recovery key",
-            Purpose::EntryKey => "cardinal 1 entry key",
-            Purpose::EpochId => "cardinal 1 epoch id",
-            Purpose::Convergence => "cardinal 1 convergence",
-            Purpose::ReachNode => "cardinal 1 reach node",
-            Purpose::Mailbox => "cardinal 1 mailbox",
-            Purpose::Discovery => "cardinal 1 discovery",
-            Purpose::Presence => "cardinal 1 presence",
-            Purpose::OneTime => "cardinal 1 one-time",
-            Purpose::PairingChannel => "cardinal 1 pairing channel",
-            Purpose::Invite => "cardinal 1 invite",
-            Purpose::Token => "cardinal 1 token",
-            Purpose::Pair => "cardinal 1 pair",
-            Purpose::Handshake => "cardinal 1 handshake",
-            Purpose::Rekey => "cardinal 1 rekey",
-            Purpose::HybridKey => "cardinal 1 hybrid key",
+            Purpose::Seal => "cardinal 2 seal",
+            Purpose::RootKey => "cardinal 2 root key",
+            Purpose::RecoveryKey => "cardinal 2 recovery key",
+            Purpose::EntryKey => "cardinal 2 entry key",
+            Purpose::EpochId => "cardinal 2 epoch id",
+            Purpose::Convergence => "cardinal 2 convergence",
+            Purpose::ReachNode => "cardinal 2 reach node",
+            Purpose::Mailbox => "cardinal 2 mailbox",
+            Purpose::Discovery => "cardinal 2 discovery",
+            Purpose::Presence => "cardinal 2 presence",
+            Purpose::OneTime => "cardinal 2 one-time",
+            Purpose::PairingChannel => "cardinal 2 pairing channel",
+            Purpose::Invite => "cardinal 2 invite",
+            Purpose::Token => "cardinal 2 token",
+            Purpose::Pair => "cardinal 2 pair",
+            Purpose::PairTyperKey => "cardinal 2 pair typer key",
+            Purpose::PairShowerKey => "cardinal 2 pair shower key",
+            Purpose::Handshake => "cardinal 2 handshake",
+            Purpose::Rekey => "cardinal 2 rekey",
+            Purpose::Restore => "cardinal 2 restore",
+            Purpose::HybridKey => "cardinal 2 hybrid key",
         }
     }
 }
 
 /// `derive(purpose, material)`: 32 bytes of
-/// `BLAKE3.derive_key("cardinal 1 " || purpose, material)`.
+/// `BLAKE3.derive_key("cardinal 2 " || purpose, material)`.
 pub fn derive(purpose: Purpose, material: &[u8]) -> Zeroizing<[u8; 32]> {
     derive_parts(purpose, &[material])
 }
@@ -191,15 +207,15 @@ mod tests {
 
     #[test]
     fn contexts_match_strings() {
-        for p in Purpose::ALL.into_iter().chain([Purpose::Presence]) {
-            assert_eq!(p.context(), format!("cardinal 1 {}", p.as_str()));
+        for p in Purpose::ALL {
+            assert_eq!(p.context(), format!("cardinal 2 {}", p.as_str()));
         }
     }
 
     #[test]
     fn derive_matches_blake3() {
         let out = derive(Purpose::Seal, b"material");
-        assert_eq!(*out, blake3::derive_key("cardinal 1 seal", b"material"));
+        assert_eq!(*out, blake3::derive_key("cardinal 2 seal", b"material"));
         let mut long = [0u8; 96];
         derive_into(Purpose::Seal, b"material", &mut long);
         assert_eq!(long[..32], out[..]);

@@ -12,7 +12,8 @@
 //!
 //! - a secret, made when the person first has a trusted contact to give it
 //!   to, and made again when someone who was given it is refused or no
-//!   longer trusted;
+//!   longer trusted, and when a contact who was given it has a device
+//!   removed, which would know it still (D347);
 //! - field 2 of the person's reach node in each relationship with a
 //!   trusted contact, set to the secret advertised with: of two made at
 //!   the same moment, the one whose account node has the lowest id.
@@ -126,8 +127,35 @@ pub struct Due {
     pub clear: Vec<SpaceId>,
 }
 
-/// What is due now, with `fresh` making a new secret if one is.
-pub fn due(core: &Core, fresh: impl FnOnce() -> [u8; 32]) -> Due {
+/// Whether every trusted contact can be told a new secret without being met
+/// nearby (D347): each names a host in the relationship, or is `in_touch`.
+/// Two people with no host find each other by these secrets alone, and would
+/// lose each other if both changed theirs while apart.
+fn all_can_be_told(
+    core: &Core,
+    contacts: &BTreeMap<[u8; 32], (bool, Vec<SpaceId>)>,
+    in_touch: impl Fn(&[u8; 32]) -> bool,
+) -> bool {
+    let mut trusted = contacts.iter().filter(|(_, (t, _))| *t);
+    trusted.all(|(who, (_, spaces))| {
+        let mut held = spaces
+            .iter()
+            .filter_map(|s| core.spaces.get(s)?.space.as_ref())
+            .filter(|sp| !sp.ended())
+            .peekable();
+        held.peek().is_none()
+            || in_touch(who)
+            || held.any(|sp| !relationship::reach_of(sp, who).is_empty())
+    })
+}
+
+/// What is due now, with `fresh` making a new secret if one is. `in_touch`
+/// says whether a session with a contact is open.
+pub fn due(
+    core: &Core,
+    in_touch: impl Fn(&[u8; 32]) -> bool,
+    fresh: impl FnOnce() -> [u8; 32],
+) -> Due {
     let Some(me) = core.me() else {
         return Due::default();
     };
@@ -181,7 +209,12 @@ pub fn due(core: &Core, fresh: impl FnOnce() -> [u8; 32]) -> Due {
         clear,
         ..Due::default()
     };
-    let secret = if lost || (held.is_empty() && !trusted.is_empty()) {
+    // A contact's lost device knows it, and could tell for years when this
+    // person is near (D347).
+    let known = !lost
+        && in_use.iter().any(|s| core.told_to_a_removed_device(s))
+        && all_can_be_told(core, &contacts, in_touch);
+    let secret = if lost || known || (held.is_empty() && !trusted.is_empty()) {
         let new = fresh();
         out.renew = Some((held.iter().map(|(n, _)| *n).collect(), new));
         new
@@ -207,7 +240,8 @@ pub fn keep(d: &Arc<Daemon>) {
     }
     let (due, account) = {
         let core = d.core();
-        (due(&core, random_bytes), core.account_id())
+        let in_touch = |who: &[u8; 32]| !d.sessions_of(who).is_empty();
+        (due(&core, in_touch, random_bytes), core.account_id())
     };
     let Some(account) = account else {
         return;

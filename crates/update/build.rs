@@ -2,15 +2,23 @@
 //!
 //! Environment overrides (each triggers a rebuild when it changes):
 //!
-//! - `CARDINAL_VERSION`: the version to report and compare against
+//! - `CARDINAL2_VERSION`: the version to report and compare against
 //!   releases (default: the crate version). `scripts/dev-release.sh` sets
 //!   it to a `-dev.<timestamp>` pre-release.
-//! - `CARDINAL_GIT_COMMIT`: the commit to report (default: `git rev-parse`).
-//! - `CARDINAL_BUILD_DATE`: the build date (default: today, UTC, or
+//! - `CARDINAL2_GIT_COMMIT`: the commit to report (default: `git rev-parse`).
+//! - `CARDINAL2_BUILD_DATE`: the build date (default: today, UTC, or
 //!   `SOURCE_DATE_EPOCH` when set).
-//! - `CARDINAL_RELEASE_PUBKEY_FILE`: the release public key to embed
-//!   (default: `packaging/release-key.pub` at the workspace root). Tests use
-//!   this to build against a throwaway key.
+//! - `CARDINAL2_RELEASE_PUBKEY_FILE`: the release public key to embed
+//!   (default: the line's own, `packaging/cardinal2-release-key.pub`, once
+//!   it is committed; while it is not, the all-zero placeholder
+//!   `build_info::LINE_RELEASE_PUBLIC_KEY`). Tests use this to build
+//!   against a throwaway key.
+//! - `CARDINAL2_RELEASE_PUBKEY_2_FILE`: the second release public key,
+//!   which signs releases beside the first against a quantum computer
+//!   (`manifest.rs`). Default: `packaging/cardinal2-release-key-2.pub`,
+//!   once it is committed; while it is not, and where this is set and
+//!   empty (tests), the build carries none and needs only the first
+//!   signature.
 
 use std::env;
 use std::fs;
@@ -24,17 +32,18 @@ fn main() {
 
     println!("cargo:rerun-if-changed=build.rs");
     for var in [
-        "CARDINAL_VERSION",
-        "CARDINAL_GIT_COMMIT",
-        "CARDINAL_BUILD_DATE",
-        "CARDINAL_RELEASE_PUBKEY_FILE",
+        "CARDINAL2_VERSION",
+        "CARDINAL2_GIT_COMMIT",
+        "CARDINAL2_BUILD_DATE",
+        "CARDINAL2_RELEASE_PUBKEY_FILE",
+        "CARDINAL2_RELEASE_PUBKEY_2_FILE",
         "SOURCE_DATE_EPOCH",
     ] {
         println!("cargo:rerun-if-env-changed={var}");
     }
 
     // Version.
-    let version = env::var("CARDINAL_VERSION")
+    let version = env::var("CARDINAL2_VERSION")
         .ok()
         .filter(|v| !v.is_empty())
         .unwrap_or_else(|| env::var("CARGO_PKG_VERSION").unwrap());
@@ -43,25 +52,25 @@ fn main() {
         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+'))
         || !version.starts_with(|c: char| c.is_ascii_digit())
     {
-        panic!("CARDINAL_VERSION {version:?} is not a semantic version");
+        panic!("CARDINAL2_VERSION {version:?} is not a semantic version");
     }
-    println!("cargo:rustc-env=CARDINAL_VERSION={version}");
+    println!("cargo:rustc-env=CARDINAL2_VERSION={version}");
 
     // Target triple.
     println!(
-        "cargo:rustc-env=CARDINAL_TARGET={}",
+        "cargo:rustc-env=CARDINAL2_TARGET={}",
         env::var("TARGET").unwrap()
     );
 
     // Commit.
-    let commit = env::var("CARDINAL_GIT_COMMIT")
+    let commit = env::var("CARDINAL2_GIT_COMMIT")
         .ok()
         .filter(|c| !c.is_empty())
         .unwrap_or_else(|| git_commit(&workspace));
-    println!("cargo:rustc-env=CARDINAL_GIT_COMMIT={commit}");
+    println!("cargo:rustc-env=CARDINAL2_GIT_COMMIT={commit}");
 
     // Date.
-    let date = env::var("CARDINAL_BUILD_DATE")
+    let date = env::var("CARDINAL2_BUILD_DATE")
         .ok()
         .filter(|d| !d.is_empty())
         .unwrap_or_else(|| {
@@ -76,49 +85,83 @@ fn main() {
                 });
             civil_date(secs)
         });
-    println!("cargo:rustc-env=CARDINAL_BUILD_DATE={date}");
+    println!("cargo:rustc-env=CARDINAL2_BUILD_DATE={date}");
 
-    // Release public key.
-    let key_path = env::var_os("CARDINAL_RELEASE_PUBKEY_FILE")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| workspace.join("packaging/release-key.pub"));
-    println!("cargo:rerun-if-changed={}", key_path.display());
-    let key = match fs::read_to_string(&key_path) {
-        Ok(text) => Some(
-            parse_key(&text)
-                .unwrap_or_else(|e| panic!("release public key {}: {e}", key_path.display())),
-        ),
-        Err(_) => {
-            println!(
-                "cargo:warning=no release public key at {}; this build cannot verify updates",
-                key_path.display()
-            );
-            None
+    // Release public key: the one `CARDINAL2_RELEASE_PUBKEY_FILE` names
+    // (release.sh, tests with a throwaway key), or else the line's own,
+    // `packaging/cardinal2-release-key.pub`, once it is committed, so
+    // that every build carries it and not only release.sh's; while it is
+    // not, the placeholder `build_info::LINE_RELEASE_PUBLIC_KEY`.
+    // `packaging/release-key.pub` is 0.1.x's key, and this line does not
+    // take it: its updates come signed by a key of its own (D183).
+    let packaging = workspace.join("packaging");
+    let committed = packaging.join("cardinal2-release-key.pub");
+    // The folder, not the file: a file that is not there would rerun
+    // this script on every build, and the folder changes when it comes.
+    println!("cargo:rerun-if-changed={}", packaging.display());
+    let named = env::var_os("CARDINAL2_RELEASE_PUBKEY_FILE").map(PathBuf::from);
+    let key = match named.or_else(|| committed.is_file().then_some(committed)) {
+        Some(key_path) => {
+            println!("cargo:rerun-if-changed={}", key_path.display());
+            let text = fs::read_to_string(&key_path)
+                .unwrap_or_else(|e| panic!("release public key {}: {e}", key_path.display()));
+            Some(
+                parse_key::<32>(&text)
+                    .unwrap_or_else(|e| panic!("release public key {}: {e}", key_path.display())),
+            )
         }
+        None => None,
     };
     let code = match key {
         Some(k) => format!("Some({k:?})"),
+        None => "Some(LINE_RELEASE_PUBLIC_KEY)".to_string(),
+    };
+    // The second key, which no build may carry by half: a file that is
+    // named or committed and cannot be read fails the build.
+    let committed_2 = packaging.join("cardinal2-release-key-2.pub");
+    let path_2 = match env::var_os("CARDINAL2_RELEASE_PUBKEY_2_FILE") {
+        Some(p) => Some(PathBuf::from(p)).filter(|p| !p.as_os_str().is_empty()),
+        None => committed_2.is_file().then_some(committed_2),
+    };
+    let code_2 = match path_2 {
+        Some(p) => {
+            println!("cargo:rerun-if-changed={}", p.display());
+            let key = fs::read_to_string(&p)
+                .map_err(|e| e.to_string())
+                .and_then(|text| parse_key::<64>(&text))
+                .unwrap_or_else(|e| panic!("second release public key {}: {e}", p.display()));
+            format!("Some({key:?})")
+        }
         None => "None".to_string(),
     };
     fs::write(
         out.join("release_key.rs"),
-        format!("/// The embedded release public key.\npub const RELEASE_PUBLIC_KEY: Option<[u8; 32]> = {code};\n"),
+        format!(
+            "/// The embedded release public key.\n\
+             pub const RELEASE_PUBLIC_KEY: Option<[u8; 32]> = {code};\n\
+             /// The embedded second release public key, once there is one.\n\
+             pub const RELEASE_PUBLIC_KEY_2: Option<[u8; 64]> = {code_2};\n"
+        ),
     )
     .unwrap();
 }
 
-/// Parses a public key file: 64 hex digits, optionally surrounded by
+/// Parses a public key file: two hex digits for each of its bytes, optionally surrounded by
 /// whitespace, with `#` comment lines allowed.
-fn parse_key(text: &str) -> Result<[u8; 32], String> {
+fn parse_key<const N: usize>(text: &str) -> Result<[u8; N], String> {
     let hex: String = text
         .lines()
         .map(str::trim)
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
         .collect();
-    if hex.len() != 64 {
-        return Err(format!("expected 64 hex digits, found {}", hex.len()));
+    if hex.len() != 2 * N || !hex.is_ascii() {
+        return Err(format!(
+            "expected {} hex digits, found {}",
+            2 * N,
+            hex.len()
+        ));
     }
-    let mut key = [0u8; 32];
+    let mut key = [0u8; N];
     for (i, b) in key.iter_mut().enumerate() {
         *b = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).map_err(|e| e.to_string())?;
     }

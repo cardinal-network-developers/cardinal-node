@@ -5,7 +5,7 @@
 //! line, for people and for diffs). Both are made from the declarations
 //! here, and checked in; [`the_export_is_up_to_date`] fails when they are
 //! not what the declarations give, and writes them anew with
-//! `CARDINAL_INTERFACE_EXPORT=write cargo test -p cardinal-interface
+//! `CARDINAL2_INTERFACE_EXPORT=write cargo test -p cardinal-interface
 //! --lib export`.
 //!
 //! A generator reads `interface.bin` with its language's own reader of the
@@ -50,7 +50,8 @@
 //!   with the `id` field of its records that error 4 and `before` name it
 //!   by, whether it is a `stream` (the connection carries one after it),
 //!   whether it is `gone` (its number no longer answered), whether it
-//!   is the node's `own` (not in `interface.md`), whether it is the node's
+//!   is the node's `own` (marked † in `interface.md`, which does not
+//!   describe it, D299), whether it is the node's
 //!   `tooling` (inspection and measuring, of the node's own: a request no
 //!   window asks, which a generator for a window may leave out), and
 //!   whether it `reads`:
@@ -471,17 +472,17 @@ fn path(name: &str) -> std::path::PathBuf {
 }
 
 /// `interface.bin` and `interface.txt` are what the declarations give:
-/// `CARDINAL_INTERFACE_EXPORT=write` writes them so.
+/// `CARDINAL2_INTERFACE_EXPORT=write` writes them so.
 #[test]
 fn the_export_is_up_to_date() {
     let bin = binary(&interface());
     let txt = text(&bin);
-    if std::env::var("CARDINAL_INTERFACE_EXPORT").as_deref() == Ok("write") {
+    if std::env::var("CARDINAL2_INTERFACE_EXPORT").as_deref() == Ok("write") {
         std::fs::write(path("interface.bin"), &bin).unwrap();
         std::fs::write(path("interface.txt"), &txt).unwrap();
     }
     let stale = "is not what the declarations give: write it anew with \
-                 CARDINAL_INTERFACE_EXPORT=write cargo test -p cardinal-interface --lib export";
+                 CARDINAL2_INTERFACE_EXPORT=write cargo test -p cardinal-interface --lib export";
     assert!(
         std::fs::read(path("interface.bin")).is_ok_and(|b| b == bin),
         "interface.bin {stale}"
@@ -528,7 +529,31 @@ fn the_export_reads_back_and_holds_every_request() {
         let r = by(name);
         assert!(r.tooling && r.own, "{name}");
     }
-    assert!(!by("guardians").tooling && by("guardians").own && !by("files").tooling);
+    assert!(!by("guardians").tooling && !by("files").tooling);
+    // own is what interface.md marks †, 30 requests, the three no longer
+    // answered among them; those it describes are not (D299)
+    assert_eq!(back.requests.iter().filter(|r| r.own).count(), 30);
+    for name in [
+        "stop",
+        "light",
+        "peer-list",
+        "recover-keep-succession",
+        "keep-work",
+    ] {
+        assert!(by(name).own, "{name}");
+    }
+    for name in [
+        "guardians",
+        "recover",
+        "recover-steps",
+        "conflicts",
+        "space-usage",
+        "restore-from-host",
+        "router",
+        "journal-replace",
+    ] {
+        assert!(!by(name).own, "{name}");
+    }
     // the cursor back from the newest is an id; no other ref says its form
     let before = |name: &str| {
         let r = by(name);
@@ -678,7 +703,7 @@ fn ty_name(ty: &Ty) -> String {
 /// The export's own numbers are only ever added: every field the
 /// checked-in copy (`export-schema.txt`) gives keeps its number, name and
 /// type, and the copy gives every field there is (writing it anew, with
-/// `CARDINAL_INTERFACE_EXPORT=write`, only adds). A change a generator must
+/// `CARDINAL2_INTERFACE_EXPORT=write`, only adds). A change a generator must
 /// make raises [`SCHEMA`], but moves no number either.
 #[test]
 fn the_exports_own_numbers_are_only_added() {
@@ -708,7 +733,7 @@ fn the_exports_own_numbers_are_only_added() {
         "the export's own fields given before were moved, retyped or taken away (numbers are \
          only added): {moved:?}"
     );
-    if std::env::var("CARDINAL_INTERFACE_EXPORT").as_deref() == Ok("write") {
+    if std::env::var("CARDINAL2_INTERFACE_EXPORT").as_deref() == Ok("write") {
         std::fs::write(path("export-schema.txt"), &now).unwrap();
         return;
     }
@@ -716,13 +741,13 @@ fn the_exports_own_numbers_are_only_added() {
         had.lines().next(),
         Some(format!("schema {SCHEMA}").as_str()),
         "export-schema.txt is of another schema: write it anew with \
-         CARDINAL_INTERFACE_EXPORT=write cargo test -p cardinal-interface --lib export"
+         CARDINAL2_INTERFACE_EXPORT=write cargo test -p cardinal-interface --lib export"
     );
     assert_eq!(
         old.len(),
         new.len(),
         "export-schema.txt lacks fields the export now has: write it anew with \
-         CARDINAL_INTERFACE_EXPORT=write cargo test -p cardinal-interface --lib export"
+         CARDINAL2_INTERFACE_EXPORT=write cargo test -p cardinal-interface --lib export"
     );
 }
 
@@ -745,7 +770,7 @@ fn bridge_text() -> String {
 
 /// The bridge's messages are those [`BRIDGE_VERSION`] was given for
 /// (`bridge.txt`): any change of them raises it, and then
-/// `CARDINAL_INTERFACE_EXPORT=write` writes the file anew. Its two ends are
+/// `CARDINAL2_INTERFACE_EXPORT=write` writes the file anew. Its two ends are
 /// of one build, and refuse each other where they are not.
 #[test]
 fn a_change_of_the_bridge_raises_its_version() {
@@ -761,9 +786,9 @@ fn a_change_of_the_bridge_raises_its_version() {
         "the bridge's messages changed: raise BRIDGE_VERSION"
     );
     assert!(
-        std::env::var("CARDINAL_INTERFACE_EXPORT").as_deref() == Ok("write"),
+        std::env::var("CARDINAL2_INTERFACE_EXPORT").as_deref() == Ok("write"),
         "bridge.txt is of an earlier version: write it anew with \
-         CARDINAL_INTERFACE_EXPORT=write cargo test -p cardinal-interface --lib export"
+         CARDINAL2_INTERFACE_EXPORT=write cargo test -p cardinal-interface --lib export"
     );
     std::fs::write(path("bridge.txt"), now).unwrap();
 }

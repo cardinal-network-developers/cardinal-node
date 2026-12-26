@@ -1,0 +1,34 @@
+[cardinal: Patterns]
+[page: 1]
+[pattern]
+name: Harbour Scarf
+[part: Scarf]
+[row]
+words: Cast on 38 sts.
+[repeat until the scarf measures 148 cm (58"), ending with a Row 4]
+[row]
+name: Row 1
+words: Sl1 wyif, *k2, p2; rep from * to last st, k1.
+side: right side
+[row]
+name: Row 2
+words: Sl1 wyif, *k2, p2; rep from * to last st, k1.
+[row]
+name: Row 3
+words: Sl1 wyif, knit to end.
+[row]
+name: Row 4
+words: Sl1 wyif, purl to last st, k1.
+[end repeat]
+[row]
+name: Next row
+words: Sl1 wyif, *k2, p2; rep from * to last st, k1.
+[row]
+words: Cast off loosely in pattern.
+[page: 2]
+[part: Finishing]
+[row]
+words: Weave in the ends.
+[row]
+words: Cut 40 pieces of yarn 24 cm (9½") long and knot them in pairs along both short edges.
+[end]

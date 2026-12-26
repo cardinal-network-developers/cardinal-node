@@ -1,0 +1,13 @@
+{"name":"Shopping","members":["Ana","Ben"],
+ "kinds":{"item":{"name":"Item","fields":{"what":"text","amount":"text","aisle":"text","got":"boolean","for":"text"}}},
+ "nodes":[
+ {"kind":"item","by":"Ana","what":"Bananas","amount":"6","aisle":"Fruit and vegetables","got":0},
+ {"kind":"item","by":"Ben","what":"Carrots","amount":"1 kg","aisle":"Fruit and vegetables","got":0,"for":"Sunday roast"},
+ {"kind":"item","by":"Ana","what":"Spinach","amount":"","aisle":"Fruit and vegetables","got":1},
+ {"kind":"item","by":"Ana","what":"Buttermilk","amount":"2 cartons","aisle":"Dairy","got":0,"for":"Pancakes"},
+ {"kind":"item","by":"Ben","what":"Eggs","amount":"12","aisle":"Dairy","got":1},
+ {"kind":"item","by":"Ben","what":"Butter","amount":"","aisle":"Dairy","got":0},
+ {"kind":"item","by":"Ana","what":"Rye flour","amount":"2 kg","aisle":"Baking","got":0,"for":"Bread"},
+ {"kind":"item","by":"Ana","what":"Birthday candles","amount":"","aisle":"Baking","got":0},
+ {"kind":"item","by":"Ben","what":"Dog food, the kind in the green bag that he will actually eat","amount":"1","aisle":"Everything else","got":0},
+ {"kind":"item","by":"Ben","what":"Light bulbs","amount":"2","aisle":"Everything else","got":0}]}

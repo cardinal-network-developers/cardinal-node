@@ -206,9 +206,9 @@ fn said(r: Refused) -> (u64, String) {
     (r.status, r.why)
 }
 
-/// How many messages of each kind: `CARDINAL_DIRECT_ROUNDS` times 400.
+/// How many messages of each kind: `CARDINAL2_DIRECT_ROUNDS` times 400.
 fn each() -> usize {
-    400 * std::env::var("CARDINAL_DIRECT_ROUNDS")
+    400 * std::env::var("CARDINAL2_DIRECT_ROUNDS")
         .ok()
         .and_then(|n| n.parse().ok())
         .unwrap_or(1)

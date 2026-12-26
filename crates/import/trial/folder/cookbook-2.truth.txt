@@ -1,0 +1,30 @@
+[cardinal: Recipes]
+[page: 1]
+[recipe]
+name: Quick Rye Flatbreads
+minutes: 35
+[ingredient]
+what: rye flour
+amount: 200 g
+[ingredient]
+what: wheat flour
+amount: 150 g
+[ingredient]
+what: baking powder
+amount: 2 tsp
+[ingredient]
+what: salt
+amount: 1 tsp
+[ingredient]
+what: buttermilk
+amount: 2½ dl
+[ingredient]
+what: honey
+amount: 1 tbsp
+[step]
+words: Mix all that is dry. Stir in the buttermilk and the honey, and bring it together to a dough.
+[step]
+words: Cut it in 8. Roll each out to 4 mm on a floured board, and prick it all over with a fork.
+[step]
+words: Fry them one at a time in a dry, hot pan, 2 minutes on each side. Keep them warm in a cloth.
+[end]

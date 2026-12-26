@@ -249,6 +249,98 @@ fn a_group_is_offered_joined_and_read_by_all() {
     }
 }
 
+/// Ana takes Cy out of a group and adds him again: he is asked, as anyone
+/// is who is added, though his device holds the group he was taken out of,
+/// and once he says yes he has all of it. With `off`, his device hears of
+/// both at once, when it is on again.
+fn taken_out_and_added_again(off: bool) {
+    let root = tempfile::tempdir().unwrap();
+    let ana = person(root.path(), "ana");
+    let bo = person(root.path(), "bo");
+    let mut cy = person(root.path(), "cy");
+    meet(&ana, &bo, "Bo");
+    meet(&ana, &cy, "Cy");
+    let made = ask(
+        &ana,
+        json!({"cmd": "group-create", "name": "Family", "people": ["Bo", "Cy"]}),
+    );
+    let g = made["group"].as_str().unwrap().to_owned();
+    for d in [&bo, &cy] {
+        wait("they are offered it", 30, || !offers(d).is_empty());
+        ask(d, json!({"cmd": "group-join", "group": g}));
+    }
+    ask(&ana, json!({"cmd": "say", "group": g, "text": "all of us"}));
+    wait("cy reads it", 30, || {
+        said(&cy, &g).contains(&"Ana: all of us".to_owned())
+    });
+    if off {
+        cy.stop();
+    }
+    let out = ask(
+        &ana,
+        json!({"cmd": "group-remove", "group": g, "who": "Cy"}),
+    );
+    let g2 = out["group"].as_str().unwrap().to_owned();
+    if !off {
+        wait("cy is told that it ended for him", 30, || {
+            groups(&cy).iter().any(|x| x["ended"].is_string())
+        });
+    }
+    ask(
+        &ana,
+        json!({"cmd": "say", "group": g2, "text": "without cy"}),
+    );
+    ask(
+        &ana,
+        json!({"cmd": "group-add", "group": g2, "people": ["Cy"]}),
+    );
+    if off {
+        cy.start_with(&["--no-mount"]);
+    }
+    wait("cy is asked", 60, || {
+        offers(&cy).iter().any(|o| o["group"] == g2.as_str())
+    });
+    // whatever follows of itself has had its time
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    assert_eq!(offers(&cy).len(), 1, "{:?}", offers(&cy));
+    assert!(offers(&cy)[0]["handed_on"].is_null(), "{:?}", offers(&cy));
+    let has = |d: &Dev| groups(d).iter().any(|x| x["group"] == g2.as_str());
+    assert!(!has(&cy), "in it without being asked");
+    ask(&cy, json!({"cmd": "group-join", "group": g2}));
+    for text in ["all of us", "without cy"] {
+        wait("cy reads what was written before", 30, || {
+            said(&cy, &g2).contains(&format!("Ana: {text}"))
+        });
+    }
+    ask(
+        &cy,
+        json!({"cmd": "say", "group": g2, "text": "here again"}),
+    );
+    for d in [&ana, &bo] {
+        wait("the others read cy", 30, || {
+            said(d, &g2).contains(&"Cy: here again".to_owned())
+        });
+    }
+    // and it stays his, the one group, with nothing to answer
+    cy.stop();
+    cy.start_with(&["--no-mount"]);
+    wait("cy has it still", 30, || has(&cy));
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    assert_eq!(groups(&cy).len(), 1, "{:?}", groups(&cy));
+    assert!(groups(&cy)[0]["ended"].is_null(), "{:?}", groups(&cy));
+    assert!(offers(&cy).is_empty(), "{:?}", offers(&cy));
+}
+
+#[test]
+fn someone_taken_out_and_added_again_is_asked_and_has_it() {
+    taken_out_and_added_again(false);
+}
+
+#[test]
+fn someone_who_was_off_when_taken_out_and_added_again_is_asked_too() {
+    taken_out_and_added_again(true);
+}
+
 #[test]
 fn a_group_can_be_declined() {
     let root = tempfile::tempdir().unwrap();
@@ -280,11 +372,55 @@ fn reach_in(d: &Dev, group: &str) -> Value {
     found.unwrap_or_else(|| panic!("no group {group} in {all}"))["reach"].clone()
 }
 
+/// D328: a yes by hand to naming hosts in a space names the devices of
+/// contacts that keep the person's mail, too. Ana's only host is a device
+/// of Dee's, her contact, which hosts her; Bo offers her a group. She is
+/// asked before its members learn where Dee's device is, and told what
+/// they would learn: its address. Before, only her own devices counted,
+/// and she was never asked (window round gtk2-22, question 2).
+#[test]
+fn a_friends_device_that_keeps_the_mail_is_asked_about() {
+    let root = tempfile::tempdir().unwrap();
+    let ana = person(root.path(), "ana");
+    let bo = person(root.path(), "bo");
+    let dee = person(root.path(), "dee");
+    let at = format!("127.0.0.1:{}", dee.port);
+    dee.cli(&["host", "--address", &at]);
+    meet(&ana, &dee, "Dee");
+    meet(&ana, &bo, "Bo");
+    dee.cli(&["hosting", "offer", "Ana"]);
+    let hosting = |d: &Dev| -> Vec<Value> {
+        let v = ask(d, json!({"cmd": "hosting"}));
+        v["hosting"].as_array().cloned().unwrap_or_default()
+    };
+    wait("ana hears of the offer", 30, || {
+        hosting(&ana).iter().any(|h| h["mine"] == false)
+    });
+    ana.cli(&["hosting", "accept", "Dee"]);
+    wait("dee hosts ana", 30, || {
+        hosting(&dee).iter().any(|h| h["accepted"] == true)
+    });
+    let made = ask(
+        &bo,
+        json!({"cmd": "group-create", "name": "Porch", "people": ["Ana"]}),
+    );
+    let g = made["group"].as_str().unwrap().to_owned();
+    wait("the offer arrives", 30, || {
+        offers(&ana).iter().any(|o| o["name"] == "Porch")
+    });
+    let mut r = Value::Null;
+    wait("ana is asked about dee's device", 30, || {
+        r = reach_in(&ana, &g);
+        r["ask"] == true
+    });
+    assert_eq!(r["what"], json!([at]), "{r}");
+}
+
 /// A reach node tells every member where its person's hosts are
 /// (`hosts.md#telling-others-where-to-reach-you`). Ana makes a group of Bo
 /// and Cy, who are not each other's contacts. Bo has no host, so there is
 /// nothing to ask him. Cy has one: his software asks before it tells Bo
-/// where it is, and does as he says.
+/// where it is, and does as he says; no answer is a no (D166).
 #[test]
 fn nobody_learns_where_a_host_is_unasked() {
     let root = tempfile::tempdir().unwrap();
@@ -311,8 +447,9 @@ fn nobody_learns_where_a_host_is_unasked() {
     assert_eq!(r["ask"], false, "{r}");
     assert_eq!(r["who"], json!(["Cy"]), "{r}");
     assert_eq!(r["what"], json!([]), "{r}");
-    // Joining with nothing to say writes nothing in the group: it is kept
-    // in his account (D75).
+    // Joining with nothing to say writes an entry with no ops in the group
+    // (D162), and leaves his list unset; it is kept in his account too
+    // (D75).
     let held = |d: &Dev| {
         let at = d.home.join("spaces").join(&g).join("entries.log");
         std::fs::metadata(at).map_or(0, |m| m.len())
@@ -324,7 +461,7 @@ fn nobody_learns_where_a_host_is_unasked() {
         groups(&bo).iter().any(|x| x["name"] == "Club")
     });
     std::thread::sleep(std::time::Duration::from_secs(2));
-    assert_eq!(held(&bo), before, "joining wrote in the group");
+    assert!(held(&bo) > before, "joining wrote nothing in the group");
     let r = reach_in(&bo, &g);
     assert_eq!(
         (&r["shared"], &r["set"]),
@@ -339,21 +476,9 @@ fn nobody_learns_where_a_host_is_unasked() {
     assert_eq!(r["who"], json!(["Bo"]), "{r}");
     assert_eq!(r["what"], json!([at]), "{r}");
     assert_eq!(r["shared"], false, "{r}");
-    let no = reply(&cy, &json!({"cmd": "group-join", "group": g}));
-    assert_eq!(no["ok"], false, "{no}");
-    let why = no["error"].as_str().unwrap_or("");
-    assert!(why.contains("Bo") && why.contains(&at), "{no}");
-    assert!(groups(&cy).is_empty(), "joined without an answer");
-    assert!(offers(&cy).iter().any(|o| o["name"] == "Club"));
-    // Nothing of Cy's went into it.
-    std::thread::sleep(std::time::Duration::from_secs(2));
-    assert!(groups(&cy).is_empty());
-
-    // He says no, and joins: the others have no host of his from the group.
-    ask(
-        &cy,
-        json!({"cmd": "group-join", "group": g, "reach": false}),
-    );
+    // He gives no answer and joins: no answer is a no (D166), written as
+    // his. The others have no host of his from the group.
+    ask(&cy, json!({"cmd": "group-join", "group": g}));
     wait("cy joined", 10, || {
         groups(&cy).iter().any(|x| x["name"] == "Club")
     });
@@ -424,12 +549,7 @@ fn nobody_learns_where_a_host_is_unasked() {
         false,
         "the no outlived leaving"
     );
-    let no = reply(&cy, &json!({"cmd": "group-join", "group": g}));
-    assert_eq!(no["ok"], false, "{no}");
-    ask(
-        &cy,
-        json!({"cmd": "group-join", "group": g, "reach": false}),
-    );
+    ask(&cy, json!({"cmd": "group-join", "group": g}));
     wait("cy joined again", 10, || {
         groups(&cy).iter().any(|x| x["name"] == "Club")
     });
@@ -440,8 +560,8 @@ fn nobody_learns_where_a_host_is_unasked() {
         "{r}"
     );
 
-    // Ana's contacts have a host of hers already, if she has one: nothing
-    // is asked of her. She may say no all the same, among contacts too.
+    // Ana has no host: nothing is asked of her. She may say no all the
+    // same.
     let r = reach_in(&ana, &g);
     assert_eq!((&r["ask"], &r["who"]), (&json!(false), &json!([])), "{r}");
     ask(
@@ -457,7 +577,7 @@ fn nobody_learns_where_a_host_is_unasked() {
 
 /// The answer about hosts is the person's, and the list is where it is
 /// kept (`hosts.md#telling-others-where-to-reach-you`). Among contacts
-/// Bo's host is named without asking when he joins. He says no, and
+/// too Bo is asked when he joins (D166). He says no, and
 /// nothing fills it in again. And when Cy, whom Bo does not know, is added
 /// to a group where Bo's host is named, Bo is told, and offered to stop.
 /// When he refuses Ana, who is there already, he is asked then, and not
@@ -480,11 +600,12 @@ fn an_answer_about_hosts_is_kept_and_a_later_arrival_is_told_of() {
     wait("the offer arrives", 30, || {
         offers(&bo).iter().any(|o| o["name"] == "Choir")
     });
-    // Everyone there is Bo's contact: nothing to ask. He may say no all
-    // the same, and the empty list a join sets is the answer: nothing
-    // names his host there afterwards, whatever his devices do unasked.
+    // Everyone there is Bo's contact, and he is asked all the same
+    // (D166). He says no, and the empty list a join sets is the answer:
+    // nothing names his host there afterwards, whatever his devices do
+    // unasked.
     let offer = offers(&bo)[0].clone();
-    assert_eq!(offer["reach"]["ask"], false, "{offer}");
+    assert_eq!(offer["reach"]["ask"], true, "{offer}");
     assert!(offer.get("public").is_none(), "{offer}");
     assert!(offer["reach"].get("public").is_none(), "{offer}");
     ask(
@@ -501,8 +622,8 @@ fn an_answer_about_hosts_is_kept_and_a_later_arrival_is_told_of() {
     std::thread::sleep(std::time::Duration::from_secs(4));
     assert_eq!(reach_in(&bo, &g)["shared"], false);
 
-    // Leaving leaves no answer behind. Added again and joining with
-    // nothing said, among contacts, his host is named.
+    // Leaving leaves no answer behind. Added again, he is asked afresh,
+    // and says yes.
     ask(&bo, json!({"cmd": "group-leave", "group": g}));
     wait("ana sees that bo left", 30, || {
         let m = ask(&ana, json!({"cmd": "group-members", "group": g}));
@@ -516,7 +637,7 @@ fn an_answer_about_hosts_is_kept_and_a_later_arrival_is_told_of() {
     wait("bo is offered it again", 30, || {
         offers(&bo).iter().any(|o| o["name"] == "Choir")
     });
-    ask(&bo, json!({"cmd": "group-join", "group": g}));
+    ask(&bo, json!({"cmd": "group-join", "group": g, "reach": true}));
     wait("bo's host is named", 10, || {
         groups(&bo).iter().any(|x| x["name"] == "Choir") && reach_in(&bo, &g)["shared"] == true
     });
@@ -694,9 +815,12 @@ fn a_yes_given_while_the_host_is_away_is_finished_when_it_is_back() {
     bo.stop();
     std::thread::sleep(std::time::Duration::from_secs(2));
 
-    // Among contacts nothing is asked, and joining shares. The host is
-    // away: nothing is named yet, and the yes waits here.
-    let joined = ask(&phone, json!({"cmd": "group-join", "group": g}));
+    // He says yes as he joins (D166). The host is away: nothing is
+    // named yet, and the yes waits here.
+    let joined = ask(
+        &phone,
+        json!({"cmd": "group-join", "group": g, "reach": true}),
+    );
     assert_eq!(
         (&joined["shared"], &joined["waiting"]),
         (&json!(false), &json!(true)),
@@ -738,6 +862,113 @@ fn a_yes_given_while_the_host_is_away_is_finished_when_it_is_back() {
     });
 }
 
+/// D182 (`hosts.md#telling-others-where-to-reach-you`): the creator of a
+/// group is asked about their host as they make it: `group-create` takes
+/// `reach`, and says what came of it; left out, it is a no written as
+/// theirs. And `group-set` takes the person's own `introduce_unasked`,
+/// which `groups` shows them as an owner (D167).
+#[test]
+fn the_creator_answers_about_their_host_as_they_make_a_group() {
+    let root = tempfile::tempdir().unwrap();
+    let ana = person(root.path(), "ana");
+    let bo = person(root.path(), "bo");
+    let at = format!("127.0.0.1:{}", bo.port);
+    bo.cli(&["host", "--address", &at]);
+    meet(&ana, &bo, "Ana");
+    let made = ask(
+        &bo,
+        json!({"cmd": "group-create", "name": "Choir", "people": ["Ana"], "reach": true}),
+    );
+    assert_eq!(
+        (&made["shared"], &made["waiting"]),
+        (&json!(true), &json!(false)),
+        "{made}"
+    );
+    let g = made["group"].as_str().unwrap().to_owned();
+    let r = reach_in(&bo, &g);
+    assert_eq!(
+        (&r["shared"], &r["ask"]),
+        (&json!(true), &json!(false)),
+        "{r}"
+    );
+    // no answer: a no, written as his, and nothing left to ask
+    let quiet = ask(
+        &bo,
+        json!({"cmd": "group-create", "name": "Band", "people": ["Ana"]}),
+    );
+    assert_eq!(quiet["shared"], false, "{quiet}");
+    let h = quiet["group"].as_str().unwrap().to_owned();
+    let r = reach_in(&bo, &h);
+    assert_eq!(
+        (&r["said_no"], &r["ask"]),
+        (&json!(true), &json!(false)),
+        "{r}"
+    );
+    // his own setting for introductions asked of him there
+    let unasked = |d: &Dev, g: &str| {
+        let all = ask(d, json!({"cmd": "groups"}));
+        let found = all["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["group"] == g)
+            .cloned();
+        found.unwrap()["introduce_unasked"].clone()
+    };
+    assert_eq!(unasked(&bo, &g), true);
+    ask(
+        &bo,
+        json!({"cmd": "group-set", "group": g, "introduce_unasked": false}),
+    );
+    assert_eq!(unasked(&bo, &g), false);
+}
+
+/// `group-rejoin` answers as `group-create` does (`interface.md`, D273):
+/// where the person has a host, fields 5 and 6 say whether their hosts are
+/// named in the group they came back to, and whether a yes waits, as the
+/// group stands; field 7 its suite. A yes given before leaving stands, and
+/// the host is named again (D280); a no stays a no.
+#[test]
+fn a_rejoin_says_about_the_hosts_as_a_create_does() {
+    let root = tempfile::tempdir().unwrap();
+    let ana = person(root.path(), "ana");
+    let bo = person(root.path(), "bo");
+    let at = format!("127.0.0.1:{}", bo.port);
+    bo.cli(&["host", "--address", &at]);
+    meet(&ana, &bo, "Ana");
+    let made = ask(
+        &bo,
+        json!({"cmd": "group-create", "name": "Choir", "people": ["Ana"], "reach": true}),
+    );
+    let g = made["group"].as_str().unwrap().to_owned();
+    wait("the offer arrives", 30, || !offers(&ana).is_empty());
+    ask(&ana, json!({"cmd": "group-join", "group": g}));
+    ask(
+        &bo,
+        json!({"cmd": "group-leave", "group": g, "admins": ["Ana"]}),
+    );
+    let back = ask(&bo, json!({"cmd": "group-rejoin", "group": g}));
+    assert_eq!(back["group"], g.as_str(), "{back}");
+    assert_eq!(back["suite"], made["suite"], "{back}");
+    let r = reach_in(&bo, &g);
+    assert_eq!(
+        (&back["shared"], &back["waiting"]),
+        (&r["shared"], &r["waiting"]),
+        "{back} {r}"
+    );
+    assert_eq!(back["shared"], true, "{back}");
+    // Bo says no, leaves, and comes back: still no
+    let no = ask(
+        &bo,
+        json!({"cmd": "group-reach", "group": g, "share": false}),
+    );
+    assert_eq!(no["shared"], false, "{no}");
+    ask(&bo, json!({"cmd": "group-leave", "group": g}));
+    let back = ask(&bo, json!({"cmd": "group-rejoin", "group": g}));
+    assert_eq!(back["shared"], false, "{back}");
+    assert_eq!(reach_in(&bo, &g)["shared"], false);
+}
+
 /// `hosts.md`, "What software does on its own": a host that serves the
 /// person no longer is taken out of the lists that name it.
 #[test]
@@ -756,7 +987,7 @@ fn a_host_that_stops_serving_is_taken_out_of_the_list() {
     wait("the offer arrives", 30, || {
         offers(&bo).iter().any(|o| o["name"] == "Choir")
     });
-    let joined = ask(&bo, json!({"cmd": "group-join", "group": g}));
+    let joined = ask(&bo, json!({"cmd": "group-join", "group": g, "reach": true}));
     assert_eq!(
         (&joined["shared"], &joined["waiting"]),
         (&json!(true), &json!(false)),
@@ -809,7 +1040,7 @@ fn a_removed_host_leaves_the_lists_that_name_it() {
     wait("the offer arrives", 30, || {
         offers(&bo).iter().any(|o| o["name"] == "Choir")
     });
-    let joined = ask(&bo, json!({"cmd": "group-join", "group": g}));
+    let joined = ask(&bo, json!({"cmd": "group-join", "group": g, "reach": true}));
     assert_eq!(joined["shared"], true, "{joined}");
     let shared_at = |d: &Dev| {
         ask(d, json!({"cmd": "groups"}))["groups"]
@@ -975,7 +1206,7 @@ fn a_token_ends_when_its_space_no_longer_names_the_host() {
     });
     std::thread::sleep(std::time::Duration::from_secs(2));
     let without = active_tokens(&bo);
-    ask(&bo, json!({"cmd": "group-join", "group": g}));
+    ask(&bo, json!({"cmd": "group-join", "group": g, "reach": true}));
     wait("bo's host is named", 10, || {
         groups(&bo).iter().any(|x| x["name"] == "Choir") && reach_in(&bo, &g)["shared"] == true
     });
@@ -1252,7 +1483,9 @@ fn an_owner_leaves_only_with_someone_in_charge_and_can_come_back() {
     assert_eq!(no["ok"], false, "{no}");
     let why = no["error"].as_str().unwrap();
     assert!(why.contains("Who looks after Test Group?"), "{why}");
-    assert!(why.contains("--admin"), "{why}");
+    // The apps show it as it is: no command; the command line adds its own.
+    assert!(why.contains("to be its admins as you leave"), "{why}");
+    assert!(!why.contains("--admin"), "{why}");
     let out = ana.try_cli(&["group", "leave", "Test Group"]);
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("--admin"));
@@ -1267,8 +1500,16 @@ fn an_owner_leaves_only_with_someone_in_charge_and_can_come_back() {
         why.contains("Your devices have been passing messages between")
             && why.contains("neither has named a host in Test Group")
             && why.contains("They may not reach each other once you leave")
-            && why.contains("--anyway"),
+            && why.contains("Introduce them to each other first, or leave anyway.")
+            && !why.contains("--anyway"),
         "{why}"
+    );
+    let out = ana.try_cli(&["group", "leave", "Test Group", "--admin", "Kids"]);
+    assert!(!out.status.success());
+    let printed = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        printed.contains("or leave anyway (`--anyway`)"),
+        "{printed}"
     );
     assert_eq!(member(&kids, "Ana")["left"], false, "nothing was written");
     let out = ana.cli(&[
@@ -1309,7 +1550,7 @@ fn an_owner_leaves_only_with_someone_in_charge_and_can_come_back() {
     let back = listed["rejoin"].as_array().cloned().unwrap_or_default();
     assert!(back.iter().any(|r| r["group"] == g.as_str()), "{listed}");
     let out = ana.cli(&["groups"]);
-    assert!(out.contains("cardinal group rejoin"), "{out}");
+    assert!(out.contains("cardinal2 group rejoin"), "{out}");
     let out = ana.cli(&["group", "rejoin", "Test Group"]);
     assert!(out.contains("You are back in Test Group"), "{out}");
     for d in [&kids, &claude] {
@@ -1409,4 +1650,408 @@ fn a_group_is_rejoined_by_its_id_as_bytes() {
     ask(&bo, json!({"cmd": "group-leave", "group": g}));
     let back = ask(&bo, json!({"cmd": "group-rejoin", "group": bytes}));
     assert_eq!(back["group"], g.as_str(), "{back}");
+}
+
+/// D162 (`spaces.md#holding-a-space`): joining always writes an entry. With
+/// no host to name, it is one with no ops, which changes nothing in the
+/// state: the others then see the person has joined, before they write
+/// anything there, and nothing of the group's changes by it.
+#[test]
+fn joining_with_no_host_writes_an_entry_the_others_see() {
+    let root = tempfile::tempdir().unwrap();
+    let ana = person(root.path(), "ana");
+    let bo = person(root.path(), "bo");
+    meet(&ana, &bo, "Bo");
+    let made = ask(
+        &ana,
+        json!({"cmd": "group-create", "name": "Family", "people": ["Bo"]}),
+    );
+    let g = made["group"].as_str().unwrap().to_owned();
+    let bo_joined = || {
+        let m = ask(&ana, json!({"cmd": "group-members", "group": g}));
+        let all = m["members"].as_array().cloned().unwrap_or_default();
+        all.iter()
+            .any(|x| x["name"] == "Bo" && x["reach"].is_string())
+    };
+    wait("the offer arrives", 30, || !offers(&bo).is_empty());
+    assert!(!bo_joined(), "only offered yet");
+    ask(&bo, json!({"cmd": "group-join", "group": g}));
+    wait("ana sees bo joined", 30, bo_joined);
+    assert!(said(&ana, &g).is_empty(), "{:?}", said(&ana, &g));
+}
+
+/// The events a window opened now hears within `secs`: those kept while no
+/// window watched first.
+fn window_events(d: &Dev, secs: u64) -> Vec<Value> {
+    let mut w = d.connect();
+    w.set_read_timeout(Some(std::time::Duration::from_secs(1)))
+        .unwrap();
+    let r = w.ask(&json!({"cmd": "watch", "window": true})).unwrap();
+    assert_eq!(r["ok"], true, "{r}");
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    let mut out = Vec::new();
+    while std::time::Instant::now() < until {
+        match w.event() {
+            Ok(Some(e)) => out.push(e),
+            Ok(None) => break,
+            Err(_) => {}
+        }
+    }
+    out
+}
+
+fn space_invitations(d: &Dev) -> Vec<Value> {
+    ask(d, json!({"cmd": "space-invitations"}))["invitations"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// D324: two who share a group and are not each other's contacts become
+/// contacts with one tap each. Ana makes a group of Bo and Cy, who know
+/// her but not each other. Bo writes an invitation there for Cy: sealed to
+/// Cy, so Ana, in the same group, can neither read nor use it. Cy is told
+/// of it once; a second from Bo takes the first's place and tells him
+/// nothing. He says no, which tells Bo nothing and leaves it listed; then
+/// takes it up from the list, and the two are contacts, met through the
+/// group, the invitation gone from the group.
+#[test]
+fn members_who_are_not_contacts_become_contacts_from_their_group() {
+    let root = tempfile::tempdir().unwrap();
+    let ana = person(root.path(), "ana");
+    let bo = person(root.path(), "bo");
+    let cy = person(root.path(), "cy");
+    meet(&ana, &bo, "Bo");
+    meet(&ana, &cy, "Cy");
+    let made = ask(
+        &ana,
+        json!({"cmd": "group-create", "name": "Club", "people": ["Bo", "Cy"]}),
+    );
+    let g = made["group"].as_str().unwrap().to_owned();
+    for d in [&bo, &cy] {
+        wait("the offer arrives", 30, || {
+            offers(d).iter().any(|o| o["name"] == "Club")
+        });
+        ask(d, json!({"cmd": "group-join", "group": g}));
+    }
+    // Bo's device knows Cy, by the name Ana gave him there, once it holds
+    // his log
+    wait("bo can invite cy", 60, || {
+        reply(
+            &bo,
+            &json!({"cmd": "space-invite", "space": g, "who": "Cy"}),
+        )["ok"]
+            == true
+    });
+    let mine = space_invitations(&bo);
+    assert_eq!(mine.len(), 1, "{mine:?}");
+    assert_eq!(
+        (&mine[0]["mine"], &mine[0]["name"], &mine[0]["space_name"]),
+        (&json!(true), &json!("Cy"), &json!("Club")),
+        "{mine:?}"
+    );
+    let first = mine[0]["id"].as_str().unwrap().to_owned();
+
+    // Cy finds it, and is told once
+    wait("cy finds it, and is told", 60, || {
+        space_invitations(&cy)
+            .first()
+            .is_some_and(|i| i["told"].as_u64().is_some())
+    });
+    let his = space_invitations(&cy);
+    assert_eq!(
+        (&his[0]["mine"], &his[0]["name"], &his[0]["id"]),
+        (&json!(false), &json!("Bo"), &json!(first)),
+        "{his:?}"
+    );
+    assert!(his[0]["told"].as_u64().is_some(), "{his:?}");
+    let told = window_events(&cy, 3);
+    let invited: Vec<&Value> = told.iter().filter(|e| e["event"] == "invited").collect();
+    assert_eq!(invited.len(), 1, "{told:?}");
+    assert_eq!(
+        (&invited[0]["name"], &invited[0]["space_name"]),
+        (&json!("Bo"), &json!("Club")),
+        "{told:?}"
+    );
+
+    // Ana, in the same group, can neither read it nor use it
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    assert!(space_invitations(&ana).is_empty());
+    let no = reply(
+        &ana,
+        &json!({"cmd": "space-invitation-accept", "id": first}),
+    );
+    assert_eq!(no["ok"], false, "{no}");
+
+    // a second from Bo takes the first's place, and tells Cy nothing
+    let second = ask(&bo, json!({"cmd": "space-invite", "space": g, "who": "Cy"}))["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(second, first);
+    let mine = space_invitations(&bo);
+    assert_eq!(mine.len(), 1, "the older one is withdrawn: {mine:?}");
+    assert_eq!(mine[0]["id"], second.as_str());
+    wait("cy has the newer one", 60, || {
+        space_invitations(&cy)
+            .iter()
+            .any(|i| i["id"] == second.as_str())
+    });
+    assert_eq!(space_invitations(&cy).len(), 1);
+    let told = window_events(&cy, 3);
+    assert!(
+        !told.iter().any(|e| e["event"] == "invited"),
+        "told twice: {told:?}"
+    );
+
+    // he says no: it stays listed, declined, and Bo sees nothing of it
+    ask(
+        &cy,
+        json!({"cmd": "space-invitation-decline", "id": second}),
+    );
+    let his = space_invitations(&cy);
+    assert_eq!(his.len(), 1, "{his:?}");
+    assert_eq!(his[0]["declined"], true, "{his:?}");
+    let mine = space_invitations(&bo);
+    assert_eq!(mine.len(), 1, "{mine:?}");
+    assert!(mine[0]["declined"].is_null(), "{mine:?}");
+
+    // and takes it up from the list after all: one tap
+    let r = ask(
+        &cy,
+        json!({"cmd": "space-invitation-accept", "id": second, "name": "Bo"}),
+    );
+    assert_eq!(r["name"], "Bo", "{r}");
+    wait("bo lists cy", 60, || {
+        ask(&bo, json!({"cmd": "contacts"}))["contacts"]
+            .as_array()
+            .is_some_and(|all| all.len() == 2)
+    });
+    assert!(cy.cli(&["contacts"]).contains("Bo"));
+    // met through the group, on both sides
+    let met = ask(&cy, json!({"cmd": "names", "who": "Bo"}))["met"].clone();
+    assert_eq!(
+        (&met["how"], &met["group"]),
+        (&json!("their invitation"), &json!("Club")),
+        "{met}"
+    );
+    let cy_id = cy.status()["identity"].as_str().unwrap().to_owned();
+    let met = ask(&bo, json!({"cmd": "names", "who": &cy_id[..16]}))["met"].clone();
+    assert_eq!(
+        (&met["how"], &met["group"]),
+        (&json!("your invitation"), &json!("Club")),
+        "{met}"
+    );
+    // used, it is gone from both lists, and from the group
+    wait("the invitation is gone", 60, || {
+        space_invitations(&bo).is_empty() && space_invitations(&cy).is_empty()
+    });
+}
+
+/// A group's messages here, one the owner took down as `(who: removed)`.
+fn shown(d: &Dev, group: &str) -> Vec<String> {
+    let r = reply(d, &json!({"cmd": "messages", "group": group}));
+    let all = r["messages"].as_array().cloned().unwrap_or_default();
+    all.iter()
+        .map(|m| {
+            let from = m["from"].as_str().unwrap_or("You");
+            if m["taken_down"] == true {
+                assert_eq!(m["text"], "", "{m}");
+                assert_eq!(m["attachments"], json!([]), "{m}");
+                assert_eq!(m["reactions"], json!([]), "{m}");
+                return format!("({from}: removed)");
+            }
+            format!("{from}: {}", m["text"].as_str().unwrap_or(""))
+        })
+        .collect()
+}
+
+/// The names in the group's folder here.
+fn in_folder(d: &Dev, group: &str) -> Vec<String> {
+    let r = reply(
+        d,
+        &json!({"cmd": "files", "path": format!("Groups/{group}")}),
+    );
+    if r["ok"] != true {
+        return vec!["(not here)".into()];
+    }
+    let all = r["files"].as_array().cloned().unwrap_or_default();
+    let names = all.iter().map(|e| e["name"].as_str().unwrap_or(""));
+    names.map(str::to_owned).collect()
+}
+
+/// D335 (`state.md#what-the-owner-takes-down`): Bo posts a picture of Cy,
+/// and Ana, whose group it is, removes it. Everyone sees that she did, and
+/// not the message, its picture or the copy in the group's folder. Bo, who
+/// had not heard of it, edits it and tries to put it back: it stays away,
+/// for one added later and in the groups that replace this one too. Only
+/// Ana puts it back.
+#[test]
+fn the_owner_removes_a_message_for_everyone() {
+    let root = tempfile::tempdir().unwrap();
+    let mut ana = person(root.path(), "ana");
+    let mut bo = person(root.path(), "bo");
+    let cy = person(root.path(), "cy");
+    meet(&ana, &bo, "Bo");
+    meet(&ana, &cy, "Cy");
+    let made = ask(
+        &ana,
+        json!({"cmd": "group-create", "name": "Family", "people": ["Bo", "Cy"]}),
+    );
+    let g = made["group"].as_str().unwrap().to_owned();
+    for d in [&bo, &cy] {
+        wait("the offer arrives", 30, || {
+            offers(d).iter().any(|o| o["name"] == "Family")
+        });
+        ask(d, json!({"cmd": "group-join", "group": g}));
+    }
+    ask(&cy, json!({"cmd": "say", "group": g, "text": "hello"}));
+    wait("bo reads cy", 30, || {
+        shown(&bo, &g).contains(&"Cy: hello".to_owned())
+    });
+    let photo = root.path().join("cy.jpg");
+    std::fs::write(&photo, vec![7u8; 200_000]).unwrap();
+    ask(
+        &bo,
+        json!({"cmd": "say", "group": g, "text": "look at Cy", "attach": [photo]}),
+    );
+    for d in [&ana, &cy] {
+        wait("bo's picture arrives", 30, || {
+            shown(d, &g).contains(&"Bo: look at Cy".to_owned())
+                && in_folder(d, "Family") == ["cy.jpg"]
+        });
+    }
+    let all = ask(&ana, json!({"cmd": "messages", "group": g}));
+    let all = all["messages"].as_array().unwrap().clone();
+    let id = |text: &str| {
+        let m = all.iter().find(|m| m["text"] == text).unwrap();
+        m["id"].as_str().unwrap().to_owned()
+    };
+    let (picture, hello) = (id("look at Cy"), id("hello"));
+    ask(
+        &cy,
+        json!({"cmd": "react", "group": g, "id": picture, "text": "!"}),
+    );
+    wait("ana sees cy's reaction", 30, || {
+        let r = ask(&ana, json!({"cmd": "messages", "group": g}));
+        let all = r["messages"].as_array().unwrap().clone();
+        all.iter().any(|m| m["reactions"][0]["text"] == "!")
+    });
+    let delete = |d: &Dev, group: &str, id: &str, back: bool| {
+        let mut req = json!({"cmd": "delete-message", "group": group, "id": id});
+        if back {
+            req["back"] = json!(true);
+        }
+        reply(d, &req)
+    };
+    let refused = |r: Value, why: &str| {
+        assert_eq!(r["ok"], false, "{r}");
+        assert!(r["error"].as_str().unwrap().contains(why), "{r}");
+    };
+    // Nobody but the owner removes what someone else wrote, and there is
+    // nothing to put back yet.
+    refused(delete(&cy, &g, &picture, false), "only what you wrote");
+    refused(delete(&cy, &g, &picture, true), "only by them");
+    refused(delete(&ana, &g, &picture, true), "not removed");
+    refused(
+        reply(
+            &ana,
+            &json!({"cmd": "delete-message", "who": "Bo", "id": picture, "back": true}),
+        ),
+        "only what the owner of a group",
+    );
+
+    // Bo is away as Ana removes it, and hears nothing of it.
+    bo.stop();
+    assert_eq!(delete(&ana, &g, &picture, false)["ok"], true);
+    refused(delete(&ana, &g, &picture, false), "already");
+    for d in [&ana, &cy] {
+        wait("it is gone for those there", 30, || {
+            shown(d, &g).last().unwrap() == "(Bo: removed)" && in_folder(d, "Family").is_empty()
+        });
+    }
+    let printed = cy.cli(&["group", "messages", "Family"]);
+    assert!(
+        printed.contains("Ana removed a message from Bo"),
+        "{printed}"
+    );
+    assert!(!printed.contains("look at Cy"), "{printed}");
+    // it is not what the group is listed by
+    assert_eq!(listed(&cy, "Family").unwrap()["last"]["text"], "hello");
+    // and nothing is done with it any more
+    for req in [
+        json!({"cmd": "react", "group": g, "id": picture, "text": "+"}),
+        json!({"cmd": "say", "group": g, "text": "why", "reply_to": picture}),
+        json!({"cmd": "save-attachment", "group": g, "id": picture, "index": 0,
+               "to": root.path().join("no.jpg")}),
+    ] {
+        refused(reply(&cy, &req), "owner removed that message");
+    }
+    ana.stop();
+    bo.start_with(&["--no-mount"]);
+    assert_eq!(shown(&bo, &g).last().unwrap(), "You: look at Cy");
+    ask(
+        &bo,
+        json!({"cmd": "edit-message", "group": g, "id": picture, "text": "look at Cy!"}),
+    );
+    ana.start_with(&["--no-mount"]);
+    for (d, who) in [(&ana, "Bo"), (&bo, "You"), (&cy, "Bo")] {
+        wait("bo's edit does not bring it back", 60, || {
+            shown(d, &g).last().unwrap() == &format!("({who}: removed)")
+        });
+    }
+    refused(delete(&bo, &g, &picture, true), "only by them");
+    refused(
+        reply(
+            &bo,
+            &json!({"cmd": "edit-message", "group": g, "id": picture, "text": "again"}),
+        ),
+        "owner removed that message",
+    );
+    // Ana's own message, and Cy's to remove
+    refused(delete(&bo, &g, &hello, false), "only what you wrote");
+
+    // The group that takes its place without Cy has it removed, for Dan,
+    // who came after, too.
+    let out = ask(
+        &ana,
+        json!({"cmd": "group-remove", "group": g, "who": "Cy"}),
+    );
+    let g2 = out["group"].as_str().unwrap().to_owned();
+    let dan = person(root.path(), "dan");
+    meet(&ana, &dan, "Dan");
+    ask(
+        &ana,
+        json!({"cmd": "group-add", "group": g2, "people": ["Dan"]}),
+    );
+    wait("dan is offered it", 30, || {
+        offers(&dan).iter().any(|o| o["name"] == "Family")
+    });
+    ask(&dan, json!({"cmd": "group-join", "group": g2}));
+    wait("bo follows", 60, || {
+        listed(&bo, "Family").is_some_and(|x| x["group"] == g2.as_str())
+    });
+    wait(
+        "dan sees that something was removed, and not what",
+        60,
+        || shown(&dan, &g2) == ["Cy: hello", "(Bo: removed)"],
+    );
+    assert!(in_folder(&dan, "Family").is_empty());
+    assert_eq!(shown(&bo, &g2), ["Cy: hello", "(You: removed)"]);
+
+    // Ana puts it back, as Bo had left it, with its picture.
+    assert_eq!(delete(&ana, &g2, &picture, true)["ok"], true);
+    for d in [&ana, &dan] {
+        wait("it is back", 30, || {
+            shown(d, &g2) == ["Cy: hello", "Bo: look at Cy!"]
+                && in_folder(d, "Family") == ["cy.jpg"]
+        });
+    }
+    let kept = root.path().join("kept.jpg");
+    wait("dan gets the picture", 30, || {
+        let req =
+            json!({"cmd": "save-attachment", "group": g2, "id": picture, "index": 0, "to": kept});
+        reply(&dan, &req)["ok"] == true
+    });
+    assert_eq!(std::fs::read(&kept).unwrap(), vec![7u8; 200_000]);
 }

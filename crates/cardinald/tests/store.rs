@@ -9,16 +9,19 @@ use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{json, Value};
 
-const BIN: &str = env!("CARGO_BIN_EXE_cardinald");
+const BIN: &str = env!("CARGO_BIN_EXE_cardinald2");
 
 fn cmd(home: &Path) -> Command {
     let mut c = Command::new(BIN);
-    c.env("CARDINAL_HOME", home)
-        .env("CARDINAL_SOCKET", home.join("control.sock"))
+    c.env("CARDINAL2_HOME", home)
+        .env("CARDINAL2_SOCKET", home.join("control.sock"))
         .env("HOME", home)
         // No looking for releases on the internet: it asks through
         // loopback, where nothing answers.
-        .env("ALL_PROXY", "http://127.0.0.1:9");
+        .env("ALL_PROXY", "http://127.0.0.1:9")
+        // Secrets as owner-only files: no test asks the desktop keyring of
+        // the machine it runs on (D147).
+        .env("CARDINAL2_SECRETS", "files");
     c
 }
 
@@ -46,7 +49,7 @@ fn put(home: &Path, rel: &str, bytes: &[u8]) {
 fn full(home: &Path) {
     put(home, "device.key", b"key");
     put(home, "identity.log", b"log");
-    put(home, "format", b"2\n");
+    put(home, "format", b"3\n");
     put(home, "spaces/aa/entries.log", b"entries");
     put(home, "spaces/bb/entries.log", b"entries");
     put(home, "blobs/objects/ab/cd/abcd", &[0; 10]);
@@ -117,6 +120,8 @@ fn it_says_which_store_is_there_and_changes_nothing() {
     for (marker, by) in [
         (None, "earlier"),
         (Some("1\n"), "earlier"),
+        // 0.1.14 to 0.1.31, before the fresh start (D116)
+        (Some("2\n"), "earlier"),
         (Some("7\n"), "later"),
         (Some("two\n"), "another"),
     ] {
@@ -182,7 +187,9 @@ fn it_never_clears_a_store_that_works() {
     assert_eq!(v["ok"], false, "{v}");
     let why = v["error"].as_str().unwrap();
     assert!(why.contains("Nothing was changed"), "{why}");
-    assert!(why.contains("`cardinal clear`"), "{why}");
+    // a window shows it as it is: no command
+    assert!(why.contains("clear this device's Cardinal data"), "{why}");
+    assert!(!why.contains("`cardinal2"), "{why}");
     assert_eq!(everything(home), before, "something was changed");
     let (_, v) = asked(home, "--store");
     assert_eq!(v["store"], "current", "{v}");
@@ -226,8 +233,8 @@ fn it_clears_nothing_while_the_service_runs() {
     };
     let before = kept(home);
     let other = cmd(home)
-        .env("CARDINAL_HOME", &named)
-        .env("CARDINAL_SOCKET", &elsewhere)
+        .env("CARDINAL2_HOME", &named)
+        .env("CARDINAL2_SOCKET", &elsewhere)
         .arg("--clear")
         .output()
         .unwrap();

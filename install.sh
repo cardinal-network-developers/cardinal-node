@@ -1,29 +1,34 @@
 #!/bin/sh
-# Install Cardinal for the current user (no root needed).
+# Install the service of Cardinal Contact (`cardinal2`) for the current
+# user (no root needed).
 #
-#   curl -fsSL https://github.com/cardinal-network-developers/cardinal-node/releases/latest/download/install.sh | sh
-#   curl -fsSL https://example.org/cardinal/install.sh | sh -s -- https://example.org/cardinal/releases
+#   curl -fsSL https://www.stonecottageweb.com/cardinal/downloads/cardinal2/latest/install.sh | sh
+#   curl -fsSL <a release source>/install.sh | sh -s -- <a release source>
 #   sh install.sh /path/to/release/directory
-#   CARDINAL_RELEASES=https://example.org/cardinal/releases sh install.sh
+#   CARDINAL2_RELEASES=<a release source> sh install.sh
+#
+# The release source is
+# https://www.stonecottageweb.com/cardinal/downloads/cardinal2/latest unless
+# one is given, as the first argument or in CARDINAL2_RELEASES.
 #
 # Downloads the binary for this machine named in the release's `manifest`,
 # checks its size and hash against the manifest (BLAKE3 with b3sum, else
-# SHA-256), and runs `cardinal install`, which puts it in ~/.local/bin and
+# SHA-256), and runs `cardinal2 install`, which puts it in ~/.local/bin and
 # starts the systemd user service. Extra arguments after the source are
-# passed to `cardinal install` (e.g. --force).
+# passed to `cardinal2 install` (e.g. --force).
 #
 # What this script does NOT do: verify the release signature. POSIX sh has
-# no Ed25519, so the hash check here only catches corrupted or truncated
+# neither of the signatures' algorithms, so the hash check here only catches corrupted or truncated
 # downloads. You are trusting this script and the host you fetched it from
-# (over HTTPS). From then on, every `cardinal update` verifies the signed
-# manifest against the release key compiled into the binary. The script
-# prints that key's fingerprint at the end: compare it with the one the
-# project publishes.
+# (over HTTPS). From then on, every `cardinal2 update` verifies the signed
+# manifest against the release key compiled into the binary, and against the
+# second one where it carries two. The script prints their fingerprints at
+# the end: compare them with those the project publishes.
 set -eu
 
 die() { echo "install.sh: $*" >&2; exit 1; }
 
-base="${1:-${CARDINAL_RELEASES:-https://github.com/cardinal-network-developers/cardinal-node/releases/latest/download}}"
+base="${1:-${CARDINAL2_RELEASES:-https://www.stonecottageweb.com/cardinal/downloads/cardinal2/latest}}"
 [ $# -gt 0 ] && shift
 base="${base%/}"
 
@@ -37,7 +42,7 @@ esac
 # sync); else the static musl build, which runs anywhere.
 targets="$arch-unknown-linux-gnu $arch-unknown-linux-musl"
 
-tmp="$(mktemp -d "${TMPDIR:-/tmp}/cardinal-install.XXXXXX")"
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/cardinal2-install.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT INT TERM
 
 fetch() { # fetch NAME DEST
@@ -88,23 +93,23 @@ get() {
     size="$(value "artifact.$1" size)"
     b3="$(value "artifact.$1" blake3)"
     sha="$(value "artifact.$1" sha256)"
-    echo "Downloading cardinal $version ($1)..."
-    fetch "$file" "$tmp/cardinal"
-    actual_size="$(wc -c <"$tmp/cardinal" | tr -d ' ')"
+    echo "Downloading cardinal2 $version ($1)..."
+    fetch "$file" "$tmp/cardinal2"
+    actual_size="$(wc -c <"$tmp/cardinal2" | tr -d ' ')"
     [ "$actual_size" = "$size" ] || die "size mismatch: got $actual_size bytes, manifest says $size"
     if command -v b3sum >/dev/null 2>&1 && [ -n "$b3" ]; then
-        got="$(b3sum --no-names "$tmp/cardinal")"; want="$b3"; algo=BLAKE3
+        got="$(b3sum --no-names "$tmp/cardinal2")"; want="$b3"; algo=BLAKE3
     elif [ -n "$sha" ] && command -v sha256sum >/dev/null 2>&1; then
-        got="$(sha256sum "$tmp/cardinal" | cut -d' ' -f1)"; want="$sha"; algo=SHA-256
+        got="$(sha256sum "$tmp/cardinal2" | cut -d' ' -f1)"; want="$sha"; algo=SHA-256
     elif [ -n "$sha" ] && command -v shasum >/dev/null 2>&1; then
-        got="$(shasum -a 256 "$tmp/cardinal" | cut -d' ' -f1)"; want="$sha"; algo=SHA-256
+        got="$(shasum -a 256 "$tmp/cardinal2" | cut -d' ' -f1)"; want="$sha"; algo=SHA-256
     else
         die "need b3sum, sha256sum, or shasum to check the download"
     fi
     [ "$got" = "$want" ] || die "$algo mismatch for $file; refusing to install it"
     echo "$algo hash matches the manifest."
-    chmod 755 "$tmp/cardinal"
-    if ! "$tmp/cardinal" version >/dev/null 2>&1; then
+    chmod 755 "$tmp/cardinal2"
+    if ! "$tmp/cardinal2" version >/dev/null 2>&1; then
         echo "That build does not run on this system."
         return 1
     fi
@@ -115,9 +120,9 @@ for t in $targets; do
     if get "$t"; then ok=1; break; fi
 done
 [ -n "$ok" ] || die "release $version has no build for $arch Linux that runs on this system"
-"$tmp/cardinal" version
-"$tmp/cardinal" install "$@"
+"$tmp/cardinal2" version
+"$tmp/cardinal2" install "$@"
 
 echo
 echo "Release key fingerprint (compare with the one the project publishes):"
-"$tmp/cardinal" version | sed -n 's/^release key: */  /p'
+"$tmp/cardinal2" version | sed -n -e 's/^release key: */  /p' -e 's/^release key 2: */  second: /p'

@@ -206,7 +206,7 @@ pub struct SecretEntry {
     /// The bytes mixed in at handshake step 5.
     pub secret: Zeroizing<Vec<u8>>,
     /// Remaining uses; `None` for unlimited. A use is counted when a
-    /// session's counter is confirmed.
+    /// session's first data packet authenticates.
     pub uses: Option<u32>,
     /// The initiator's full link key, if known (pairing), so the response
     /// encapsulates to it. If set, only this key may use the secret.
@@ -246,6 +246,17 @@ pub enum EndpointEvent {
         /// Why.
         reason: CloseReason,
     },
+    /// The peer reset a stream this device opened, saying it does not know
+    /// its service (reason 1) or its message (reason 2): its person is
+    /// told what this device knows (`link.md#streams`, D158).
+    NotKnown {
+        /// Peer static key.
+        peer_static: [u8; 32],
+        /// The stream's service.
+        service: crate::frame::Service,
+        /// 1 or 2.
+        reason: u64,
+    },
 }
 
 struct Attempt {
@@ -266,7 +277,8 @@ struct State {
     pending: HashMap<u32, PendingEntry>,
     secrets: BTreeMap<u64, SecretEntry>,
     next_secret_id: u64,
-    confirmed: HashMap<[u8; 32], u64>,
+    /// The last counter taken from each static key (`link.md#handshake`).
+    taken: HashMap<[u8; 32], u64>,
     last_counter: u64,
 }
 
@@ -538,19 +550,27 @@ impl Endpoint {
         lock(&self.inner.state).secrets.remove(&id);
     }
 
-    /// The confirmed counter for a static key (see `link.md#handshake`).
-    /// A daemon persists these with [`set_confirmed_counter`](Endpoint::set_confirmed_counter).
-    pub fn confirmed_counter(&self, static_x25519: &[u8; 32]) -> Option<u64> {
-        lock(&self.inner.state)
-            .confirmed
-            .get(static_x25519)
-            .copied()
+    /// The last counter taken from a static key (`link.md#handshake`): an
+    /// initiation with one no greater is dropped. A daemon keeps these and
+    /// restores them with [`set_taken_counter`](Endpoint::set_taken_counter).
+    pub fn taken_counter(&self, static_x25519: &[u8; 32]) -> Option<u64> {
+        lock(&self.inner.state).taken.get(static_x25519).copied()
     }
 
-    /// Restores a confirmed counter.
-    pub fn set_confirmed_counter(&self, static_x25519: [u8; 32], counter: u64) {
+    /// The last counter taken from every static key the directory knows, to
+    /// be kept: without them a recorded initiation would be answered once
+    /// more after a restart.
+    pub fn taken_counters(&self) -> Vec<([u8; 32], u64)> {
+        let taken = lock(&self.inner.state).taken.clone();
+        let dir = &self.inner.config.directory;
+        let known = |k: &[u8; 32]| dir.link_key(k).is_some();
+        taken.into_iter().filter(|(k, _)| known(k)).collect()
+    }
+
+    /// Restores the last counter taken from a static key.
+    pub fn set_taken_counter(&self, static_x25519: [u8; 32], counter: u64) {
         let mut s = lock(&self.inner.state);
-        let e = s.confirmed.entry(static_x25519).or_insert(0);
+        let e = s.taken.entry(static_x25519).or_insert(0);
         *e = (*e).max(counter);
     }
 
@@ -667,6 +687,31 @@ impl Endpoint {
         self.handshake_on(path, target, deadline, true).await
     }
 
+    /// Adds a path to an established session (`link.md#paths-and-roaming`):
+    /// over UDP to `addr`, or, with `through`, through a host's relay
+    /// channel. The path is validated and kept beside the session's others,
+    /// and traffic goes on whichever has the lowest round trip. A path over
+    /// a carrier that delivers reliably when the session's does not (TCP
+    /// beside UDP), or the other way, is not taken: returns false.
+    pub fn add_path(
+        &self,
+        session: &Session,
+        addr: SocketAddr,
+        through: Option<(&Session, u32)>,
+    ) -> Result<bool, LinkError> {
+        let path = match through {
+            Some((host, channel)) => Path::Relayed {
+                via: Box::new(host.path()),
+                channel,
+            },
+            None => Path::Udp {
+                socket: self.inner.udp.clone().ok_or(LinkError::NoCarrier)?,
+                addr,
+            },
+        };
+        Ok(session.probe_path(path))
+    }
+
     /// Starts carrying packets on a stream another carrier opened, an
     /// L2CAP channel (`carriers/ble.md`), each prefixed by its length as
     /// over TCP. A peer may open a session over it, as over any carrier,
@@ -726,12 +771,14 @@ impl Endpoint {
             };
             indexes.push(index);
             let _ = path.send(bytes::Bytes::copy_from_slice(&pkt[..])).await;
-            let retry = tokio::time::Instant::now() + ep.config.handshake_retry;
-            let retry = if path.is_reliable() {
-                deadline
-            } else {
-                retry.min(deadline)
+            // Nothing is lost on a reliable path, but an initiation that
+            // comes after a later one of this device's, by another path, is
+            // dropped for its counter (`link.md#handshake`).
+            let wait = match path.is_reliable() {
+                true => ep.config.handshake_retry * 4,
+                false => ep.config.handshake_retry,
             };
+            let retry = (tokio::time::Instant::now() + wait).min(deadline);
             tokio::select! {
                 r = &mut rx => break r.map_err(|_| LinkError::Timeout),
                 _ = attempt.resend.notified() => continue,
@@ -963,10 +1010,7 @@ impl EndpointInner {
     }
 
     fn on_initiation(&self, pkt: &mut [u8], path: &Path) {
-        if pkt.len() != INITIATION_LEN
-            || !packet::check_mac1(pkt, init::MAC1, &self.mac1_key)
-            || !packet::mac2_is_zero(pkt, init::MAC1)
-        {
+        if pkt.len() != INITIATION_LEN || !packet::check_mac1(pkt, init::MAC1, &self.mac1_key) {
             return; // Silence.
         }
         let now = Instant::now();
@@ -982,7 +1026,7 @@ impl EndpointInner {
         let Ok(recv) = handshake::receive_initiation(
             &self.config.link_key,
             pkt,
-            |k| allow_restore || dir.link_key(k).is_some(),
+            |k| allow_restore || dir.link_key(k).is_some() || dir.removed_link_key(k).is_some(),
             &secret_bytes,
             allow_restore,
         ) else {
@@ -990,7 +1034,10 @@ impl EndpointInner {
         };
         let secret = recv.secret.map(|i| &secrets[i]);
         // Admission and the initiator's full key.
-        let known = dir.link_key(&recv.initiator_static);
+        // a removed device is let make its claim, to be told (D287)
+        let known = dir
+            .link_key_to_answer(&recv.initiator_static)
+            .or_else(|| dir.removed_link_key(&recv.initiator_static));
         let (admission, initiator_key) = match secret {
             Some((id, entry)) => {
                 if let Some(k) = &entry.peer_link_key {
@@ -1009,15 +1056,14 @@ impl EndpointInner {
             None if known.is_some() && recv.initiation_kem => (Admission::Known, known),
             None => (Admission::Restore, known),
         };
-        // The counter must exceed the confirmed counter.
+        // The counter must exceed the last one taken, and is taken: it is
+        // the initiator's own (D336).
         let mut st = lock(&self.state);
-        if st
-            .confirmed
-            .get(&recv.initiator_static)
-            .is_some_and(|c| recv.counter <= *c)
-        {
+        let taken = st.taken.get(&recv.initiator_static);
+        if taken.is_some_and(|c| recv.counter <= *c) {
             return;
         }
+        st.taken.insert(recv.initiator_static, recv.counter);
         let index = Self::new_index(&st);
         let counter = recv.counter;
         let initiator_static = recv.initiator_static;
@@ -1040,6 +1086,7 @@ impl EndpointInner {
                 remote_index,
                 keys,
                 peer_static: initiator_static,
+                encapsulated: initiator_key.is_some(),
                 peer_link_key: initiator_key,
                 local_identity: self.identity(),
                 directory: self.config.directory.clone(),
@@ -1066,10 +1113,7 @@ impl EndpointInner {
     }
 
     fn on_response(&self, pkt: &mut [u8], path: &Path) {
-        if pkt.len() != RESPONSE_LEN
-            || !packet::check_mac1(pkt, resp::MAC1, &self.mac1_key)
-            || !packet::mac2_is_zero(pkt, resp::MAC1)
-        {
+        if pkt.len() != RESPONSE_LEN || !packet::check_mac1(pkt, resp::MAC1, &self.mac1_key) {
             return;
         }
         let idx = packet::read_u32(pkt, resp::RECEIVER);
@@ -1120,6 +1164,7 @@ impl EndpointInner {
                 keys: done.keys,
                 peer_static: t.peer_x25519,
                 peer_link_key,
+                encapsulated: t.peer_kem.is_some(),
                 local_identity: self.identity().filter(|_| !t.anonymous),
                 directory: self.config.directory.clone(),
                 admission,
@@ -1148,11 +1193,9 @@ impl EndpointInner {
 
     pub(crate) fn on_session_event(&self, s: &Arc<SessionInner>, e: ConnEvent) {
         match e {
-            ConnEvent::Confirmed { counter } => {
+            ConnEvent::Confirmed => {
                 let admission = s.lock().admission.clone();
                 let mut st = lock(&self.state);
-                let c = st.confirmed.entry(s.peer_static).or_insert(0);
-                *c = (*c).max(counter);
                 if let Admission::Secret { id, .. } = admission {
                     if let Some(entry) = st.secrets.get_mut(&id) {
                         if let Some(u) = &mut entry.uses {
@@ -1182,6 +1225,13 @@ impl EndpointInner {
                     let _ = self.accept_tx.send(Session { inner: s.clone() });
                 }
             }
+            ConnEvent::NotKnown { service, reason } => {
+                let _ = self.events.send(EndpointEvent::NotKnown {
+                    peer_static: s.peer_static,
+                    service,
+                    reason,
+                });
+            }
             ConnEvent::Closed(reason) => {
                 let _ = self.events.send(EndpointEvent::Closed {
                     peer_static: s.peer_static,
@@ -1192,7 +1242,8 @@ impl EndpointInner {
     }
 
     /// When a session with a peer is established while another is open:
-    /// a newer session from the same initiator replaces the older one; of
+    /// a newer session from the same initiator (by its counter, which is the
+    /// same at both ends) replaces the older one; of
     /// two simultaneous sessions (established within 10 seconds of each
     /// other), the one initiated by the device with the smaller static key
     /// survives (`link.md#identity-binding`), unless one of them was opened
@@ -1238,7 +1289,8 @@ impl EndpointInner {
             )
         };
         let mut survives = true;
-        for o in others {
+        for o in &others {
+            let o = o.clone();
             let (o_est, o_at, o_rank, o_secret, o_counter) = {
                 let c = o.lock();
                 let established = c.established && !c.is_closed();
@@ -1294,6 +1346,12 @@ impl EndpointInner {
                 } else {
                     o.clone()
                 }
+            } else if o.role == new.role && new_counter < o_counter {
+                // Two from one initiator, as when it tries several paths at
+                // once: the newer is the one it began later, by its counter,
+                // which both ends read. The one established last need not be
+                // the same at both, and each would then close the other's.
+                new.clone()
             } else {
                 o.clone()
             };
@@ -1317,6 +1375,57 @@ impl EndpointInner {
                 break;
             }
         }
+        if survives {
+            self.relay_over(new);
+            // Those the other end closed first for this one, too.
+            for old in others {
+                let reason = old.lock().close.clone();
+                if reason.is_some_and(|r| r.is_replaced()) {
+                    self.go_through(&old, new);
+                }
+            }
+        }
         survives
+    }
+
+    /// The channels this device forwards for the peer of `new` go on over
+    /// it: a channel is between two devices, not between the sessions it
+    /// was opened on, and what runs through it must not end because one of
+    /// them made a newer session with this one. A device reached through a
+    /// host itself is not relayed for (`hosts.md#help-from-a-persons-own-devices`).
+    fn relay_over(&self, new: &Arc<SessionInner>) {
+        if new.lock().path.is_relayed() {
+            return;
+        }
+        for relay in lock(&self.relays).values_mut() {
+            for end in [&mut relay.a, &mut relay.b] {
+                if end.inner.peer_static == new.peer_static
+                    && end.inner.local_index != new.local_index
+                {
+                    *end = Session { inner: new.clone() };
+                }
+            }
+        }
+    }
+
+    /// The other end of [`relay_over`](Self::relay_over): what this device
+    /// sends through the host `old` was with goes by the way `new` goes,
+    /// where that is another (a new TCP stream, or UDP after TCP).
+    fn go_through(&self, old: &Arc<SessionInner>, new: &Arc<SessionInner>) {
+        let was = old.lock().path.clone();
+        let is = new.lock().path.clone();
+        if is.is_relayed() || is.same(&was) {
+            return;
+        }
+        let all: Vec<Arc<SessionInner>> = lock(&self.state).sessions.values().cloned().collect();
+        for s in all {
+            let mut c = s.lock();
+            let channel = match &c.path {
+                Path::Relayed { via, channel } if via.same(&was) => *channel,
+                _ => continue,
+            };
+            let via = Box::new(is.clone());
+            c.probe_path(Path::Relayed { via, channel }, Instant::now());
+        }
     }
 }

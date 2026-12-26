@@ -32,7 +32,7 @@ pub struct UpdateConfig {
     /// Where releases come from, if configured.
     pub source: Option<String>,
     /// Whether the daemon should check for updates on its own (it only
-    /// reports them; installing is always `cardinal update`).
+    /// reports them; installing is always `cardinal2 update`).
     pub auto_check: bool,
 }
 
@@ -93,18 +93,18 @@ impl UpdateConfig {
     }
 }
 
-/// The file `cardinal install` writes when there is none.
+/// The file `cardinal2 install` writes when there is none.
 pub fn template() -> String {
     String::from(
         "# Cardinal configuration.\n\
          \n\
          [update]\n\
          # \"stable\" for releases from `source`; \"dev\" for builds made by\n\
-         # scripts/dev-release.sh (default source: ~/.local/share/cardinal-dev-releases).\n\
+         # scripts/dev-release.sh (default source: ~/.local/share/cardinal2-dev-releases).\n\
          # Unset: \"dev\" when the installed binary is a development build.\n\
          # channel = \"stable\"\n\
          \n\
-         # Where `cardinal update` looks for releases: an https:// URL or a local\n\
+         # Where `cardinal2 update` looks for releases: an https:// URL or a local\n\
          # directory holding `manifest` and `manifest.sig`.\n\
          # source = \"https://example.org/cardinal/releases\"\n\
          \n\
@@ -116,6 +116,27 @@ pub fn template() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The dev source the template names is the one the 2 line looks in
+    /// (`Paths::dev_releases`), where `scripts/dev-release.sh` writes, not
+    /// 0.1.x's `cardinal-dev-releases`.
+    #[test]
+    fn the_template_names_the_lines_dev_source() {
+        let home = std::path::Path::new("/home/someone");
+        let paths = crate::paths::Paths::new(
+            home.join(".local/bin"),
+            &home.join(".local/share"),
+            &home.join(".config"),
+        );
+        let named = paths
+            .dev_releases
+            .strip_prefix(home)
+            .unwrap()
+            .display()
+            .to_string();
+        assert_eq!(named, ".local/share/cardinal2-dev-releases");
+        assert!(template().contains(&format!("(default source: ~/{named})")));
+    }
 
     #[test]
     fn parses_update_table_and_ignores_others() {

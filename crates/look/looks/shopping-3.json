@@ -1,0 +1,256 @@
+{
+ "mood": {
+  "colour": "#2743d6",
+  "paper": "mist",
+  "titles": "book",
+  "words": "plain",
+  "corners": "round",
+  "air": "wide"
+ },
+ "home": {
+  "column": [
+   {
+    "row": [
+     {
+      "space": "name",
+      "as": "display",
+      "grow": true
+     },
+     {
+      "row": [
+       {
+        "progress": "got",
+        "of": "item",
+        "as": "words"
+       },
+       {
+        "say": "in the basket",
+        "as": "body",
+        "ink": "soft"
+       }
+      ],
+      "align": "words",
+      "gap": 1
+     }
+    ],
+    "gap": 3,
+    "align": "end",
+    "wrap": true
+   },
+   {
+    "each": "item",
+    "group": "aisle",
+    "gap": 1,
+    "groupGap": 4,
+    "head": {
+     "row": [
+      {
+       "column": [],
+       "width": 1
+      },
+      {
+       "column": [],
+       "width": 3
+      },
+      {
+       "group": true,
+       "as": "small",
+       "ink": "colour",
+       "grow": true
+      }
+     ],
+     "gap": 1,
+     "line": "above",
+     "pad": [
+      2,
+      0,
+      0,
+      0
+     ]
+    },
+    "show": {
+     "row": [
+      {
+       "column": [
+        {
+         "tick": "got",
+         "size": 2
+        }
+       ],
+       "width": 1
+      },
+      {
+       "when": "amount",
+       "show": {
+        "text": "amount",
+        "as": "body",
+        "ink": "soft",
+        "width": 3,
+        "pad": [
+         1,
+         0,
+         0,
+         1
+        ]
+       },
+       "else": {
+        "column": [],
+        "width": 3
+       }
+      },
+      {
+       "column": [
+        {
+         "text": "what",
+         "as": "title",
+         "strike": "got"
+        },
+        {
+         "text": "for",
+         "before": "for ",
+         "as": "small",
+         "ink": "soft"
+        }
+       ],
+       "gap": 0,
+       "grow": true
+      }
+     ],
+     "gap": 1,
+     "pad": [
+      1,
+      0
+     ],
+     "dim": "got"
+    },
+    "done": "got",
+    "then": "away"
+   }
+  ],
+  "gap": 4,
+  "pad": 4,
+  "wide": {
+   "row": [
+    {
+     "column": [
+      {
+       "space": "name",
+       "as": "display"
+      },
+      {
+       "row": [
+        {
+         "progress": "got",
+         "of": "item",
+         "as": "words"
+        },
+        {
+         "say": "in the basket",
+         "as": "body",
+         "ink": "soft"
+        }
+       ],
+       "align": "words",
+       "gap": 1
+      }
+     ],
+     "gap": 2,
+     "width": 4
+    },
+    {
+     "each": "item",
+     "group": "aisle",
+     "gap": 1,
+     "groupGap": 4,
+     "grow": true,
+     "head": {
+      "row": [
+       {
+        "column": [],
+        "width": 1
+       },
+       {
+        "column": [],
+        "width": 2
+       },
+       {
+        "group": true,
+        "as": "small",
+        "ink": "colour",
+        "grow": true
+       }
+      ],
+      "gap": 1,
+      "line": "above",
+      "pad": [
+       2,
+       0,
+       0,
+       0
+      ]
+     },
+     "show": {
+      "row": [
+       {
+        "column": [
+         {
+          "tick": "got",
+          "size": 2
+         }
+        ],
+        "width": 1
+       },
+       {
+        "when": "amount",
+        "show": {
+         "text": "amount",
+         "as": "body",
+         "ink": "soft",
+         "width": 2,
+         "pad": [
+          1,
+          0,
+          0,
+          1
+         ]
+        },
+        "else": {
+         "column": [],
+         "width": 2
+        }
+       },
+       {
+        "column": [
+         {
+          "text": "what",
+          "as": "title",
+          "strike": "got"
+         },
+         {
+          "text": "for",
+          "before": "for ",
+          "as": "small",
+          "ink": "soft"
+         }
+        ],
+        "gap": 0,
+        "grow": true
+       }
+      ],
+      "gap": 1,
+      "pad": [
+       1,
+       0
+      ],
+      "dim": "got"
+     },
+     "done": "got",
+     "then": "away"
+    }
+   ],
+   "pad": 6,
+   "gap": 5,
+   "most": "broad"
+  }
+ }
+}

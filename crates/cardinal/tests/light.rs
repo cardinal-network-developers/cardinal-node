@@ -1,7 +1,8 @@
 //! A light holder end to end (`state.md#light-holders`): two devices of one
 //! person, paired over loopback; the second is made light in the files
 //! space, keeps less, goes on taking what the first writes, survives a
-//! restart, and is made full again.
+//! restart, and is made full again; then the first, made light, starts
+//! from the second's checkpoint.
 
 mod common;
 
@@ -102,6 +103,20 @@ fn a_device_made_light_keeps_less_and_can_be_made_full_again() {
     assert_eq!(names(&a), names(&b));
     let full = ask(&b, &json!({"cmd": "light", "space": space}));
     assert_eq!(full["by_id"], 0, "{full}");
+
+    // alpha made light starts from beta's checkpoint, another device of the
+    // person's: it fetches its state blob (field 3) from beta, checks it
+    // against the state root, and writes no checkpoint of its own
+    let entries = files(&a).unwrap().1;
+    ask(&a, &json!({"cmd": "light", "space": space, "on": true}));
+    wait("alpha starts from beta's checkpoint", 60, || {
+        ask(&a, &json!({"cmd": "light", "space": space}))["started"] == true
+    });
+    let la = ask(&a, &json!({"cmd": "light", "space": space}));
+    assert_eq!(la["checkpoint"], on["checkpoint"], "{la}");
+    assert_eq!(files(&a).unwrap().1, entries, "{la}");
+    assert!(a.log().contains("another of your devices' checkpoint"));
+    assert_eq!(names(&a), names(&b));
     a.stop();
     b.stop();
 }

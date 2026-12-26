@@ -13,7 +13,7 @@
 //!   written), and no daemon panicked.
 //!
 //! Ignored by default (it takes minutes). Run with
-//! `CARDINAL_STRESS_SEED=7 CARDINAL_STRESS_ROUNDS=20 cargo test -p cardinal
+//! `CARDINAL2_STRESS_SEED=7 CARDINAL2_STRESS_ROUNDS=20 cargo test -p cardinal
 //! --test stress -- --ignored --nocapture`; the seed is printed, and the
 //! same seed makes the same operations (their timing still varies).
 
@@ -241,7 +241,7 @@ fn quiesce(devs: &[&Dev]) -> Duration {
 fn expected(e: &std::io::Error) -> bool {
     // Through alpha, a file's data may not have reached anyone in reach yet.
     if e.raw_os_error() == Some(libc::EIO) {
-        return std::env::var_os("CARDINAL_STRESS_LINE").is_some();
+        return std::env::var_os("CARDINAL2_STRESS_LINE").is_some();
     }
     matches!(
         e.raw_os_error(),
@@ -408,7 +408,7 @@ fn stress() {
         eprintln!("skipping: /dev/fuse or fusermount3 is not available");
         return;
     }
-    let seed: u64 = std::env::var("CARDINAL_STRESS_SEED")
+    let seed: u64 = std::env::var("CARDINAL2_STRESS_SEED")
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or_else(|| {
@@ -417,7 +417,7 @@ fn stress() {
                 .unwrap()
                 .as_millis() as u64
         });
-    let rounds: usize = std::env::var("CARDINAL_STRESS_ROUNDS")
+    let rounds: usize = std::env::var("CARDINAL2_STRESS_ROUNDS")
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(10);
@@ -431,8 +431,8 @@ fn stress() {
         .collect();
     for d in devs.iter_mut() {
         d.env
-            .push(("CARDINAL_TEST_FREE_MIN_AGE_MS".into(), "0".into()));
-        d.env.push(("CARDINAL_TEST_PTRACE".into(), "1".into()));
+            .push(("CARDINAL2_TEST_FREE_MIN_AGE_MS".into(), "0".into()));
+        d.env.push(("CARDINAL2_TEST_PTRACE".into(), "1".into()));
     }
     devs[0].start();
     devs[0].cli(&["init", "--yes", "--name", "alpha"]);
@@ -442,8 +442,8 @@ fn stress() {
         pair(&devs[0], &devs[i]);
     }
     // Every device reaches every other directly (no discovery here), or
-    // with CARDINAL_STRESS_LINE, only alpha, which they all paired with.
-    if std::env::var_os("CARDINAL_STRESS_LINE").is_none() {
+    // with CARDINAL2_STRESS_LINE, only alpha, which they all paired with.
+    if std::env::var_os("CARDINAL2_STRESS_LINE").is_none() {
         for a in &devs {
             for b in &devs {
                 if a.name != b.name {

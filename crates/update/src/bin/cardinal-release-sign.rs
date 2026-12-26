@@ -11,6 +11,11 @@
 //! Key files are hex text: the secret key file holds the 32-byte Ed25519
 //! seed and is created with mode 0600; the public key file holds the
 //! 32-byte public key.
+//!
+//! With `--second`, `keygen`, `sign`, `verify` and `fingerprint` work on the
+//! second release key instead, SLH-DSA-SHAKE-128s and Ed25519 together
+//! (`manifest.rs`): its secret file holds the 80 bytes both are made from,
+//! its public file 64 bytes, and `sign` writes MANIFEST.sig2.
 
 use std::fs;
 use std::io::{Read, Write};
@@ -18,6 +23,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context};
+use cardinal_crypto::suite::{RootKey, ROOT_MATERIAL_LEN};
 use cardinal_crypto::{SigningKey, Zeroizing};
 use cardinal_update::build_info::key_fingerprint;
 use cardinal_update::manifest::{self, Artifact, Manifest};
@@ -30,6 +36,10 @@ use sha2::Digest;
     about = "Sign Cardinal release manifests"
 )]
 struct Cli {
+    /// Work on the second release key, the one that resists quantum
+    /// computers, instead of the first.
+    #[arg(long, global = true)]
+    second: bool,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -72,14 +82,14 @@ enum Cmd {
         public: PathBuf,
         manifest: PathBuf,
     },
-    /// Print the fingerprint of PUB, as `cardinal version` shows it.
+    /// Print the fingerprint of PUB, as `cardinal2 version` shows it.
     Fingerprint {
         #[arg(long)]
         public: PathBuf,
     },
 }
 
-fn read_hex32(path: &Path) -> anyhow::Result<Zeroizing<[u8; 32]>> {
+fn read_hex<const N: usize>(path: &Path) -> anyhow::Result<Zeroizing<[u8; N]>> {
     let text = Zeroizing::new(
         fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?,
     );
@@ -89,13 +99,13 @@ fn read_hex32(path: &Path) -> anyhow::Result<Zeroizing<[u8; 32]>> {
             .filter(|l| !l.is_empty() && !l.starts_with('#'))
             .collect(),
     );
-    let mut out = Zeroizing::new([0u8; 32]);
+    let mut out = Zeroizing::new([0u8; N]);
     hex::decode_to_slice(hex.as_bytes(), &mut out[..])
-        .map_err(|_| anyhow!("{} does not hold a 32-byte hex key", path.display()))?;
+        .map_err(|_| anyhow!("{} does not hold a {N}-byte hex key", path.display()))?;
     Ok(out)
 }
 
-fn load_secret(path: &Path) -> anyhow::Result<SigningKey> {
+fn load_secret<const N: usize>(path: &Path) -> anyhow::Result<Zeroizing<[u8; N]>> {
     use std::os::unix::fs::PermissionsExt;
     let mode = fs::metadata(path)
         .with_context(|| format!("reading {}", path.display()))?
@@ -108,7 +118,7 @@ fn load_secret(path: &Path) -> anyhow::Result<SigningKey> {
             mode & 0o777
         );
     }
-    Ok(SigningKey::from_seed(&*read_hex32(path)?))
+    read_hex(path)
 }
 
 fn hash_file(path: &Path) -> anyhow::Result<(u64, [u8; 32], [u8; 32])> {
@@ -129,8 +139,29 @@ fn hash_file(path: &Path) -> anyhow::Result<(u64, [u8; 32], [u8; 32])> {
     Ok((n, *b3.finalize().as_bytes(), s.finalize().into()))
 }
 
+/// `MANIFEST` with `end` after it.
+fn beside(manifest: &Path, end: &str) -> PathBuf {
+    let mut p = manifest.to_path_buf().into_os_string();
+    p.push(end);
+    p.into()
+}
+
+fn check_pair(secret: &Path, have: &[u8], public: &Path, want: &[u8]) -> anyhow::Result<()> {
+    if have != want {
+        bail!(
+            "{} is not the secret key for {} (fingerprints {} vs {}); refusing to sign",
+            secret.display(),
+            public.display(),
+            key_fingerprint(have),
+            key_fingerprint(want)
+        );
+    }
+    Ok(())
+}
+
 fn main() -> anyhow::Result<()> {
-    match Cli::parse().cmd {
+    let Cli { second, cmd } = Cli::parse();
+    match cmd {
         Cmd::Keygen { secret, public } => {
             if secret.exists() {
                 bail!(
@@ -145,18 +176,25 @@ fn main() -> anyhow::Result<()> {
                     .mode(0o700)
                     .create(dir)?;
             }
-            let key = SigningKey::generate();
+            let (secret_hex, public_key) = if second {
+                let key = RootKey::generate();
+                let hex = Zeroizing::new(hex::encode(*key.material()));
+                (hex, key.public_key().to_vec())
+            } else {
+                let key = SigningKey::generate();
+                let hex = Zeroizing::new(hex::encode(*key.seed()));
+                (hex, key.public_key().to_vec())
+            };
             let mut f = fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .mode(0o600)
                 .open(&secret)
                 .with_context(|| format!("creating {}", secret.display()))?;
-            let seed_hex = Zeroizing::new(hex::encode(*key.seed()));
-            writeln!(f, "{}", *seed_hex)?;
+            writeln!(f, "{}", *secret_hex)?;
             f.sync_all()?;
-            fs::write(&public, format!("{}\n", hex::encode(key.public_key())))?;
-            println!("fingerprint: {}", key_fingerprint(&key.public_key()));
+            fs::write(&public, format!("{}\n", hex::encode(&public_key)))?;
+            println!("fingerprint: {}", key_fingerprint(&public_key));
         }
         Cmd::Manifest {
             version,
@@ -204,42 +242,49 @@ fn main() -> anyhow::Result<()> {
             public,
             manifest: path,
         } => {
-            let key = load_secret(&secret)?;
-            let want = read_hex32(&public)?;
-            if key.public_key() != *want {
-                bail!(
-                    "{} is not the secret key for {} (fingerprints {} vs {}); refusing to sign",
-                    secret.display(),
-                    public.display(),
-                    key_fingerprint(&key.public_key()),
-                    key_fingerprint(&want)
-                );
-            }
             let text = fs::read(&path)?;
-            let sig = manifest::sign(&key, &text);
-            manifest::verify_and_parse(&want, &text, sig.as_bytes())?;
-            let mut sig_path = path.into_os_string();
-            sig_path.push(".sig");
-            fs::write(&sig_path, sig)?;
+            if second {
+                let key = RootKey::from_material(&*load_secret::<ROOT_MATERIAL_LEN>(&secret)?);
+                let want = read_hex::<64>(&public)?;
+                check_pair(&secret, key.public_key(), &public, &want[..])?;
+                let sig = manifest::sign_2(&key, &text)?;
+                manifest::verify_2(&want, &text, sig.as_bytes())?;
+                fs::write(beside(&path, ".sig2"), sig)?;
+            } else {
+                let key = SigningKey::from_seed(&*load_secret::<32>(&secret)?);
+                let want = read_hex::<32>(&public)?;
+                check_pair(&secret, &key.public_key(), &public, &want[..])?;
+                let sig = manifest::sign(&key, &text);
+                manifest::verify_and_parse(&want, &text, sig.as_bytes())?;
+                fs::write(beside(&path, ".sig"), sig)?;
+            }
         }
         Cmd::Verify {
             public,
             manifest: path,
         } => {
-            let key = read_hex32(&public)?;
             let text = fs::read(&path)?;
-            let mut sig_path = path.clone().into_os_string();
-            sig_path.push(".sig");
-            let sig = fs::read(&sig_path)?;
-            let m = manifest::verify_and_parse(&key, &text, &sig)?;
+            if second {
+                let sig = fs::read(beside(&path, ".sig2"))?;
+                manifest::verify_2(&*read_hex::<64>(&public)?, &text, &sig)?;
+                println!("ok: the second signature");
+                return Ok(());
+            }
+            let sig = fs::read(beside(&path, ".sig"))?;
+            let m = manifest::verify_and_parse(&*read_hex::<32>(&public)?, &text, &sig)?;
             println!(
-                "ok: cardinal {} ({} artifacts)",
+                "ok: {} {} ({} artifacts)",
+                cardinal_update::LINE,
                 m.version,
                 m.artifacts.len()
             );
         }
         Cmd::Fingerprint { public } => {
-            println!("{}", key_fingerprint(&*read_hex32(&public)?));
+            let fp = match second {
+                true => key_fingerprint(&read_hex::<64>(&public)?[..]),
+                false => key_fingerprint(&read_hex::<32>(&public)?[..]),
+            };
+            println!("{fp}");
         }
     }
     Ok(())

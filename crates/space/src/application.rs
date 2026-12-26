@@ -16,7 +16,7 @@ use crate::entry::{NodeId, NodeKind};
 use crate::state::{Node, State, ROOT};
 
 /// The object kind of an application document (`encoding.md`, registry).
-pub const DOCUMENT: u64 = 14;
+pub const DOCUMENT: u64 = cardinal_encoding::kind::APPLICATION_DOCUMENT;
 /// The node kind of a document node, in every space of an application.
 pub const DOCUMENT_NODE: u64 = 0;
 /// The shared rules' author-owned field (`profiles.md#shared-rules-normative`).
@@ -34,6 +34,8 @@ pub enum Type {
     Member,
     File,
     Record,
+    /// A square on a calendar, the same for every reader: days since 1970.
+    Day,
 }
 
 impl Type {
@@ -48,6 +50,7 @@ impl Type {
             7 => Type::Member,
             8 => Type::File,
             9 => Type::Record,
+            10 => Type::Day,
             _ => return None,
         })
     }
@@ -61,16 +64,89 @@ impl Type {
     pub fn holds(self, v: &Value) -> bool {
         match self {
             Type::Text => v.as_text().is_some(),
-            Type::Integer | Type::Time => v.as_int().is_some(),
+            Type::Integer | Type::Time | Type::Day => v.as_int().is_some(),
             Type::Boolean => v.as_bool().is_some(),
             Type::Bytes => v.as_bytes().is_some(),
             Type::Node => v.as_bytes().is_some_and(|b| b.len() == 16),
             Type::Member => v.as_bytes().is_some_and(|b| b.len() == 32),
-            Type::File => v
-                .as_record()
-                .is_some_and(|r| crate::files::BlobRef::from_record(r).is_some()),
+            Type::File => v.as_record().is_some_and(|r| {
+                crate::files::BlobRef::from_record(r).is_some() && Called::of(r).is_ok()
+            }),
             Type::Record => v.as_record().is_some(),
         }
+    }
+}
+
+/// What a file is called, and its media type, as whoever put it there said:
+/// fields 5 and 6 beside its reference, in a value of type file alone. Shown,
+/// and never a path; what the file is, its bytes say.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Called {
+    pub name: Option<String>,
+    pub media: Option<String>,
+}
+
+/// The longest name of a file, and the longest media type, in bytes.
+const NAME_AT_MOST: usize = 255;
+const MEDIA_AT_MOST: usize = 127;
+
+impl Called {
+    /// These, or why they may not be.
+    pub fn new(name: Option<String>, media: Option<String>) -> Result<Called, String> {
+        if let Some(n) = &name {
+            if n.is_empty() {
+                return Err("a file's name is empty".into());
+            }
+            if n.len() > NAME_AT_MOST {
+                return Err(format!("a file's name is longer than {NAME_AT_MOST} bytes"));
+            }
+            if n.chars().any(|c| c == '/' || c.is_control()) {
+                return Err("a file's name has a / or a control character in it".into());
+            }
+        }
+        if media
+            .as_ref()
+            .is_some_and(|m| m.is_empty() || m.len() > MEDIA_AT_MOST)
+        {
+            return Err(format!(
+                "a file's media type is empty or longer than {MEDIA_AT_MOST} bytes"
+            ));
+        }
+        Ok(Called { name, media })
+    }
+
+    /// Those a value of type file has.
+    pub fn of(r: &Record) -> Result<Called, String> {
+        let said = |k| match r.get(k) {
+            None => Ok(None),
+            Some(v) => match v.as_text() {
+                Some(t) => Ok(Some(t.to_owned())),
+                None => Err("a file's name or media type is not text".to_owned()),
+            },
+        };
+        Called::new(said(5)?, said(6)?)
+    }
+
+    /// These in a record of their own, 1 the name and 2 the media type, as a
+    /// copy has them (`basics/copies.md`).
+    pub(crate) fn alone(self) -> Record {
+        let r = Record::new();
+        r.with_opt(1, self.name).with_opt(2, self.media)
+    }
+
+    /// Reads such a record, which has nothing else in it.
+    pub(crate) fn read(r: &Record) -> Option<Called> {
+        let said = |k| match r.get(k) {
+            None => Some(None),
+            Some(v) => Some(Some(v.as_text()?.to_owned())),
+        };
+        let known = r.iter().all(|(k, _)| (1..=2).contains(k));
+        Called::new(said(1)?, said(2)?).ok().filter(|_| known)
+    }
+
+    /// The reference `r` with these beside it.
+    pub fn beside(self, r: Record) -> Record {
+        r.with_opt(5, self.name).with_opt(6, self.media)
     }
 }
 
@@ -81,7 +157,13 @@ pub struct FieldDef {
     pub name: String,
     pub ty: Type,
     pub list: bool,
+    /// What a text may be, in the order it is offered; anything where there
+    /// are none.
+    pub choices: Vec<String>,
 }
+
+/// The most choices a field has.
+const CHOICES_AT_MOST: usize = 100;
 
 impl FieldDef {
     /// Whether `v` is a value of this field: one of its type, or a list of
@@ -93,6 +175,22 @@ impl FieldDef {
                 .as_list()
                 .is_some_and(|items| items.iter().all(|x| self.ty.holds(x))),
         }
+    }
+
+    /// Whether every text in `v` is one of the choices, where there are any,
+    /// or in `now`, a value the field holds already.
+    fn chosen(&self, v: &Value, now: &[&Value]) -> bool {
+        fn texts(v: &Value) -> Vec<&str> {
+            match v.as_list() {
+                Some(l) => l.iter().filter_map(Value::as_text).collect(),
+                None => v.as_text().into_iter().collect(),
+            }
+        }
+        let held = |t: &str| now.iter().any(|v| texts(v).contains(&t));
+        self.choices.is_empty()
+            || texts(v)
+                .iter()
+                .all(|t| self.choices.iter().any(|c| c == t) || held(t))
     }
 }
 
@@ -230,7 +328,33 @@ fn field_def(v: &Value) -> Result<FieldDef, String> {
         name,
         ty,
         list: opt_bool(r, 4, "a field's list")?,
+        choices: choices(r, key, ty)?,
     })
+}
+
+/// The choices of a field record, if it has any: of a text alone, one to a
+/// hundred, none empty and none twice.
+fn choices(r: &Record, key: u64, ty: Type) -> Result<Vec<String>, String> {
+    if r.get(5).is_none() {
+        return Ok(Vec::new());
+    }
+    let no = |why: &str| bad(&format!("the choices of field {key} {why}"));
+    if ty != Type::Text {
+        return Err(no("are of a field that is no text"));
+    }
+    let all: Option<Vec<String>> = list(r, 5, "a field's choices")?
+        .iter()
+        .map(|v| v.as_text().map(str::to_owned))
+        .collect();
+    let all = all.ok_or_else(|| no("are not all text"))?;
+    if all.is_empty() || all.len() > CHOICES_AT_MOST {
+        return Err(no("are none, or more than 100"));
+    }
+    let mut seen = HashSet::new();
+    if !all.iter().all(|c| !c.is_empty() && seen.insert(c)) {
+        return Err(no("have an empty one, or one twice"));
+    }
+    Ok(all)
 }
 
 fn kind_def(v: &Value) -> Result<KindDef, String> {
@@ -240,6 +364,10 @@ fn kind_def(v: &Value) -> Result<KindDef, String> {
         .and_then(Value::as_uint)
         .filter(|k| *k > 0)
         .ok_or_else(|| bad("a kind is not an integer from 1"))?;
+    // the kinds every space allows are no document's (round 1220c)
+    if crate::shared::is_shared_kind(&crate::entry::NodeKind::Uint(kind)) {
+        return Err(bad(&format!("kind {kind} is one every space allows")));
+    }
     let name = text(r, 2, "a kind's name")?.ok_or_else(|| bad("a kind has no name"))?;
     let places = list(r, 3, "where a kind goes")?
         .iter()
@@ -332,6 +460,14 @@ impl Document {
             kinds,
             words,
         })
+    }
+
+    /// This document for writing what a space of it held elsewhere, whatever
+    /// texts that has: with no choices.
+    pub(crate) fn with_any_text(mut self) -> Document {
+        let fields = self.kinds.iter_mut().flat_map(|k| &mut k.fields);
+        fields.for_each(|f| f.choices.clear());
+        self
     }
 
     /// How a space names this document's kind `n`: as the integer `n`.
@@ -569,6 +705,12 @@ pub fn check(
                     if !f.holds(v) {
                         return Err(no(format!("field {key} ({}) is not of its type", f.name)));
                     }
+                    if !f.chosen(v, &[]) {
+                        return Err(no(format!(
+                            "field {key} ({}) is not one of its choices",
+                            f.name
+                        )));
+                    }
                 }
                 if k.def.author_owned {
                     fields.insert(AUTHOR_OWNED, 1u64);
@@ -599,6 +741,14 @@ pub fn check(
                 if let Some(v) = op.get(3) {
                     if !f.holds(v) {
                         return Err(no(format!("field {key} ({}) is not of its type", f.name)));
+                    }
+                    let now = n.fields.get(&key).into_iter().flatten();
+                    let now: Vec<&Value> = now.filter_map(|v| v.value.as_ref()).collect();
+                    if !f.chosen(v, &now) {
+                        return Err(no(format!(
+                            "field {key} ({}) is not one of its choices",
+                            f.name
+                        )));
                     }
                 }
                 if op.iter().any(|(k, _)| *k > 3) {
@@ -663,7 +813,8 @@ pub fn document_node(doc: &Document) -> Record {
         .with(0, 32u64)
         .with(1, DOCUMENT_NODE)
         .with(2, ROOT)
-        .with(3, doc.title.as_str())
+        // the empty name (D267): the document says its own title
+        .with(3, "")
         .with(
             4,
             Record::new().with(1, doc.name).with(2, doc.bytes.clone()),
@@ -691,6 +842,27 @@ pub fn documents_in(state: &State) -> Vec<Document> {
         }
     }
     out
+}
+
+/// What the application a space was started for calls itself, as the space's
+/// genesis has the document: also where nothing vouches yet for what the
+/// device that made the space wrote, and its state is empty.
+pub fn title_at_start(sp: &crate::Space) -> Option<String> {
+    let title = document_at_start(sp)?.title;
+    (!title.is_empty()).then_some(title)
+}
+
+/// The document of the application a space was started for, as its genesis
+/// has it.
+pub fn document_at_start(sp: &crate::Space) -> Option<Document> {
+    let genesis = sp.dag().get(&sp.id())?;
+    let mut docs = genesis.ops().iter().filter_map(|op| {
+        let r = op.record();
+        let is = r.get(1).and_then(Value::as_uint) == Some(DOCUMENT_NODE);
+        let fields = r.get(4).filter(|_| is)?.as_record()?;
+        Document::parse(fields.get(2)?.as_bytes()?).ok()
+    });
+    docs.next()
 }
 
 #[cfg(test)]
@@ -739,18 +911,101 @@ mod tests {
         let k = note().with(5, Value::list([Value::Record(field(15, "x", 1))]));
         assert!(Document::parse(&doc(vec![k])).is_err());
         // a type not in the table
-        let k = note().with(5, Value::list([Value::Record(field(1, "x", 10))]));
+        let k = note().with(5, Value::list([Value::Record(field(1, "x", 11))]));
         assert!(Document::parse(&doc(vec![k])).is_err());
         // under a kind it lacks
         let k = note().with(3, Value::list([Value::from(7u64)]));
         assert!(Document::parse(&doc(vec![k])).is_err());
         // two kinds of one number
         assert!(Document::parse(&doc(vec![note(), note()])).is_err());
+        // a kind every space allows (round 1220c)
+        for k in [crate::shared::INVITATION, crate::shared::TAKE_ON] {
+            assert!(
+                Document::parse(&doc(vec![note().with(1, k)])).is_err(),
+                "{k}"
+            );
+        }
         // words with two spaces, or no line feed at the end
         for w in ["a  b\n", "a b", " a\n", "a\r\n"] {
             let r = Record::decode(&doc(vec![note()])).unwrap().with(6, w);
             assert!(Document::parse(&r.encode()).is_err(), "{w:?}");
         }
+    }
+
+    #[test]
+    fn choices_are_of_a_text_and_each_is_one() {
+        let with = |ty: u64, choices: Value| {
+            let f = field(1, "shelf", ty).with(5, choices);
+            Document::parse(&doc(vec![note().with(5, Value::list([Value::Record(f)]))]))
+        };
+        let of = |all: &[&str]| Value::list(all.iter().map(|c| Value::from(*c)));
+        let d = with(1, of(&["to read", "reading", "read"])).unwrap();
+        assert_eq!(d.kinds[0].fields[0].choices, ["to read", "reading", "read"]);
+        let many: Vec<String> = (0..101).map(|n| n.to_string()).collect();
+        let many: Vec<&str> = many.iter().map(String::as_str).collect();
+        assert!(with(1, of(&many[..100])).is_ok());
+        for wrong in [
+            of(&[]),
+            of(&many),
+            of(&["read", ""]),
+            of(&["read", "read"]),
+            Value::from("read"),
+            Value::list([Value::from(1u64)]),
+        ] {
+            assert!(with(1, wrong.clone()).is_err(), "{wrong:?}");
+        }
+        assert!(with(2, of(&["1"])).is_err(), "of an integer");
+    }
+
+    /// Whoever does not know a key goes by the rest
+    /// (`profiles.md#what-may-be-added`).
+    #[test]
+    fn a_key_nobody_knows_is_passed_by() {
+        let f = field(1, "text", 1).with(9, "later");
+        let k = note()
+            .with(5, Value::list([Value::Record(f)]))
+            .with(9, 1u64);
+        let r = Record::decode(&doc(vec![k])).unwrap().with(12, "later");
+        let d = Document::parse(&r.encode()).unwrap();
+        assert_eq!(d.kinds[0].fields.len(), 1);
+    }
+
+    #[test]
+    fn a_file_may_say_what_it_is_called() {
+        let blob = crate::files::BlobRef {
+            id: [1; 32],
+            key: [2; 32],
+            size: 9,
+            levels: 0,
+        };
+        let r = blob.to_record();
+        let called = |name: &str| Called::new(Some(name.into()), Some("application/pdf".into()));
+        let with = called("Pattern, page 1.pdf").unwrap().beside(r.clone());
+        assert!(Type::File.holds(&Value::Record(with.clone())));
+        assert_eq!(Called::of(&with), called("Pattern, page 1.pdf"));
+        assert_eq!(crate::files::BlobRef::from_record(&with), Some(blob));
+        assert!(
+            Type::File.holds(&Value::Record(r.clone())),
+            "or say nothing"
+        );
+        for name in ["", "a/b", "a\nb", &"x".repeat(256)] {
+            assert!(called(name).is_err(), "{name:?}");
+            let r = Value::Record(r.clone().with(5, name));
+            assert!(!Type::File.holds(&r), "{name:?}");
+        }
+        assert!(called(&"x".repeat(255)).is_ok());
+        assert!(!Type::File.holds(&Value::Record(r.clone().with(6, "x".repeat(128)))));
+        assert!(!Type::File.holds(&Value::Record(r.with(5, 7u64))));
+    }
+
+    #[test]
+    fn a_day_is_a_whole_number_on_either_side_of_1970() {
+        assert!(Type::Day.holds(&Value::from(-20_000i64)));
+        assert!(!Type::Day.holds(&Value::from("24 December")));
+        let k = note().with(5, Value::list([Value::Record(field(1, "on", 10))]));
+        let d = Document::parse(&doc(vec![k])).unwrap();
+        assert_eq!(d.kinds[0].fields[0].ty, Type::Day);
+        assert_eq!(Type::Day.number(), 10);
     }
 
     #[test]

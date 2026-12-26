@@ -21,7 +21,7 @@ pub const SMALL: Size = 1;
 pub const LARGE: Size = 2;
 
 /// What a picture's signature says it is.
-pub const PICTURE: &[u8] = b"cardinal call picture v1";
+pub const PICTURE: &[u8] = b"cardinal call picture v2";
 /// The first byte of a picture after its frame's signature: a viewport's is 1.
 pub const PICTURE_KIND: u8 = 2;
 

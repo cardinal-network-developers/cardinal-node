@@ -10,7 +10,7 @@ mod common;
 use std::sync::Arc;
 use std::time::Duration;
 
-use cardinal_crypto::{HybridKeyPair, RecoveryPhrase, SigningKey};
+use cardinal_crypto::{HybridKeyPair, RecoveryPhrase, RootKey};
 use cardinal_encoding::{Record, Value};
 use cardinal_link::{
     Bind, CarrierKind, Endpoint, EndpointConfig, LinkError, MemoryDirectory, Priority, Service,
@@ -19,7 +19,7 @@ use cardinal_link::{
 use cardinal_sync::Message;
 use common::*;
 
-/// The 24 words `cardinal init` printed, in order ("  1. word   9. ...").
+/// The 24 words `cardinal2 init` printed, in order ("  1. word   9. ...").
 fn words_from(init: &str) -> String {
     let mut words = vec![String::new(); 24];
     for line in init.lines() {
@@ -115,7 +115,7 @@ fn a_new_device_gets_everything_back_from_the_words_and_the_sheet() {
     );
     assert!(!o.status.success(), "{o:?}");
     assert!(
-        String::from_utf8_lossy(&o.stderr).contains("mistyped"),
+        String::from_utf8_lossy(&o.stderr).contains("that key has a slip in it"),
         "{o:?}"
     );
 
@@ -154,7 +154,7 @@ fn a_new_device_gets_everything_back_from_the_words_and_the_sheet() {
         "{done:?}"
     );
     // Restoring makes a store, which says which format it is.
-    assert_eq!(std::fs::read(new.home.join("format")).unwrap(), b"2\n");
+    assert_eq!(std::fs::read(new.home.join("format")).unwrap(), b"3\n");
     new.wait_mounted();
     wait("the new device has the files", 40, || {
         std::fs::read(new.p("notes.txt")).is_ok_and(|b| b == b"version 2\n")
@@ -175,6 +175,53 @@ fn a_new_device_gets_everything_back_from_the_words_and_the_sheet() {
     wait("the new device has the host's file", 20, || {
         std::fs::read(new.p("back.txt")).is_ok_and(|b| b == b"and back\n")
     });
+
+    // The service holds where the steps after it have got to, in the
+    // journal (D301), where the person's other devices read it too: it came
+    // back by the sheet, and step 5 is the sheet's (clients.md). The
+    // person says they still have the host, and sets step 6 aside.
+    let nuc_key = {
+        let st = new.status();
+        let all = st["devices"].as_array().cloned().unwrap_or_default();
+        all.iter()
+            .find(|d| d["name"] == "nuc")
+            .and_then(|d| d["key"].as_str().map(str::to_owned))
+            .unwrap_or_else(|| panic!("no nuc in {st}"))
+    };
+    let recover = |d: &Dev| ask(d, &serde_json::json!({"cmd": "recover"}));
+    wait("the new device says it came back by the sheet", 30, || {
+        recover(&new)["restored"] == true
+    });
+    let r = ask(
+        &new,
+        &serde_json::json!({"cmd": "recover-steps", "device": nuc_key, "had": true}),
+    );
+    assert_eq!(r["still_had"], serde_json::json!([&nuc_key[..16]]), "{r}");
+    let r = ask(
+        &new,
+        &serde_json::json!({"cmd": "recover-steps", "step": 6}),
+    );
+    assert_eq!(r["set_aside"], serde_json::json!([6]), "{r}");
+    wait("the host reads the steps too", 30, || {
+        let r = recover(&host);
+        r["restored"] == true
+            && r["set_aside"] == serde_json::json!([6])
+            && r["still_had"] == serde_json::json!([&nuc_key[..16]])
+    });
+    // a step taken up again, on another device
+    let r = ask(
+        &host,
+        &serde_json::json!({"cmd": "recover-steps", "step": 6, "set_aside": false}),
+    );
+    assert_eq!(r["set_aside"], serde_json::json!([]), "{r}");
+    wait("the new device reads it", 30, || {
+        recover(&new)["set_aside"] == serde_json::json!([])
+    });
+    let o = reply(
+        &new,
+        &serde_json::json!({"cmd": "recover-steps", "step": 3}),
+    );
+    assert_eq!(o["ok"], false, "{o}");
 
     // It manages devices: the lost one can go, with the words, as it was
     // an admin device.
@@ -280,18 +327,23 @@ fn a_stranger_gets_nothing_before_it_proves_the_root_key() {
 
         // A proof by the wrong key, a forged one, and one replayed from
         // another session are refused, and the session stays unproven.
-        let sign = |s: &Session, k: &SigningKey| {
-            let mut msg = b"cardinal restore".to_vec();
-            msg.extend_from_slice(&s.handshake_hash());
-            k.sign(&msg)
+        // a root signature under `cardinal 2 restore` over what the
+        // session's mandatory rekey made, with the whole root key (D350,
+        // `hosts.md#restore`)
+        let sign = |s: &Session, k: &RootKey| {
+            let binding = s.restore_binding().expect("a session that is up");
+            k.sign(b"cardinal 2 restore", &binding).unwrap()
         };
-        let prove = |s: &Session, key: [u8; 32], signature: [u8; 64]| {
+        let prove = |s: &Session, key: [u8; 64], signature: Vec<u8>| {
             let s = s.clone();
             async move {
                 let mut st = s
                     .open_stream(Service::STORAGE, Priority::Interactive)
                     .unwrap();
-                let ask = Record::new().with(0, 5u64).with(1, key).with(2, signature);
+                let ask = Record::new()
+                    .with(0, 5u64)
+                    .with(1, key.to_vec())
+                    .with(2, signature);
                 st.send_message(&Value::Record(ask)).await.unwrap();
                 let v = st.recv_message_max(4096).await.unwrap().unwrap();
                 v.as_record().unwrap().get(0).unwrap().as_uint().unwrap()
@@ -300,20 +352,20 @@ fn a_stranger_gets_nothing_before_it_proves_the_root_key() {
         let (_e, s) = stranger_session(&host, &key).await;
         let s = s.unwrap();
         let real = phrase.root_signing_key();
-        let other = SigningKey::from_seed(&[9; 32]);
+        let other = RootKey::from_material(&[9; 80]);
         assert_eq!(
-            prove(&s, other.public_key(), sign(&s, &other)).await,
+            prove(&s, *other.public_key(), sign(&s, &other)).await,
             0,
             "wrong key"
         );
         assert_eq!(
-            prove(&s, real.public_key(), sign(&s, &other)).await,
+            prove(&s, *real.public_key(), sign(&s, &other)).await,
             0,
             "forged"
         );
         let (_e2, s2) = stranger_session(&host, &key).await;
         let replayed = sign(&s2.unwrap(), &real);
-        assert_eq!(prove(&s, real.public_key(), replayed).await, 0, "replayed");
+        assert_eq!(prove(&s, *real.public_key(), replayed).await, 0, "replayed");
         let label = identity_label(&s);
         let mut st = s.open_stream(Service::SYNC, Priority::Interactive).unwrap();
         let ask = Message::Want {
@@ -328,7 +380,13 @@ fn a_stranger_gets_nothing_before_it_proves_the_root_key() {
         // The real proof works, on its own session.
         let (_e, s) = stranger_session(&host, &key).await;
         let s = s.unwrap();
-        assert_eq!(prove(&s, real.public_key(), sign(&s, &real)).await, 5);
+        // Not over the handshake hash, which someone who broke X25519 could
+        // make the same on two sessions
+        let over_h = real
+            .sign(b"cardinal 2 restore", &s.handshake_hash())
+            .unwrap();
+        assert_eq!(prove(&s, *real.public_key(), over_h).await, 0, "over h");
+        assert_eq!(prove(&s, *real.public_key(), sign(&s, &real)).await, 5);
     });
 
     // No longer a host: no session at all.

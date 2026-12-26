@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use cardinal_crypto::shamir::{self, Share};
 use cardinal_crypto::{
-    open, random_bytes, seal, HybridKeyPair, HybridPublicKey, Sealed, SigningKey,
+    open, random_bytes, seal, HybridKeyPair, HybridPublicKey, IdentitySigner, RootKey, Sealed,
 };
 use cardinal_encoding::Record;
 use zeroize::Zeroizing;
@@ -113,8 +113,10 @@ impl Policy {
 pub struct Recovery {
     /// The entry.
     pub entry: EntryId,
-    /// The new root key.
+    /// The new root key, by its fingerprint.
     pub root: KeyId,
+    /// The new root key, whole: `recover` field 1.
+    pub root_public: Vec<u8>,
     /// Keys kept.
     pub keep: Vec<KeyId>,
     /// The link key that receives shares.
@@ -129,7 +131,7 @@ impl Recovery {
     /// (`identity.md#how-guardians-act`). Five words from the BIP-39
     /// English list.
     pub fn fingerprint(&self) -> String {
-        fingerprint(&self.root, self.link_key.as_ref())
+        fingerprint(&self.root_public, self.link_key.as_ref())
     }
 }
 
@@ -140,9 +142,10 @@ pub const FINGERPRINT_WORDS: usize = 5;
 /// the first 55 bits of `BLAKE3("cardinal recovery fingerprint" || field 1
 /// || field 3)`, most significant bit first, as five 11-bit indexes into
 /// the BIP-39 English list, in order, joined by single spaces. Field 1 is
-/// the root's 32 bytes; field 3, a hybrid public key record, is its
-/// canonical encoding, and nothing when it is absent (DEVIATIONS.md).
-pub fn fingerprint(root: &KeyId, link: Option<&HybridPublicKey>) -> String {
+/// the new root key, whole, its bytes (64 for root 1); field 3, a hybrid
+/// public key record, is its canonical encoding, and nothing when it is
+/// absent (`crypto.md#derivations`).
+pub fn fingerprint(root: &[u8], link: Option<&HybridPublicKey>) -> String {
     let mut h = blake3::Hasher::new();
     h.update(b"cardinal recovery fingerprint");
     h.update(root);
@@ -257,7 +260,7 @@ impl IdentityLog {
     /// decide.
     pub fn set_guardians(
         &mut self,
-        author: &SigningKey,
+        author: &dyn IdentitySigner,
         guardians: &[(EntryId, HybridPublicKey)],
         threshold: u64,
         delay: u64,
@@ -281,7 +284,7 @@ impl IdentityLog {
             .current_policy()
             .ok_or(Error::NotAuthorized("no recovery policy is in effect"))?;
         let st = self.state();
-        let me = author.public_key();
+        let me = author.fingerprint();
         if policy.guarded() {
             if st.power(&me).is_none() {
                 return Err(Error::NotAuthorized("the key is not in effect"));
@@ -374,9 +377,12 @@ impl IdentityLog {
 
     /// Parents a guardian's device proposes for a `recover`: the latest
     /// valid entries, leaving out changes of the policy that are not in
-    /// effect (`identity.md#how-guardians-act`).
+    /// effect (`identity.md#how-guardians-act`), and every entry whose
+    /// signature this software cannot check, with what descends from one
+    /// ([`IdentityLog::parents_to_write`], D211).
     pub fn recovery_parents(&self) -> Vec<EntryId> {
         let st = self.state();
+        let away = self.unchecked_entries();
         let current: HashSet<EntryId> = st.current_policies.iter().copied().collect();
         let pending = |e: &IdentityEntry| {
             !e.is_genesis()
@@ -390,6 +396,7 @@ impl IdentityLog {
             .filter(|e| {
                 (st.is_valid(&e.id()) || st.in_effect.contains(&e.id()) || e.is_genesis())
                     && !pending(e)
+                    && !away.contains(&e.id())
             })
             .map(|e| e.id())
             .collect();
@@ -412,7 +419,7 @@ impl IdentityLog {
     pub fn recover_entry(
         &self,
         parents: &[EntryId],
-        new_root: &SigningKey,
+        new_root: &RootKey,
         keep: &[KeyId],
         link: &HybridPublicKey,
         policy: EntryId,
@@ -503,6 +510,45 @@ impl IdentityLog {
             .filter(|a| a.confirm)
             .map(|a| a.guardian)
             .collect()
+    }
+
+    /// The decisions under `policy`: each `recover` acting under it and
+    /// each `set_recovery` changing it.
+    pub fn decisions_under(&self, policy: &EntryId) -> Vec<EntryId> {
+        self.entries()
+            .filter(|e| {
+                e.ops().iter().any(|o| match o.body() {
+                    OpBody::Recover { policy: p, .. } => p == policy,
+                    OpBody::SetRecovery {
+                        changes: Some(c), ..
+                    } => c == policy,
+                    _ => false,
+                })
+            })
+            .map(|e| e.id())
+            .collect()
+    }
+
+    /// Whether `decision`, under `policy`, is **dead**
+    /// (`identity.md#guardian-decisions`, the chain rule): more than
+    /// *n − t* of the policy's guardians have confirmed decisions under it
+    /// that are concurrent with `decision`, where *n* is how many guardians
+    /// it names and *t* its threshold. Guardians keeping to the chain rule
+    /// never confirm it afterwards, so it can no longer reach its
+    /// threshold. As far as the confirmations held here, and in `others`,
+    /// show.
+    pub fn is_dead(&self, decision: &EntryId, policy: &Policy, others: &[&IdentityLog]) -> bool {
+        let n = policy.commitments.len() as u64;
+        let room = n.saturating_sub(policy.threshold);
+        let dag = self.dag();
+        let mut confirmed: BTreeSet<EntryId> = BTreeSet::new();
+        for y in self.decisions_under(&policy.entry) {
+            if y == *decision || dag.is_ancestor(&y, decision) || dag.is_ancestor(decision, &y) {
+                continue;
+            }
+            confirmed.extend(self.confirmed_by(&y, policy, others));
+        }
+        confirmed.len() as u64 > room
     }
 
     /// Seals a guardian's share to the link key a recovery names, for its
@@ -643,6 +689,7 @@ fn recovery_of(e: &IdentityEntry) -> Option<Recovery> {
     e.ops().iter().find_map(|o| match o.body() {
         OpBody::Recover {
             root,
+            root_public,
             keep,
             link_key,
             policy,
@@ -650,6 +697,7 @@ fn recovery_of(e: &IdentityEntry) -> Option<Recovery> {
         } => Some(Recovery {
             entry: e.id(),
             root: *root,
+            root_public: root_public.clone(),
             keep: keep.clone(),
             link_key: link_key.clone(),
             policy: *policy,
@@ -664,7 +712,11 @@ mod tests {
     use crate::log::{evaluate_together, Created, DeviceKeys};
     use crate::Inserted;
     use crate::Power;
+    #[allow(unused_imports)]
+    use cardinal_crypto::suite::{Algorithm, IdentitySigner};
     use cardinal_crypto::RecoveryPhrase;
+    #[allow(unused_imports)]
+    use cardinal_crypto::RootKey;
 
     /// Five words, read off the digest's first 55 bits as a string of
     /// bits, eleven at a time, with no link key and with one.
@@ -752,6 +804,75 @@ mod tests {
         (p, gs)
     }
 
+    /// `identity.md#contested-identities`, "Answering a theft": with
+    /// guardians named, answering a replacement that was not the
+    /// person's leaves the identity contested, for the guardians to
+    /// decide, and not frozen. Root entries wait meanwhile.
+    #[test]
+    fn a_theft_answered_under_guardians_is_contested() {
+        let (mut p, _gs) = guarded();
+        let root = p.phrase.root_signing_key();
+        let theirs = p
+            .log
+            .replace_root(&root, &RecoveryPhrase::from_entropy(&[40; 32]), None)
+            .unwrap();
+        let mine = p
+            .log
+            .replace_root(
+                &root,
+                &RecoveryPhrase::from_entropy(&[41; 32]),
+                Some(&theirs.id()),
+            )
+            .unwrap();
+        let st = p.log.state();
+        assert!(st.contested && !st.frozen);
+        assert_eq!(st.roots.len(), 2);
+        assert!(st.is_valid(&mine.id()) && st.is_valid(&theirs.id()));
+        // contested, not frozen: its encryption key is still the latest
+        // before both roots (D154)
+        let key = st.encryption_key.as_ref().expect("a current key");
+        assert_eq!(&key.public, p.enc.public_key());
+    }
+
+    /// The recovery fingerprint reads `recover` field 1, the whole new
+    /// root key (64 bytes: SLH-DSA, then Ed25519), not its fingerprint;
+    /// and field 3, the link key, by its encoding
+    /// (`identity.md#how-guardians-act`, step 2; `crypto.md#derivations`).
+    #[test]
+    fn the_recovery_fingerprint_reads_the_whole_new_root() {
+        let (p, _gs) = guarded();
+        let policy = p.log.current_policy().unwrap();
+        let new = RecoveryPhrase::from_entropy(&[50; 32]);
+        let root = new.root_signing_key();
+        let link = HybridKeyPair::generate();
+        let e = p
+            .log
+            .recover_entry(
+                &p.log.heads(),
+                &root,
+                &[],
+                link.public_key(),
+                policy.entry,
+                new.recovery_key_pair().public_key(),
+            )
+            .unwrap();
+        let r = recovery_of(&e).unwrap();
+        assert_eq!(root.public_key().len(), 64);
+        let mut input = b"cardinal recovery fingerprint".to_vec();
+        input.extend_from_slice(root.public_key());
+        input.extend_from_slice(&link.public_key().encode());
+        let digest = blake3::hash(&input);
+        let bits = u64::from_be_bytes(digest.as_bytes()[..8].try_into().unwrap());
+        let words: Vec<&str> = (0..5)
+            .map(|i| cardinal_crypto::bip39::word(((bits >> (53 - 11 * i)) & 0x7ff) as u16))
+            .collect();
+        assert_eq!(r.fingerprint(), words.join(" "));
+        assert_eq!(
+            fingerprint(root.public_key(), Some(link.public_key())),
+            r.fingerprint()
+        );
+    }
+
     #[test]
     fn the_first_guardians_take_effect_at_once_and_stay_hidden() {
         let (p, gs) = guarded();
@@ -818,7 +939,7 @@ mod tests {
         let new = HybridKeyPair::generate();
         let cur = HybridKeyPair::from_secret_bytes(&p.enc.secret_bytes());
         p.log
-            .set_encryption_key(&p.device.signing, &new, Some(&cur))
+            .set_encryption_key(&p.device.signing, &new, std::slice::from_ref(&cur))
             .unwrap();
         let st = p.log.state();
         let e = p
@@ -854,14 +975,106 @@ mod tests {
         } else {
             IdentityOp::endorse(*decision, rec.position, rec.salt)
         };
-        g.log.append(&g.device.signing, vec![op]).unwrap();
+        g.log
+            .append(&g.phrase.root_signing_key(), vec![op])
+            .unwrap();
         g.log.entries().cloned().collect()
+    }
+
+    /// D137 (`identity.md#operations`): a `recover` without the link key
+    /// of the device that will receive shares (field 3), or without the
+    /// new root's recovery public key (field 5), is allowed to no key. A
+    /// threshold of guardians confirming it changes nothing.
+    #[test]
+    fn a_recover_without_its_keys_is_never_in_effect() {
+        use cardinal_encoding::Value;
+        for left_out in [3u64, 5] {
+            let (mut p, mut gs) = guarded();
+            let old_root = p.phrase.root_signing_key().fingerprint();
+            let phrase = RecoveryPhrase::from_entropy(&[43; 32]);
+            let new_root = phrase.root_signing_key();
+            let link = HybridKeyPair::generate();
+            let policy = p.log.current_policy().unwrap();
+            let mut r = Record::new()
+                .with(0, 6u32)
+                .with(1, new_root.public_key())
+                .with(2, Value::list(std::iter::empty::<Value>()))
+                .with(4, policy.entry);
+            if left_out != 3 {
+                r = r.with(3, link.public_key().to_record());
+            }
+            if left_out != 5 {
+                r = r.with(5, phrase.recovery_key_pair().public_key().to_record());
+            }
+            let op = IdentityOp::from_record(r);
+            assert_eq!(op.body(), &OpBody::Malformed, "field {left_out}");
+            let rec = EntryBuilder::new(p.log.id(), &p.log.recovery_parents())
+                .op(op)
+                .sign(&new_root)
+                .unwrap();
+            let decision = rec.id();
+            // It names no key, so nothing in the log signed it: it is not
+            // kept (judged before storing).
+            assert!(p.log.insert(rec).is_err(), "field {left_out}");
+            for g in gs.iter_mut().take(2) {
+                let rec = p
+                    .log
+                    .guardian_record(&policy, &g.log.id(), std::slice::from_ref(&g.enc))
+                    .unwrap();
+                let op = IdentityOp::confirm(decision, rec.position, rec.salt, None);
+                g.log
+                    .append(&g.phrase.root_signing_key(), vec![op])
+                    .unwrap();
+                for e in g.log.entries().cloned().collect::<Vec<_>>() {
+                    let _ = p.log.attach(e);
+                }
+            }
+            let st = p.log.state();
+            assert!(!st.in_effect.contains(&decision), "field {left_out}");
+            assert_eq!(st.roots.keys().copied().collect::<Vec<_>>(), [old_root]);
+            assert!(!st.contested && !st.frozen);
+            assert!(p.log.recovery(&decision).is_none());
+        }
+    }
+
+    /// D137: a `set_recovery` whose guardian records (field 4) are not as
+    /// many as its commitments (field 1) is allowed to no key; with as
+    /// many, the same change takes effect.
+    #[test]
+    fn a_policy_with_a_record_too_few_is_no_policy() {
+        let mut p = person(1);
+        let root = p.phrase.root_signing_key();
+        let before = p.log.current_policy().unwrap();
+        let commitments: Vec<[u8; 32]> = (0..3).map(|_| random_bytes()).collect();
+        let to = p.enc.public_key();
+        let records: Vec<Sealed> = (0..3).map(|_| seal(to, b"record", b"test")).collect();
+        let change = |n: usize| {
+            IdentityOp::set_recovery(
+                &commitments,
+                2,
+                0,
+                &records[..n],
+                None,
+                &[],
+                Some(before.entry),
+                None,
+            )
+        };
+        for n in [0, 2] {
+            let op = change(n);
+            assert_eq!(op.body(), &OpBody::Malformed, "{n} records");
+            let e = p.log.append(&root, vec![op]).unwrap();
+            assert!(!p.log.state().in_effect.contains(&e.id()));
+            assert_eq!(p.log.current_policy().unwrap().entry, before.entry);
+        }
+        let e = p.log.append(&root, vec![change(3)]).unwrap();
+        assert_eq!(p.log.current_policy().unwrap().entry, e.id());
     }
 
     #[test]
     fn guardians_recover_an_identity_and_its_data() {
         let (mut p, mut gs) = guarded();
-        let old_root = p.phrase.root_signing_key().public_key();
+        let old_root = p.phrase.root_signing_key().fingerprint();
         let enc_public = p.log.state().encryption_key.clone().unwrap().public;
         // the new device
         let phrase = RecoveryPhrase::from_entropy(&[42; 32]);
@@ -914,7 +1127,7 @@ mod tests {
         let st = p.log.state();
         assert_eq!(
             st.roots.keys().copied().collect::<Vec<_>>(),
-            vec![new_root.public_key()]
+            vec![new_root.fingerprint()]
         );
         assert!(st.keys.is_empty(), "no key was kept: {:?}", st.keys);
         assert_eq!(p.log.confirmed_by(&decision, &policy, &[]).len(), 2);
@@ -928,7 +1141,7 @@ mod tests {
         p.log
             .add_key(
                 &new_root,
-                &device.request(&p.log.id(), Power::Admin),
+                &device.request(&p.log.id(), Power::Admin).unwrap(),
                 Some(&enc),
             )
             .unwrap();
@@ -938,6 +1151,189 @@ mod tests {
         let together = evaluate_together(&logs);
         assert_eq!(together[0].roots, p.log.state().roots);
         assert_eq!(together[0].keys, p.log.state().keys);
+    }
+
+    /// D296 (`link.md#identity-binding`): an old device removed by a
+    /// recovery is sent the log as far as the `recover`, and of the
+    /// guardians' logs only the confirmations it rests on with their past:
+    /// not a guardian's endorsement alone, not what a guardian wrote after
+    /// confirming, not the new device's addition after it.
+    #[test]
+    fn a_device_a_recovery_removed_is_sent_only_what_the_recovery_rests_on() {
+        let (mut p, mut gs) = guarded();
+        let old_device = p.device.key();
+        let phrase = RecoveryPhrase::from_entropy(&[44; 32]);
+        let new_root = phrase.root_signing_key();
+        let link = HybridKeyPair::generate();
+        let policy = p.log.current_policy().unwrap();
+        let parents = p.log.recovery_parents();
+        let rec = p
+            .log
+            .recover_entry(
+                &parents,
+                &new_root,
+                &[],
+                link.public_key(),
+                policy.entry,
+                phrase.recovery_key_pair().public_key(),
+            )
+            .unwrap();
+        let decision = rec.id();
+        p.log.insert(rec).unwrap();
+        for e in act(&mut gs[2], &p.log, &decision, false) {
+            let _ = p.log.attach(e);
+        }
+        for g in gs.iter_mut().take(2) {
+            for e in act(g, &p.log, &decision, true) {
+                let _ = p.log.attach(e);
+            }
+        }
+        assert!(p.log.state().is_removed(&old_device));
+        // after it: a guardian writes again, and the new root adds a device
+        let g0_root = gs[0].phrase.root_signing_key();
+        let later = gs[0]
+            .log
+            .append(&g0_root, vec![IdentityOp::wrap(&[])])
+            .unwrap();
+        let _ = p.log.attach(later.clone());
+        let gk = p
+            .log
+            .rebuild_guardian_key(&p.log.recovery(&decision).unwrap(), &link);
+        let enc = p
+            .log
+            .open_with_guardian_key(&gk.unwrap(), &policy.entry)
+            .unwrap();
+        let device = DeviceKeys::generate();
+        let added = p
+            .log
+            .add_key(
+                &new_root,
+                &device.request(&p.log.id(), Power::Admin).unwrap(),
+                Some(&enc),
+            )
+            .unwrap()
+            .id();
+        let (sent, removals) = p.log.removal_past(&old_device, &[]);
+        assert_eq!(removals, vec![decision]);
+        let ids: HashSet<EntryId> = sent.iter().map(|e| e.id()).collect();
+        assert!(ids.contains(&decision));
+        assert!(ids.contains(&p.log.id()), "the person's genesis");
+        assert!(!ids.contains(&added), "the addition after the recovery");
+        assert!(!ids.contains(&later.id()), "a guardian's later entry");
+        for g in &gs[..2] {
+            assert!(ids.contains(&g.log.id()), "a confirming guardian's past");
+        }
+        assert!(
+            gs[2].log.entries().all(|e| !ids.contains(&e.id())),
+            "a guardian who only endorsed"
+        );
+        // the device sent only these judges itself removed
+        let mut fresh = IdentityLog::from_genesis(sent[0].clone()).unwrap();
+        for e in &sent[1..] {
+            if e.identity() == fresh.id() {
+                fresh.insert(e.clone()).unwrap();
+            } else {
+                let _ = fresh.attach(e.clone());
+            }
+        }
+        assert!(fresh.state().is_removed(&old_device));
+        // a key nobody removed is sent nothing
+        assert!(p.log.removal_past(&device.key(), &[]).0.is_empty());
+    }
+
+    /// `identity.md#frozen-identities`: guardians acting under a policy the
+    /// person had already replaced freeze the identity, and the cut is the
+    /// last agreed state: their decision alone. The change in its past is
+    /// agreed, so what the person wrote on it stands (D146, amended
+    /// 2026-12-09).
+    #[test]
+    fn a_late_decision_cuts_alone_and_what_was_written_on_the_change_stands() {
+        let (mut p, mut gs) = guarded();
+        let old = p.log.current_policy().unwrap();
+        let root = p.phrase.root_signing_key();
+        // the person names new guardians; the old ones approve the change
+        let hs: Vec<Person> = (5..8).map(person).collect();
+        let named: Vec<(EntryId, HybridPublicKey)> = hs
+            .iter()
+            .map(|h| (h.log.id(), h.enc.public_key().clone()))
+            .collect();
+        let enc = HybridKeyPair::from_secret_bytes(&p.enc.secret_bytes());
+        let change = p
+            .log
+            .set_guardians(&root, &named, 2, 60, true, Some(&enc))
+            .unwrap()
+            .id();
+        for g in gs.iter_mut().take(2) {
+            for e in act(g, &p.log, &change, false) {
+                let _ = p.log.attach(e);
+            }
+            let rec = p
+                .log
+                .guardian_record(&old, &g.log.id(), std::slice::from_ref(&g.enc))
+                .unwrap();
+            let op = IdentityOp::confirm(change, rec.position, rec.salt, None);
+            g.log
+                .append(&g.phrase.root_signing_key(), vec![op])
+                .unwrap();
+            for e in g.log.entries().cloned().collect::<Vec<_>>() {
+                let _ = p.log.attach(e);
+            }
+        }
+        assert_eq!(p.log.current_policy().unwrap().entry, change);
+        // the person writes on the change
+        let on = p
+            .log
+            .append(&p.device.signing, vec![IdentityOp::wrap(&[])])
+            .unwrap()
+            .id();
+        assert!(p.log.dag().is_ancestor(&change, &on));
+        // the old guardians then recover under the policy the change replaced
+        let phrase = RecoveryPhrase::from_entropy(&[44; 32]);
+        let link = HybridKeyPair::generate();
+        let late = p
+            .log
+            .recover_entry(
+                &[change],
+                &phrase.root_signing_key(),
+                &[],
+                link.public_key(),
+                old.entry,
+                phrase.recovery_key_pair().public_key(),
+            )
+            .unwrap();
+        let decision = late.id();
+        p.log.insert(late).unwrap();
+        let r = p.log.recovery(&decision).unwrap();
+        for g in gs.iter_mut().take(2) {
+            let rec = p
+                .log
+                .guardian_record(&old, &g.log.id(), std::slice::from_ref(&g.enc))
+                .unwrap();
+            let share = p.log.seal_share(&r, rec.share.as_ref().unwrap()).unwrap();
+            let op = IdentityOp::confirm(decision, rec.position, rec.salt, Some(&share));
+            g.log
+                .append(&g.phrase.root_signing_key(), vec![op])
+                .unwrap();
+            for e in g.log.entries().cloned().collect::<Vec<_>>() {
+                let _ = p.log.attach(e);
+            }
+        }
+        let st = p.log.state();
+        assert!(st.frozen && st.in_effect.contains(&decision), "frozen");
+        assert!(st.is_past_cut(&decision));
+        // the change, and what the person wrote on it, are before the cut
+        assert!(!st.is_past_cut(&change) && !st.is_past_cut(&on));
+        assert!(st.signs_at(&p.device.key(), &on));
+        assert!(!st.signs_at(&p.device.key(), &decision));
+        // a head that holds the decision is past it
+        let both = p
+            .log
+            .append(&p.device.signing, vec![IdentityOp::wrap(&[])])
+            .unwrap()
+            .id();
+        let st = p.log.state();
+        assert!(p.log.dag().is_ancestor(&decision, &both));
+        assert!(st.is_past_cut(&both) && !st.is_past_cut(&on));
     }
 
     /// A guardian who confirms with shares at other guardians' positions
@@ -986,7 +1382,9 @@ mod tests {
         }
         let bad = &mut gs[0];
         for op in ops {
-            bad.log.append(&bad.device.signing, vec![op]).unwrap();
+            bad.log
+                .append(&bad.phrase.root_signing_key(), vec![op])
+                .unwrap();
         }
         for e in gs[0].log.entries().cloned().collect::<Vec<_>>() {
             let _ = p.log.attach(e);
@@ -1000,6 +1398,260 @@ mod tests {
         let gk = p.log.rebuild_guardian_key(&r, &link).unwrap();
         let enc = p.log.open_with_guardian_key(&gk, &policy.entry).unwrap();
         assert_eq!(enc.public_key(), &enc_public);
+    }
+
+    /// `identity.md#hidden-guardians`: "an op that fails the check counts
+    /// for nothing". A guardian revealed by one act does not make its other
+    /// acts count: a `confirm` whose own position and salt do not open the
+    /// commitment is no vote, here or evaluated beside the guardian's log.
+    /// D186 (`identity.md#operations`, ops 7 and 8): `endorse` and
+    /// `confirm` are signed by the root of the guardian's persona. Signed
+    /// by a device key they are allowed to no key: the entry is invalid,
+    /// and a threshold of them changes nothing.
+    #[test]
+    fn a_guardian_acts_only_with_its_root() {
+        let (mut p, mut gs) = guarded();
+        let old_root = p.phrase.root_signing_key().fingerprint();
+        let phrase = RecoveryPhrase::from_entropy(&[42; 32]);
+        let link = HybridKeyPair::generate();
+        let policy = p.log.current_policy().unwrap();
+        let rec = p
+            .log
+            .recover_entry(
+                &p.log.recovery_parents(),
+                &phrase.root_signing_key(),
+                &[],
+                link.public_key(),
+                policy.entry,
+                phrase.recovery_key_pair().public_key(),
+            )
+            .unwrap();
+        let decision = rec.id();
+        p.log.insert(rec).unwrap();
+        let r = p.log.recovery(&decision).unwrap();
+        for g in gs.iter_mut() {
+            let rec = p
+                .log
+                .guardian_record(&policy, &g.log.id(), std::slice::from_ref(&g.enc))
+                .unwrap();
+            let share = p.log.seal_share(&r, rec.share.as_ref().unwrap()).unwrap();
+            for op in [
+                IdentityOp::endorse(decision, rec.position, rec.salt),
+                IdentityOp::confirm(decision, rec.position, rec.salt, Some(&share)),
+            ] {
+                let e = EntryBuilder::new(g.log.id(), &g.log.heads())
+                    .op(op)
+                    .sign(&g.device.signing)
+                    .unwrap();
+                g.log.insert(e).unwrap();
+            }
+            for e in g.log.entries().cloned().collect::<Vec<_>>() {
+                let _ = p.log.attach(e);
+            }
+        }
+        assert!(p.log.endorsed_by(&decision, &policy, &[]).is_empty());
+        assert!(p.log.confirmed_by(&decision, &policy, &[]).is_empty());
+        let st = p.log.state();
+        assert_eq!(st.roots.keys().copied().collect::<Vec<_>>(), [old_root]);
+        assert!(!st.in_effect.contains(&decision));
+    }
+
+    /// `identity.md#guardian-decisions` with
+    /// `evolution.md#a-base-a-device-does-not-know` (round 1216e): a
+    /// confirmation counts only where the guardian's log can be judged as
+    /// of it. A guardian whose log moved to a base this software does not
+    /// know, in the confirmation's own causal past, cannot be judged
+    /// there: as for a key of an algorithm the device lacks
+    /// (`confirm_held`, D211), the device holds the guarded log unjudged
+    /// rather than judge it in part. A guardian whose log moved only after
+    /// it confirmed is judged as of the confirmation, and its vote counts.
+    #[test]
+    fn a_guardian_whose_log_names_an_unknown_base_holds_the_guarded_log() {
+        for moved_first in [true, false] {
+            let (mut p, mut gs) = guarded();
+            let phrase = RecoveryPhrase::from_entropy(&[44; 32]);
+            let link = HybridKeyPair::generate();
+            let policy = p.log.current_policy().unwrap();
+            let rec = p
+                .log
+                .recover_entry(
+                    &p.log.recovery_parents(),
+                    &phrase.root_signing_key(),
+                    &[],
+                    link.public_key(),
+                    policy.entry,
+                    phrase.recovery_key_pair().public_key(),
+                )
+                .unwrap();
+            let decision = rec.id();
+            p.log.insert(rec).unwrap();
+            let unknown = crate::Protocol { base: [9; 32] };
+            let root = gs[0].phrase.root_signing_key();
+            if moved_first {
+                gs[0]
+                    .log
+                    .append(&root, vec![IdentityOp::set_protocol(&unknown)])
+                    .unwrap();
+            }
+            let mut first = act(&mut gs[0], &p.log, &decision, true);
+            if !moved_first {
+                gs[0]
+                    .log
+                    .append(&root, vec![IdentityOp::set_protocol(&unknown)])
+                    .unwrap();
+                // an act after it, so that the move is kept with the rest
+                first = act(&mut gs[0], &p.log, &decision, false);
+            }
+            let second = act(&mut gs[1], &p.log, &decision, true);
+            for e in first.into_iter().chain(second) {
+                let _ = p.log.attach(e);
+            }
+            let st = p.log.state();
+            assert_eq!(st.held_unjudged(), moved_first, "{moved_first}");
+            assert_eq!(st.in_effect.contains(&decision), !moved_first);
+            let logs: Vec<&IdentityLog> = vec![&p.log, &gs[0].log, &gs[1].log];
+            assert_eq!(evaluate_together(&logs)[0].held_unjudged(), moved_first);
+        }
+    }
+
+    /// `identity.md#guardian-decisions`, the chain rule: a change is dead
+    /// once more than n − t of the policy's guardians have confirmed
+    /// decisions under the policy concurrent with it. With three guardians
+    /// and a threshold of two, one such guardian is not enough, two are;
+    /// confirmations of the change itself, or of what descends from it, do
+    /// not count.
+    #[test]
+    fn a_change_is_dead_once_more_than_n_minus_t_confirmed_others() {
+        let (mut p, mut gs) = guarded();
+        let policy = p.log.current_policy().unwrap();
+        let before = p.log.recovery_parents();
+        let named: Vec<(EntryId, HybridPublicKey)> = gs
+            .iter()
+            .map(|g| (g.log.id(), g.enc.public_key().clone()))
+            .collect();
+        let root = p.phrase.root_signing_key();
+        let change = p
+            .log
+            .set_guardians(&root, &named[..2], 2, 60, false, None)
+            .unwrap()
+            .id();
+        // a recovery concurrent with it
+        let phrase = RecoveryPhrase::from_entropy(&[45; 32]);
+        let link = HybridKeyPair::generate();
+        let rec = p
+            .log
+            .recover_entry(
+                &before,
+                &phrase.root_signing_key(),
+                &[],
+                link.public_key(),
+                policy.entry,
+                phrase.recovery_key_pair().public_key(),
+            )
+            .unwrap();
+        let recovery = rec.id();
+        p.log.insert(rec).unwrap();
+        assert_eq!(p.log.decisions_under(&policy.entry).len(), 2);
+        // the first guardian confirms the change
+        let own = p
+            .log
+            .guardian_record(&policy, &gs[0].log.id(), std::slice::from_ref(&gs[0].enc))
+            .unwrap();
+        let g = &mut gs[0];
+        g.log
+            .append(
+                &g.phrase.root_signing_key(),
+                vec![IdentityOp::confirm(change, own.position, own.salt, None)],
+            )
+            .unwrap();
+        for e in gs[0].log.entries().cloned().collect::<Vec<_>>() {
+            let _ = p.log.attach(e);
+        }
+        assert!(
+            !p.log.is_dead(&change, &policy, &[]),
+            "nobody confirmed another"
+        );
+        // the second confirms the recovery: one of n − t = 1, not more
+        for e in act(&mut gs[1], &p.log, &recovery, true) {
+            let _ = p.log.attach(e);
+        }
+        assert!(!p.log.is_dead(&change, &policy, &[]));
+        assert!(!p.log.is_dead(&recovery, &policy, &[]));
+        // the third too: two, more than n − t
+        for e in act(&mut gs[2], &p.log, &recovery, true) {
+            let _ = p.log.attach(e);
+        }
+        assert!(p.log.is_dead(&change, &policy, &[]));
+        assert!(
+            !p.log.is_dead(&recovery, &policy, &[]),
+            "only one confirmed the change"
+        );
+    }
+
+    #[test]
+    fn a_confirm_that_fails_its_own_check_counts_for_nothing() {
+        let (mut p, mut gs) = guarded();
+        let phrase = RecoveryPhrase::from_entropy(&[42; 32]);
+        let link = HybridKeyPair::generate();
+        let policy = p.log.current_policy().unwrap();
+        let rec = p
+            .log
+            .recover_entry(
+                &p.log.recovery_parents(),
+                &phrase.root_signing_key(),
+                &[],
+                link.public_key(),
+                policy.entry,
+                phrase.recovery_key_pair().public_key(),
+            )
+            .unwrap();
+        let decision = rec.id();
+        p.log.insert(rec).unwrap();
+        let r = p.log.recovery(&decision).unwrap();
+        // the first guardian confirms with a salt that opens nothing, then
+        // endorses with its own, which reveals it
+        let own = p
+            .log
+            .guardian_record(&policy, &gs[0].log.id(), std::slice::from_ref(&gs[0].enc))
+            .unwrap();
+        let share = p.log.seal_share(&r, own.share.as_ref().unwrap()).unwrap();
+        let g = &mut gs[0];
+        g.log
+            .append(
+                &g.phrase.root_signing_key(),
+                vec![IdentityOp::confirm(
+                    decision,
+                    own.position,
+                    [7; 32],
+                    Some(&share),
+                )],
+            )
+            .unwrap();
+        g.log
+            .append(
+                &g.phrase.root_signing_key(),
+                vec![IdentityOp::endorse(decision, own.position, own.salt)],
+            )
+            .unwrap();
+        for e in gs[0].log.entries().cloned().collect::<Vec<_>>() {
+            let _ = p.log.attach(e);
+        }
+        assert_eq!(p.log.endorsed_by(&decision, &policy, &[]).len(), 1);
+        // a second guardian confirms as it should: one vote of the two
+        for e in act(&mut gs[1], &p.log, &decision, true) {
+            let _ = p.log.attach(e);
+        }
+        assert!(
+            !p.log.state().in_effect.contains(&decision),
+            "a confirm that opens no commitment was counted"
+        );
+        let logs: Vec<&IdentityLog> = vec![&p.log, &gs[0].log, &gs[1].log];
+        assert!(!evaluate_together(&logs)[0].in_effect.contains(&decision));
+        // the third makes two
+        for e in act(&mut gs[2], &p.log, &decision, true) {
+            let _ = p.log.attach(e);
+        }
+        assert!(p.log.state().in_effect.contains(&decision));
     }
 
     /// Other identities' entries are kept under a log's label only as the
@@ -1082,7 +1734,7 @@ mod tests {
         let mut s = person(7);
         s.log
             .append(
-                &s.device.signing,
+                &s.phrase.root_signing_key(),
                 vec![IdentityOp::confirm(decision, 1, [0; 32], None)],
             )
             .unwrap();

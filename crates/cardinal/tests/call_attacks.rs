@@ -99,7 +99,7 @@ impl Modified {
         let mut config = EndpointConfig::new(self.keys.link.clone(), directory);
         config.identity = Some(LocalIdentity {
             identity: self.identity,
-            signing_key: self.keys.signing.clone(),
+            signing_key: self.keys.key(),
         });
         config.connect_timeout = Duration::from_secs(3);
         let bind = Bind {
@@ -788,5 +788,226 @@ fn a_contact_rings_only_so_often() {
             "the sixth ring is not told it is busy"
         );
         assert!(standing(&ana).is_null(), "the sixth ring rang");
+    });
+}
+
+/// Every signal goes on a stream of its own, so a caller's `end` can come
+/// before the `ring` it is about, as when one of the person's devices was
+/// busy before the caller had rung the next. The device does not ring for
+/// that call, which it counts as missed, and rings for the next one.
+#[test]
+fn a_call_that_ended_before_its_ring_came_does_not_ring() {
+    if !fuse_available() {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let ana = person(root.path(), "ana");
+    let mut bo = person(root.path(), "bo");
+    contacts(&ana, &bo, "Ana");
+    let theirs = spaces(&bo);
+    let space = spaces(&ana)
+        .into_iter()
+        .find(|s| theirs.contains(s))
+        .unwrap();
+    let caller = Modified::of(&bo, &ana);
+    bo.stop();
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let (_e, s) = caller.open().await.expect("a contact connects");
+        let id: [u8; 16] = cardinal_crypto::random_bytes();
+        signal(&s, END, space, id).await;
+        // the streams may change places again: this one is let arrive
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        signal(&s, RING, space, id).await;
+        wait("the call is over or rings", 5, || {
+            let c = ask(&ana, json!({"cmd": "call"}));
+            !c["call"].is_null() || c["ended"]["id"] == hex::encode(id)
+        });
+        let call = ask(&ana, json!({"cmd": "call"}));
+        assert!(call["call"].is_null(), "it rings: {call}");
+        assert_eq!(call["ended"]["how"], "missed", "{call}");
+        let next: [u8; 16] = cardinal_crypto::random_bytes();
+        signal(&s, RING, space, next).await;
+        wait("the next call rings", 5, || standing(&ana) == "ringing");
+    });
+}
+
+/// Sends `r` as a call's signal, and says the reason its stream was reset
+/// with, if it was.
+async fn reset(s: &Session, r: Record) -> Option<u64> {
+    reset_on(s, Service::EPHEMERAL, r).await
+}
+
+/// Sends `r` on a stream of `service`, and says the reason its stream was
+/// reset with, if it was.
+async fn reset_on(s: &Session, service: Service, r: Record) -> Option<u64> {
+    let Ok(mut st) = s.open_stream(service, Priority::RealTime) else {
+        return None;
+    };
+    let _ = st.send_message(&Value::Record(r)).await;
+    let _ = st.shutdown().await;
+    let _ = tokio::time::timeout(Duration::from_secs(3), st.recv_message_max(256)).await;
+    st.reset_by_peer()
+}
+
+/// The next signal this session hears, whole.
+async fn heard_whole(s: &Session, within: Duration) -> Option<Record> {
+    let wait = async {
+        loop {
+            let mut st = s.accept_stream().await?;
+            if st.service() != Service::EPHEMERAL {
+                continue;
+            }
+            let Ok(Some(v)) = st.recv_message_max(256).await else {
+                continue;
+            };
+            return v.as_record().cloned();
+        }
+    };
+    tokio::time::timeout(within, wait).await.ok()?
+}
+
+/// `calls.md`, a receiver's rules, between two people. A signal over 192
+/// bytes, and one without fields 0, 1 and 2 of their types, are each reset
+/// with reason 3, malformed; one of a kind nobody defined with reason 2,
+/// message not known, and the person is told the other speaks something
+/// this app doesn't (D158); `join`, `ongoing` and `declined` with reason
+/// 0. None rings. A stream of a service nobody defined is reset with
+/// reason 1, service not known (`link.md#streams`). An
+/// `answer` for a call that is not calling is told `end`. A ring while
+/// another rings finds this person busy: `end` with field 3 = 3.
+#[test]
+fn signals_a_device_cannot_take_are_refused() {
+    if !fuse_available() {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let ana = person(root.path(), "ana");
+    let mut bo = person(root.path(), "bo");
+    contacts(&ana, &bo, "Ana");
+    let theirs = spaces(&bo);
+    let space = spaces(&ana)
+        .into_iter()
+        .find(|s| theirs.contains(s))
+        .unwrap();
+    let hostile = Modified::of(&bo, &ana);
+    bo.stop();
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let (_e, s) = hostile.open().await.expect("a contact connects");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let whole = || {
+            Record::new()
+                .with(0, RING)
+                .with(1, space)
+                .with(2, [1u8; 16])
+        };
+        let long = whole().with(9, vec![0u8; 200]);
+        assert!(Value::Record(long.clone()).encode().len() > 192);
+        let refused = [
+            ("over 192 bytes", long, 3),
+            ("no id", Record::new().with(0, RING).with(1, space), 3),
+            (
+                "no space",
+                Record::new().with(0, RING).with(2, [1u8; 16]),
+                3,
+            ),
+            (
+                "no kind",
+                Record::new().with(1, space).with(2, [1u8; 16]),
+                3,
+            ),
+            ("a space of text", whole().with(1, "space"), 3),
+            ("an id of 15 bytes", whole().with(2, [1u8; 15]), 3),
+            ("a kind of text", whole().with(0, "ring"), 3),
+            ("join between two", whole().with(0, 4u64), 0),
+            ("ongoing between two", whole().with(0, 5u64), 0),
+            ("declined between two", whole().with(0, 6u64), 0),
+        ];
+        for (what, r, reason) in refused {
+            assert_eq!(reset(&s, r).await, Some(reason), "{what}");
+            assert!(standing(&ana).is_null(), "{what}: it rang");
+        }
+        let says = || {
+            let v = ask(&ana, json!({"cmd": "contacts"}));
+            v["contacts"][0]["unreadable"].as_str().map(str::to_owned)
+        };
+        assert_eq!(says(), None, "nothing said yet");
+        let unknown = whole().with(0, 77u64);
+        assert_eq!(reset(&s, unknown).await, Some(2), "a kind nobody defined");
+        assert!(standing(&ana).is_null(), "a kind nobody defined: it rang");
+        assert_eq!(
+            says().as_deref(),
+            Some("One of bo's devices speaks something this app doesn't")
+        );
+        let service = Service::App([0x5a; 32]);
+        assert_eq!(
+            reset_on(&s, service, whole()).await,
+            Some(1),
+            "a service nobody defined"
+        );
+
+        // an answer to a call that is not calling here
+        signal(&s, ANSWER, space, [3; 16]).await;
+        let told = heard_whole(&s, Duration::from_secs(3)).await.expect("told");
+        assert_eq!(told.get(0).and_then(Value::as_uint), Some(END), "{told:?}");
+        assert_eq!(told.get(2).and_then(Value::as_bytes), Some(&[3u8; 16][..]));
+
+        // a ring rings, and another while it does is told busy
+        signal(&s, RING, space, [4; 16]).await;
+        wait("ana rings", 10, || standing(&ana) == "ringing");
+        signal(&s, RING, space, [5; 16]).await;
+        let told = heard_whole(&s, Duration::from_secs(3)).await.expect("busy");
+        assert_eq!(told.get(0).and_then(Value::as_uint), Some(END), "{told:?}");
+        assert_eq!(told.get(2).and_then(Value::as_bytes), Some(&[5u8; 16][..]));
+        assert_eq!(told.get(3).and_then(Value::as_uint), Some(3), "{told:?}");
+        assert_eq!(standing(&ana), "ringing");
+    });
+}
+
+/// `calls.md`: a caller stops on its own time (45 seconds; three here),
+/// whatever the device it rang does, since that device may say nothing
+/// when its own time runs out. The call ends here as not answered, and
+/// the device rung is told `end`.
+#[test]
+fn a_caller_gives_up_on_its_own_time() {
+    if !fuse_available() {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let mut ana = Dev::new(root.path(), "ana", free_port());
+    ana.env
+        .push(("CARDINAL2_TEST_RINGS_SECS".into(), "3".into()));
+    ana.start();
+    ana.cli(&["init", "--yes", "--name", "ana"]);
+    ana.wait_mounted();
+    let mut bo = person(root.path(), "bo");
+    contacts(&ana, &bo, "Ana");
+    let silent = Modified::of(&bo, &ana);
+    bo.stop();
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let (_e, s) = silent.open().await.expect("a contact connects");
+        wait("ana sees bo", 30, || {
+            ask(&ana, json!({"cmd": "contacts"}))["contacts"][0]["connected"] == true
+        });
+        ask(&ana, json!({"cmd": "call-start", "who": "bo"}));
+        let (kind, _, id) = heard(&s, Duration::from_secs(5)).await.expect("a ring");
+        assert_eq!(kind, RING);
+        let started = Instant::now();
+        let (kind, _, got) = heard(&s, Duration::from_secs(10)).await.expect("an end");
+        assert_eq!((kind, got), (END, id));
+        assert!(
+            started.elapsed() >= Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+        let call = ask(&ana, json!({"cmd": "call"}));
+        assert!(call["call"].is_null(), "{call}");
+        assert_eq!(call["ended"]["how"], "not_answered", "{call}");
+        assert_eq!(call["ended"]["id"], hex::encode(id), "{call}");
     });
 }

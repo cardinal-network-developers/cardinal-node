@@ -151,8 +151,17 @@ impl Path {
 
     /// Whether packets go through a host.
     pub fn is_relayed(&self) -> bool {
-        matches!(self, Path::Relayed { .. })
+        match self {
+            Path::Relayed { .. } => true,
+            #[cfg(test)]
+            Path::Mem(i) => *i >= Path::MEM_RELAYED,
+            _ => false,
+        }
     }
+
+    /// Tests: in-memory paths from this number on count as a host's relay.
+    #[cfg(test)]
+    pub const MEM_RELAYED: u64 = 100;
 
     /// The remote socket address, if the path has one.
     pub fn remote_addr(&self) -> Option<SocketAddr> {

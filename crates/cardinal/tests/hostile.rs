@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use cardinal_contact::{ContactMessage, EndpointAddr, Invitation};
-use cardinal_crypto::{derive, HybridKeyPair, Purpose, SigningKey};
+use cardinal_crypto::{derive, HybridKeyPair, Purpose};
 use cardinal_encoding::{Record, Value};
 use cardinal_link::{
     Bind, CarrierKind, Endpoint, EndpointConfig, LocalIdentity, MemoryDirectory, Priority,
@@ -98,7 +98,15 @@ fn spaces(d: &Dev) -> Vec<[u8; 32]> {
 
 /// Opens a session with the token, as someone new each time.
 async fn open(t: &Their, identity: Option<LocalIdentity>) -> Option<(Endpoint, Session)> {
-    let key = Arc::new(HybridKeyPair::generate());
+    open_with(t, Arc::new(HybridKeyPair::generate()), identity).await
+}
+
+/// Opens a session with the token from a device with the link key `key`.
+async fn open_with(
+    t: &Their,
+    key: Arc<HybridKeyPair>,
+    identity: Option<LocalIdentity>,
+) -> Option<(Endpoint, Session)> {
     let mut config = EndpointConfig::new(key, MemoryDirectory::new());
     config.identity = identity;
     config.connect_timeout = Duration::from_secs(3);
@@ -159,7 +167,7 @@ fn a_token_opens_its_own_space_and_nothing_else() {
     }
     let root = tempfile::tempdir().unwrap();
     let ana = hosted(root.path(), "ana");
-    let bo = hosted(root.path(), "bo");
+    let mut bo = hosted(root.path(), "bo");
     let private_file: Vec<u8> = (0..3_000_000u32).map(|n| (n * 7 % 251) as u8).collect();
     std::fs::write(ana.p("private.bin"), &private_file).unwrap();
     ana.cli(&["flush"]);
@@ -176,8 +184,17 @@ fn a_token_opens_its_own_space_and_nothing_else() {
     rt.block_on(async {
         let (_endpoint, s) = open(&t, None).await.expect("a good token opens");
 
-        let own = reconcile_within(&s, shared, MemSet::new(), Duration::from_secs(30)).await;
+        // A token is a ticket to be heard (D150): with no device proof,
+        // the owner's identity log alone, and not the space it was given
+        // in, which is served to a current member's device only (below).
+        let log = cardinal_sync::identity_log_label(&other_person(&bo));
+        let own = reconcile_within(&s, log, MemSet::new(), Duration::from_secs(30)).await;
         assert!(!own.is_empty());
+        let space = reconcile(&s, shared, MemSet::new()).await;
+        assert!(
+            space.is_empty(),
+            "the space for someone who names no member"
+        );
         for label in &private {
             let wanted = reconcile(&s, *label, MemSet::new()).await;
             assert!(wanted.is_empty(), "read a private space");
@@ -230,13 +247,19 @@ fn a_token_opens_its_own_space_and_nothing_else() {
         let hello = Record::new().with(0, 1u64).with(1, [1u8; 32]).with(2, "x");
         assert!(ask(&s, Service::CONTACT, hello).await.is_none());
 
-        // A deposit is what it may do, under this token and no other.
+        // A deposit is what it may do, under this token and no other: of
+        // an envelope's size, whatever it holds (D189), and of no other.
+        let envelope = vec![7u8; 3141];
         let deposit = Record::new().with(0, DEPOSIT).with(1, t.token);
-        let left = deposit.clone().with(2, &b"not an envelope"[..]);
+        let left = deposit.clone().with(2, &envelope[..]);
         let reply = ask(&s, Service::MAILBOX, left).await.unwrap();
         assert_eq!(reply.get(0).and_then(Value::as_uint), Some(DEPOSIT));
+        let short = deposit.clone().with(2, &b"not an envelope"[..]);
+        let reply = ask(&s, Service::MAILBOX, short).await.unwrap();
+        assert_eq!(reply.get(0).and_then(Value::as_uint), Some(ERROR));
+        assert_eq!(reply.get(1).and_then(Value::as_uint), Some(4));
         let other = Record::new().with(0, DEPOSIT).with(1, [5u8; 16]);
-        let other = other.with(2, &b"x"[..]);
+        let other = other.with(2, &envelope[..]);
         assert!(not_permitted(ask(&s, Service::MAILBOX, other).await));
 
         // More than it may send is refused, and the rest of the session goes on.
@@ -256,6 +279,29 @@ fn a_token_opens_its_own_space_and_nothing_else() {
     bo.cli(&["say", "Ana", "still here"]);
     wait("ana reads it", 20, || {
         ana.cli(&["messages", "bo"]).contains("still here")
+    });
+
+    // Bo's own device, its proof naming him, a member, is served the space
+    // with the token (D150).
+    let keys = Keys::load_or_create(&bo.home.join("device.key")).unwrap();
+    let him = LocalIdentity {
+        identity: other_person(&ana),
+        signing_key: keys.key(),
+    };
+    bo.stop();
+    rt.block_on(async {
+        let (_endpoint, s) = open_with(&t, keys.link.clone(), Some(him))
+            .await
+            .expect("a good token opens");
+        let space = reconcile_within(&s, shared, MemSet::new(), Duration::from_secs(30)).await;
+        assert!(
+            !space.is_empty(),
+            "a member's device is not served the space"
+        );
+        for label in &private {
+            let wanted = reconcile(&s, *label, MemSet::new()).await;
+            assert!(wanted.is_empty(), "read a private space");
+        }
     });
 }
 
@@ -304,7 +350,7 @@ fn refusing_someone_ends_what_their_token_opened() {
     rt.block_on(async {
         let someone = LocalIdentity {
             identity: [7; 32],
-            signing_key: Arc::new(SigningKey::from_seed(&[7; 32])),
+            signing_key: [7; 32],
         };
         let (_endpoint, s) = open(&t, Some(someone)).await.expect("a good token opens");
         let usage = Record::new().with(0, USAGE);
@@ -370,7 +416,7 @@ impl Modified {
         let mut config = EndpointConfig::new(self.keys.link.clone(), directory);
         config.identity = Some(LocalIdentity {
             identity: self.identity,
-            signing_key: self.keys.signing.clone(),
+            signing_key: self.keys.key(),
         });
         config.connect_timeout = Duration::from_secs(3);
         let bind = Bind {
@@ -510,6 +556,75 @@ fn resident(pid: u32) -> u64 {
     kib.parse::<u64>().unwrap() * 1024
 }
 
+/// The processor time a running process has used.
+fn worked(pid: u32) -> Duration {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+    let after = stat.rsplit_once(") ").unwrap().1;
+    let ticks: Vec<u64> = after
+        .split(' ')
+        .skip(11)
+        .take(2)
+        .flat_map(str::parse)
+        .collect();
+    // SAFETY: only asks for a setting.
+    let a_second = unsafe { libc::sysconf(libc::_SC_CLK_TCK) } as u64;
+    Duration::from_millis(ticks.iter().sum::<u64>() * 1000 / a_second)
+}
+
+/// Sets how many files a running process may have open, and gives what it
+/// was allowed before.
+fn may_open(pid: u32, files: u64) -> u64 {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    let which = libc::RLIMIT_NOFILE;
+    // SAFETY: both limits are whole and live over the calls.
+    unsafe {
+        let none = std::ptr::null();
+        assert_eq!(libc::prlimit(pid as i32, which, none, &mut limit), 0);
+        let before = limit.rlim_cur;
+        limit.rlim_cur = files;
+        let none = std::ptr::null_mut();
+        assert_eq!(libc::prlimit(pid as i32, which, &limit, none), 0);
+        before
+    }
+}
+
+/// While a device can open no more files, a program that connects to it
+/// waits. The device asked for the connection again and again without a
+/// pause, a whole processor's worth, for as long as that lasted.
+#[test]
+fn a_device_with_too_many_files_open_does_not_spin() {
+    let root = tempfile::tempdir().unwrap();
+    let mut ana = Dev::new(root.path(), "ana", free_port());
+    ana.start_with(&["--no-mount"]);
+    ana.cli(&["init", "--yes", "--name", "Ana"]);
+    let pid = ana.child.as_ref().unwrap().id();
+    let before = may_open(pid, 3);
+    let programs: Vec<socket2::Socket> = ["control.sock", "control-apps.sock"]
+        .iter()
+        .map(|name| {
+            let kind = socket2::Type::SEQPACKET;
+            let s = socket2::Socket::new(socket2::Domain::UNIX, kind, None).unwrap();
+            let at = socket2::SockAddr::unix(ana.home.join(name)).unwrap();
+            s.connect(&at).unwrap();
+            s
+        })
+        .collect();
+    let (start, used) = (std::time::Instant::now(), worked(pid));
+    // measured over a while, whatever else it does in it
+    std::thread::sleep(Duration::from_secs(4));
+    let (used, over) = (worked(pid) - used, start.elapsed());
+    may_open(pid, before);
+    eprintln!("MEASURE {used:?} of work in {over:?} with no file to open");
+    assert!(used * 4 < over, "{used:?} of work in {over:?}");
+    drop(programs);
+    wait("it answers again", 20, || {
+        ana.try_cli(&["status"]).status.success()
+    });
+}
+
 /// Writes `count` messages of `claimed` bytes, each short of its end and
 /// never let go, for as long as `within`.
 async fn leave_unfinished(s: &Session, count: usize, claimed: usize, within: Duration) {
@@ -618,7 +733,7 @@ async fn open_claiming(ana: &Dev, secret: &[u8], claim: [u8; 32]) -> Option<(End
         EndpointConfig::new(Arc::new(HybridKeyPair::generate()), MemoryDirectory::new());
     config.identity = Some(LocalIdentity {
         identity: claim,
-        signing_key: Arc::new(SigningKey::from_seed(&[42; 32])),
+        signing_key: [42; 32],
     });
     config.connect_timeout = Duration::from_secs(3);
     let bind = Bind {
@@ -752,7 +867,7 @@ fn a_false_invitation_gets_nothing_from_who_accepts_it() {
     let mut config = EndpointConfig::new(key, MemoryDirectory::new());
     config.identity = Some(LocalIdentity {
         identity: someone,
-        signing_key: Arc::new(SigningKey::from_seed(&[42; 32])),
+        signing_key: [42; 32],
     });
     let addr: SocketAddr = format!("127.0.0.1:{}", free_port()).parse().unwrap();
     let bind = Bind {
@@ -786,11 +901,25 @@ fn a_false_invitation_gets_nothing_from_who_accepts_it() {
                 tell(&s, Service::SYNC, junk.to_record()).await;
             }
 
-            // Far enough along for her to look at the log she holds.
-            let mut hello = tokio::time::timeout(Duration::from_secs(10), s.accept_stream())
-                .await
-                .expect("she says hello")
-                .expect("a stream");
+            // Far enough along for her to look at the log she holds. She
+            // asks for the inviter's log first, answered as if empty.
+            let mut hello = loop {
+                let st = tokio::time::timeout(Duration::from_secs(10), s.accept_stream())
+                    .await
+                    .expect("she says hello")
+                    .expect("a stream");
+                if st.service() != Service::SYNC {
+                    break st;
+                }
+                let mut log = st;
+                if let Ok(Some(v)) = log.recv_message_max(1 << 16).await {
+                    let first = v.as_record().and_then(|r| Message::from_record(r).ok());
+                    if let Some(first @ Message::Symbols(_)) = first {
+                        sync_peer::answer(&mut log, first, MemSet::new()).await;
+                    }
+                }
+                let _ = log.shutdown().await;
+            };
             let _ = hello.recv_message_max(1 << 16).await;
             let genesis = ContactMessage::Genesis(b"a genesis".to_vec());
             let _ = hello
@@ -970,6 +1099,74 @@ fn a_token_holder_cannot_time_whether_anyone_is_there() {
         present[0] <= absent[absent.len() - 1],
         "the reply time tells whether a device is present"
     );
+}
+
+/// `hosts.md#service-messages`: a host answers rendezvous, relay and
+/// mailbox with the codes the spec lists, 1 to 4, and no other, as D163
+/// maps them. A device that did not agree is refused as one that is not
+/// there (`hosts.md#relay`): unknown. A request missing the device it
+/// names is malformed. Asking again too soon is full. An op the requester
+/// is not one to ask is not permitted; one nobody defined is unknown.
+#[test]
+fn rendezvous_and_relay_answer_with_the_listed_codes() {
+    if !fuse_available() {
+        eprintln!("skipping: /dev/fuse or fusermount3 is not available");
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let ana = hosted(root.path(), "ana");
+    let bo = hosted(root.path(), "bo");
+    let t = given_a_token(&ana, &bo);
+    let code = |r: Option<Record>| {
+        let r = r.expect("a reply");
+        assert_eq!(r.get(0).and_then(Value::as_uint), Some(ERROR), "{r:?}");
+        r.get(1).and_then(Value::as_uint).unwrap()
+    };
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let (_e, s) = open(&t, None).await.expect("the token opens");
+        // a device that never agreed to this holder
+        let relay = Record::new()
+            .with(0, 1u64)
+            .with(1, t.token)
+            .with(2, [1u8; 32]);
+        assert_eq!(code(ask(&s, Service::RELAY, relay).await), 3);
+        // no device named at all
+        let relay = Record::new().with(0, 1u64).with(1, t.token);
+        assert_eq!(code(ask(&s, Service::RELAY, relay).await), 4);
+        // an op neither service has
+        let other = Record::new().with(0, 9u64).with(1, t.token);
+        assert_eq!(code(ask(&s, Service::RELAY, other).await), 3);
+        // D163: an op a token holder is not one to ask is not permitted,
+        // and one nobody defined is unknown, on rendezvous and mailbox
+        let present = Record::new().with(0, 1u64).with(1, t.token);
+        assert_eq!(code(ask(&s, Service::RENDEZVOUS, present).await), 1);
+        let other = Record::new().with(0, 9u64).with(1, t.token);
+        assert_eq!(code(ask(&s, Service::RENDEZVOUS, other).await), 3);
+        let fetch = Record::new().with(0, FETCH).with(1, 0u64);
+        assert_eq!(code(ask(&s, Service::MAILBOX, fetch).await), 1);
+        let other = Record::new().with(0, 99u64);
+        assert_eq!(code(ask(&s, Service::MAILBOX, other).await), 3);
+        // a deposit with no envelope is malformed
+        let bare = Record::new().with(0, DEPOSIT).with(1, t.token);
+        assert_eq!(code(ask(&s, Service::MAILBOX, bare).await), 4);
+        // `connect` twice at once: one is answered, after the second a
+        // reply takes whoever is there, and the other is refused as full
+        let connect = Record::new().with(0, 2u64).with(1, t.token);
+        let (one, two) = tokio::join!(
+            ask(&s, Service::RENDEZVOUS, connect.clone()),
+            ask(&s, Service::RENDEZVOUS, connect),
+        );
+        let (one, two) = (one.expect("a reply"), two.expect("a reply"));
+        let ops = [&one, &two].map(|r| r.get(0).and_then(Value::as_uint));
+        let (answered, refused) = match ops {
+            [Some(2), Some(ERROR)] => (one, two),
+            [Some(ERROR), Some(2)] => (two, one),
+            _ => panic!("{one:?} {two:?}"),
+        };
+        assert!(answered.record_list(1).is_ok(), "{answered:?}");
+        assert_eq!(code(Some(refused)), 2);
+    });
 }
 
 /// An invitation for one use, taken up by two people at once, lets in one.
@@ -1165,4 +1362,173 @@ fn a_try_that_never_got_going_leaves_the_invitation() {
         out.status.success(),
         "a try that never got going used it up"
     );
+}
+
+/// Sends `messages` on a stream of `service` and reads what comes back
+/// until the stream ends; says the reason it was reset with, if it was.
+async fn reset_after(s: &Session, service: Service, messages: &[Record]) -> Option<u64> {
+    let mut st = s.open_stream(service, Priority::Interactive).ok()?;
+    for m in messages {
+        let _ = st.send_message(&Value::Record(m.clone())).await;
+        // the first is answered before the next goes
+        let _ =
+            tokio::time::timeout(Duration::from_millis(500), st.recv_message_max(1 << 20)).await;
+    }
+    let wait = async { while let Ok(Some(_)) = st.recv_message_max(1 << 20).await {} };
+    let _ = tokio::time::timeout(Duration::from_secs(3), wait).await;
+    st.reset_by_peer()
+}
+
+/// D168 #2 and D170 #4 (`sync.md#fetching-objects`,
+/// `#malformed-exchanges`): a `want` of more than 256 ids, a blob request
+/// of more than 64, an `answer` that opens a stream, and a message of the
+/// wrong side in an exchange are each malformed, and their stream reset
+/// with reason 3.
+#[test]
+fn sync_messages_too_long_or_out_of_place_are_reset_as_malformed() {
+    if !fuse_available() {
+        eprintln!("skipping: /dev/fuse or fusermount3 is not available");
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let ana = hosted(root.path(), "ana");
+    let mut bo = hosted(root.path(), "bo");
+    contacts(&ana, &bo);
+    let theirs = spaces(&bo);
+    let shared = spaces(&ana)
+        .into_iter()
+        .find(|s| theirs.contains(s))
+        .unwrap();
+    let bo_as_modified = Modified::of(&bo, &ana);
+    bo.stop();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let (_endpoint, s) = bo_as_modified.open().await.expect("a contact connects");
+        let ids = |n: usize| -> Vec<[u8; 32]> {
+            (0..n)
+                .map(|i| {
+                    let mut id = [3; 32];
+                    id[..8].copy_from_slice(&(i as u64).to_be_bytes());
+                    id
+                })
+                .collect()
+        };
+        let want = Message::Want {
+            label: shared,
+            ids: ids(257),
+        };
+        assert_eq!(
+            reset_after(&s, Service::SYNC, &[want.to_record()]).await,
+            Some(3),
+            "a want of 257 ids"
+        );
+        let blobs = BlobRequest { ids: ids(65) };
+        let blobs = Record::decode(&blobs.encode()).unwrap();
+        assert_eq!(
+            reset_after(&s, Service::BLOB, &[blobs]).await,
+            Some(3),
+            "a blob request of 65 ids"
+        );
+        let answer = Record::new().with(0, 7u64).with(1, shared).with(2, 1u64);
+        assert_eq!(
+            reset_after(&s, Service::SYNC, &[answer]).await,
+            Some(3),
+            "an answer that opens a stream"
+        );
+        let open = Message::Symbols(Symbols {
+            label: shared,
+            count: 2,
+            body: Body::Ids(ids(1)),
+            end: false,
+            stripe: None,
+        });
+        let then = Message::Want {
+            label: shared,
+            ids: ids(1),
+        };
+        assert_eq!(
+            reset_after(&s, Service::SYNC, &[open.to_record(), then.to_record()]).await,
+            Some(3),
+            "a want in the middle of an exchange"
+        );
+    });
+}
+
+/// `sync.md#decoding`: one message of symbols that hold two ids, each where
+/// only the other goes, so that peeling either puts the other back. A
+/// contact sends it, about a set the device does not know. Its stream is
+/// reset as malformed, and the device keeps nothing for it.
+#[test]
+fn symbols_that_never_stop_peeling_are_reset_as_malformed() {
+    use cardinal_sync::riblt::{check_of, indices, pack, Symbol};
+    if !fuse_available() {
+        eprintln!("skipping: /dev/fuse or fusermount3 is not available");
+        return;
+    }
+    const N: u64 = 64;
+    let label = [7u8; 32];
+    let one = |n: u8| {
+        let sum = [n; 32];
+        let check = check_of(&label, &sum);
+        let symbol = Symbol {
+            sum,
+            check,
+            count: 1,
+        };
+        (symbol, indices(check, N))
+    };
+    let only = |p: &[u64], q: &[u64]| p.iter().copied().find(|i| !q.contains(i));
+    // Some pairs meet in another symbol, which can end the peeling by
+    // chance; most do not.
+    let messages: Vec<Record> = (0..8u8)
+        .flat_map(|x| (8..16u8).map(move |y| (x, y)))
+        .filter_map(|(x, y)| {
+            let ((x, x_in), (y, y_in)) = (one(x), one(y));
+            let mut syms = vec![Symbol::default(); N as usize];
+            syms[0].count = 1;
+            syms[only(&y_in, &x_in)? as usize] = x;
+            syms[only(&x_in, &y_in)? as usize] = y;
+            let m = Message::Symbols(Symbols {
+                label,
+                count: 1,
+                body: Body::Symbols {
+                    first: 0,
+                    packed: pack(&syms),
+                },
+                end: true,
+                stripe: None,
+            });
+            Some(m.to_record())
+        })
+        .collect();
+    assert!(messages.len() > 32, "{} pairs", messages.len());
+
+    let root = tempfile::tempdir().unwrap();
+    let ana = hosted(root.path(), "ana");
+    let mut bo = hosted(root.path(), "bo");
+    contacts(&ana, &bo);
+    let bo_as_modified = Modified::of(&bo, &ana);
+    bo.stop();
+    let pid = ana.child.as_ref().unwrap().id();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let (_endpoint, s) = bo_as_modified.open().await.expect("a contact connects");
+        let before = resident(pid);
+        for m in &messages {
+            let reset = reset_after(&s, Service::SYNC, std::slice::from_ref(m)).await;
+            let grew = resident(pid).saturating_sub(before) >> 20;
+            let len = m.encode().len();
+            eprintln!("MEASURE {len} bytes: reset {reset:?}, ana grew {grew} MiB");
+            if reset != Some(3) {
+                // It would go on until the machine has no memory left.
+                let _ = std::process::Command::new("kill")
+                    .args(["-9", &pid.to_string()])
+                    .status();
+                panic!("not reset but {reset:?}; ana grew {grew} MiB");
+            }
+        }
+        let grew = resident(pid).saturating_sub(before) >> 20;
+        assert!(grew < 20, "a contact made a device keep {grew} MiB");
+    });
+    assert!(ana.status()["devices"].is_array());
 }

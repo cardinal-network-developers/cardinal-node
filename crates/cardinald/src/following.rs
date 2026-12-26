@@ -81,6 +81,30 @@ pub fn follow(d: &Arc<Daemon>) {
             }
         });
     }
+    // One that the old space leads to again, and whose genesis waits for its
+    // `keep` (D334): until now nobody was in it here, so what was offered
+    // of it was not taken, and nobody offers it again.
+    let waiting = {
+        let core = d.core();
+        let held = core.spaces.keys().copied();
+        let waiting = held.filter(|id| !core.waits_for_keep(id).is_empty());
+        waiting.collect::<Vec<SpaceId>>()
+    };
+    for space in waiting {
+        {
+            let mut busy = WAITING.lock().unwrap_or_else(|e| e.into_inner());
+            if busy.contains(&space) {
+                continue;
+            }
+            busy.push(space);
+        }
+        let d2 = d.clone();
+        d.rt.spawn(async move {
+            reconcile_with_peers(&d2, &space).await;
+            let mut busy = WAITING.lock().unwrap_or_else(|e| e.into_inner());
+            busy.retain(|s| *s != space);
+        });
+    }
     if any {
         d.bump();
     }
@@ -88,6 +112,9 @@ pub fn follow(d: &Arc<Daemon>) {
 
 /// The successors being reconciled once followed.
 static SYNCING: std::sync::Mutex<Vec<SpaceId>> = std::sync::Mutex::new(Vec::new());
+
+/// Those being reconciled as they wait for the `keep` of their genesis.
+static WAITING: std::sync::Mutex<Vec<SpaceId>> = std::sync::Mutex::new(Vec::new());
 
 /// The successors whose initial state is being fetched.
 static FETCHING: std::sync::Mutex<Vec<SpaceId>> = std::sync::Mutex::new(Vec::new());
@@ -122,7 +149,10 @@ fn fetch_initial(d: &Arc<Daemon>) {
 }
 
 /// A whole blob, from this person's devices or a contact's in touch.
-fn fetch_blob(d: &Arc<Daemon>, reference: &cardinal_encoding::Record) -> anyhow::Result<Vec<u8>> {
+pub(crate) fn fetch_blob(
+    d: &Arc<Daemon>,
+    reference: &cardinal_encoding::Record,
+) -> anyhow::Result<Vec<u8>> {
     use cardinal_link::Priority;
     let blob = cardinal_blob::BlobRef::from_record(reference)
         .map_err(|e| anyhow::anyhow!("not a blob reference: {e}"))?;
@@ -158,8 +188,13 @@ pub fn post_held_back(d: &Arc<Daemon>, space: &SpaceId) -> anyhow::Result<usize>
 
 /// Reconciles `space` with every peer in touch that holds it: this
 /// person's own devices, and members who are. Says whether one answered.
-async fn reconcile_with_peers(d: &Arc<Daemon>, space: &SpaceId) -> bool {
-    let sessions = crate::groups::member_sessions(d, space);
+pub(crate) async fn reconcile_with_peers(d: &Arc<Daemon>, space: &SpaceId) -> bool {
+    // this person's own devices, a host of theirs among them, whether or
+    // not anyone else is in it, and members in touch
+    let mut sessions = crate::groups::member_sessions(d, space);
+    if sessions.is_empty() {
+        sessions = d.own_sessions();
+    }
     let mut any = false;
     for s in sessions {
         let done = tokio::time::timeout(
@@ -193,10 +228,41 @@ fn has_other_devices(d: &Daemon) -> bool {
     !keys.is_empty()
 }
 
+/// Whether anyone but this person is a member of `space` who accepted it
+/// and has not left: their devices hold it. One only offered it holds it
+/// for reading the offer alone (`spaces.md#holding-a-space`), and is not
+/// waited for.
+fn has_other_members(d: &Daemon, space: &SpaceId) -> bool {
+    let core = d.core();
+    let me = core.identity.as_ref().map(|i| i.id());
+    let sp = core.spaces.get(space).and_then(|h| h.space.as_ref());
+    sp.is_some_and(|sp| {
+        sp.present()
+            .into_iter()
+            .any(|m| Some(m) != me && sp.accepted_by(&m))
+    })
+}
+
+/// Whether a `succeed` may go: only once the space was reconciled with a
+/// peer that holds it, any holder, a host included; where others hold it
+/// and none is in touch, this device waits and says why; where nobody else
+/// holds it, there is nothing to check and it goes on
+/// (`spaces.md#succession`, D175). A suite move is not held back: its
+/// genesis decides it, whatever the old space holds (D190); this software
+/// has one suite, so what it writes never is one.
+fn may_succeed(holders: bool, reconciled: bool, suite_move: bool) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        suite_move || reconciled || !holders,
+        "nobody else who holds it is in touch, so this device cannot check that it is still \
+         open: try again when one is"
+    );
+    Ok(())
+}
+
 /// Succeeds `space` with one naming `named` (`who` and role, this person as
 /// owner among them), once it is known to be open: reconciled with a peer
 /// that holds it, where another of this person's devices could have ended
-/// it. Where it has ended meanwhile, this device follows first, and does
+/// it, or another member's ([`may_succeed`]). Where it has ended meanwhile, this device follows first, and does
 /// it in the space that stands: `named` reads the members and roles to
 /// name from the space that is succeeded. Sends what was written.
 pub async fn succeed(
@@ -204,29 +270,43 @@ pub async fn succeed(
     space: &SpaceId,
     named: impl Fn(&cardinal_space::Space) -> anyhow::Result<Vec<([u8; 32], u64)>>,
 ) -> anyhow::Result<Succeeded> {
+    succeed_or_start_fresh(d, space, Some(named)).await
+}
+
+/// Starts `space` fresh ([`Core::start_fresh`], D294), once it is known to
+/// be open, as [`succeed`] does. Sends what was written.
+pub async fn start_fresh(d: &Arc<Daemon>, space: &SpaceId) -> anyhow::Result<Succeeded> {
+    type Named = fn(&cardinal_space::Space) -> anyhow::Result<Vec<([u8; 32], u64)>>;
+    succeed_or_start_fresh(d, space, None::<Named>).await
+}
+
+async fn succeed_or_start_fresh(
+    d: &Arc<Daemon>,
+    space: &SpaceId,
+    named: Option<impl Fn(&cardinal_space::Space) -> anyhow::Result<Vec<([u8; 32], u64)>>>,
+) -> anyhow::Result<Succeeded> {
     anyhow::ensure!(
         !d.config().this_run.inside(),
         "a persona's service succeeds nothing"
     );
-    if has_other_devices(d) {
-        anyhow::ensure!(
-            reconcile_with_peers(d, space).await,
-            "nobody who holds it is in touch, so this device cannot check that another of yours \
-             has not changed it already: try again when one is"
-        );
-    } else {
-        // nobody could have ended it, but what others wrote is best in the
-        // cut
-        reconcile_with_peers(d, space).await;
-    }
+    let holders = has_other_devices(d) || has_other_members(d, space);
+    let reconciled = reconcile_with_peers(d, space).await;
+    // what this software writes is in the suite of the space it ends:
+    // never a suite move (D190)
+    may_succeed(holders, reconciled, false)?;
     follow(d);
     let done = {
         let mut core = d.core();
         let now = core.current(space);
         let sp = core.spaces.get(&now).and_then(|h| h.space.as_ref());
         let sp = sp.ok_or_else(|| anyhow::anyhow!("that space is not open here"))?;
-        let named = named(sp)?;
-        core.succeed(&*d.store, &now, &named)?
+        match named {
+            Some(named) => {
+                let named = named(sp)?;
+                core.succeed(&*d.store, &now, &named)?
+            }
+            None => core.start_fresh(&*d.store, &now)?,
+        }
     };
     let from = {
         let core = d.core();
@@ -242,4 +322,52 @@ pub async fn succeed(
     }
     d.bump();
     Ok(done)
+}
+
+/// Moves `space`, which this person owns, to the stronger space suite
+/// `suite` ([`Core::move_to_suite`], D190), and sends what was written.
+/// A move is never held back for a reconciliation (D190).
+pub fn move_to_suite(
+    d: &Arc<Daemon>,
+    space: &SpaceId,
+    suite: &[u8; 32],
+) -> anyhow::Result<Succeeded> {
+    follow(d);
+    let done = {
+        let mut core = d.core();
+        let now = core.current(space);
+        core.move_to_suite(&*d.store, &now, suite)?
+    };
+    let from = {
+        let core = d.core();
+        let sp = core.spaces.get(&done.new).and_then(|h| h.space.as_ref());
+        sp.and_then(|s| s.succeeds())
+    };
+    if let Some(from) = from {
+        d.push(&from, done.old_entries.clone());
+    }
+    d.push(&done.new, done.new_entries.clone());
+    if let Some((acc, entries)) = &done.account {
+        d.push(acc, entries.clone());
+    }
+    d.bump();
+    Ok(done)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// D175 #4: a `succeed` waits for a reconciliation with any holder of
+    /// the space, another member's device included, not only the person's
+    /// own; with nobody else holding it, it goes on.
+    #[test]
+    fn a_succeed_waits_for_any_holder_and_goes_on_with_none() {
+        assert!(may_succeed(false, false, false).is_ok());
+        assert!(may_succeed(true, true, false).is_ok());
+        let e = may_succeed(true, false, false).unwrap_err().to_string();
+        assert!(e.contains("try again"), "{e}");
+        // D190: a suite move is not held back
+        assert!(may_succeed(true, false, true).is_ok());
+    }
 }

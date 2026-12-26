@@ -1,6 +1,6 @@
 //! Generates and checks the cryptographic test vectors in `vectors/`.
 //!
-//! Run `CARDINAL_WRITE_VECTORS=1 cargo test -p cardinal-crypto vectors` to
+//! Run `CARDINAL2_WRITE_VECTORS=1 cargo test -p cardinal-crypto vectors` to
 //! rewrite the files after an intentional change; otherwise each test fails
 //! if its file differs from what this implementation produces.
 
@@ -22,18 +22,22 @@ use crate::{
 
 fn check_or_write(name: &str, value: Json) {
     let text = serde_json::to_string_pretty(&value).unwrap() + "\n";
-    let path = // CARDINAL_VECTORS names the folder where a test runs away from
+    let path = // CARDINAL2_VECTORS names the folder where a test runs away from
         // the source, as on another system.
-        std::env::var_os("CARDINAL_VECTORS")
+        std::env::var_os("CARDINAL2_VECTORS")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../vectors"))
         .join(name);
-    if std::env::var_os("CARDINAL_WRITE_VECTORS").is_some() {
+    if std::env::var_os("CARDINAL2_WRITE_VECTORS").is_some() {
         std::fs::write(&path, text).unwrap();
         return;
     }
-    let existing = std::fs::read_to_string(&path)
-        .unwrap_or_else(|e| panic!("{}: {e}; run with CARDINAL_WRITE_VECTORS=1", path.display()));
+    let existing = std::fs::read_to_string(&path).unwrap_or_else(|e| {
+        panic!(
+            "{}: {e}; run with CARDINAL2_WRITE_VECTORS=1",
+            path.display()
+        )
+    });
     assert!(
         existing == text,
         "{} is out of date with the implementation",
@@ -43,6 +47,12 @@ fn check_or_write(name: &str, value: Json) {
 
 fn hx(b: impl AsRef<[u8]>) -> String {
     hex::encode(b)
+}
+
+/// The text rendering of an encoding (`encoding.md#text-rendering`), for
+/// people, beside its hex: the strict form of `vectors/README.md`.
+fn tx(b: impl AsRef<[u8]>) -> String {
+    cardinal_encoding::decode(b.as_ref()).unwrap().to_string()
 }
 
 /// Deterministic test inputs: `BLAKE3("cardinal test vector " || label)`
@@ -79,17 +89,42 @@ fn derive_vectors() {
     check_or_write(
         "derive.json",
         json!({
-            "description": "derive(purpose, material) = BLAKE3.derive_key(\"cardinal 1 \" || purpose, material); 'derive' is the 32-byte output, 'derive_96' the first 96 bytes of the extended output (used for hybrid keys from a seed). hash = BLAKE3, keyed_hash = BLAKE3 keyed mode.",
+            "description": "derive(purpose, material) = BLAKE3.derive_key(\"cardinal 2 \" || purpose, material); 'derive' is the 32-byte output, 'derive_96' the first 96 bytes of the extended output (used for hybrid keys from a seed). hash = BLAKE3, keyed_hash = BLAKE3 keyed mode.",
             "derivations": derivations,
             "hash": [
                 { "input_hex": "", "output": hx(hash(b"")) },
                 { "input_hex": hx(b"cardinal"), "output": hx(hash(b"cardinal")) },
             ],
             "keyed_hash": [
-                { "key": hx(key), "input_hex": hx(b"cardinal 1 pair confirm"), "output": hx(keyed_hash(&key, b"cardinal 1 pair confirm")) },
+                { "key": hx(key), "input_hex": hx(b"cardinal 2 pair confirm"), "output": hx(keyed_hash(&key, b"cardinal 2 pair confirm")) },
             ],
         }),
     );
+}
+
+/// `crypto.md#derivations` lists `presence`, `one-time` and `pairing
+/// channel`, so the derivation vectors have them, as every purpose the
+/// specification uses; and the blob vectors hold nothing of public
+/// spaces, which are gone (D102).
+#[test]
+fn every_purpose_has_a_vector_and_no_public_space_does() {
+    let folder = std::env::var_os("CARDINAL2_VECTORS")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../vectors"));
+    let derive = std::fs::read_to_string(folder.join("derive.json")).unwrap();
+    for p in [
+        Purpose::Presence,
+        Purpose::OneTime,
+        Purpose::PairingChannel,
+        Purpose::PairTyperKey,
+        Purpose::PairShowerKey,
+    ] {
+        assert!(Purpose::ALL.contains(&p), "{p:?}");
+        assert!(derive.contains(&format!("\"{}\"", p.context())), "{p:?}");
+    }
+    assert_eq!(Purpose::ALL.len(), 21, "every purpose of crypto.md's table");
+    let blob = std::fs::read_to_string(folder.join("blob.json")).unwrap();
+    assert!(!blob.contains("public_id") && !blob.contains("public_key"));
 }
 
 #[test]
@@ -107,13 +142,30 @@ fn hybrid_vectors() {
             "x25519_public": hx(public.x25519()),
             "mlkem_encapsulation_key": hx(public.kem().as_bytes()),
             "public_key_record": hx(public.encode()),
+            "public_key_record_text": tx(public.encode()),
             "fingerprint": hx(public.fingerprint()),
         }));
     }
+    // Refused: a coefficient of 3329, which encodes 0 a second way. The
+    // record's bytes end with the encapsulation key, twelve bits to a
+    // coefficient, the low bits first.
+    let kp = HybridKeyPair::from_seed(&fixed("hybrid seed 1", 32));
+    let mut out_of_range = kp.public_key().encode();
+    let at = out_of_range.len() - crate::kem::PUBLIC_KEY_LEN;
+    assert_eq!(out_of_range[at..], kp.public_key().kem().as_bytes()[..]);
+    out_of_range[at] = 0x01;
+    out_of_range[at + 1] = (out_of_range[at + 1] & 0xf0) | 0x0d;
+    assert!(crate::HybridPublicKey::decode(&out_of_range).is_err());
+
     check_or_write(
         "hybrid.json",
         json!({
-            "description": "Hybrid key pairs from a seed (crypto.md#hybrid-public-keys): 96 bytes of derive(\"hybrid key\", seed); the first 32 are the X25519 private key, the next 64 the ML-KEM-768 KeyGen_internal seed d || z. The public key record is {1: x25519 public, 2: ML-KEM-768 encapsulation key}; the fingerprint is BLAKE3 of its encoding.",
+            "refused": [{
+                "public_key_record": hx(&out_of_range),
+                "valid": false,
+                "note": "seed 1's record, the first coefficient of its encapsulation key written as 3329, which is out of range (FIPS 203's modulus check, crypto.md#hybrid-public-keys)",
+            }],
+            "description": "Hybrid key pairs from a seed (crypto.md#hybrid-public-keys): 96 bytes of derive(\"hybrid key\", seed); the first 32 are the X25519 private key, the next 64 the ML-KEM-768 KeyGen_internal seed d || z. The public key record is {1: x25519 public, 2: ML-KEM-768 encapsulation key}; the fingerprint is BLAKE3 of its encoding. A record under 'refused' is malformed.",
             "cases": cases,
         }),
     );
@@ -177,13 +229,70 @@ fn seal_vectors() {
             "ss_dh": hx(&ss_dh[..]),
             "key": hx(&k[..]),
             "sealed_record": hx(sealed.encode()),
+            "sealed_record_text": tx(sealed.encode()),
         }));
     }
+    // Refused: seal 1 with a bit changed in each part, and its context
+    // changed. An all-zero X25519 secret is not refused (crypto.md#sealing).
+    let seed = fixed("seal 1 recipient", 32);
+    let kp = HybridKeyPair::from_seed(&seed);
+    let (plaintext, context) = (b"a sealed secret", b"cardinal test context");
+    let e = fixed32("seal 1 ephemeral");
+    let m = fixed32("seal 1 mlkem m");
+    let good = seal_deterministic(kp.public_key(), plaintext, context, &e, &m);
+    let changed = |f: &dyn Fn(&mut crate::Sealed)| {
+        let mut s = good.clone();
+        f(&mut s);
+        s
+    };
+    let refused: Vec<Json> = [
+        (
+            "a bit of c changed",
+            &context[..],
+            changed(&|s| s.ciphertext[0] ^= 1),
+        ),
+        (
+            "a bit of the tag changed",
+            &context[..],
+            changed(&|s| *s.ciphertext.last_mut().unwrap() ^= 1),
+        ),
+        (
+            "a bit of ct changed",
+            &context[..],
+            changed(&|s| s.kem_ciphertext[0] ^= 1),
+        ),
+        (
+            "a bit of E changed",
+            &context[..],
+            changed(&|s| s.ephemeral[0] ^= 1),
+        ),
+        (
+            "opened under another context",
+            &b"cardinal other context"[..],
+            good.clone(),
+        ),
+    ]
+    .into_iter()
+    .map(|(note, context, s)| {
+        assert!(open(&kp, &s, context).is_err(), "{note}");
+        let read = crate::Sealed::decode(&s.encode()).unwrap();
+        assert!(open(&kp, &read, context).is_err(), "{note}");
+        json!({
+            "recipient_seed": hx(&seed),
+            "context": hx(context),
+            "sealed_record": hx(s.encode()),
+            "valid": false,
+            "note": note,
+        })
+    })
+    .collect();
+
     check_or_write(
         "seal.json",
         json!({
-            "description": "seal(recipient, plaintext, context) per crypto.md#sealing with fixed randomness: the ephemeral X25519 private key and the ML-KEM-768 Encaps_internal randomness m. The recipient is the hybrid key pair from 'recipient_seed' (see hybrid.json). key = derive(\"seal\", ss_kem || ss_dh || E || ct || fingerprint || BLAKE3(context)); the AEAD is ChaCha20-Poly1305 with a zero nonce and aad = context. 'sealed_record' is {1: E, 2: ct, 3: c}.",
+            "description": "seal(recipient, plaintext, context) per crypto.md#sealing with fixed randomness: the ephemeral X25519 private key and the ML-KEM-768 Encaps_internal randomness m. The recipient is the hybrid key pair from 'recipient_seed' (see hybrid.json). key = derive(\"seal\", ss_kem || ss_dh || E || ct || fingerprint || BLAKE3(context)); the AEAD is ChaCha20-Poly1305 with a zero nonce and aad = context. 'sealed_record' is {1: E, 2: ct, 3: c}. Each under 'refused' MUST fail to open.",
             "cases": cases,
+            "refused": refused,
         }),
     );
 }
@@ -455,11 +564,40 @@ fn cpace_vectors() {
             "pairing_key_K": hx(&isk.key32()[..]),
         }));
     }
+    // Refused by either side: a share that decodes to the identity, or to
+    // nothing.
+    let mut refused = Vec::new();
+    for (note, share) in [
+        ("the identity", [0u8; 32]),
+        (
+            "no canonical encoding: the field's prime, which is 0 again",
+            {
+                let mut p = [0xff; 32];
+                p[0] = 0xed;
+                p[31] = 0x7f;
+                p
+            },
+        ),
+        ("no encoding: a negative field element", {
+            let mut p = [0; 32];
+            p[0] = 1;
+            p
+        }),
+    ] {
+        for role in [Role::Initiator, Role::Responder] {
+            let mut y = fixed32("pairing shape ya");
+            y[31] &= 0x0f;
+            let run = Cpace::start_deterministic(role, b"amber harbor quiet", b"", b"", b"", &y);
+            assert!(run.finish(&share, b"").is_err(), "{note}");
+        }
+        refused.push(json!({ "share": hx(share), "valid": false, "note": note }));
+    }
     check_or_write(
         "cpace.json",
         json!({
-            "description": "CPace over Ristretto255 with SHA-512, initiator-responder mode (transcript_ir), per draft-irtf-cfrg-cpace-21 (whose appendix B.3 vectors this implementation also passes). Scalars are little-endian. pairing_key_K is the first 32 bytes of ISK, the reading of contact.md's K recorded in DEVIATIONS.md.",
+            "description": "CPace over Ristretto255 with SHA-512, initiator-responder mode (transcript_ir), per draft-irtf-cfrg-cpace-21 (whose appendix B.3 vectors this implementation also passes). Scalars are little-endian. pairing_key_K is the first 32 bytes of ISK, the reading of contact.md's K recorded in DEVIATIONS.md. A peer's share under 'refused' MUST end the run, on either side.",
             "cases": cases,
+            "refused": refused,
         }),
     );
 }
@@ -475,8 +613,9 @@ fn bip39_vectors() {
         cases.push(json!({
             "entropy": hx(entropy),
             "phrase": words,
-            "root_seed": hx(&p.root_seed()[..]),
+            "root_material": hx(&p.root_material()[..]),
             "root_public_key": hx(p.root_signing_key().public_key()),
+            "root_fingerprint": hx(p.root_signing_key().fingerprint()),
             "recovery_seed": hx(&p.recovery_seed()[..]),
             "recovery_public_key_fingerprint": hx(recovery.public_key().fingerprint()),
         }));
@@ -484,7 +623,7 @@ fn bip39_vectors() {
     check_or_write(
         "bip39.json",
         json!({
-            "description": "Recovery phrase (identity.md#recovery-phrase): 256 bits of entropy as 24 BIP-39 English words with BIP-39's checksum; no PBKDF2. root_seed = derive(\"root key\", entropy) is the RFC 8032 secret of the root Ed25519 key. recovery_seed = derive(\"recovery key\", entropy) seeds the recovery hybrid key pair (see hybrid.json).",
+            "description": "Recovery phrase (identity.md#recovery-phrase): 256 bits of entropy as 24 BIP-39 English words with BIP-39's checksum; no PBKDF2. root_material = 80 bytes of derive(\"root key\", entropy): SK.seed, SK.prf and PK.seed of slh_keygen_internal (16 bytes each), then the RFC 8032 secret of the root's Ed25519 half (algorithms/root-1.md). root_public_key is the SLH-DSA-SHAKE-128s public key then the Ed25519 public key; root_fingerprint = BLAKE3(BLAKE3(\"cardinal draft algorithm: root 1\") || root_public_key). recovery_seed = derive(\"recovery key\", entropy) seeds the recovery hybrid key pair (see hybrid.json).",
             "cases": cases,
         }),
     );

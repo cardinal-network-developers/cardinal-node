@@ -666,7 +666,7 @@ impl Radio for MemoryRadio {
 /// Radios in several processes on one machine that hear each other through
 /// a directory: each advertisement is a file named by the radio's address,
 /// and each listening PSM a Unix socket. For tests that run the real
-/// service; set `CARDINAL_TEST_BLE_ETHER` to the directory.
+/// service; set `CARDINAL2_TEST_BLE_ETHER` to the directory.
 #[cfg(unix)]
 #[derive(Clone, Debug)]
 pub struct DirEther {

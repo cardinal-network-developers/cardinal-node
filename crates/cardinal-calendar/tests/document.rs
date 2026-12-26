@@ -1,6 +1,6 @@
 //! The calendar's document, as the program gives it: one application
 //! document of kind 14, with the words of `basics/calendar.md` (draft 1)
-//! where the specification can be found (`$CARDINAL_CORE`, or a `core`
+//! where the specification can be found (`$CARDINAL2_CORE`, or a `core`
 //! directory beside an ancestor of this crate).
 //!
 //! Being an integration test of this crate, it also has `cargo test
@@ -10,7 +10,7 @@ use cardinal_encoding::{Record, Value};
 use std::path::PathBuf;
 
 fn core_path(rel: &str) -> Option<PathBuf> {
-    if let Ok(c) = std::env::var("CARDINAL_CORE") {
+    if let Ok(c) = std::env::var("CARDINAL2_CORE") {
         let p = PathBuf::from(c).join(rel);
         return p.exists().then_some(p);
     }
@@ -39,7 +39,7 @@ fn the_document_is_the_one_basics_describes() {
     assert_eq!(r.list(5).unwrap().len(), 3);
     let words = r.text(6).unwrap();
     let Some(spec) = core_path("basics/calendar.md") else {
-        let strict = std::env::var_os("CARDINAL_TEST_STRICT").is_some_and(|v| v == "1");
+        let strict = std::env::var_os("CARDINAL2_TEST_STRICT").is_some_and(|v| v == "1");
         assert!(
             !strict,
             "cannot run in the release tier: no specification checkout found"

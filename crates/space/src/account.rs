@@ -1,6 +1,8 @@
 //! The account profile (`profiles.md#account`): the parts the first
 //! milestone needs — device nodes, and space nodes with their placements.
 
+use std::collections::BTreeMap;
+
 use cardinal_encoding::{Record, Value};
 use cardinal_identity::{EntryId, KeyId};
 
@@ -35,6 +37,20 @@ pub const NETWORK: u64 = 15;
 pub const PERSONA: u64 = 16;
 /// Node kind: whom a policy's commitments name (`profiles.md#account`).
 pub const GUARDIANS: u64 = 17;
+// Kinds 8, `storage label`, and 9, `token`, are not in base 1
+// (`profiles.md#not-in-base-1`, D121). Nothing here writes them, and a node
+// of one is read as a node of a kind this software does not know: kept in
+// the state, and read as nothing.
+// Kinds 12, `person seen`, 19, `seen as`, and 20, `seen in`, are retired:
+// people seen are in the journal (D235, [`crate::journal`]). Nothing here
+// writes them again, and a node of one an account holds from before is
+// read as nothing.
+/// Journal kind (`profiles.md#account`, D235): `1: space id` of the
+/// person's journal.
+pub const JOURNAL: u64 = 21;
+
+/// Deletion kind (`profiles.md#account`, D369): a space the person deleted.
+pub const DELETION: u64 = 23;
 
 /// A space node's field: this person said no to naming their hosts in
 /// it, "no hosts here" (D75, `hosts.md#telling-others-where-to-reach-you`).
@@ -44,32 +60,76 @@ pub const NO_HOSTS: u64 = 5;
 /// device that followed it (`profiles.md#account`).
 pub const SUCCEEDED: u64 = 4;
 
-/// A space node's field: the last message this person read there, kept
-/// while read markers are off (`profiles.md#relationship`), seen only by
-/// their own devices.
-pub const READ_UP_TO: u64 = 6;
+/// Field of a space node: the person's name for it (D370).
+pub const SPACE_NAME: u64 = 2;
 
-/// The read positions the account keeps for `space`: every value of field
-/// 6 on every node for it.
-pub fn read_up_to(state: &State, space: &SpaceId) -> Vec<NodeId> {
-    let nodes = state.children(&ROOT).into_iter().filter(|n| {
-        n.kind == NodeKind::Uint(SPACE)
-            && !n.deleted
-            && last(n, 1).and_then(Value::as_bytes) == Some(&space[..])
-    });
-    nodes
-        .flat_map(|n| n.values(READ_UP_TO).iter())
-        .filter_map(|v| v.value.as_ref()?.as_bytes()?.try_into().ok())
-        .collect()
+// A space node's field 6, "read up to", is retired: the person's read
+// position is in the journal (D237, [`crate::journal::read_positions`]).
+// Nothing here writes it again, and a value an account holds from before
+// is read as nothing.
+
+/// A space node's field: whether this person's software, as an admin or
+/// owner of this group, makes the introductions members ask for there
+/// without asking them; true if absent (`profiles.md#group`, D167). Theirs
+/// alone, and never seen by the group.
+pub const INTRODUCE_UNASKED: u64 = 7;
+
+/// Whether this person's software introduces unasked in the group whose
+/// succession chain is `chain` (the group first): true unless a node the
+/// account has for one of them says false, in any of its values, as a no
+/// to naming hosts is read.
+pub fn introduces_unasked_in(state: &State, chain: &[SpaceId]) -> bool {
+    let says_no = |n: &crate::state::Node| {
+        let values = n.values(INTRODUCE_UNASKED).iter();
+        values
+            .filter_map(|v| v.value.as_ref()?.as_bool())
+            .any(|b| !b)
+    };
+    !chain.iter().any(|space| {
+        state.children(&ROOT).into_iter().any(|n| {
+            n.kind == NodeKind::Uint(SPACE)
+                && !n.deleted
+                && last(n, 1).and_then(Value::as_bytes) == Some(&space[..])
+                && says_no(n)
+        })
+    })
 }
 
-/// What keeps `message` as the last read in `space`: a `set` on each node
-/// the account has for it, or a new node.
-pub fn read_up_to_ops(
+/// Whether this person had said no to introducing unasked in `group`
+/// when they last left it: the account node for it that a leave deleted,
+/// the latest made of them, says no as [`introduces_unasked_in`] reads one
+/// (a leave takes the node, D75; the answer stands as a yes to sharing
+/// does after a rejoin, D280). `position` orders nodes by the entry that
+/// made them, as the account's log has them.
+pub fn left_saying_no_unasked(
+    state: &State,
+    group: &SpaceId,
+    position: impl Fn(&EntryId) -> Option<usize>,
+) -> bool {
+    let left = state
+        .children(&ROOT)
+        .into_iter()
+        .filter(|n| {
+            n.kind == NodeKind::Uint(SPACE)
+                && n.deleted
+                && last(n, 1).and_then(Value::as_bytes) == Some(&group[..])
+        })
+        .max_by_key(|n| position(&n.created_in));
+    left.is_some_and(|n| {
+        n.values(INTRODUCE_UNASKED)
+            .iter()
+            .filter_map(|v| v.value.as_ref()?.as_bool())
+            .any(|b| !b)
+    })
+}
+
+/// What sets whether this person's software introduces unasked in
+/// `space`: a `set` on each node the account has for it, or a new node.
+pub fn introduce_unasked_ops(
     state: &State,
     space: &SpaceId,
     local_name: &str,
-    message: &NodeId,
+    unasked: bool,
 ) -> Vec<SpaceOp> {
     let was = hosts_no(state, space);
     if was.nodes.is_empty() {
@@ -80,12 +140,12 @@ pub fn read_up_to_ops(
             Record::new()
                 .with(1, *space)
                 .with(2, local_name)
-                .with(READ_UP_TO, *message),
+                .with(INTRODUCE_UNASKED, unasked),
         )];
     }
     was.nodes
         .iter()
-        .map(|n| set_field(*n, READ_UP_TO, *message))
+        .map(|n| set_field(*n, INTRODUCE_UNASKED, unasked))
         .collect()
 }
 
@@ -94,9 +154,33 @@ pub const CANCELLED: u64 = 2;
 /// Invitation field: the petname this person gave whoever they meant it
 /// for, never sent (D110).
 pub const MEANT_FOR: u64 = 3;
+/// Invitation field: the relationship it moves, `{1: the contact's
+/// identity id, 2: the new relationship space's id}` (`profiles.md#account`,
+/// `contact.md#moving-a-relationship`, D208).
+pub const MOVES: u64 = 11;
+/// Invitation field: the space suite, by the hash of its document as a
+/// genesis names it, of the relationship space a session that uses it
+/// makes; absent, the answering software chooses (`profiles.md#account`,
+/// D217).
+pub const INVITATION_SUITE: u64 = 12;
+/// Invitation field: `{1: the space's id, 2: the invitation node's id
+/// there}`, for one written in a space the person shares with whoever it
+/// is for (D324, proposed by node round 1220c): what lets every device of
+/// the person list it, and withdraw it there too, since the node there is
+/// sealed to the invitee.
+pub const IN_SPACE: u64 = 13;
+
+/// `set` of an invitation node's field 13: it was written in `space`, as
+/// the invitation node `node` there (D324).
+pub fn set_in_space(invitation: NodeId, space: &SpaceId, node: &NodeId) -> SpaceOp {
+    let v = Record::new().with(1, *space).with(2, *node);
+    SpaceOp::set(invitation, IN_SPACE, Some(Value::Record(v)))
+}
 
 /// A contact's field: what this person calls them.
 pub const PETNAME: u64 = 2;
+/// Contact node field: the relationship space the two share.
+pub const CONTACT_SPACE: u64 = 3;
 /// A contact's field: accept introductions from them.
 pub const INTRODUCTIONS: u64 = 6;
 /// Contact field: this person named them a guardian (`identity.md#hidden-guardians`).
@@ -118,6 +202,11 @@ pub const SUGGESTED: u64 = 12;
 /// relationship as "recovery for" the person, never as a contact
 /// (`identity.md#how-guardians-act`; DEVIATIONS.md, Guardians).
 pub const RECOVERY_OF: u64 = 13;
+/// Contact field: the public name, what this person calls them to others,
+/// saved by the person: the name their introductions give, and the one
+/// offered when adding them to a group (D143). Never the petname, which is
+/// a claim a person makes to themselves.
+pub const PUBLIC_NAME: u64 = 14;
 /// Where a relationship is listed when nothing else is said.
 pub const PEOPLE: &str = "People";
 
@@ -335,6 +424,88 @@ pub fn create_contact_for(
     )
 }
 
+/// The setting that says how many keepers a person's own pieces should
+/// have, N (`blobs.md#how-many-copies`): a uint of at least 1.
+pub const COPIES: &str = "copies";
+/// The setting that says how many of those should be other people's
+/// devices, M: a uint.
+pub const COPIES_AWAY: &str = "copies away";
+/// A space node's field: keep every live piece of the space, whoever wrote
+/// it, with this many keepers. A uint of at least 1.
+pub const SPACE_COPIES: u64 = 8;
+
+/// How many copies the person asked for, where the account says
+/// (`blobs.md#how-many-copies`, D329). A malformed value counts as not
+/// written, and of values in conflict the largest counts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CopiesAsked {
+    /// N, `copies`.
+    pub copies: Option<u64>,
+    /// M, `copies away`.
+    pub away: Option<u64>,
+}
+
+/// [`CopiesAsked`] of an account.
+pub fn copies_asked(state: &State) -> CopiesAsked {
+    let largest = |name: &str, least: u64| {
+        let nodes = state.children(&ROOT).into_iter();
+        nodes
+            .filter(|n| n.kind == NodeKind::Uint(SETTING) && !n.deleted)
+            .filter(|n| last(n, 1).and_then(Value::as_text) == Some(name))
+            .filter_map(|n| largest_uint(n, 2, least))
+            .max()
+    };
+    CopiesAsked {
+        copies: largest(COPIES, 1),
+        away: largest(COPIES_AWAY, 0),
+    }
+}
+
+/// How many keepers every live piece of `space` should have, whoever wrote
+/// it, where the person chose to keep everything in it.
+pub fn space_copies(state: &State, space: &SpaceId) -> Option<u64> {
+    let nodes = space_nodes(state, space);
+    let nodes = nodes.iter().filter_map(|id| state.node(id));
+    nodes.filter_map(|n| largest_uint(n, SPACE_COPIES, 1)).max()
+}
+
+/// The ops that make `space`'s nodes say `value` of [`SPACE_COPIES`], or
+/// with `None` say nothing. None at all where the account does not list the
+/// space.
+pub fn set_space_copies_ops(state: &State, space: &SpaceId, value: Option<u64>) -> Vec<SpaceOp> {
+    let nodes = space_nodes(state, space).into_iter();
+    let set = |n| SpaceOp::set(n, SPACE_COPIES, value.map(Value::from));
+    nodes.map(set).collect()
+}
+
+/// The largest value of a field that is a uint of at least `least`.
+fn largest_uint(n: &crate::state::Node, key: u64, least: u64) -> Option<u64> {
+    let values = n.values(key).iter();
+    let uints = values.filter_map(|v| v.value.as_ref()?.as_uint());
+    uints.filter(|v| *v >= least).max()
+}
+
+/// The ops that make the setting `name` one of the two above say `value`,
+/// or with `None` say nothing: the first node is set and the rest deleted.
+pub fn set_copies_ops(state: &State, name: &str, value: Option<u64>) -> Vec<SpaceOp> {
+    let nodes = settings_starting(state, name);
+    let mut nodes: Vec<NodeId> = nodes
+        .into_iter()
+        .filter(|(_, n, _)| n == name)
+        .map(|(id, _, _)| id)
+        .collect();
+    nodes.sort();
+    let Some(value) = value else {
+        return nodes.into_iter().map(SpaceOp::delete).collect();
+    };
+    if nodes.is_empty() {
+        return vec![create_setting(name, value)];
+    }
+    let mut ops = vec![set_field(nodes[0], 2, value)];
+    ops.extend(nodes[1..].iter().map(|n| SpaceOp::delete(*n)));
+    ops
+}
+
 /// `create` of a setting node (`profiles.md#account`, kind 6).
 pub fn create_setting(name: &str, value: impl Into<Value>) -> SpaceOp {
     SpaceOp::create(
@@ -354,6 +525,32 @@ pub fn settings(state: &State) -> Vec<(String, Value)> {
         .filter_map(|n| {
             let name = last(n, 1)?.as_text()?.to_owned();
             Some((name, last(n, 2)?.clone()))
+        })
+        .collect()
+}
+
+/// The setting nodes that are not deleted and whose name starts with
+/// `prefix`, each with its node, name and value: for settings a device
+/// writes again in place of its own, deleting the node it replaces.
+pub fn settings_starting(state: &State, prefix: &str) -> Vec<(NodeId, String, Value)> {
+    settings_of_kind(state, SETTING, prefix)
+}
+
+/// [`settings_starting`] for setting nodes of `kind`, as the journal's
+/// (kind 5, `profiles.md#journal-settings`) are read too.
+pub(crate) fn settings_of_kind(
+    state: &State,
+    kind: u64,
+    prefix: &str,
+) -> Vec<(NodeId, String, Value)> {
+    state
+        .children(&ROOT)
+        .into_iter()
+        .filter(|n| n.kind == NodeKind::Uint(kind) && !n.deleted)
+        .filter_map(|n| {
+            let name = last(n, 1)?.as_text()?;
+            name.starts_with(prefix)
+                .then(|| Some((n.id, name.to_owned(), last(n, 2)?.clone())))?
         })
         .collect()
 }
@@ -392,8 +589,11 @@ pub fn self_node(state: &State) -> Option<(NodeId, String)> {
         .collect();
     all.sort_by_key(|n| n.id);
     let n = all.first()?;
-    let name = last(n, 1).and_then(Value::as_text).unwrap_or("").trim();
-    Some((n.id, name.to_owned()))
+    // a name of more than 256 bytes is malformed, read as none (D181)
+    let name = last(n, 1)
+        .and_then(Value::as_text)
+        .filter(|t| cardinal_encoding::name_fits(t));
+    Some((n.id, name.unwrap_or("").trim().to_owned()))
 }
 
 /// How two people met (`profiles.md#account`): kept so that if an
@@ -464,11 +664,321 @@ pub fn create_space(space: &SpaceId, local_name: &str) -> SpaceOp {
     )
 }
 
+/// `create` of a journal node (kind 21) naming `space` as the person's
+/// journal (`profiles.md#journal`).
+pub fn create_journal(space: &SpaceId) -> SpaceOp {
+    SpaceOp::create(
+        NodeKind::Uint(JOURNAL),
+        ROOT,
+        "journal",
+        Record::new().with(1, *space),
+    )
+}
+
+/// The journal nodes that are not deleted, each with the spaces it names
+/// (every value of field 1 that is a space id, concurrent ones included),
+/// lowest node first (`profiles.md#journal`). A node naming none is no
+/// record of anything.
+pub fn journals(state: &State) -> Vec<(NodeId, Vec<SpaceId>)> {
+    let mut out: Vec<(NodeId, Vec<SpaceId>)> = state
+        .children(&ROOT)
+        .into_iter()
+        .filter(|n| n.kind == NodeKind::Uint(JOURNAL) && !n.deleted)
+        .filter_map(|n| {
+            let mut named: Vec<SpaceId> = n
+                .values(1)
+                .iter()
+                .filter_map(|v| v.value.as_ref()?.as_bytes()?.try_into().ok())
+                .collect();
+            named.sort();
+            named.dedup();
+            (!named.is_empty()).then_some((n.id, named))
+        })
+        .collect();
+    out.sort_by_key(|(n, _)| *n);
+    out
+}
+
+/// The space nodes the account has for `space`, not deleted.
+pub fn space_nodes(state: &State, space: &SpaceId) -> Vec<NodeId> {
+    state
+        .children(&ROOT)
+        .into_iter()
+        .filter(|n| {
+            n.kind == NodeKind::Uint(SPACE)
+                && !n.deleted
+                && last(n, 1).and_then(Value::as_bytes) == Some(&space[..])
+        })
+        .map(|n| n.id)
+        .collect()
+}
+
+/// What starting the journal again writes in the account
+/// (`profiles.md#journal`, "Starting it again"): a space node listing
+/// `new`, each journal node set to name it in place of the old, a journal
+/// node where there is none, and each space node of every journal it named
+/// before deleted.
+pub fn journal_replaced_ops(state: &State, new: &SpaceId) -> Vec<SpaceOp> {
+    let mut ops = journal_restarted_ops(state, new);
+    for o in journals_named(state).iter().filter(|o| *o != new) {
+        ops.extend(space_nodes(state, o).into_iter().map(SpaceOp::delete));
+    }
+    ops
+}
+
+/// What starting a new journal after a recovery by guardians writes in the
+/// account (`profiles.md#journal`, "Who holds it", D246): a space node
+/// listing `new`, and each journal node set to name it in place of the old
+/// (a journal node where there is none). The old one's space node stays, so
+/// that it is still fetched.
+pub fn journal_restarted_ops(state: &State, new: &SpaceId) -> Vec<SpaceOp> {
+    let mut ops = vec![create_space(new, "Journal")];
+    let named = journals(state);
+    if named.is_empty() {
+        ops.push(create_journal(new));
+    }
+    for (node, _) in &named {
+        ops.push(set_field(*node, 1, *new));
+    }
+    ops
+}
+
+/// Every space the journal nodes name, each once, sorted.
+fn journals_named(state: &State) -> Vec<SpaceId> {
+    let mut old: Vec<SpaceId> = journals(state).into_iter().flat_map(|(_, s)| s).collect();
+    old.sort();
+    old.dedup();
+    old
+}
+
+/// What dropping an old journal writes in the account once what it held is
+/// copied into the one named (D246): each of its space nodes deleted.
+pub fn old_journal_dropped_ops(state: &State, old: &SpaceId) -> Vec<SpaceOp> {
+    space_nodes(state, old)
+        .into_iter()
+        .map(SpaceOp::delete)
+        .collect()
+}
+
+/// The space nodes the account has or had for `space`, each with whether it
+/// is deleted.
+pub fn space_nodes_ever(state: &State, space: &SpaceId) -> Vec<(NodeId, bool)> {
+    let nodes = state.children(&ROOT).into_iter();
+    nodes
+        .filter(|n| n.kind == NodeKind::Uint(SPACE))
+        .filter(|n| last(n, 1).and_then(Value::as_bytes) == Some(&space[..]))
+        .map(|n| (n.id, n.deleted))
+        .collect()
+}
+
+/// A space the person deleted (`spaces.md#deleting-a-space`, D369), as the
+/// account's node says: read only where it is neither deleted nor kept by a
+/// delete conflict, either of which brings the space back.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeletionRecord {
+    /// Its node.
+    pub node: NodeId,
+    /// The space deleted, and each it succeeded.
+    pub spaces: Vec<SpaceId>,
+    /// The offers of it there were: an offer that is none of these is new.
+    pub offers: Vec<NodeId>,
+    /// "Erase now": each value the node has for it, a root's fingerprint and
+    /// its signature, not checked here ([`erase_now_message`]).
+    pub now: Vec<([u8; 32], Vec<u8>)>,
+}
+
+/// The context a root key signs "erase now" under (`crypto.md#context-strings`).
+pub const ERASE_CONTEXT: &[u8] = b"cardinal 2 erase";
+/// A deletion's field: "erase now".
+const ERASE_NOW: u64 = 3;
+
+/// What a root key signs to have the deletion at `node` erased without
+/// waiting.
+pub fn erase_now_message(identity: &IdentityId, node: &NodeId) -> [u8; 48] {
+    let mut m = [0; 48];
+    m[..32].copy_from_slice(identity);
+    m[32..].copy_from_slice(node);
+    m
+}
+
+/// The person deletes `spaces`, a space and each it succeeded, knowing of
+/// `offers` of them.
+pub fn create_deletion(spaces: &[SpaceId], offers: &[NodeId]) -> SpaceOp {
+    let spaces = Value::list(spaces.iter().map(|s| Value::from(*s)));
+    let offers = Value::list(offers.iter().map(|o| Value::from(*o)));
+    let fields = Record::new().with(1, spaces).with(2, offers);
+    SpaceOp::create(NodeKind::Uint(DELETION), ROOT, "", fields)
+}
+
+/// Asks for the deletion at `node` to be erased without waiting: the root
+/// `key` signed [`erase_now_message`].
+pub fn set_erase_now(node: NodeId, key: [u8; 32], signature: Vec<u8>) -> SpaceOp {
+    let r = Record::new().with(1, key).with(2, signature);
+    set_field(node, ERASE_NOW, r)
+}
+
+/// The deletions the account holds, a malformed one left out.
+pub fn deletions(state: &State) -> Vec<DeletionRecord> {
+    fn ids<const N: usize>(v: &Value) -> Option<Vec<[u8; N]>> {
+        let ids = v.as_list()?.iter();
+        ids.map(|i| i.as_bytes()?.try_into().ok()).collect()
+    }
+    let nodes = state.children(&ROOT).into_iter();
+    nodes
+        .filter(|n| n.kind == NodeKind::Uint(DELETION) && !n.deleted && !n.delete_conflict)
+        .filter_map(|n| {
+            let now = n.values(ERASE_NOW).iter().filter_map(|v| {
+                let r = v.value.as_ref()?.as_record()?;
+                Some((r.bytes_n(1).ok()?, r.bytes(2).ok()?.to_vec()))
+            });
+            Some(DeletionRecord {
+                node: n.id,
+                spaces: ids(last(n, 1)?).filter(|s| !s.is_empty())?,
+                offers: match last(n, 2) {
+                    Some(v) => ids(v)?,
+                    None => Vec::new(),
+                },
+                now: now.collect(),
+            })
+        })
+        .collect()
+}
+
+/// The kinds of node an old account's copy leaves out
+/// ([`copy_lacking`]): what belongs to its devices and programs, its
+/// secrets, the journal's node, the self node, and invitations, whose
+/// secrets whoever has the lost device may hold. 18 and 22 are a program's
+/// approval on one device, and the key its handles are made by.
+const NOT_COPIED: [u64; 9] = [
+    DEVICE,
+    SECRET,
+    SELF,
+    JOURNAL,
+    INVITATION,
+    INVITATION_USE,
+    PLACEMENT,
+    18,
+    22,
+];
+
+/// What the account `into` lacks of an old one of the same person's, `from`,
+/// as ops (`profiles.md#an-account-that-turns-up-later`, D341): each node of
+/// `from` that is not deleted and whose like `into` never had, with what is
+/// under it, but not [`NOT_COPIED`] nor a removed device's restore point.
+/// Two are alike where they are of one kind and name the same person, space,
+/// grant, setting and so on, which is field 1 of each kind but a persona's,
+/// field 3. One `into` had and deleted is not brought back. Then the name
+/// the person gives themselves, where the new account has none. A node and
+/// what is under it are in one group, so that they go in one entry.
+pub fn copy_lacking(from: &State, into: &State) -> Vec<Vec<CopiedNode>> {
+    let key = |n: &crate::state::Node| {
+        let field = match n.kind {
+            NodeKind::Uint(PERSONA) => 3,
+            _ => 1,
+        };
+        last(n, field).cloned()
+    };
+    let have: Vec<(NodeKind, Value)> = into
+        .children(&ROOT)
+        .into_iter()
+        .filter_map(|n| Some((n.kind, key(n)?)))
+        .collect();
+    let left_out = |n: &crate::state::Node| match n.kind {
+        NodeKind::Uint(k) => NOT_COPIED.contains(&k),
+        _ => false,
+    };
+    let point = |n: &crate::state::Node| {
+        n.kind == NodeKind::Uint(SETTING)
+            && last(n, 1)
+                .and_then(Value::as_text)
+                .is_some_and(|t| t.starts_with("restore point "))
+    };
+    let mut done: Vec<(NodeKind, Value)> = Vec::new();
+    let mut out = Vec::new();
+    for n in from.children(&ROOT) {
+        let Some(k) = key(n).filter(|_| !n.deleted && !left_out(n) && !point(n)) else {
+            continue;
+        };
+        let k = (n.kind, k);
+        if have.contains(&k) || done.contains(&k) {
+            continue;
+        }
+        done.push(k);
+        let mut group = vec![CopiedNode::of(n, None)];
+        let mut at = 0;
+        let mut ids = vec![n.id];
+        while at < ids.len() {
+            for c in from.children(&ids[at]) {
+                if !c.deleted && !left_out(c) {
+                    group.push(CopiedNode::of(c, Some(at)));
+                    ids.push(c.id);
+                }
+            }
+            at += 1;
+        }
+        out.push(group);
+    }
+    out
+}
+
+/// A node to make again in another account ([`copy_lacking`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct CopiedNode {
+    /// The node it goes under: one before it in its group, or the root.
+    pub under: Option<usize>,
+    kind: NodeKind,
+    name: String,
+    fields: Record,
+}
+
+impl CopiedNode {
+    fn of(n: &crate::state::Node, under: Option<usize>) -> CopiedNode {
+        let values = n
+            .fields
+            .keys()
+            // signed for the node it was on
+            .filter(|k| n.kind != NodeKind::Uint(DELETION) || **k != ERASE_NOW)
+            .filter_map(|k| Some((*k, last(n, *k)?.clone())));
+        CopiedNode {
+            under,
+            kind: n.kind,
+            name: n.name.clone(),
+            fields: values.fold(Record::new(), |r, (k, v)| r.with(k, v)),
+        }
+    }
+
+    /// The `create` of it under `parent`.
+    pub fn create(&self, parent: NodeId) -> SpaceOp {
+        SpaceOp::create(self.kind, parent, &self.name, self.fields.clone())
+    }
+}
+
+/// What dropping the journals `others` writes in the account, once what
+/// they held is copied into the one kept (`profiles.md#journal`, two
+/// named at once): each journal node that names only them deleted, one
+/// that names `kept` as well set to name it alone, and each space node of
+/// theirs.
+pub fn journals_dropped_ops(state: &State, kept: &SpaceId, others: &[SpaceId]) -> Vec<SpaceOp> {
+    let mut ops = Vec::new();
+    for (node, named) in journals(state) {
+        if named.iter().all(|s| others.contains(s)) {
+            ops.push(SpaceOp::delete(node));
+        } else if named.iter().any(|s| others.contains(s)) {
+            ops.push(set_field(node, 1, *kept));
+        }
+    }
+    for o in others {
+        ops.extend(space_nodes(state, o).into_iter().map(SpaceOp::delete));
+    }
+    ops
+}
+
 /// What a device writes in the account when it follows a successor
 /// (`profiles.md#account`, "A successor takes its place"): a space node
 /// for it, whose field 4 names the space it succeeded, with what was
-/// recorded for that space: its local name, "no hosts here", where the
-/// person had read up to, each placement and each "not this host here".
+/// recorded for that space: its local name, "no hosts here", each
+/// placement and each "not this host here". Where the person had read up
+/// to is the journal's ([`crate::journal::successor_position_ops`]).
 ///
 /// Where a node for the successor is there already, written by another
 /// device of the person's that followed first, what it lacks of the
@@ -504,9 +1014,8 @@ pub fn successor_ops(
     if no.filter_map(|v| v.value.as_ref()?.as_bool()).any(|b| b) {
         fields = fields.with(NO_HOSTS, true);
     }
-    if let Some(read) = was.iter().find_map(|n| last(n, READ_UP_TO)) {
-        fields = fields.with(READ_UP_TO, read.clone());
-    }
+    // how many copies of everything in it the person keeps goes on (D329)
+    fields = fields.with_opt(SPACE_COPIES, space_copies(state, old));
     let mut ops = vec![SpaceOp::create(NodeKind::Uint(SPACE), ROOT, name, fields)];
     for n in &was {
         for c in state.children(&n.id) {
@@ -537,6 +1046,10 @@ fn successor_missing(state: &State, there: &[&crate::state::Node], old: &SpaceId
         if n.values(SUCCEEDED).is_empty() {
             ops.push(set_field(n.id, SUCCEEDED, *old));
         }
+    }
+    if let Some(copies) = space_copies(state, old) {
+        let silent = there.iter().filter(|n| n.values(SPACE_COPIES).is_empty());
+        ops.extend(silent.map(|n| set_field(n.id, SPACE_COPIES, copies)));
     }
     let said = |nodes: &[NodeId]| {
         nodes.iter().filter_map(|n| state.node(n)).any(|n| {
@@ -584,6 +1097,105 @@ fn not_these_under(state: &State, node: &NodeId) -> Vec<(NodeId, [u8; 32])> {
         }
     }
     out
+}
+
+/// The person's name for each space the account lists and they did not say
+/// no to (`profiles.md#account`, "What the person calls a space", D370). A
+/// name set since a node was made counts before one a node was made with,
+/// whether set on the space's own node or on one of a space it succeeded,
+/// as by a device that had not followed yet; of several, the one written
+/// last, by the times their entries give, then in log order. Else the name
+/// the space's own node was made with, or the nearest it succeeded's.
+pub fn space_names(sp: &crate::Space) -> BTreeMap<SpaceId, String> {
+    names_of(sp, false)
+}
+
+/// The person's name for `space`, or the last they had for one they left
+/// or erased, whose nodes are deleted (D369): by the same rule, but that a
+/// name set before the last of its nodes was made counts no more, since
+/// that one was made with the name it had then, or was offered by anew.
+pub fn name_ever(sp: &crate::Space, space: &SpaceId) -> Option<String> {
+    let named = |all: &mut BTreeMap<SpaceId, String>| all.remove(space).filter(|n| !n.is_empty());
+    named(&mut names_of(sp, false)).or_else(|| named(&mut names_of(sp, true)))
+}
+
+/// [`space_names`], and where `ever` by deleted nodes too.
+fn names_of(sp: &crate::Space, ever: bool) -> BTreeMap<SpaceId, String> {
+    let roots = sp.state().children(&ROOT).into_iter();
+    let mut nodes: Vec<(SpaceId, &crate::state::Node)> = roots
+        .filter(|n| n.kind == NodeKind::Uint(SPACE) && (ever || !n.deleted))
+        .filter(|n| last(n, 3).and_then(Value::as_bool) != Some(true))
+        .filter_map(|n| Some((last(n, 1)?.as_bytes()?.try_into().ok()?, n)))
+        .collect();
+    nodes.sort_by_key(|(_, n)| n.id);
+    let of = |id: SpaceId| nodes.iter().filter(move |(s, _)| *s == id).map(|(_, n)| *n);
+    let when = |v: &crate::state::FieldValue| {
+        let time = sp.dag().get(&v.entry).and_then(|e| e.time());
+        (time, sp.dag().position(&v.entry))
+    };
+    let name_in = |v: &crate::state::FieldValue| {
+        let name = v.value.as_ref()?.as_text()?;
+        (!name.is_empty()).then(|| name.to_owned())
+    };
+    let mut out = BTreeMap::new();
+    for (id, _) in &nodes {
+        if out.contains_key(id) {
+            continue;
+        }
+        let mut chain = vec![*id];
+        while chain.len() < 64 {
+            let mut before = of(*chain.last().expect("one"))
+                .filter_map(|n| last(n, SUCCEEDED)?.as_bytes()?.try_into().ok());
+            match before.next() {
+                Some(b) if !chain.contains(&b) => chain.push(b),
+                _ => break,
+            }
+        }
+        let mut set = Vec::new();
+        let mut made = None;
+        // of nodes that are deleted, those of an earlier time the person was
+        // in it are among them
+        let last_made = of(*id)
+            .map(|n| n.created_in)
+            .max_by_key(|e| sp.dag().position(e))
+            .filter(|_| ever);
+        for n in chain.iter().flat_map(|s| of(*s)) {
+            for v in n.values(SPACE_NAME) {
+                let Some(name) = name_in(v) else { continue };
+                if crate::entry::derived_id(&v.entry, v.op as usize) == n.id {
+                    if made.is_none() || last_made == Some(n.created_in) {
+                        made = Some(name);
+                    }
+                } else if last_made.is_none_or(|e| !sp.dag().is_ancestor(&v.entry, &e)) {
+                    set.push((when(v), name));
+                }
+            }
+        }
+        let last_set = set.into_iter().max().map(|(_, name)| name);
+        out.insert(*id, last_set.or(made).unwrap_or_default());
+    }
+    out
+}
+
+/// What renames `space` for the person (D370): field 2 set on every node
+/// the account has for it and for the spaces it succeeded, so that no
+/// earlier rename outlasts this one, whatever its device's clock said. A
+/// node made for it where there is none; nothing where it is called that.
+pub fn rename_space_ops(sp: &crate::Space, space: &SpaceId, name: &str) -> Vec<SpaceOp> {
+    if space_names(sp).get(space).is_some_and(|n| n == name) {
+        return Vec::new();
+    }
+    let state = sp.state();
+    let chain = succeeded_chain(state, space);
+    let nodes = chain.iter().flat_map(|s| {
+        let all = spaces(state).into_iter();
+        all.filter(|r| r.space == *s && !r.declined).map(|r| r.node)
+    });
+    let ops: Vec<SpaceOp> = nodes.map(|n| set_field(n, SPACE_NAME, name)).collect();
+    match ops.is_empty() {
+        true => vec![create_space(space, name)],
+        false => ops,
+    }
 }
 
 /// `space`, then the space it succeeded, and so on, as the account
@@ -916,18 +1528,20 @@ fn last(n: &crate::state::Node, key: u64) -> Option<&Value> {
 /// `create` of an invitation node: the invitation record, and how its person
 /// will regard whoever uses it, in the fields a contact keeps that in.
 pub fn create_invitation(invitation: Record, regard: Regard) -> SpaceOp {
-    create_invitation_met(invitation, regard, None, None)
+    create_invitation_met(invitation, regard, None, None, None)
 }
 
 /// `create` of an invitation node that says how whoever uses it will have
 /// met this person: through an introduction, for one made for that; and
 /// whom this person meant it for, by the petname they gave them (field 3,
-/// kept here and never sent).
+/// kept here and never sent); and, where it is asked for, the space suite
+/// of the relationship a session that uses it makes (field 12, D217).
 pub fn create_invitation_met(
     invitation: Record,
     regard: Regard,
     met: Option<&Met>,
     meant_for: Option<&str>,
+    suite: Option<&[u8; 32]>,
 ) -> SpaceOp {
     SpaceOp::create(
         NodeKind::Uint(INVITATION),
@@ -938,7 +1552,8 @@ pub fn create_invitation_met(
             .with_opt(MEANT_FOR, meant_for.filter(|m| !m.trim().is_empty()))
             .with(INTRODUCTIONS, regard.introductions)
             .with(TRUSTED, regard.trusted)
-            .with_opt(MET, met.map(|m| Value::Record(m.to_record()))),
+            .with_opt(MET, met.map(|m| Value::Record(m.to_record())))
+            .with_opt(INVITATION_SUITE, suite.map(|q| Value::from(&q[..]))),
     )
 }
 
@@ -954,6 +1569,30 @@ pub fn create_invitation_use(invitation: NodeId, who: &IdentityId) -> SpaceOp {
         invitation,
         &short_key(who),
         Record::new().with(1, *who),
+    )
+}
+
+/// `create` of an invitation node for one that moves the relationship
+/// with `who` to the relationship space `space` (field 11, D208): whichever
+/// of the person's devices answers it sends that space's genesis.
+pub fn create_invitation_moving(
+    invitation: Record,
+    regard: Regard,
+    who: &IdentityId,
+    space: &SpaceId,
+) -> SpaceOp {
+    SpaceOp::create(
+        NodeKind::Uint(INVITATION),
+        ROOT,
+        "invitation",
+        Record::new()
+            .with(1, Value::Record(invitation))
+            .with(INTRODUCTIONS, regard.introductions)
+            .with(TRUSTED, regard.trusted)
+            .with(
+                MOVES,
+                Value::Record(Record::new().with(1, *who).with(2, *space)),
+            ),
     )
 }
 
@@ -976,6 +1615,14 @@ pub struct InvitationRecord {
     pub used: usize,
     /// The petname this person gave whoever they meant it for (field 3).
     pub meant_for: Option<String>,
+    /// The relationship it moves (field 11, D208): the contact's identity,
+    /// and the new relationship space.
+    pub moves: Option<(IdentityId, SpaceId)>,
+    /// The space suite of the relationship a session that uses it makes
+    /// (field 12, D217), where it names one.
+    pub suite: Option<[u8; 32]>,
+    /// The space it was written in, and its node there (field 13, D324).
+    pub in_space: Option<(SpaceId, NodeId)>,
 }
 
 /// Invitation nodes that are not deleted.
@@ -988,7 +1635,14 @@ pub fn invitations(state: &State) -> Vec<InvitationRecord> {
         let used = uses
             .filter(|u| u.kind == NodeKind::Uint(INVITATION_USE) && !u.deleted)
             .count();
+        // a suite that is not a document's hash is no invitation this
+        // software answers: it cannot tell what was promised
+        let suite = match last(n, INVITATION_SUITE) {
+            None => None,
+            Some(v) => Some(<[u8; 32]>::try_from(v.as_bytes()?).ok()?),
+        };
         Some(InvitationRecord {
+            suite,
             node: n.id,
             entry: n.created_in,
             invitation: last(n, 1)?.as_record()?.clone(),
@@ -1006,6 +1660,12 @@ pub fn invitations(state: &State) -> Vec<InvitationRecord> {
                 .map(str::trim)
                 .filter(|t| !t.is_empty())
                 .map(str::to_owned),
+            moves: last(n, MOVES)
+                .and_then(Value::as_record)
+                .and_then(|r| Some((r.bytes_n::<32>(1).ok()?, r.bytes_n::<32>(2).ok()?))),
+            in_space: last(n, IN_SPACE)
+                .and_then(Value::as_record)
+                .and_then(|r| Some((r.bytes_n::<32>(1).ok()?, r.bytes_n::<16>(2).ok()?))),
         })
     })
     .collect()
@@ -1026,6 +1686,9 @@ pub struct ContactRecord {
     pub own: bool,
     /// The name they suggest for themselves, as last heard (field 12).
     pub suggested: Option<String>,
+    /// What this person calls them to others, where they saved a name for
+    /// that (field 14, D143).
+    pub public_name: Option<String>,
     /// This person's own picture for them (field 11): a blob reference.
     pub picture: Option<Record>,
     /// The relationship space.
@@ -1089,7 +1752,9 @@ pub fn contacts(state: &State) -> Vec<ContactRecord> {
             };
             let identity: IdentityId = last(n, 1)?.as_bytes()?.try_into().ok()?;
             let own = text(PETNAME);
-            let suggested = text(SUGGESTED);
+            // the name they suggest, as last heard, travels: one of more
+            // than 256 bytes is malformed, read as none (D181)
+            let suggested = text(SUGGESTED).filter(|t| cardinal_encoding::name_fits(t));
             Some(ContactRecord {
                 node: n.id,
                 identity,
@@ -1098,8 +1763,9 @@ pub fn contacts(state: &State) -> Vec<ContactRecord> {
                     .or_else(|| suggested.clone())
                     .unwrap_or_else(|| short_key(&identity)),
                 suggested,
+                public_name: text(PUBLIC_NAME).filter(|t| cardinal_encoding::name_fits(t)),
                 picture: last(n, PICTURE).and_then(Value::as_record).cloned(),
-                space: last(n, 3)?.as_bytes()?.try_into().ok()?,
+                space: last(n, CONTACT_SPACE)?.as_bytes()?.try_into().ok()?,
                 // a field in conflict is read as two records are: the
                 // cautious answer
                 regard: Regard {
@@ -1125,7 +1791,27 @@ pub fn contacts(state: &State) -> Vec<ContactRecord> {
         .collect()
 }
 
-/// Device nodes that are not deleted.
+/// The name the account gives the device whose key is `key`, from a device
+/// node not deleted if there is one, else from one deleted, as after the
+/// device's removal: what the person called a device they lost.
+pub fn device_name_ever(state: &State, key: &KeyId) -> Option<String> {
+    let mut named: Vec<(bool, String)> = state
+        .children(&ROOT)
+        .into_iter()
+        .filter(|n| n.kind == NodeKind::Uint(DEVICE))
+        .filter(|n| last(n, 1).and_then(Value::as_bytes) == Some(&key[..]))
+        .filter_map(|n| {
+            let name = last(n, 2)?.as_text()?;
+            (cardinal_encoding::name_fits(name) && !name.is_empty())
+                .then(|| (n.deleted, name.to_owned()))
+        })
+        .collect();
+    // a device node not deleted first
+    named.sort();
+    named.into_iter().next().map(|(_, n)| n)
+}
+
+/// The device nodes that are not deleted.
 pub fn devices(state: &State) -> Vec<DeviceRecord> {
     let mut v: Vec<DeviceRecord> = state
         .children(&ROOT)
@@ -1135,8 +1821,11 @@ pub fn devices(state: &State) -> Vec<DeviceRecord> {
             Some(DeviceRecord {
                 node: n.id,
                 key: last(n, 1)?.as_bytes()?.try_into().ok()?,
+                // a name of more than 256 bytes is malformed, read as none
+                // (D181)
                 name: last(n, 2)
                     .and_then(|v| v.as_text())
+                    .filter(|t| cardinal_encoding::name_fits(t))
                     .unwrap_or("")
                     .to_owned(),
                 always_on: last(n, 3).and_then(|v| v.as_bool()).unwrap_or(false),

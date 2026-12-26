@@ -4,8 +4,9 @@
 use std::env;
 use std::path::{Path, PathBuf};
 
-/// The service unit's name.
-pub const UNIT_NAME: &str = "cardinal.service";
+/// The service unit's name: the line's (`cardinal2.service`), so that it
+/// stands beside a 0.1.x installation's `cardinal.service`.
+pub const UNIT_NAME: &str = "cardinal2.service";
 
 /// Every location the installer reads or writes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -19,7 +20,7 @@ pub struct Paths {
     /// systemd user units (`$XDG_CONFIG_HOME/systemd/user`).
     pub unit_dir: PathBuf,
     /// Default source for development builds
-    /// (`$XDG_DATA_HOME/cardinal-dev-releases`).
+    /// (`$XDG_DATA_HOME/cardinal2-dev-releases`).
     pub dev_releases: PathBuf,
 }
 
@@ -51,21 +52,21 @@ impl Paths {
     pub fn new(bin_dir: impl Into<PathBuf>, data_home: &Path, config_home: &Path) -> Paths {
         Paths {
             bin_dir: bin_dir.into(),
-            data_dir: data_home.join("cardinal"),
-            config_dir: config_home.join("cardinal"),
+            data_dir: data_home.join(crate::LINE),
+            config_dir: config_home.join(crate::LINE),
             unit_dir: config_home.join("systemd/user"),
-            dev_releases: data_home.join("cardinal-dev-releases"),
+            dev_releases: data_home.join(format!("{}-dev-releases", crate::LINE)),
         }
     }
 
     /// The installed binary.
     pub fn bin(&self) -> PathBuf {
-        self.bin_dir.join("cardinal")
+        self.bin_dir.join(crate::LINE)
     }
 
     /// The binary kept from before the last update, for rollback.
     pub fn previous_bin(&self) -> PathBuf {
-        self.bin_dir.join("cardinal.previous")
+        self.bin_dir.join(format!("{}.previous", crate::LINE))
     }
 
     /// The configuration file.

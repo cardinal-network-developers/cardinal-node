@@ -1,112 +1,154 @@
 {
   "derivations": [
     {
-      "context": "cardinal 1 seal",
-      "derive": "c2fb39e58405cd7e9628a7fd0f70c0c767f21fb35f7cf2926d00e69f3d6dd618",
-      "derive_96": "c2fb39e58405cd7e9628a7fd0f70c0c767f21fb35f7cf2926d00e69f3d6dd6189b6419ab2648abdc7a158da5680a8d0b63abc7d846ddd5a8fa0b95590f67edb547c5d580e6df652c14e2dbe8ab0d9293b77c7ee5a57df963c7eb7266e75cbdf6",
+      "context": "cardinal 2 seal",
+      "derive": "b429b9d1c8c902daee93fccd8a83173f848c9180680dde651fef1d048a1c3b05",
+      "derive_96": "b429b9d1c8c902daee93fccd8a83173f848c9180680dde651fef1d048a1c3b05e2ddc56e21092363a35739b0f531ef0044cddf5a0e50f6b5f723e89f32448689017fa03578c664745d7b076f64300f7dc26639fce816fefeb45fbf936051f4d1",
       "material_hex": "63617264696e616c2074657374206d6174657269616c",
       "purpose": "seal"
     },
     {
-      "context": "cardinal 1 root key",
-      "derive": "85fc235be21662b0385e098da1377d5ce2befd58e67df94d0a5f9635c9b0a5b1",
-      "derive_96": "85fc235be21662b0385e098da1377d5ce2befd58e67df94d0a5f9635c9b0a5b1b2279e092b8aa49da28307357cee50bb633b435580a031adbf1205db8d31511150a2d6fc55a1655c5c1e6ebb7c3a8370c2bf75b75b3daa612c31ba00637de04b",
+      "context": "cardinal 2 root key",
+      "derive": "1aeb6fb1828810bf33e584d22ef34d660b96f41eb2c2a3aebf6c05e2d7bd4f30",
+      "derive_96": "1aeb6fb1828810bf33e584d22ef34d660b96f41eb2c2a3aebf6c05e2d7bd4f30a4acda4c39d202fcaf7bc5ec89e7523b0c4fae588770438360b786056f6deb0e0ca5832ffdea6642330b56cc14e19c3dd68e578af5f079e42ae90c04aa7d62f2",
       "material_hex": "63617264696e616c2074657374206d6174657269616c",
       "purpose": "root key"
     },
     {
-      "context": "cardinal 1 recovery key",
-      "derive": "64cd77492a4ba477bd9ce1445e5d9baeeb3ec43f2e7f8ded92d0dba7ec88c258",
-      "derive_96": "64cd77492a4ba477bd9ce1445e5d9baeeb3ec43f2e7f8ded92d0dba7ec88c2586cd30e8bfc7fcab9ac9554b06c50a81b16a7e003b87be2438bfcee9ab1dffdba433ed6b49d29549359b9d47e5b3acc912e02f079bddce3103a457c42f31f4039",
+      "context": "cardinal 2 recovery key",
+      "derive": "809b33322ea283756506add7b804ed24440753f9edd121eaf54d5afba44ccd7c",
+      "derive_96": "809b33322ea283756506add7b804ed24440753f9edd121eaf54d5afba44ccd7ccc3aaea5edaa38dd91eac0ce05def955eb403f1c9bbaa69b1f63060eb7c4e44ddcc6643b755b70e95f5bbcf955a29293084ff3b42ba2af10fa9f710c45a61b93",
       "material_hex": "63617264696e616c2074657374206d6174657269616c",
       "purpose": "recovery key"
     },
     {
-      "context": "cardinal 1 entry key",
-      "derive": "4ba057298d05f6750f0ce3152c1f35aedbddb27549dc7db64d469cb4f1b9f0f8",
-      "derive_96": "4ba057298d05f6750f0ce3152c1f35aedbddb27549dc7db64d469cb4f1b9f0f867fc54a9923a9598bbc941da715d71c1821ab797a12bf3b7c2a1d10dc1f4baf282bd8687feecadcaaaabac1b37c22084d9de7bca448dbbde4da6ad4633d1e146",
+      "context": "cardinal 2 entry key",
+      "derive": "061eea6cb304540ab147dbc1c7974fcbc031452551da8bff6f2658fbc63ca080",
+      "derive_96": "061eea6cb304540ab147dbc1c7974fcbc031452551da8bff6f2658fbc63ca0806beba9f50c6b6b5dacd73045478c7c2bc271d2fbc05377a75114db613a32eaecda5169e0b640f3941dd063bdeaf1d213dc5b0abbd0976630d8096e7550da9e62",
       "material_hex": "63617264696e616c2074657374206d6174657269616c",
       "purpose": "entry key"
     },
     {
-      "context": "cardinal 1 epoch id",
-      "derive": "e650629f763a8edbf50dceea0d8281d49ba989e4d9cc63f5649cc3baced62742",
-      "derive_96": "e650629f763a8edbf50dceea0d8281d49ba989e4d9cc63f5649cc3baced62742d20deeb7e614bbb73cbf34524fc93a41d16ee4c6f4c7d02d50afd8406c5edb416b33753d42d079c8016d8faa2996b06f83efa4ef2657bfe91f843f41c3e92b99",
+      "context": "cardinal 2 epoch id",
+      "derive": "3a3f9a20e7a69394dd7ca86387e3ac1339a37aeb9375070b15333e9ee66e703b",
+      "derive_96": "3a3f9a20e7a69394dd7ca86387e3ac1339a37aeb9375070b15333e9ee66e703b3498d5b20e85846978bd1905b0cb62319cf5d382bb36383fd8e57ff6c069cc8d33ec075235876810b76fef41c4e8625d7cb96b945284ba1e59600d1ce94718a1",
       "material_hex": "63617264696e616c2074657374206d6174657269616c",
       "purpose": "epoch id"
     },
     {
-      "context": "cardinal 1 convergence",
-      "derive": "5deb646db5dae44fd5e73654055ab0c9bda979693cc0fbfd9981d561543681d4",
-      "derive_96": "5deb646db5dae44fd5e73654055ab0c9bda979693cc0fbfd9981d561543681d42358ff190386d73cfa1ff7c700ad7ee15813b700adf142cb29cf475caca028246e723c7950cb4f8029f223a45ca1fb3d45f46adf724d45c9c895e3f7441d65d0",
+      "context": "cardinal 2 convergence",
+      "derive": "9d2d59d98abfef1e96d781584448d75b6896a29eb1d9d537916cea2598c09325",
+      "derive_96": "9d2d59d98abfef1e96d781584448d75b6896a29eb1d9d537916cea2598c09325c2b34da8fefe5335134deea862fca1b2f330bfa8cdfa18976b722e94c70abedebb20f8b69c7ef0d7fe06a19b4f18d3f78a7d6205e9f83c2e72702c873a196013",
       "material_hex": "63617264696e616c2074657374206d6174657269616c",
       "purpose": "convergence"
     },
     {
-      "context": "cardinal 1 reach node",
-      "derive": "e6c309af56140ff1f8f360d2e745f416d3685dbe7250fb879d9a87b2dfebe257",
-      "derive_96": "e6c309af56140ff1f8f360d2e745f416d3685dbe7250fb879d9a87b2dfebe2570959030c8b834ee3ae07e22e7eb40587ffe8b6e74ba5a923e93a77931edd90e3943a2080fabeeb90d790c003dafa319e21abe3b800b1a32157255503e8efb0cb",
+      "context": "cardinal 2 reach node",
+      "derive": "2f286649a3d29cac91ae4a18130c966afb340bdd0b1a98b9c7359ba7f1f510ce",
+      "derive_96": "2f286649a3d29cac91ae4a18130c966afb340bdd0b1a98b9c7359ba7f1f510ce915a748082269bb9eb1e0126c448440c2a8257c65a55c9828885aaac914a7d3b539c01b13f135f6b327d9cdaffa86bf32fccf1bb63415b22bdf63432b9a3fd96",
       "material_hex": "63617264696e616c2074657374206d6174657269616c",
       "purpose": "reach node"
     },
     {
-      "context": "cardinal 1 mailbox",
-      "derive": "b0b2151425b1578651d773837e8e59b73eb38f8d75620b623424df97cef92bc1",
-      "derive_96": "b0b2151425b1578651d773837e8e59b73eb38f8d75620b623424df97cef92bc156bbf30e7f1ae2a47bc0cab2321cea915061a85a6334b4559f34bbd52c863c1822d3723209c2904d36b3f4600e3b0e11edf4a69bc21ef391de3f5d4a9083d54d",
+      "context": "cardinal 2 mailbox",
+      "derive": "5a547c0b7afcaf54872d5beae3c5a6f14cae5379c5fc0f516e15170d7a57ecc8",
+      "derive_96": "5a547c0b7afcaf54872d5beae3c5a6f14cae5379c5fc0f516e15170d7a57ecc851dda949ea61fa0ad5fe2ac6458dd2485bfbd3142248a149f535c5a49782ac2e000d6900cadbc8004cac24a4c90ab00f321be3f04d141ca8384e6e96238950d9",
       "material_hex": "63617264696e616c2074657374206d6174657269616c",
       "purpose": "mailbox"
     },
     {
-      "context": "cardinal 1 discovery",
-      "derive": "9959d916e6150c63c6f3f5b296777ab9f90fd42d08e414e481dc7102cf25c9dd",
-      "derive_96": "9959d916e6150c63c6f3f5b296777ab9f90fd42d08e414e481dc7102cf25c9dd508032773d035b047b41ddeaddc66fa8557e53717782b2775fb970b3fdf878557ca7d524c0f5f1899dbf2eaf6010a1df5e01222d11b99cc6dfb4c881c22d414f",
+      "context": "cardinal 2 discovery",
+      "derive": "25ae930034d8b0d5f27309d1123a015a2986d4e52d13dce1617b8d6932929789",
+      "derive_96": "25ae930034d8b0d5f27309d1123a015a2986d4e52d13dce1617b8d6932929789fbcd59c7b87e7acfa6a65c042210b0c337b7c021d069d52b817f3a8b4dcb72b45d61c72a10ed53a9d5664325a6b4a0f1dc7cd277608aee23c89507ab6d666565",
       "material_hex": "63617264696e616c2074657374206d6174657269616c",
       "purpose": "discovery"
     },
     {
-      "context": "cardinal 1 invite",
-      "derive": "53930042a48fd05015e4920c08d5ffad499e93820596e0a7e515dbcdbf840f3e",
-      "derive_96": "53930042a48fd05015e4920c08d5ffad499e93820596e0a7e515dbcdbf840f3ed130ce930c586c536d951bc36e8c1248f01354c378e057daa6b77c836cd514392e737f6e5c6f4c603b253a29f6d09aab1f24b72717a43d53cda1a46f739fc72e",
+      "context": "cardinal 2 presence",
+      "derive": "51f76ac1937759fea767feb05b83fdb5cd153a211e93ecb048c6ced3eaf81ccc",
+      "derive_96": "51f76ac1937759fea767feb05b83fdb5cd153a211e93ecb048c6ced3eaf81cccfdd13f7808b7193d1a24f071023a3d42cfba0ee0ead4e12f78e3042bfa0a6c5e21c1d01249465d840b83e2461568e3fc73a4ebfb89d898e4a5b6a47dd5872adb",
+      "material_hex": "63617264696e616c2074657374206d6174657269616c",
+      "purpose": "presence"
+    },
+    {
+      "context": "cardinal 2 one-time",
+      "derive": "a18bbb3df7fdb59f4e915f87a2ed6f4e077c85468a1f80e7acf4eaab1d90c698",
+      "derive_96": "a18bbb3df7fdb59f4e915f87a2ed6f4e077c85468a1f80e7acf4eaab1d90c698a13005a98f9a62c18db9860b9600e271c9347f56585a44af746ec7c11de50a8edd0e546cf2de1208f7ac6e7c5f43415295d088fe12d788b3f3744639c153fd69",
+      "material_hex": "63617264696e616c2074657374206d6174657269616c",
+      "purpose": "one-time"
+    },
+    {
+      "context": "cardinal 2 pairing channel",
+      "derive": "1e840b94c24b9fd94fb2efdc075c6802430ecfc60b15b38c6580c8b045409abf",
+      "derive_96": "1e840b94c24b9fd94fb2efdc075c6802430ecfc60b15b38c6580c8b045409abfe7baa10efe28ef7ea84c7f244fa7396c221332ac679384c4b4e4d072d29e1b8e52843ff8d9209ddccec5e085c732ca9820e0c87ba685daadae0c940c256fd45f",
+      "material_hex": "63617264696e616c2074657374206d6174657269616c",
+      "purpose": "pairing channel"
+    },
+    {
+      "context": "cardinal 2 invite",
+      "derive": "e4922d4444f5dc54a6e4c8eec2e6c608e25d00a97db77a429d9bf1bf9df590d3",
+      "derive_96": "e4922d4444f5dc54a6e4c8eec2e6c608e25d00a97db77a429d9bf1bf9df590d3060229368fd80875b69de14fc1875dbe28b326ca6778a66d72dfab281226d1279d55d841232f4b04ebb296fdf7e8a5e5dd4d9934fe9923c6ec4632a1c1ff26b0",
       "material_hex": "63617264696e616c2074657374206d6174657269616c",
       "purpose": "invite"
     },
     {
-      "context": "cardinal 1 token",
-      "derive": "585e332a800e2bdeae6771e99cdcea895a229719bde0dd7bfd41f8c29d065e26",
-      "derive_96": "585e332a800e2bdeae6771e99cdcea895a229719bde0dd7bfd41f8c29d065e26f9c84e0810286b8a305da5f95a47e0b1d83fd6d1a73ececab2ab50351f515de1cd93e2574db2305a828f20067c5aa0ff031e34953d4f9c7963223203ff4caf80",
+      "context": "cardinal 2 token",
+      "derive": "620d0cfdf543ba071d2e4b7155bdd651168d417e699bf13d81278d428def8cf5",
+      "derive_96": "620d0cfdf543ba071d2e4b7155bdd651168d417e699bf13d81278d428def8cf55b5d5705eef3f5d95369ff0b4d22720448bdeed81ca2b62b5b7c144c3a750b1f0c94599b009c79243f872624eea7f3eafe9be46743e3c78115115dc1ef95b614",
       "material_hex": "63617264696e616c2074657374206d6174657269616c",
       "purpose": "token"
     },
     {
-      "context": "cardinal 1 pair",
-      "derive": "ef6bec783a998f71b172f88305ff01ede1b802a4a90c9e3745868778fe867fa5",
-      "derive_96": "ef6bec783a998f71b172f88305ff01ede1b802a4a90c9e3745868778fe867fa53619156c47460bf403903fa369b92e67326bc0776b9385a4d0c0c294e358a1068dc78bcfc5809f0787b95e87dd548b62c358e06ff2d8b1b9b1622e50ee49b096",
+      "context": "cardinal 2 pair",
+      "derive": "bd7f48b63fd41d127e92f88ac789d9035a504fdc9573a461506839f95a7f3321",
+      "derive_96": "bd7f48b63fd41d127e92f88ac789d9035a504fdc9573a461506839f95a7f3321a786641b8ceb6bf4745b6f1747f906fcac1491cbf2e5cfa68ea2a2eecf481be0675b1be521147aab0c2e949ea7e40a7ec12ce107e3daf6bbca5c089d98c17689",
       "material_hex": "63617264696e616c2074657374206d6174657269616c",
       "purpose": "pair"
     },
     {
-      "context": "cardinal 1 handshake",
-      "derive": "b05affe155cbef54b246fb814536a4ab0693132cf7c8e26843785a27af78fb6a",
-      "derive_96": "b05affe155cbef54b246fb814536a4ab0693132cf7c8e26843785a27af78fb6a97b062a7505af7369fbaf3602a9fc01256c78b02124f224813d3bab6d7c7110b1af2422133f5e066fa9bb1daddd807574795647f8fd57c072750588a41f5e1ad",
+      "context": "cardinal 2 pair typer key",
+      "derive": "8125377648225f89637eb14d19f4d1a841a26f205a47de1e5f1ad26559cd59f3",
+      "derive_96": "8125377648225f89637eb14d19f4d1a841a26f205a47de1e5f1ad26559cd59f3e67a566d13082f70b7fa4b46c4b7ca5352aa16b78ad2ba14dd9d8fe9bfaa1bed439d7b84499fb4bb1304d44fc0b5fb62a01175573927d1828d469254b1b98527",
+      "material_hex": "63617264696e616c2074657374206d6174657269616c",
+      "purpose": "pair typer key"
+    },
+    {
+      "context": "cardinal 2 pair shower key",
+      "derive": "2675a1e15dc2fcfb1dc1320f017089180ad66d3660e1b45ff3344233487fc310",
+      "derive_96": "2675a1e15dc2fcfb1dc1320f017089180ad66d3660e1b45ff3344233487fc3103bd664add4b4f0550c8849eda2ccdf09fd15e2958edc3aee53f1b387330ffa0bf8ff6699332c368b100be30d4c31c1be91b5806cb01786c0b3f075a4afc23c3f",
+      "material_hex": "63617264696e616c2074657374206d6174657269616c",
+      "purpose": "pair shower key"
+    },
+    {
+      "context": "cardinal 2 handshake",
+      "derive": "9bcc6797f84ebf75a36367b346cd5c66ce32b3bb6e85d736a23ffe4d709d00b0",
+      "derive_96": "9bcc6797f84ebf75a36367b346cd5c66ce32b3bb6e85d736a23ffe4d709d00b0108f01b02aabe3734b6ad4592842147a05795b08d2de7a5866fe223e3085adfd65d4bcf77546e5718a40e60fb15257e0b3977b2ba75ff0fd4a77918320dabdb0",
       "material_hex": "63617264696e616c2074657374206d6174657269616c",
       "purpose": "handshake"
     },
     {
-      "context": "cardinal 1 rekey",
-      "derive": "b42e687444a873c63c4175566a43ce974f1821a0714671e9bcf1544416833249",
-      "derive_96": "b42e687444a873c63c4175566a43ce974f1821a0714671e9bcf15444168332499e4638effded0ab4da2aaf9c99e9cff1a82edd890939120ca5202dfff4538f53fb35c625f477a17c475ce8809b24f4b596151a43620d9b28892684b974d6039e",
+      "context": "cardinal 2 rekey",
+      "derive": "47d4e97994748f0c5ff99e9b045c25c4e8c31faf927419cfa9de991cda052251",
+      "derive_96": "47d4e97994748f0c5ff99e9b045c25c4e8c31faf927419cfa9de991cda052251c8e64d2ac7bc67508efb7b297b9e5e26816974d0b4ff667c1c45c53f3396e608c11b38320d870fa4fc5ec21f0d61b7153faf95aa4c3027b0e92cc11c2ef293c8",
       "material_hex": "63617264696e616c2074657374206d6174657269616c",
       "purpose": "rekey"
     },
     {
-      "context": "cardinal 1 hybrid key",
-      "derive": "4b7f13ba6af1a422f92ba0c2315914c5dcb7dee7f447f5eb15e1bf2319c5bf1a",
-      "derive_96": "4b7f13ba6af1a422f92ba0c2315914c5dcb7dee7f447f5eb15e1bf2319c5bf1a05972759fb95a517a27dd82914b31a174662071f9595aa8ea07672b918b153117068d691f735f3f787b8cc0aa75c53bbf79469c0a523e27c4b2503b4eeab0ca0",
+      "context": "cardinal 2 restore",
+      "derive": "2e31bc5eabd0382c60bb59ede99c115dd90ef1573cbafbd3abe3f3c93040839a",
+      "derive_96": "2e31bc5eabd0382c60bb59ede99c115dd90ef1573cbafbd3abe3f3c93040839acc5f523fce919983d65503dfaf90c25ee3494bc2a5ebe08ef3c79c2cbe97206f59031e7c2b75e0513a12bc883dfd7d67aaeceebc8888eb5b448718edc64a061b",
+      "material_hex": "63617264696e616c2074657374206d6174657269616c",
+      "purpose": "restore"
+    },
+    {
+      "context": "cardinal 2 hybrid key",
+      "derive": "dcd8845d2735d1a11c9a8425ec248555f1ccbc444474aa7810ad4c9a9eea8cda",
+      "derive_96": "dcd8845d2735d1a11c9a8425ec248555f1ccbc444474aa7810ad4c9a9eea8cdad755676000ad33c4e4e2dd3f194fb27a5bf6d03b0880bbdec30c00d727ccd7c467bf8749aa67111d695f4124a503261658760048780225b4d8cc0d93a9554836",
       "material_hex": "63617264696e616c2074657374206d6174657269616c",
       "purpose": "hybrid key"
     }
   ],
-  "description": "derive(purpose, material) = BLAKE3.derive_key(\"cardinal 1 \" || purpose, material); 'derive' is the 32-byte output, 'derive_96' the first 96 bytes of the extended output (used for hybrid keys from a seed). hash = BLAKE3, keyed_hash = BLAKE3 keyed mode.",
+  "description": "derive(purpose, material) = BLAKE3.derive_key(\"cardinal 2 \" || purpose, material); 'derive' is the 32-byte output, 'derive_96' the first 96 bytes of the extended output (used for hybrid keys from a seed). hash = BLAKE3, keyed_hash = BLAKE3 keyed mode.",
   "hash": [
     {
       "input_hex": "",
@@ -119,9 +161,9 @@
   ],
   "keyed_hash": [
     {
-      "input_hex": "63617264696e616c2031207061697220636f6e6669726d",
+      "input_hex": "63617264696e616c2032207061697220636f6e6669726d",
       "key": "6f79ccbeb97eee5ab7c45cded52e24c6330f1d5f46355067882f37fe6c7b8319",
-      "output": "0262baa7a8ab62567c6314d8eb4ea2cf60bcf7bdae66780e23aa3fa9408c0b23"
+      "output": "2a5d5a694e4bdf787887331dbbc8d37c75f1de22501b48581ff4b6cf46807882"
     }
   ]
 }

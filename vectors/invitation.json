@@ -1,0 +1,109 @@
+{
+  "description": "Six invitations ([contact.md](../spec/contact.md#invitations)), each as its record and as its text form. An invitation is used once (D125): field 6 is retired and never written.",
+  "sections": [
+    {
+      "heading": "Ana's invitation",
+      "text": "Naming her admin device's X25519 key and UDP endpoint 192.0.2.7 port 7171, with the secret `fixed(\"invitation secret\")`, 16 bytes, and the name she suggests, `Ana`.",
+      "values": [
+        {
+          "hex": "35003001820281443de9848e7b923e6c200f79ee270c0680ee991044e56fe83a4e77e39f6a40028202437e1c4a1ee11895da32ca15608d26833124245720e65fee2e26c0840a19d67b031d01080222c00002070398c003048201ac92394b4ce84c741a7d8f2c178de40e071b416e61",
+          "name": "record",
+          "text": "{0: 6, 1: h'81443de9848e7b923e6c200f79ee270c0680ee991044e56fe83a4e77e39f6a40', 2: h'437e1c4a1ee11895da32ca15608d26833124245720e65fee2e26c0840a19d67b', 3: {1: 1, 2: h'c0000207', 3: 7171}, 4: h'ac92394b4ce84c741a7d8f2c178de40e', 7: \"Ana\"}",
+          "what": "the invitation"
+        },
+        {
+          "name": "text form",
+          "string": "cardinal:guadaamcakauippjqshhxer6nqqa66poe4ganahoteiejzlp5a5e457dt5veaaucajbx4hckd3qrrfo2glfbkyene2btcjbek4qomx7ofytmbbakdhlhway5aeeaeiwaaabaoa4yyabqjaqbvsjdss2m5bghigt5r4wbpdpebydrwqlome",
+          "what": "`cardinal:` and the unpadded lower-case base32 of the record"
+        }
+      ]
+    },
+    {
+      "heading": "A recovery helper's invitation",
+      "text": "A new device that does not yet know whom it recovers puts 32 zero bytes in field 9, `recovery of`. Its inviter is the helper's identity, `fixed(\"invitation recovery helper\")`, and its secret `fixed(\"invitation helper secret\")`, 16 bytes.",
+      "values": [
+        {
+          "hex": "350030018202f9d21a01d04406fdf0b53afb53ec5d81bcbb77b66dc807af7809518a5d7844c50282022c6ef9428f00b76261ec9ce5c531170884e15e6c1248c3a857a5c6d5f8d2cc6a031d01080222c00002070398c003048201cb290cf788a88a828af39258575ca3b20982020000000000000000000000000000000000000000000000000000000000000000",
+          "name": "record",
+          "text": "{0: 6, 1: h'f9d21a01d04406fdf0b53afb53ec5d81bcbb77b66dc807af7809518a5d7844c5', 2: h'2c6ef9428f00b76261ec9ce5c531170884e15e6c1248c3a857a5c6d5f8d2cc6a', 3: {1: 1, 2: h'c0000207', 3: 7171}, 4: h'cb290cf788a88a828af39258575ca3b2', 9: h'0000000000000000000000000000000000000000000000000000000000000000'}",
+          "what": "the invitation"
+        },
+        {
+          "name": "text form",
+          "string": "cardinal:guadaamcal45egqb2bcan7pqwu5pwu7mlwa3zo3xwzw4qb5ppaevdcs5pbcmkaucaiwg56kcr4aloytb5soolrjrc4eijyk6nqjerq5ik6s4nvpy2lgguay5aeeaeiwaaabaoa4yyabqjaqbzmuqz54ivcfifcxtsjmfoxfdwieyeaqaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "what": "as above"
+        }
+      ]
+    },
+    {
+      "heading": "A contact's help",
+      "text": "Ana helps a contact who has lost every device: field 10, `restore`, is true, and field 8 names the contact, `fixed(\"invitation helped person\")`. Her device, endpoint and name are as above, and the secret is `fixed(\"invitation help secret\")`, 16 bytes.",
+      "values": [
+        {
+          "hex": "45003001820281443de9848e7b923e6c200f79ee270c0680ee991044e56fe83a4e77e39f6a40028202437e1c4a1ee11895da32ca15608d26833124245720e65fee2e26c0840a19d67b031d01080222c00002070398c003048201d91a9155d498e3f1dd360b5e47342835071b416e61088202ae0186a5be0965ea81b149aa10eee9aeb5fbebb7eae0d5a9f14380f5c43aac2a0a08",
+          "name": "record",
+          "text": "{0: 6, 1: h'81443de9848e7b923e6c200f79ee270c0680ee991044e56fe83a4e77e39f6a40', 2: h'437e1c4a1ee11895da32ca15608d26833124245720e65fee2e26c0840a19d67b', 3: {1: 1, 2: h'c0000207', 3: 7171}, 4: h'd91a9155d498e3f1dd360b5e47342835', 7: \"Ana\", 8: h'ae0186a5be0965ea81b149aa10eee9aeb5fbebb7eae0d5a9f14380f5c43aac2a', 10: 1}",
+          "what": "the invitation"
+        },
+        {
+          "name": "text form",
+          "string": "cardinal:iuadaamcakauippjqshhxer6nqqa66poe4ganahoteiejzlp5a5e457dt5veaaucajbx4hckd3qrrfo2glfbkyene2btcjbek4qomx7ofytmbbakdhlhway5aeeaeiwaaabaoa4yyabqjaqb3enjcvoutdr7dxjwbnpeonbigudrwqlomeeieavoagdklpqjmxvidmkjviio52nowx56xn7k4dk2t4kdqd24iovmfifaq",
+          "what": "as above"
+        }
+      ]
+    },
+    {
+      "heading": "A contact's help from far away",
+      "text": "As the help above, but Ana's device has no address anyone nearby can use, so field 3 is left out, and field 11, `through`, names a host that passes the session on: at UDP 198.51.100.4 port 7172 and 2001:db8::4 port 7172, with the static key `fixed(\"invitation host static key\")` and the token `fixed(\"invitation host token\")`, 16 bytes. The secret is `fixed(\"invitation far help secret\")`, 16 bytes.",
+      "values": [
+        {
+          "hex": "45003001820281443de9848e7b923e6c200f79ee270c0680ee991044e56fe83a4e77e39f6a40028202437e1c4a1ee11895da32ca15608d26833124245720e65fee2e26c0840a19d67b048201e9c73f05fd238fe7e9099522cf1a51ff071b416e61088202ae0186a5be0965ea81b149aa10eee9aeb5fbebb7eae0d5a9f14380f5c43aac2a0a080b1d01141d01080222c633640403a0c0031d010802820120010db800000000000000000000000403a0c003028202dc8509e9382104e7e55964f8ad348ae08b616f3117434e5487f572578f95f6d903820151982bbd56edf52d64ff6ab4b50638c0",
+          "name": "record",
+          "text": "{0: 6, 1: h'81443de9848e7b923e6c200f79ee270c0680ee991044e56fe83a4e77e39f6a40', 2: h'437e1c4a1ee11895da32ca15608d26833124245720e65fee2e26c0840a19d67b', 4: h'e9c73f05fd238fe7e9099522cf1a51ff', 7: \"Ana\", 8: h'ae0186a5be0965ea81b149aa10eee9aeb5fbebb7eae0d5a9f14380f5c43aac2a', 10: 1, 11: {1: [{1: 1, 2: h'c6336404', 3: 7172}, {1: 1, 2: h'20010db8000000000000000000000004', 3: 7172}], 2: h'dc8509e9382104e7e55964f8ad348ae08b616f3117434e5487f572578f95f6d9', 3: h'51982bbd56edf52d64ff6ab4b50638c0'}}",
+          "what": "the invitation"
+        },
+        {
+          "name": "text form",
+          "string": "cardinal:iuadaamcakauippjqshhxer6nqqa66poe4ganahoteiejzlp5a5e457dt5veaaucajbx4hckd3qrrfo2glfbkyene2btcjbek4qomx7ofytmbbakdhlhwbecahu4opyf7ury7z7jbgksfty2kh7qog2bnzqqraqcvyaynjn6bfs6vanrjgvbb3xjv227x25x5lqnlkprioaplrb2vqvaucalduarihibbabcfrrtmqcahigaamoqccacqiasaainxaaaaaaaaaaaaaaaaaaaia5ayabqfaqc3scqt2jyeecopzkzmt4k2nek4cfwc3zrc5bu4veh6vzfpd4v63mqhaqbkgmcxpkw5x2s2zh7nk2lkbryya",
+          "what": "as above"
+        }
+      ]
+    },
+    {
+      "heading": "Ana's invitation, from far away",
+      "text": "As her invitation above, which stands beside a friend's host that passes on whoever comes from far away ([contact.md](../spec/contact.md#an-invitation-used-from-far-away)): field 11, `through`, as in the help from far away. The secret is `fixed(\"invitation far secret\")`, 16 bytes.",
+      "values": [
+        {
+          "hex": "3d003001820281443de9848e7b923e6c200f79ee270c0680ee991044e56fe83a4e77e39f6a40028202437e1c4a1ee11895da32ca15608d26833124245720e65fee2e26c0840a19d67b031d01080222c00002070398c00304820132efe7dc6779be9d75902304589b7460071b416e610b1d01141d01080222c633640403a0c0031d010802820120010db800000000000000000000000403a0c003028202dc8509e9382104e7e55964f8ad348ae08b616f3117434e5487f572578f95f6d903820151982bbd56edf52d64ff6ab4b50638c0",
+          "name": "record",
+          "text": "{0: 6, 1: h'81443de9848e7b923e6c200f79ee270c0680ee991044e56fe83a4e77e39f6a40', 2: h'437e1c4a1ee11895da32ca15608d26833124245720e65fee2e26c0840a19d67b', 3: {1: 1, 2: h'c0000207', 3: 7171}, 4: h'32efe7dc6779be9d75902304589b7460', 7: \"Ana\", 11: {1: [{1: 1, 2: h'c6336404', 3: 7172}, {1: 1, 2: h'20010db8000000000000000000000004', 3: 7172}], 2: h'dc8509e9382104e7e55964f8ad348ae08b616f3117434e5487f572578f95f6d9', 3: h'51982bbd56edf52d64ff6ab4b50638c0'}}",
+          "what": "the invitation"
+        },
+        {
+          "name": "text form",
+          "string": "cardinal:huadaamcakauippjqshhxer6nqqa66poe4ganahoteiejzlp5a5e457dt5veaaucajbx4hckd3qrrfo2glfbkyene2btcjbek4qomx7ofytmbbakdhlhway5aeeaeiwaaabaoa4yyabqjaqbglx6pxdhpg7j25mqemcfrg3umadrwqlomefr2aiuduaqqarcyyzwibadudaaghibbabieajaaeg3qaaaaaaaaaaaaaaaaaaeaoqmaaycqibnzbij5e4ccbhh4vmwj6fngsfobc3bn4yroq2oksd7k4sxr6k7nwidqiavdgblxvlo35jnmt7wvnfvay4ma",
+          "what": "as above"
+        }
+      ]
+    },
+    {
+      "heading": "Ana's invitation, with the address inside her house",
+      "text": "As her invitation above, with field 12, `also`: the same device at UDP 192.168.1.7 port 7171, for someone behind the same router ([contact.md](../spec/contact.md#invitations)). The secret is `fixed(\"invitation house secret\")`, 16 bytes.",
+      "values": [
+        {
+          "hex": "3d003001820281443de9848e7b923e6c200f79ee270c0680ee991044e56fe83a4e77e39f6a40028202437e1c4a1ee11895da32ca15608d26833124245720e65fee2e26c0840a19d67b031d01080222c00002070398c003048201d37199933cd1cc25533abd2fae957f84071b416e610c0c1d01080222c0a801070398c003",
+          "name": "record",
+          "text": "{0: 6, 1: h'81443de9848e7b923e6c200f79ee270c0680ee991044e56fe83a4e77e39f6a40', 2: h'437e1c4a1ee11895da32ca15608d26833124245720e65fee2e26c0840a19d67b', 3: {1: 1, 2: h'c0000207', 3: 7171}, 4: h'd37199933cd1cc25533abd2fae957f84', 7: \"Ana\", 12: [{1: 1, 2: h'c0a80107', 3: 7171}]}",
+          "what": "the invitation"
+        },
+        {
+          "name": "text form",
+          "string": "cardinal:huadaamcakauippjqshhxer6nqqa66poe4ganahoteiejzlp5a5e457dt5veaaucajbx4hckd3qrrfo2glfbkyene2btcjbek4qomx7ofytmbbakdhlhway5aeeaeiwaaabaoa4yyabqjaqb2nyztez42hgckuz2xux25fl7qqdrwqlomegayhibbabcfqfiaedqhggaam",
+          "what": "as above"
+        }
+      ]
+    }
+  ],
+  "status": "Draft. Computed by the reference service, node branch `fresh-start`, and checked there by its own readers (`crates/cardinald/tests/base_vectors.rs`); not yet checked by a second implementation. See README.md for how the inputs are made.",
+  "title": "invitations"
+}

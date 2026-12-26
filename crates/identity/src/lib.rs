@@ -21,6 +21,7 @@ mod error;
 pub mod guardians;
 pub mod log;
 pub mod model;
+pub mod suites;
 
 #[doc(hidden)]
 pub mod testutil;
@@ -32,5 +33,6 @@ pub use entry::{
 pub use error::Error;
 pub use guardians::{GuardianRecord, Policy, Recovery};
 pub use log::{
-    Created, DeviceKeys, EncryptionKeyInfo, IdentityLog, IdentityState, KeyInfo, KeyRequest,
+    Created, DeviceKeys, EncryptionKeyInfo, HeldKeys, IdentityLog, IdentityState, KeyInfo,
+    KeyRequest, SpaceKeyInfo,
 };

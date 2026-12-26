@@ -1,0 +1,46 @@
+[cardinal: Patterns]
+[page: 1]
+[pattern]
+name: Pebble Path Dishcloth
+[part: Whole]
+[row]
+words: Cast on 41 sts.
+[repeat 4 times]
+[row]
+words: Knit
+[end repeat]
+[repeat 7 times]
+[row]
+words: K4, *k3, p3; rep from * to last 7 sts, k7.
+name: Row 1
+[row]
+words: K4, p3, *k3, p3; rep from * to last 4 sts, k4.
+name: Row 2
+[row]
+words: K4, *k3, p3; rep from * to last 7 sts, k7.
+name: Row 3
+[row]
+words: K4, p to last 4 sts, k4.
+name: Row 4
+[row]
+words: K4, *p3, k3; rep from * to last 7 sts, p3, k4.
+name: Row 5
+[row]
+words: K7, *p3, k3; rep from * to last 10 sts, p3, k7.
+name: Row 6
+[row]
+words: K4, *p3, k3; rep from * to last 7 sts, p3, k4.
+name: Row 7
+[row]
+words: K4, p to last 4 sts, k4.
+name: Row 8
+[end repeat]
+[repeat 4 times]
+[row]
+words: Knit
+[end repeat]
+[row]
+words: Cast off.
+[row]
+words: For a loop to hang it by, leave the last st on the needle, chain 14, and sew it to the corner.
+[end]

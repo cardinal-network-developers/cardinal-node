@@ -1,0 +1,69 @@
+[cardinal: Patterns]
+[page: 1]
+[pattern]
+name: Reed Bed Runner
+[part: Runner]
+[row]
+words: Cast on 35 sts loosely.
+[row]
+name: Rows 1-4
+words: Knit.
+[repeat 5 times]
+[repeat 3 times]
+[row]
+name: Row 5
+words: K3, *yo, k2tog; rep from * to last 4 sts, k4.
+[row]
+name: Row 6
+words: K3, p to last 3 sts, k3.
+[row]
+name: Row 7
+words: K4, *yo, ssk; rep from * to last 3 sts, k3.
+[row]
+name: Row 8
+words: K3, p to last 3 sts, k3.
+[end repeat]
+[row]
+name: Rows 17 to 18
+words: Knit.
+[end repeat]
+[page: 2]
+[part: End motif]
+[row]
+name: Row 75
+words: K12, work row 1 of the chart, k12.
+[row]
+name: Row 76
+words: K3, p to last 3 sts, k3.
+[row]
+name: Row 77
+words: K12, work row 3 of the chart, k12.
+[row]
+name: Row 78
+words: K3, p to last 3 sts, k3.
+[row]
+name: Row 79
+words: K12, work row 5 of the chart, k12.
+[row]
+name: Row 80
+words: K3, p to last 3 sts, k3.
+[row]
+name: Row 81
+words: K12, work row 7 of the chart, k12.
+[row]
+name: Row 82
+words: K3, p to last 3 sts, k3.
+[row]
+name: Row 83
+words: K12, work row 9 of the chart, k12.
+[row]
+name: Row 84
+words: K3, p to last 3 sts, k3.
+[row]
+name: Rows 85-88
+words: Knit.
+[row]
+words: Bind off very loosely.
+[row]
+words: Soak, pin out to size and leave to dry.
+[end]

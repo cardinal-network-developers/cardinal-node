@@ -67,11 +67,18 @@ fn plugged_in(d: &Dev, yes: bool) {
 
 /// A group `admin` makes with the others, who join it.
 fn group(admin: &Dev, others: &[&Dev]) -> String {
+    group_in(admin, others, 1)
+}
+
+/// A group of space suite `suite` `admin` makes with the others, who join
+/// it.
+fn group_in(admin: &Dev, others: &[&Dev], suite: u64) -> String {
     let people: Vec<String> = others.iter().map(|d| called(d)).collect();
     let made = ask(
         admin,
-        json!({"cmd": "group-create", "name": "Family", "people": people}),
+        json!({"cmd": "group-create", "name": "Family", "people": people, "suite": suite}),
     );
+    assert_eq!(made["suite"], suite, "{made}");
     let g = made["group"].as_str().unwrap().to_owned();
     for d in others {
         wait("offered", 30, || {
@@ -335,6 +342,94 @@ fn a_group_call_declined_on_one_device_stops_the_others() {
     assert_eq!(standing(&ana), "calling", "ana is told nothing");
 }
 
+/// A group call ringing on both of Ben's devices gives way to a call he
+/// makes on one (`calls.md`, Ending, "calls someone else"): that is a no,
+/// and in a group his other devices are told `declined`, so the phone stops
+/// ringing, as declined on another device, and Ana is told nothing.
+#[test]
+fn a_group_ring_that_gives_way_to_ones_own_call_stops_the_others() {
+    if !fuse_available() {
+        eprintln!("skipping: /dev/fuse or fusermount3 is not available");
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let ana = person(root.path(), "ana");
+    let ben = person(root.path(), "ben");
+    let cy = person(root.path(), "cy");
+    for d in [&ana, &ben, &cy] {
+        plugged_in(d, false);
+    }
+    meet(&ana, &ben);
+    meet(&ben, &cy);
+    let g = group(&ana, &[&ben]);
+    let phone = start_paired(root.path(), &ben);
+    plugged_in(&phone, false);
+    wait("ben's phone has the group", 60, || {
+        let v = reply(&phone, &json!({"cmd": "groups"}));
+        v["groups"].as_array().is_some_and(|g| !g.is_empty())
+    });
+    wait("ben's phone reaches ana", 60, || {
+        let v = reply(&phone, &json!({"cmd": "contacts"}));
+        v["contacts"].as_array().is_some_and(|c| {
+            c.iter()
+                .any(|c| c["connected"] == true && c["name"] == "Ana")
+        })
+    });
+    ask(&ana, json!({"cmd": "call-start", "group": g}));
+    wait("both of ben's devices ring", 20, || {
+        standing(&ben) == "ringing" && standing(&phone) == "ringing"
+    });
+    let id = call(&ben)["id"].clone();
+    // Ben calls Cy on his laptop instead.
+    ask(&ben, json!({"cmd": "call-start", "who": called(&cy)}));
+    wait("cy is rung", 20, || standing(&cy) == "ringing");
+    wait("the phone stops ringing", 10, || {
+        standing(&phone).is_empty()
+    });
+    let e = ask(&phone, json!({"cmd": "call"}))["ended"].clone();
+    assert_eq!(e["id"], id, "{e}");
+    assert_eq!(e["how"], "declined_elsewhere", "{e}");
+    assert_eq!(e["group"], g, "{e}");
+    assert_eq!(standing(&ana), "calling", "ana is told nothing");
+    ask(&ana, json!({"cmd": "call-end"}));
+    ask(&ben, json!({"cmd": "call-end"}));
+}
+
+/// A group's signals go to its members' devices and to nobody else
+/// (`calls.md#ringing-a-group`): Cy, Ana's contact but not in the group,
+/// is not rung and carries nothing, though his device helps others.
+#[test]
+fn a_group_call_rings_its_members_and_nobody_else() {
+    let root = tempfile::tempdir().unwrap();
+    let ana = person(root.path(), "ana");
+    let ben = person(root.path(), "ben");
+    let cy = person(root.path(), "cy");
+    plugged_in(&ana, false);
+    plugged_in(&ben, false);
+    plugged_in(&cy, true);
+    meet(&ana, &ben);
+    meet(&ana, &cy);
+    wait("ana reaches cy", 60, || {
+        let v = reply(&ana, &json!({"cmd": "contacts"}));
+        v["contacts"].as_array().is_some_and(|c| {
+            c.iter()
+                .any(|c| c["connected"] == true && c["name"] == "Cy")
+        })
+    });
+    let g = group(&ana, &[&ben]);
+    ask(&ana, json!({"cmd": "call-start", "group": g}));
+    wait("ben rings", 20, || standing(&ben) == "ringing");
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(standing(&cy), "", "cy was rung for a group he is not in");
+    assert_eq!(
+        carrying(&cy),
+        0,
+        "cy carries a call of a group he is not in"
+    );
+    assert!(ask(&cy, json!({"cmd": "call"}))["ended"].is_null());
+    ask(&ana, json!({"cmd": "call-end"}));
+}
+
 /// Bo's device rings for a call from Ana, and Bo calls a group instead: Ana
 /// hears no at once, as when he calls one person instead, rather than
 /// ringing on until her time runs out.
@@ -548,7 +643,7 @@ fn bo_behind(root: &std::path::Path, gw: &Gateway) -> (Dev, Dev, Dev, Vec<Line>)
     let ana = person(root, "ana");
     let mut bo = Dev::new(root, "bo", free_port());
     bo.env
-        .push(("CARDINAL_TEST_UDP_GATEWAY".into(), gw.addr.to_string()));
+        .push(("CARDINAL2_TEST_UDP_GATEWAY".into(), gw.addr.to_string()));
     let bo = start(bo);
     let cy = person(root, "cy");
     for d in [&ana, &bo, &cy] {
@@ -1257,4 +1352,165 @@ fn a_camera_coming_on_is_seen_by_everyone_on_a_group_call() {
     wait("they see it off", 20, || {
         cameras_on(&ana).is_empty() && cameras_on(&carol).is_empty()
     });
+}
+
+/// Talks in turns of ten seconds for `turns` turns, those in `talking`
+/// speaking; asserts after each that every pair in `hears` (listener,
+/// speaker's tag) heard most of it.
+fn talk_on(lines: &mut [Line], talking: &[bool], hears: &[(usize, u8)], turns: u32) {
+    for turn in 0..turns {
+        let heard = talk(lines, talking, 500);
+        for (l, tag) in hears {
+            assert!(
+                heard_most(&heard[*l], *tag, 500),
+                "turn {turn}: line {l} heard of {tag} {:?}",
+                heard[*l]
+            );
+        }
+    }
+}
+
+/// Space suite 2 (`calls.md#call-keys`): Ana and Ben know only Carol,
+/// whose device carries the call. Each signs its frames with call keys,
+/// whose statements Carol's device passes on, and the keys change every 20
+/// seconds while a key's frames are taken for 30: so talking for 50
+/// seconds is heard throughout only if the keys change, with their lead.
+#[test]
+fn a_suite_2_group_call_is_heard_through_its_key_changes() {
+    let root = tempfile::tempdir().unwrap();
+    let carol = person(root.path(), "carol");
+    let ana = person(root.path(), "ana");
+    let ben = person(root.path(), "ben");
+    plugged_in(&carol, true);
+    plugged_in(&ana, false);
+    plugged_in(&ben, false);
+    meet(&carol, &ana);
+    meet(&carol, &ben);
+    let g = group_in(&carol, &[&ana, &ben], 2);
+    // the listing says the suite (D206)
+    let listed = ana.cli(&["groups"]);
+    assert!(listed.contains("members, suite 2)"), "{listed}");
+    ask(&ana, json!({"cmd": "call-start", "group": g}));
+    wait("ben is rung", 20, || standing(&ben) == "ringing");
+    ask(&ben, json!({"cmd": "call-answer"}));
+    wait("carol's device carries it", 30, || {
+        carrying(&carol) == 1 && linked(&ana) == 1 && linked(&ben) == 1
+    });
+    let mut lines = [Line::open(&ana, 1), Line::open(&ben, 2)];
+    talk_on(&mut lines, &[true, true], &[(0, 2), (1, 1)], 5);
+    assert_eq!(voices(&ana).len(), 1, "{:?}", call(&ana));
+    assert_eq!(standing(&ana), "live");
+}
+
+/// Space suite 2: Ana, Bo and Cy all know each other and are on a call;
+/// Cy leaves the group. His voice is no member device's any more: Ana and
+/// Bo take none of his frames, under whatever key, and go on hearing each
+/// other through their keys' changes.
+#[test]
+fn a_member_who_leaves_a_suite_2_group_is_heard_no_more_on_its_call() {
+    let root = tempfile::tempdir().unwrap();
+    let ana = person(root.path(), "ana");
+    let bo = person(root.path(), "bo");
+    let cy = person(root.path(), "cy");
+    for d in [&ana, &bo, &cy] {
+        plugged_in(d, false);
+    }
+    meet(&ana, &bo);
+    meet(&ana, &cy);
+    meet(&bo, &cy);
+    let g = group_in(&ana, &[&bo, &cy], 2);
+    ask(&ana, json!({"cmd": "call-start", "group": g}));
+    for d in [&bo, &cy] {
+        wait("rung", 20, || standing(d) == "ringing");
+        ask(d, json!({"cmd": "call-answer"}));
+    }
+    wait("each links with the two others", 30, || {
+        [&ana, &bo, &cy].iter().all(|d| linked(d) == 2)
+    });
+    let mut lines = [Line::open(&ana, 1), Line::open(&bo, 2), Line::open(&cy, 3)];
+    talk_on(
+        &mut lines,
+        &[true, true, true],
+        &[(0, 2), (0, 3), (1, 1), (1, 3), (2, 1)],
+        1,
+    );
+    ask(
+        &cy,
+        json!({"cmd": "group-leave", "group": g, "anyway": true}),
+    );
+    wait("ana and bo see cy gone", 30, || {
+        [&ana, &bo].iter().all(|d| {
+            let v = ask(d, json!({"cmd": "groups"}));
+            v["groups"][0]["members"] == 2
+        })
+    });
+    // what is on its way settles
+    talk(&mut lines, &[true, true, true], 300);
+    let heard = talk(&mut lines, &[true, true, true], 500);
+    for l in [0, 1] {
+        assert_eq!(heard[l].get(&3), None, "line {l} heard cy: {:?}", heard[l]);
+    }
+    talk_on(&mut lines, &[true, true, true], &[(0, 2), (1, 1)], 3);
+    assert_eq!(voices(&ana).len(), 1, "{:?}", call(&ana));
+}
+
+/// Space suite 2, video (`basics/video.md#groups`): viewports, camera
+/// words and pictures carry the call key's byte and are signed by the call
+/// key. Ben's viewport and camera reach Ana through Carol's device, and the
+/// pictures Ana asks of him come, in the size she asked.
+#[test]
+fn video_on_a_suite_2_group_call_is_signed_by_call_keys() {
+    let root = tempfile::tempdir().unwrap();
+    let carol = person(root.path(), "carol");
+    let ana = person(root.path(), "ana");
+    let ben = person(root.path(), "ben");
+    plugged_in(&carol, true);
+    plugged_in(&ana, false);
+    plugged_in(&ben, false);
+    meet(&carol, &ana);
+    meet(&carol, &ben);
+    let g = group_in(&carol, &[&ana, &ben], 2);
+    ask(&ana, json!({"cmd": "call-start", "group": g}));
+    wait("ben is rung", 20, || standing(&ben) == "ringing");
+    ask(&ben, json!({"cmd": "call-answer"}));
+    wait("carol's device carries it", 30, || {
+        carrying(&carol) == 1 && linked(&ana) == 1 && linked(&ben) == 1
+    });
+    let mut w = vec![Window::open(&ana, 1), Window::open(&ben, 2)];
+    let mut given: Vec<Given> = (0..2).map(|_| Given::default()).collect();
+    learn_voices(&mut w, &mut given);
+    let ben_v = given[0].voices[&2].clone();
+
+    w[1].line.m.send(&json!({"width": 3, "height": 4}));
+    w[1].line.m.send(&json!({"camera": true}));
+    let mut views = Vec::new();
+    wait(
+        "ana is told ben's viewport and sees his camera on",
+        20,
+        || {
+            w[1].line.say();
+            std::thread::sleep(Duration::from_millis(20));
+            while let Some(v) = w[0].line.m.next() {
+                if v.get("width").is_some() {
+                    views.push(v);
+                }
+            }
+            !views.is_empty() && cameras_on(&ana) == vec![ben_v.clone()]
+        },
+    );
+    assert_eq!(views[0], json!({"width": 3, "height": 4, "from": ben_v}));
+
+    w[0].level(&ben_v, 1);
+    wait("ben is asked for small", 10, || {
+        take_all(&mut w, &mut given);
+        given[1].asked.last() == Some(&(true, false))
+    });
+    show_pictures(&mut w, &mut given, &[1], 0, 60, true);
+    given_once(&given);
+    assert!(
+        given[0].count(2, 1) >= 54,
+        "ana has ben small: {}",
+        given[0].count(2, 1)
+    );
+    assert_eq!(given[0].count(2, 2), 0);
 }

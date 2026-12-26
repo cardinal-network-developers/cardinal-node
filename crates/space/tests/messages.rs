@@ -30,10 +30,11 @@ fn person(n: u8, extra_devices: usize) -> Person {
         let d = DeviceKeys::generate();
         log.add_key(
             &devices[0].signing,
-            &d.request(&log.id(), Power::Device),
+            &d.request(&log.id(), Power::Device).unwrap(),
             Some(&encryption),
         )
         .unwrap();
+        log.list_space_key(&d).unwrap();
         devices.push(d);
     }
     Person {
@@ -55,7 +56,7 @@ fn relationship_of(ana: Person, bo: Person) -> Pair {
     let (mut a, genesis) = Space::create_with(
         Profile::RELATIONSHIP,
         &ana.log,
-        &ana.devices[0].signing,
+        &ana.devices[0].space,
         &[ana.enc.public_key(), bo.enc.public_key()],
         relationship::genesis_ops(ana.log.id(), bo.log.id()),
         None,
@@ -82,7 +83,7 @@ impl Pair {
     fn ana_writes(&mut self, ops: Vec<SpaceOp>) -> SealedEntry {
         let s = self
             .a
-            .write(&self.ana.log, &self.ana.devices[0].signing, ops, Some(1))
+            .write(&self.ana.log, &self.ana.devices[0].space, ops, Some(1))
             .unwrap();
         self.b.receive(s.clone(), &[&self.bo.enc]).unwrap();
         self.eval();
@@ -91,7 +92,7 @@ impl Pair {
     fn bo_writes(&mut self, ops: Vec<SpaceOp>) -> SealedEntry {
         let s = self
             .b
-            .write(&self.bo.log, &self.bo.devices[0].signing, ops, Some(1))
+            .write(&self.bo.log, &self.bo.devices[0].space, ops, Some(1))
             .unwrap();
         self.a.receive(s.clone(), &[&self.ana.enc]).unwrap();
         self.eval();
@@ -144,6 +145,39 @@ fn what_is_out_of_place_is_kept_and_not_shown() {
         assert_eq!(relationship::conversation(space), Some(c));
     }
     assert_eq!(p.a.state().canonical(), p.b.state().canonical());
+}
+
+/// D231: a message that carries a move's invitation (D218) and no text is
+/// left out of the messages: the conversation's parts show the move. One
+/// that carries text as well is a message, shown by its text; and the
+/// invitation is still read from either.
+#[test]
+fn a_move_message_with_no_text_is_not_listed() {
+    use cardinal_encoding::Record;
+    use cardinal_space::NodeKind;
+    let mut p = relationship_of(person(63, 0), person(64, 0));
+    let c = p.c;
+    p.ana_writes(vec![relationship::create_message(c, "before")]);
+    let invitation = Record::new().with(1, "an invitation record");
+    p.ana_writes(vec![relationship::create_invitation_message(
+        c,
+        invitation.clone(),
+    )]);
+    let with_text = SpaceOp::create(
+        NodeKind::Uint(relationship::MESSAGE),
+        c,
+        "message",
+        Record::new()
+            .with(1, "and a word")
+            .with(relationship::MESSAGE_INVITATION, invitation)
+            .with(15, 1u64),
+    );
+    p.ana_writes(vec![with_text]);
+    for space in [&p.a, &p.b] {
+        let texts: Vec<String> = said(space).into_iter().map(|m| m.text).collect();
+        assert_eq!(texts, ["before", "and a word"]);
+        assert_eq!(relationship::invitations_sent(space).len(), 2);
+    }
 }
 
 #[test]
@@ -314,7 +348,15 @@ fn an_introduction_says_only_what_its_maker_wrote_of_it() {
     let mut p = relationship_of(person(51, 0), person(52, 0));
     let (ana, introduced, other) = (p.ana.log.id(), [7u8; 32], [8u8; 32]);
     let make = |name: &str| {
-        relationship::create_introduction(&ana, &introduced, name, Some("hi"), None, None)
+        relationship::create_introduction(
+            &ana,
+            &introduced,
+            Some(name),
+            None,
+            Some("hi"),
+            None,
+            None,
+        )
     };
     p.ana_writes(vec![make("Dee")]);
     let node = relationship::introductions(&p.b)[0].node;
@@ -350,7 +392,8 @@ fn an_introduction_says_only_what_its_maker_wrote_of_it() {
     q.ana_writes(vec![relationship::create_introduction(
         &q.ana.log.id(),
         &introduced,
-        "Dee",
+        Some("Dee"),
+        None,
         None,
         None,
         None,
@@ -358,4 +401,132 @@ fn an_introduction_says_only_what_its_maker_wrote_of_it() {
     let node = relationship::introductions(&q.a)[0].node;
     q.ana_writes(vec![relationship::decline_introduction(node)]);
     assert!(!relationship::introductions(&q.b)[0].declined);
+}
+
+/// D143: an introduction carries each name with who claims it. Field 3 is
+/// the introducer's own name for the one introduced, field 8 the name they
+/// give themselves as the introducer heard it; either is left out where
+/// there is none. One written before D143, with field 3 alone, reads as the
+/// introducer's claim. Bo cannot put a name of his in it.
+#[test]
+fn an_introduction_carries_each_name_with_who_claims_it() {
+    use cardinal_encoding::{Record, Value};
+    let mut p = relationship_of(person(55, 0), person(56, 0));
+    let (ana, introduced) = (p.ana.log.id(), [7u8; 32]);
+    let make = |claim: Option<&str>, own: Option<&str>| {
+        relationship::create_introduction(&ana, &introduced, claim, own, None, None, None)
+    };
+    p.ana_writes(vec![make(Some("Robert from accounting"), Some("Bob"))]);
+    let i = relationship::introductions(&p.b).pop().unwrap();
+    assert_eq!(i.claim.as_deref(), Some("Robert from accounting"));
+    assert_eq!(i.self_given.as_deref(), Some("Bob"));
+    // Neither, or empty: nothing is written for either.
+    p.ana_writes(vec![make(None, Some(" "))]);
+    let n = relationship::introductions(&p.b)
+        .into_iter()
+        .find(|x| x.node != i.node)
+        .unwrap();
+    assert_eq!((n.claim, n.self_given), (None, None));
+    let fields = p.b.state().node(&n.node).unwrap().fields.clone();
+    assert!(
+        !fields.contains_key(&3) && !fields.contains_key(&8),
+        "{fields:?}"
+    );
+    // One written before D143: field 3 alone, the introducer's claim.
+    let old = SpaceOp::create(
+        cardinal_space::NodeKind::Uint(relationship::INTRODUCTION),
+        cardinal_space::state::ROOT,
+        "introduction",
+        Record::new().with(1, ana).with(2, [8u8; 32]).with(3, "Dee"),
+    );
+    p.ana_writes(vec![old]);
+    let o = relationship::introductions(&p.b)
+        .into_iter()
+        .find(|x| x.introduced == [8u8; 32])
+        .unwrap();
+    assert_eq!(
+        (o.claim.as_deref(), o.self_given.as_deref()),
+        (Some("Dee"), None)
+    );
+    // Bo writes names into Carol's: they are not hers, and never read as
+    // hers or as anyone's.
+    p.bo_writes(vec![
+        SpaceOp::set(o.node, 3, Some(Value::from("Eve"))),
+        SpaceOp::set(o.node, 8, Some(Value::from("Eve"))),
+    ]);
+    let o = relationship::introductions(&p.a)
+        .into_iter()
+        .find(|x| x.introduced == [8u8; 32])
+        .unwrap();
+    assert_ne!(o.claim.as_deref(), Some("Eve"));
+    assert_ne!(o.self_given.as_deref(), Some("Eve"));
+}
+
+/// `profiles.md#relationship` (D53): a device shows messages in the order
+/// they became valid on it, not in log order, where a message written with
+/// old parents can sort among what was already read; and the order it
+/// showed is kept, not worked out again.
+#[test]
+fn messages_come_in_the_order_they_became_valid() {
+    for i in 0u64.. {
+        let mut p = relationship_of(person(63, 0), person(64, 0));
+        let c = p.c;
+        // Ana's device has her message; Bo's, written meanwhile on the
+        // genesis alone, comes to her after it.
+        let (mine, s_mine) =
+            p.a.write_entry(
+                &p.ana.log,
+                &p.ana.devices[0].space,
+                vec![relationship::create_message(c, "first, here")],
+                Some(i),
+            )
+            .unwrap();
+        let (theirs, s_theirs) =
+            p.b.write_entry(
+                &p.bo.log,
+                &p.bo.devices[0].space,
+                vec![relationship::create_message(c, "written meanwhile")],
+                Some(i),
+            )
+            .unwrap();
+        // only where log order puts Bo's first does it show anything
+        if p.a.dag().position(&mine).is_none() || theirs > mine {
+            continue;
+        }
+        p.a.receive(s_theirs.clone(), &[&p.ana.enc]).unwrap();
+        p.b.receive(s_mine.clone(), &[&p.bo.enc]).unwrap();
+        p.eval();
+        assert!(
+            p.a.dag().before(&theirs, &mine),
+            "log order puts Bo's first"
+        );
+        let texts = |s: &Space| -> Vec<String> { said(s).into_iter().map(|m| m.text).collect() };
+        assert_eq!(texts(&p.a), ["first, here", "written meanwhile"]);
+        // each device as it came to it
+        assert_eq!(texts(&p.b), ["written meanwhile", "first, here"]);
+        // Ana's device started again, given back the order it kept and
+        // then every entry at once, in log order: the order stands.
+        let genesis = p.a.sealed(&p.a.id()).unwrap().clone();
+        let mut again =
+            Space::open_genesis(&genesis, &[&p.ana.enc], Some(p.ana.log.state())).unwrap();
+        again.keep_shown(&p.a.shown_order());
+        again.set_identity(p.bo.log.state());
+        for s in [s_theirs, s_mine] {
+            again.receive(s, &[&p.ana.enc]).unwrap();
+        }
+        assert_eq!(texts(&again), ["first, here", "written meanwhile"]);
+        // What became valid together is in log order, as a device's first
+        // sync judges them.
+        let mut fresh = Space::open_genesis(&genesis, &[&p.ana.enc], None).unwrap();
+        let logs = [p.ana.log.state(), p.bo.log.state()];
+        for s in [
+            p.a.sealed(&mine).unwrap().clone(),
+            p.a.sealed(&theirs).unwrap().clone(),
+        ] {
+            fresh.receive_against(s, &[&p.ana.enc], &logs).unwrap();
+        }
+        fresh.set_identities([p.ana.log.state(), p.bo.log.state()]);
+        assert_eq!(texts(&fresh), ["written meanwhile", "first, here"]);
+        return;
+    }
 }

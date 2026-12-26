@@ -251,7 +251,7 @@ mod imp {
 
     /// The most descriptors a message may carry here; more are closed and
     /// the message refused.
-    const MOST_FDS: usize = 4;
+    const MOST_FDS: usize = 16;
 
     /// Takes the next message and the descriptors that came with it from a
     /// socket that has one waiting: `None` at the end. A message larger
@@ -323,7 +323,8 @@ mod imp {
             if path.exists() {
                 if answers(path) {
                     anyhow::bail!(
-                        "a cardinal daemon is already running (socket {})",
+                        "a {} daemon is already running (socket {})",
+                        cardinal_update::LINE,
                         path.display()
                     );
                 }
@@ -802,8 +803,12 @@ mod imp {
         pub fn bind(path: &Path) -> anyhow::Result<Listener> {
             let own =
                 own_only().map_err(|e| anyhow::anyhow!("cannot say who may open the pipe: {e}"))?;
-            let next = instance(path, true, &own)
-                .map_err(|e| anyhow::anyhow!("a cardinal daemon may already be running: {e}"))?;
+            let next = instance(path, true, &own).map_err(|e| {
+                anyhow::anyhow!(
+                    "a {} daemon may already be running: {e}",
+                    cardinal_update::LINE
+                )
+            })?;
             Ok(Listener {
                 path: path.to_owned(),
                 next: Some(next),
@@ -845,6 +850,163 @@ mod imp {
     }
 }
 
+/// How long after a connection could not be taken the next is asked for.
+const ACCEPT_AGAIN: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// What a program of another login is told, `cardinal2` run with sudo
+/// among them.
+#[cfg(target_os = "linux")]
+const ANOTHER_LOGIN: &str = "This Cardinal belongs to another login on this computer. Run this \
+                             from that login, without sudo.";
+
+/// How long a connection that is turned away has to ask something, so that
+/// it is told why.
+#[cfg(target_os = "linux")]
+const TURNED_AWAY_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Whether `peer` is of the login `user`. Root is another login, and one
+/// the system does not name is not known to be this one.
+///
+/// This is a second lock behind the socket's mode, for a socket someone
+/// opened wider, and it catches a slip with sudo before it does anything.
+/// It does **not** keep an administrator of the computer out: root can
+/// become this user, and can read what this user can.
+#[cfg(target_os = "linux")]
+fn is_of(peer: Peer, user: u32) -> bool {
+    peer.uid == Some(user)
+}
+
+/// Answers the first thing a program of another login asks with why it is
+/// not served, and ends the connection. The application interface's errors
+/// have the same form and number as the control socket's.
+#[cfg(target_os = "linux")]
+async fn turn_away(mut r: Reader, mut w: Writer) {
+    let asked = tokio::time::timeout(TURNED_AWAY_WITHIN, r.recv()).await;
+    if let Ok(Ok(Some(_))) = asked {
+        let why = crate::api::error_reply(crate::api::status::FAILED, ANOTHER_LOGIN);
+        let _ = w.send(&why).await;
+    }
+}
+
+/// Says in the log that a login was turned away: once for each, as a
+/// program that is may try again and again.
+#[cfg(target_os = "linux")]
+fn log_turned_away(peer: Peer) {
+    static SAID: std::sync::Mutex<std::collections::BTreeSet<Option<u32>>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    let first = SAID
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(peer.uid);
+    if !first {
+        return;
+    }
+    match peer.uid {
+        Some(uid) => tracing::warn!("refused a local connection of another login, user id {uid}"),
+        None => tracing::warn!("refused a local connection: the system does not say whose it is"),
+    }
+}
+
+/// The next connection to `listener`, and who made it; on Linux, of this
+/// service's own user, any other being turned away ([`is_of`]). One that
+/// cannot be taken, as when this process may open no more files, waits:
+/// the system says so again at once for as long as it lasts, so it is
+/// asked only now and then.
+pub async fn next_client(listener: &mut Listener) -> (Reader, Writer, Peer) {
+    // SAFETY: geteuid cannot fail.
+    #[cfg(target_os = "linux")]
+    let me = unsafe { libc::geteuid() };
+    loop {
+        match listener.accept_peer().await {
+            #[cfg(target_os = "linux")]
+            Ok((r, w, peer)) if !is_of(peer, me) => {
+                log_turned_away(peer);
+                tokio::spawn(turn_away(r, w));
+            }
+            Ok(client) => return client,
+            Err(e) => {
+                tracing::debug!("cannot take a local connection: {e}");
+                tokio::time::sleep(ACCEPT_AGAIN).await;
+            }
+        }
+    }
+}
+
 #[cfg(unix)]
 pub use imp::adopt;
 pub use imp::{answers, connect, Listener, Reader, Writer};
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+
+    /// `interface.md#the-local-interface`: on Unix the channel is a socket
+    /// of mode 0600, whatever the umask would have given it, and a socket
+    /// left behind by a service no longer running is replaced by one of
+    /// that mode too.
+    #[tokio::test]
+    async fn the_socket_is_of_mode_0600() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("deeper").join("cardinal.sock");
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o7777;
+        let listener = Listener::bind(&path).unwrap();
+        let meta = std::fs::metadata(&path).unwrap();
+        assert!(meta.file_type().is_socket());
+        assert_eq!(mode(&path), 0o600);
+        drop(listener);
+        // what a service that stopped leaves, opened wide
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(!answers(&path));
+        let _again = Listener::bind(&path).unwrap();
+        assert_eq!(mode(&path), 0o600);
+    }
+
+    /// Only the login that runs the service is served. A test has one user
+    /// to be: that one gets through, and of the others the decision itself
+    /// is asked.
+    #[tokio::test]
+    #[cfg(target_os = "linux")]
+    async fn only_the_services_own_user_is_served() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cardinal.sock");
+        let mut listener = Listener::bind(&path).unwrap();
+        let _mine = connect(&path).await.unwrap();
+        let wait = std::time::Duration::from_secs(10);
+        let (_, _, peer) = tokio::time::timeout(wait, next_client(&mut listener))
+            .await
+            .expect("this user's own is served");
+        // SAFETY: geteuid cannot fail.
+        let me = unsafe { libc::geteuid() };
+        assert_eq!(peer.uid, Some(me));
+
+        let of = |uid| Peer { pid: Some(1), uid };
+        assert!(is_of(of(Some(1000)), 1000));
+        assert!(!is_of(of(Some(1001)), 1000));
+        assert!(!is_of(of(Some(0)), 1000), "root is another login");
+        assert!(!is_of(of(None), 1000), "nobody knows whose it is");
+        assert!(is_of(of(Some(0)), 0), "a service root runs serves root");
+    }
+
+    /// One turned away is told why, in words, and then the connection ends.
+    #[tokio::test]
+    #[cfg(target_os = "linux")]
+    async fn one_of_another_login_is_told_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cardinal.sock");
+        let mut listener = Listener::bind(&path).unwrap();
+        let (mut r, mut w) = connect(&path).await.unwrap();
+        let (sr, sw) = listener.accept().await.unwrap();
+        let away = tokio::spawn(turn_away(sr, sw));
+        w.send(b"anything at all").await.unwrap();
+        let Ok(Some(Received::Message(m))) = r.recv().await else {
+            panic!("no answer");
+        };
+        let said = cardinal_encoding::Record::decode(&m).unwrap();
+        assert_eq!(said.uint(0).unwrap(), crate::api::status::FAILED);
+        let why = said.get(1).and_then(cardinal_encoding::Value::as_text);
+        assert_eq!(why, Some(ANOTHER_LOGIN));
+        away.await.unwrap();
+        assert!(!matches!(r.recv().await, Ok(Some(_))), "it ended");
+    }
+}

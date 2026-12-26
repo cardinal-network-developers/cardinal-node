@@ -73,7 +73,7 @@ fn an_introduction_makes_two_contacts_of_two_strangers() {
     wait("ben is asked", 30, || {
         waiting(&ben)
             .iter()
-            .any(|i| i["kind"] == "meet" && i["name"] == "Ana" && i["from"] == "Carol")
+            .any(|i| i["kind"] == "meet" && i["self_given"] == "Ana" && i["from"] == "Carol")
     });
     let i = waiting(&ben)[0].clone();
     assert_eq!(i["note"], "you both garden");
@@ -89,11 +89,26 @@ fn an_introduction_makes_two_contacts_of_two_strangers() {
     wait("ana hears ben said yes", 30, || {
         waiting(&ana)
             .iter()
-            .any(|i| i["kind"] == "introduced" && i["name"] == "Ben")
+            .any(|i| i["kind"] == "introduced" && i["self_given"] == "Ben")
     });
     let i = waiting(&ana)[0].clone();
     ask(&ana, json!({"cmd": "introduction-accept", "id": i["id"]}));
     wait("ben lists ana", 30, || contact(&ben, "Ana").is_some());
+    // Answered both ways, it is no reintroduction: neither lists it as one
+    // of a contact, nor at all (gtk2-6, node 4).
+    for _ in 0..30 {
+        for d in [&ana, &ben] {
+            let all = waiting(d);
+            assert!(
+                all.iter().all(|i| i["contact"] != true),
+                "{} lists it as of a contact: {all:?}",
+                d.name
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(waiting(&ana).is_empty(), "{:?}", waiting(&ana));
+    assert!(waiting(&ben).is_empty(), "{:?}", waiting(&ben));
     let b = contact(&ana, "Ben").expect("ana lists ben");
     assert_eq!(b["met"]["how"], "introduced", "{b}");
     assert_eq!(b["met"]["by"], "Carol", "{b}");
@@ -209,4 +224,74 @@ fn a_group_that_does_not_introduce_says_no() {
     assert_eq!(no["ok"], false, "{no}");
     std::thread::sleep(std::time::Duration::from_secs(2));
     assert!(waiting(&ben).is_empty());
+}
+
+/// D143: an introduction carries each name with who claims it, and never
+/// the introducer's petname. Carol calls Ana "Sis" and saves a public name
+/// for her; Ben is shown Ana's own name as hers and Carol's as Carol's.
+#[test]
+fn an_introduction_carries_each_name_with_who_gives_it() {
+    let root = tempfile::tempdir().unwrap();
+    let carol = person(root.path(), "carol");
+    let ana = person(root.path(), "ana");
+    let ben = person(root.path(), "ben");
+    meet(&carol, &ana, "Sis");
+    meet(&carol, &ben, "Ben");
+
+    // no public name yet: only Ana's own name goes
+    carol.cli(&["introduce", "Sis", "Ben"]);
+    wait("ben is asked", 30, || !waiting(&ben).is_empty());
+    let i = waiting(&ben)[0].clone();
+    assert_eq!(
+        (&i["name"], &i["self_given"]),
+        (&json!(""), &json!("Ana")),
+        "{i}"
+    );
+    let line = ben.cli(&["introductions"]);
+    assert!(
+        line.contains("Carol would like you to meet \"Ana\" (their name, as Carol heard it)"),
+        "{line}"
+    );
+
+    // a public name, saved: listed, and given as Carol's
+    let said = carol.cli(&["contact", "Sis", "public-name", "Ana from the choir"]);
+    assert!(said.contains("call them \"Ana from the choir\""), "{said}");
+    let c = contact(&carol, "Sis").unwrap();
+    assert_eq!(c["public_name"], "Ana from the choir", "{c}");
+    assert!(carol
+        .cli(&["contacts"])
+        .contains("introduced as \"Ana from the choir\""));
+    // introduced again, by a name Carol gives as she does it
+    carol.cli(&[
+        "introduce",
+        "Sis",
+        "Ben",
+        "--name",
+        "Robert from accounting",
+    ]);
+    wait("ben is asked again", 30, || waiting(&ben).len() == 2);
+    let all = waiting(&ben);
+    let claimed = all
+        .iter()
+        .find(|i| i["name"] == "Robert from accounting")
+        .unwrap_or_else(|| panic!("{all:?}"));
+    assert_eq!(claimed["self_given"], "Ana", "{claimed}");
+    let line = ben.cli(&["introductions"]);
+    assert!(
+        line.contains("\"Ana\" (their name; Carol calls them \"Robert from accounting\")"),
+        "{line}"
+    );
+    let everything = format!("{all:?} {line}");
+    assert!(
+        !everything.contains("Sis"),
+        "the petname crossed: {everything}"
+    );
+
+    // cleared
+    let said = carol.cli(&["contact", "Sis", "public-name", ""]);
+    assert!(said.contains("give no name of yours"), "{said}");
+    assert!(contact(&carol, "Sis")
+        .unwrap()
+        .get("public_name")
+        .is_none_or(|v| v.is_null()));
 }

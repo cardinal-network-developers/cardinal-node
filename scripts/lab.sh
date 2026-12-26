@@ -10,7 +10,7 @@
 #   cargo build -p cardinal && scripts/lab.sh people
 set -e
 HERE=$(cd "$(dirname "$0")" && pwd)
-BIN=${CARDINAL_BIN:-$HERE/../target/debug/cardinal}
+BIN=${CARDINAL2_BIN:-$HERE/../target/debug/cardinal}
 HOMES=$(mktemp -d)
 trap 'rm -rf "$HOMES"' EXIT
 unshare -Urnm --pid --fork --kill-child --mount-proc sh -c '

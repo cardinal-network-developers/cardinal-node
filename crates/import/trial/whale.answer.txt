@@ -1,0 +1,185 @@
+```
+[cardinal: Patterns]
+[page: 1]
+[pattern]
+name: Pebble the Whale
+photo: 1
+about: A palm-sized whale to crochet in an evening. Abbreviations: US terms. Work in a spiral. Do not join the rounds; mark the first stitch.
+craft: Crochet
+size: About 11 cm long.
+needles: 3 mm hook
+[material]
+what: Cotton yarn, light worsted
+amount: 40 g blue, 15 g white
+[material]
+what: safety eyes, 8 mm
+amount: 2
+[material]
+what: Stuffing
+[material]
+what: stitch marker
+[material]
+what: yarn needle
+[stitch]
+short: MR
+means: magic ring
+[stitch]
+short: sc
+means: single crochet
+[stitch]
+short: inc
+means: 2 sc in one stitch
+[stitch]
+short: dec
+means: invisible decrease
+[stitch]
+short: st(s)
+means: stitch(es)
+[stitch]
+short: FO
+means: fasten off
+[stitch]
+short: ch
+means: chain
+[stitch]
+short: sl st
+means: slip stitch
+[part: Body]
+[row]
+words: Start with blue.
+[row]
+name: R1
+words: 6 sc in MR
+count: 6 stitches
+[row]
+name: R2
+words: inc x 6
+count: 12 stitches
+[row]
+name: R3
+words: (sc 1, inc) x 6
+count: 18 stitches
+[row]
+name: R4
+words: (sc 2, inc) x 6
+count: 24 stitches
+[row]
+name: R5
+words: (sc 3, inc) x 6
+count: 30 stitches
+[row]
+name: R6
+words: (sc 4, inc) x 6
+count: 36 stitches
+[row]
+name: R7
+words: (sc 5, inc) x 6
+count: 42 stitches
+[row]
+name: R8–13
+words: sc in each st around
+count: 42 stitches
+[row]
+name: R14
+words: sc in each st around
+count: 42 stitches
+note: Change to white in the last st of R14.
+[row]
+name: R15
+words: (sc 5, dec) x 6
+count: 36 stitches
+[row]
+name: R16
+words: sc in each st around
+count: 36 stitches
+[row]
+name: R17
+words: (sc 4, dec) x 6
+count: 30 stitches
+[row]
+name: R18
+words: sc in each st around
+count: 30 stitches
+[row]
+name: R19
+words: (sc 3, dec) x 6
+count: 24 stitches
+[row]
+words: Put the eyes between R10 and R11, 9 sts apart.
+[row]
+words: Start stuffing.
+[row]
+name: R20
+words: (sc 2, dec) x 6
+count: 18 stitches
+[row]
+name: R21
+words: (sc 1, dec) x 6
+count: 12 stitches
+[row]
+words: Finish stuffing.
+[page: 2]
+[row]
+name: R22
+words: dec x 6
+count: 6 stitches
+[row]
+words: FO, weave the tail through the last 6 sts and pull closed.
+[page: 3]
+[repeat 2 times]
+[part: Fin, blue]
+[row]
+name: R1
+words: 5 sc in MR
+count: 5 stitches
+[row]
+name: R2
+words: inc x 5
+count: 10 stitches
+[row]
+name: R3–5
+words: sc in each st around
+count: 10 stitches
+[row]
+words: Do not stuff.
+[row]
+words: Press flat and sc 5 through both layers.
+[row]
+words: FO, leaving a long tail for sewing.
+[end repeat]
+[repeat 2 times]
+[part: Tail, blue]
+[row]
+name: R1
+words: 4 sc in MR
+count: 4 stitches
+[row]
+name: R2
+words: (sc 1, inc) x 2
+count: 6 stitches
+[row]
+name: R3
+words: (sc 2, inc) x 2
+count: 8 stitches
+[row]
+name: R4–6
+words: sc in each st around
+count: 8 stitches
+[row]
+name: R7
+words: (sc 2, dec) x 2
+count: 6 stitches
+[row]
+words: FO, leaving a long tail.
+[row]
+words: Do not stuff.
+[end repeat]
+[part: Putting it together]
+[row]
+words: Sew a fin to each side of the body at R13.
+[row]
+words: Sew the two tail pieces side by side to the closed end.
+[row]
+words: For the spout, ch 12 in white, FO, fold it into a loop and sew it to the top at R9.
+[end]
+```

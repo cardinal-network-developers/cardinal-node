@@ -347,7 +347,7 @@ fn rtt_bytes(s: &Session) -> u64 {
     s.stats().window.unwrap_or(64 << 10)
 }
 
-fn tuning(s: &Session) -> Tuning {
+pub(crate) fn tuning(s: &Session) -> Tuning {
     Tuning {
         rtt_bytes: rtt_bytes(s).clamp(RTT_BYTES.0, RTT_BYTES.1) as f64,
     }
@@ -436,7 +436,7 @@ impl Arrived {
 /// The next message on an exchange's stream: `None` where the other's half
 /// has ended. Unknown and retired ops are skipped (a retired one noted);
 /// a message that breaks a rule resets the stream.
-async fn next(
+pub(crate) async fn next(
     d: &Daemon,
     s: &Session,
     st: &mut Stream,
@@ -461,7 +461,7 @@ async fn next(
                     }
                 }
                 _ => {
-                    st.reset(0);
+                    st.reset(cardinal_link::reset::MALFORMED);
                     return Err(e);
                 }
             },
@@ -608,7 +608,8 @@ async fn opening(
             heard = true;
             if let Message::Objects { objects, .. } = m {
                 if let Err(e) = opener.on_objects(&sized(d, label, access, &objects)) {
-                    st.reset(0);
+                    // malformed, a message out of its place included (D170)
+                    st.reset(cardinal_link::reset::MALFORMED);
                     return Err(e.into());
                 }
                 arrived.bytes += objects.iter().map(Vec::len).sum::<usize>();
@@ -619,7 +620,8 @@ async fn opening(
             let step = match opener.on_message(&m) {
                 Ok(step) => step,
                 Err(e) => {
-                    st.reset(0);
+                    // malformed, a message out of its place included (D170)
+                    st.reset(cardinal_link::reset::MALFORMED);
                     return Err(e.into());
                 }
             };
@@ -730,7 +732,8 @@ async fn answering(
             };
             if let Message::Objects { objects, .. } = m {
                 if let Err(e) = r.on_objects(&sized(d, label, access, &objects)) {
-                    st.reset(0);
+                    // malformed, a message out of its place included (D170)
+                    st.reset(cardinal_link::reset::MALFORMED);
                     return Err(e.into());
                 }
                 arrived.bytes += objects.iter().map(Vec::len).sum::<usize>();
@@ -741,7 +744,8 @@ async fn answering(
             let step = match r.on_message(&m) {
                 Ok(step) => step,
                 Err(e) => {
-                    st.reset(0);
+                    // malformed, a message out of its place included (D170)
+                    st.reset(cardinal_link::reset::MALFORMED);
                     return Err(e.into());
                 }
             };

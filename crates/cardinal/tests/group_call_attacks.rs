@@ -137,6 +137,17 @@ fn voice_of(key: &[u8; 32]) -> [u8; 8] {
     blake3::hash(key).as_bytes()[..8].try_into().unwrap()
 }
 
+/// A number after any that a device on a call has reached: they count from
+/// the time in fiftieths of a second, round at 2^32 (`calls.md`), and this is
+/// twenty seconds on. A frame with an old number goes nowhere and is not
+/// checked, so one that is to be found out has to be new.
+fn number_ahead() -> u32 {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    ((now.as_millis() / 20) as u32).wrapping_add(1000)
+}
+
 /// A frame of `voice` whose signature is made up.
 fn made_up(voice: [u8; 8], n: u32) -> Vec<u8> {
     let mut f = voice.to_vec();
@@ -162,7 +173,7 @@ impl Mal {
         let mut config = EndpointConfig::new(keys.link.clone(), directory);
         config.identity = Some(LocalIdentity {
             identity: mal_id,
-            signing_key: keys.signing.clone(),
+            signing_key: keys.key(),
         });
         config.connect_timeout = Duration::from_secs(3);
         let bind = Bind {
@@ -213,15 +224,16 @@ fn a_member_who_means_harm_gets_nowhere_on_a_group_call() {
     let other = group(&ana, "Other", &[&bo]);
     let mal_id = identity_of(&ana, "Mal");
     let ana_id = identity_of(&mal, "Ana");
+    // a voice is its device's space key's (D187)
     let bo_voice = voice_of(
         &Keys::load_or_create(&bo.home.join("device.key"))
             .unwrap()
-            .key(),
+            .space_key(),
     );
     let mal_voice = voice_of(
         &Keys::load_or_create(&mal.home.join("device.key"))
             .unwrap()
-            .key(),
+            .space_key(),
     );
     mal.stop();
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -258,7 +270,7 @@ fn a_member_who_means_harm_gets_nowhere_on_a_group_call() {
     for (voice, what) in [(bo_voice, "as bo"), (mal_voice, "as himself")] {
         rt.block_on(m.signal(JOIN, family, family_call, Some(0)));
         wait("mal is linked", 10, || linked(&ana) == 2);
-        let n = 4_000_000_000 + u32::from(voice[0]);
+        let n = number_ahead();
         let _ = m
             .session
             .send_datagram(sound, Priority::RealTime, made_up(voice, n));
@@ -281,4 +293,51 @@ fn a_member_who_means_harm_gets_nowhere_on_a_group_call() {
     std::thread::sleep(Duration::from_secs(1));
     let carrying = ana.status()["carrying_calls"].as_u64().unwrap();
     assert!(carrying <= 1, "carrying {carrying}");
+}
+
+/// `calls.md#in-a-group`: a device ignores, in a group, a signal kind it
+/// does not know. A member's device that sends one on a call it is linked
+/// into is left linked, its session open, and the call goes on as it was.
+#[test]
+fn an_unknown_signal_kind_in_a_group_is_ignored() {
+    let root = tempfile::tempdir().unwrap();
+    let ana = person(root.path(), "ana");
+    let bo = person(root.path(), "bo");
+    let mut mal = person(root.path(), "mal");
+    for d in [&ana, &bo, &mal] {
+        ask(
+            d,
+            json!({"cmd": "conditions", "plugged_in": false, "metered": false}),
+        );
+    }
+    meet(&ana, &bo);
+    meet(&ana, &mal);
+    let family = group(&ana, "Family", &[&bo, &mal]);
+    let mal_id = identity_of(&ana, "Mal");
+    let ana_id = identity_of(&mal, "Ana");
+    mal.stop();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let m = rt.block_on(Mal::open(&mal, mal_id, &ana, ana_id));
+    ask(
+        &ana,
+        json!({"cmd": "call-start", "group": hex::encode(family)}),
+    );
+    wait("bo rings", 20, || call(&bo)["state"] == "ringing");
+    ask(&bo, json!({"cmd": "call-answer"}));
+    wait("ana links bo", 20, || linked(&ana) == 1);
+    let id: [u8; 16] = unhex(call(&ana)["id"].as_str().unwrap());
+    rt.block_on(m.signal(JOIN, family, id, Some(0)));
+    wait("mal is linked", 10, || linked(&ana) == 2);
+    let before = call(&ana);
+    for kind in [77u64, 1 << 40] {
+        rt.block_on(m.signal(kind, family, id, Some(1)));
+    }
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(linked(&ana), 2, "mal is still linked");
+    let after = call(&ana);
+    assert_eq!(after["state"], before["state"], "{after}");
+    assert_eq!(after["id"], before["id"], "{after}");
+    assert!(!m.session.is_closed(), "the session goes on");
+    ask(&ana, json!({"cmd": "call-end"}));
+    ask(&bo, json!({"cmd": "call-end"}));
 }

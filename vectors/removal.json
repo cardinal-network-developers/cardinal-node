@@ -1,0 +1,30 @@
+{
+  "description": "A device whose session claim names a key its identity's log removed is sent, before the session closes, the log as far as its removal: the entries that removed the key and their causal past, and, of the guardians' logs, only the confirmations of a decision in that past, each with its causal past; never an entry written after the removal or concurrent with it, never a whole guardian's log (`link.md#identity-binding`, D287, D296). They go in one `objects` message under the identity's log label (`sync.md`), in this order.",
+  "sections": [
+    {
+      "heading": "Ana's phone, removed by a recovery",
+      "text": "Over guardians.json's recovery: Ana's log with its `set_recovery` and `recover` (identity.json's four entries before them, the admin device's space key listing concurrent with the `recover`), and the logs of personas 1 and 2, each its genesis, endorsement and confirmation. The `recover` keeps no key, so it removes the phone of identity.json. The phone is sent Ana's genesis, the device added, the new encryption key, the `set_recovery` and the `recover`, in log order, then persona 1's and persona 2's genesis, endorsement and confirmation: the confirmation's causal past. Not the space key listing, which is concurrent with the `recover`. Persona 3, who did not act, sends nothing.",
+      "values": [
+        {
+          "hex": "27f474b6d2f706df5de5cf00827ca4853f13ded06de09673e3411b3129d0bce9",
+          "name": "label",
+          "what": "the identity's log label (`sync.md`)"
+        },
+        {
+          "hex": "0c820221bc3f1b4a214e9502a1a1ed1987cc0e907c2b2a2d328240dfbba7d7317ba72e",
+          "name": "removals",
+          "text": "[h'21bc3f1b4a214e9502a1a1ed1987cc0e907c2b2a2d328240dfbba7d7317ba72e']",
+          "what": "the ids of the entries that removed the phone's key: the `recover`"
+        },
+        {
+          "hex": "5c820281443de9848e7b923e6c200f79ee270c0680ee991044e56fe83a4e77e39f6a408202d2e8613339a8d0a9f8da64b90674922fa2038074bfeeca4aed705e0c472f33ad8202d3fd09363d68ee2432144984131c2bc84c7513c0c6bec6c4755bba1b0eca4c988202afd1656dacebea261cec3da8237a14c29ea4f662aa48e2d0c06db45f7b371a83820221bc3f1b4a214e9502a1a1ed1987cc0e907c2b2a2d328240dfbba7d7317ba72e82026bbc949e1bc7ac852fc6442bd38fe8a18faccf28ce3169d563b35655b6be5106820231ea97524cb7324d379f10f95351cd2646f264c77701fd2a87511e4a071831c28202b643497780d3c0d435d7e1eb085d1b0a55daa618a9d8c247635599992d0cf2a98202aab0f117076ed45bfaf2b305705a98146facb1ca567491491c44a37b2c83de16820282ab3d44af62ce424adb41ee5ca36043c66748c3e9f534466d34c76767eea1a18202aa7cc42f2b21c7fcfb0c2051b2b138731bfc63b4723a5f1d022ac97b0748afbd",
+          "name": "sent",
+          "text": "[h'81443de9848e7b923e6c200f79ee270c0680ee991044e56fe83a4e77e39f6a40', h'd2e8613339a8d0a9f8da64b90674922fa2038074bfeeca4aed705e0c472f33ad', h'd3fd09363d68ee2432144984131c2bc84c7513c0c6bec6c4755bba1b0eca4c98', h'afd1656dacebea261cec3da8237a14c29ea4f662aa48e2d0c06db45f7b371a83', h'21bc3f1b4a214e9502a1a1ed1987cc0e907c2b2a2d328240dfbba7d7317ba72e', h'6bbc949e1bc7ac852fc6442bd38fe8a18faccf28ce3169d563b35655b6be5106', h'31ea97524cb7324d379f10f95351cd2646f264c77701fd2a87511e4a071831c2', h'b643497780d3c0d435d7e1eb085d1b0a55daa618a9d8c247635599992d0cf2a9', h'aab0f117076ed45bfaf2b305705a98146facb1ca567491491c44a37b2c83de16', h'82ab3d44af62ce424adb41ee5ca36043c66748c3e9f534466d34c76767eea1a1', h'aa7cc42f2b21c7fcfb0c2051b2b138731bfc63b4723a5f1d022ac97b0748afbd']",
+          "what": "the ids of the entries sent, in order"
+        }
+      ]
+    }
+  ],
+  "status": "Draft. Computed by the reference service, node branch `fresh-start`, and checked there by its own readers (`crates/cardinald/tests/base_vectors.rs`); not yet checked by a second implementation. See README.md for how the inputs are made.",
+  "title": "What a removed device is sent"
+}

@@ -8,33 +8,49 @@
 //! is **typed** finds it and starts. Both carriers run the same exchange,
 //! against the same count of failed attempts:
 //!
-//! 1. typer → shower: `{0: 4, 1: r}`, 16 random bytes; the shower answers
-//!    `{0: 4, 1: r}` with its own. CPace's session identifier is
-//!    `BLAKE3("cardinal 1 pair" || varint(channel) || shower's r || typer's
-//!    r)`: no addresses;
+//! 1. typer → shower: `{0: 4, 1: r, 2: 2}`, 16 random bytes and the
+//!    labels it speaks; the shower answers `{0: 4, 1: r, 2: 2}` with its
+//!    own (D313). A start without field 2 is from Cardinal 0.1, which
+//!    speaks other labels and can never pair with this: the shower answers
+//!    it with nothing, and a typer answered without it ends the attempt
+//!    ([`ContactError::BeforeFreshStart`]); neither counts against the
+//!    code. CPace's session identifier is `BLAKE3("cardinal 2 pair" ||
+//!    varint(channel) || shower's r || typer's r)`: no addresses;
 //! 2. typer → shower: `{0: 1, 1: CPace share}` (the typer is the CPace
 //!    initiator); shower → typer: `{0: 1, 1: share}`, then `{0: 2, 1: tag}`;
 //! 3. typer → shower: `{0: 2, 1: tag}`; a wrong tag ends the attempt, and
 //!    after three failed attempts the shower stops using the code;
 //! 4. typer, then shower: `{0: 3, 1: nonce, 2: ciphertext}` carrying each
-//!    side's identity id (if any), signing key, link key, link endpoint,
-//!    suggested name, from the typer the power it adds a device with no
-//!    identity at (7), and from a device without an identity the proof of
-//!    possession for joining the other's identity at exactly that power.
+//!    side's identity id (if any), the X25519 half of its link key, link
+//!    endpoint, suggested name, from a shower pairing again the fingerprint
+//!    of its removed key (6, D270), and from the typer the power it adds a
+//!    device with no identity at (7); no device key and no proof (D201);
+//!    then `{0: 5, 1: ciphertext}`, the ML-KEM half of
+//!    its link key under `derive("pair typer key", K)` or `derive("pair
+//!    shower key", K)` with a zero nonce (D169), so that every datagram
+//!    fits a link packet's 1232 bytes. A side with one of the two and not
+//!    the other within 10 seconds ends the attempt.
 //!
 //! Both then open a link session with `derive("invite", K)` as the secret
 //! ([`Paired::secret_entry`], [`Paired::link_target`]); over Bluetooth on
-//! the same channel ([`Paired::channel`], [`Paired::target_on`]).
+//! the same channel ([`Paired::channel`], [`Paired::target_on`]). A device
+//! with no identity sends first in it, on the `contact` service, `device`:
+//! its whole key and its proof of possession for joining at the power of
+//! step 5 ([`device_message`]); the typer checks it ([`Adds::device`]),
+//! and ends the session, writing nothing, on a bad one (D201).
 
 use std::collections::VecDeque;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
-use cardinal_crypto::aead::{xchacha20poly1305_decrypt, xchacha20poly1305_encrypt_random};
+use cardinal_crypto::aead::{
+    xchacha20poly1305_decrypt, xchacha20poly1305_encrypt, xchacha20poly1305_encrypt_random,
+};
+use cardinal_crypto::suite::{Algorithm, ADD_KEY_CONTEXT};
 use cardinal_crypto::{
-    ct_eq, derive, hash_parts, keyed_hash_parts, random_bytes, verify, Cpace, CpaceRole,
-    HybridPublicKey, Purpose, SigningKey,
+    ct_eq, derive, hash_parts, keyed_hash_parts, random_bytes, Cpace, CpaceRole, DeviceKey,
+    HybridPublicKey, Purpose,
 };
 use cardinal_encoding::{write_varint, Record};
 use cardinal_link::{ExpectedPeer, SecretEntry, Target};
@@ -60,9 +76,14 @@ const OP_SHARE: u64 = 1;
 const OP_TAG: u64 = 2;
 const OP_INFO: u64 = 3;
 const OP_START: u64 = 4;
+/// The ML-KEM half of a side's link key (D169).
+const OP_KEY: u64 = 5;
 /// Bytes of each side's random value.
 pub const RANDOM_LEN: usize = 16;
 const RETRANSMIT: Duration = Duration::from_millis(300);
+/// How long a side waits for the second of step 5's two messages once it
+/// has the first (D169).
+const HALF_WAIT: Duration = Duration::from_secs(10);
 /// The longest pairing message read.
 const MAX_MESSAGE: usize = 4096;
 /// Starts kept at once, from different senders: a start is no guess.
@@ -77,8 +98,9 @@ const CHANNEL_QUIET: Duration = Duration::from_secs(15);
 pub struct LocalDevice {
     /// Identity id, if this device has one.
     pub identity: Option<[u8; 32]>,
-    /// The device signing key.
-    pub signing_key: Arc<SigningKey>,
+    /// The device key, ML-DSA-44: it signs the proof a device with no
+    /// identity sends in the session (D201).
+    pub signing_key: Arc<DeviceKey>,
     /// The device's link key.
     pub link_key: HybridPublicKey,
     /// Where its link endpoint listens.
@@ -89,6 +111,11 @@ pub struct LocalDevice {
     /// identity at, [`POWER_DEVICE`] or [`POWER_ADMIN`], sent in field 7.
     /// The new device signs for exactly that.
     pub adds_at: Option<u64>,
+    /// On a shower pairing again after its person's log removed its key
+    /// (D268): the fingerprint of that removed key, sent in field 6, by
+    /// which the admin device finds the device node it replaces (D270). A
+    /// typer never sends it.
+    pub removed_key: Option<[u8; 32]>,
 }
 
 /// What the other side told us.
@@ -96,19 +123,61 @@ pub struct LocalDevice {
 pub struct PeerInfo {
     /// Its identity id, if any.
     pub identity: Option<[u8; 32]>,
-    /// Its device signing key.
-    pub signing_key: [u8; 32],
     /// Its full link key.
     pub link_key: HybridPublicKey,
     /// Its link endpoint.
     pub endpoint: EndpointAddr,
     /// Its suggested name.
     pub name: String,
-    /// Its proof of possession for joining our identity, if it has none.
-    pub proof: Option<[u8; 64]>,
     /// From a typer: the power it adds this device at, if this has no
     /// identity (field 7).
     pub power: Option<u64>,
+    /// From a shower pairing again: the fingerprint of its removed key
+    /// (field 6, D270).
+    pub removed_key: Option<[u8; 32]>,
+}
+
+/// On a typer, a shower with no identity paired with: whom it joins, at
+/// what power, under which link key. Its key and proof come in the
+/// session (D201): [`Adds::device`] checks them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Adds {
+    /// The identity it joins (the proof's binding).
+    pub identity: [u8; 32],
+    /// The power the typer sent in step 5, and adds it at.
+    pub power: u64,
+    /// Its link key, from step 5.
+    pub link_key: HybridPublicKey,
+    /// Its suggested name.
+    pub name: String,
+    /// The fingerprint of the removed key it pairs again in place of, as
+    /// it said in field 6 (D270): proves nothing, and needs to prove
+    /// nothing, since the typed code is what lets it in.
+    pub replaces: Option<[u8; 32]>,
+}
+
+impl Adds {
+    /// The device to add, from its `device` message: its whole key and its
+    /// proof for joining at exactly this power under this link key. A key
+    /// of another length, a weak one, or a proof that does not verify is
+    /// refused (`contact.md#pairing`, D195, D201).
+    pub fn device(&self, public: &[u8], proof: &[u8]) -> Result<NewDevice, ContactError> {
+        let d = NewDevice {
+            identity: self.identity,
+            public: public.to_vec(),
+            power: self.power,
+            link_key: self.link_key.clone(),
+            proof: proof.to_vec(),
+            name: self.name.clone(),
+        };
+        if Algorithm::MlDsa44.is_weak(public) {
+            return Err(ContactError::Malformed("device key"));
+        }
+        if !d.verify() {
+            return Err(ContactError::BadProof);
+        }
+        Ok(d)
+    }
 }
 
 /// A device to add to this device's identity: everything the identity
@@ -117,69 +186,66 @@ pub struct PeerInfo {
 pub struct NewDevice {
     /// The identity it joins (the proof's binding).
     pub identity: [u8; 32],
-    /// Its signing key.
-    pub signing_key: [u8; 32],
+    /// Its whole key, ML-DSA-44.
+    pub public: Vec<u8>,
     /// The power its proof asks for.
     pub power: u64,
     /// Its link key.
     pub link_key: HybridPublicKey,
     /// The proof of possession.
-    pub proof: [u8; 64],
+    pub proof: Vec<u8>,
     /// Its suggested name (for the account space, never the log).
     pub name: String,
 }
 
 impl NewDevice {
-    /// The `add_key` op record: `{0: 1, 1: signing key, 2: power, 3: link
-    /// key, 5: proof}` (`identity.md#operations`).
-    pub fn add_key_op(&self) -> Record {
-        Record::new()
-            .with(0, 1u64)
-            .with(1, self.signing_key)
-            .with(2, self.power)
-            .with(3, self.link_key.to_record())
-            .with(5, self.proof)
+    /// Its key's fingerprint.
+    pub fn key(&self) -> [u8; 32] {
+        Algorithm::MlDsa44.fingerprint(&self.public)
     }
 
-    /// Checks the proof.
+    /// Checks the proof, under `cardinal 2 add key`.
     pub fn verify(&self) -> bool {
-        verify(
-            &self.signing_key,
-            &proof_message(
-                &self.identity,
-                &self.signing_key,
-                self.power,
-                &self.link_key,
-            ),
-            &self.proof,
-        )
-        .is_ok()
+        let m = proof_message(&self.identity, &self.key(), self.power, &self.link_key);
+        Algorithm::MlDsa44
+            .verify(&self.public, ADD_KEY_CONTEXT, &m, &self.proof)
+            .is_ok()
     }
 }
 
-/// The identity layer's side of adding a device: the daemon implements it
-/// by appending `add_key` (and a `wrap` of the identity encryption key) to
-/// the log and sending the log to the new device.
-pub trait DeviceEnroller: Send + Sync {
-    /// Adds the device. Called on an admin device after a successful
-    /// pairing with a device that has no identity.
-    fn enroll(&self, device: &NewDevice) -> Result<(), String>;
-}
-
-/// `"cardinal add key" || binding || signing key || varint(power) ||
-/// encoding of link key` (`identity.md#operations`).
+/// `binding || fingerprint(key) || varint(power) || encoding of link key`,
+/// signed under `cardinal 2 add key` (`identity.md#operations`).
 pub fn proof_message(
     binding: &[u8; 32],
-    signing_key: &[u8; 32],
+    key: &[u8; 32],
     power: u64,
     link_key: &HybridPublicKey,
 ) -> Vec<u8> {
-    let mut m = b"cardinal add key".to_vec();
-    m.extend_from_slice(binding);
-    m.extend_from_slice(signing_key);
+    let mut m = binding.to_vec();
+    m.extend_from_slice(key);
     write_varint(power, &mut m);
     m.extend_from_slice(&link_key.encode());
     m
+}
+
+/// What a device with no identity sends first in the session of step 6:
+/// `device`, its whole key and its proof for joining `identity` at
+/// `power` under its link key (`contact.md#pairing`, D201).
+pub fn device_message(
+    local: &LocalDevice,
+    identity: &[u8; 32],
+    power: u64,
+) -> Result<crate::ContactMessage, ContactError> {
+    let key = local.signing_key.fingerprint();
+    let m = proof_message(identity, &key, power, &local.link_key);
+    let proof = local
+        .signing_key
+        .sign(ADD_KEY_CONTEXT, &m)
+        .map_err(|_| ContactError::BadProof)?;
+    Ok(crate::ContactMessage::Device {
+        key: local.signing_key.public_key().to_vec(),
+        proof,
+    })
 }
 
 /// Which side of the pairing this device was.
@@ -199,11 +265,12 @@ pub struct Paired {
     pub peer: PeerInfo,
     /// `derive("invite", K)`: the secret for the link session.
     pub link_secret: Zeroizing<[u8; 32]>,
-    /// On the typer, when the shower has no identity and gave a valid
-    /// proof: the device to add.
-    pub new_device: Option<NewDevice>,
-    /// On a shower with no identity: the power it signed for, the one the
-    /// typer named, to show its person ("This device will join as ...").
+    /// On the typer, when the shower has no identity: the device to add,
+    /// once it sends its key and proof in the session ([`Adds::device`]).
+    pub adds: Option<Adds>,
+    /// On a shower with no identity: the power it is added at, the one the
+    /// typer named, to show its person ("This device will join as ...")
+    /// before it signs anything.
     pub joins_at: Option<u64>,
     /// The channel the pairing ran over, where it ran over one (Bluetooth):
     /// the link session runs over it next, attached on both sides.
@@ -223,9 +290,11 @@ impl std::fmt::Debug for Paired {
 
 impl Paired {
     fn expected(&self) -> ExpectedPeer {
+        // the device claim names the key by fingerprint, checked against
+        // the peer's log once it is here (D201)
         ExpectedPeer {
             identity: self.peer.identity,
-            signing_key: Some(self.peer.signing_key),
+            signing_key: None,
             no_identity: self.peer.identity.is_none(),
         }
     }
@@ -262,20 +331,32 @@ impl Paired {
     }
 }
 
-/// `BLAKE3("cardinal 1 pair" || varint(channel) || shower's random ||
+/// `BLAKE3("cardinal 2 pair" || varint(channel) || shower's random ||
 /// typer's random)`.
 pub fn session_id(channel: u16, shower: &[u8; RANDOM_LEN], typer: &[u8; RANDOM_LEN]) -> [u8; 32] {
     let mut ch = Vec::new();
     write_varint(channel as u64, &mut ch);
-    hash_parts(&[b"cardinal 1 pair", &ch, shower, typer])
+    hash_parts(&[b"cardinal 2 pair", &ch, shower, typer])
 }
 
 fn confirm_tag(k: &[u8; 32], own_share: &[u8]) -> [u8; 32] {
-    keyed_hash_parts(k, &[b"cardinal 1 pair confirm", own_share])
+    keyed_hash_parts(k, &[b"cardinal 2 pair confirm", own_share])
 }
 
 fn msg(op: u64, f1: &[u8]) -> Vec<u8> {
     Record::new().with(0, op).with(1, f1.to_vec()).encode()
+}
+
+/// Field 2 of a start: the labels this device speaks, `cardinal 2` (D313).
+const LABELS: u64 = 2;
+
+/// A start, step 1's message each way: `{0: 4, 1: r, 2: 2}` (D313).
+fn start_msg(r: &[u8; RANDOM_LEN]) -> Vec<u8> {
+    Record::new()
+        .with(0, OP_START)
+        .with(1, r.to_vec())
+        .with(2, LABELS)
+        .encode()
 }
 
 fn parse(bytes: &[u8]) -> Option<(u64, Record)> {
@@ -295,24 +376,47 @@ pub fn is_pairing_message(first: &[u8]) -> bool {
 /// neither side's message can be sent back to it as the other's.
 fn info_label(from: PairRole) -> &'static [u8] {
     match from {
-        PairRole::Typer => b"cardinal 1 pair typer",
-        PairRole::Shower => b"cardinal 1 pair shower",
+        PairRole::Typer => b"cardinal 2 pair typer",
+        PairRole::Shower => b"cardinal 2 pair shower",
     }
 }
 
-fn seal_info(
-    k: &[u8; 32],
-    local: &LocalDevice,
-    proof: Option<[u8; 64]>,
-    from: PairRole,
-) -> Vec<u8> {
+/// The key the ML-KEM half of a side's link key is sealed under: one for
+/// each role, each encrypting once, so the zero nonce is safe (D169).
+fn key_key(k: &[u8; 32], from: PairRole) -> Zeroizing<[u8; 32]> {
+    match from {
+        PairRole::Typer => derive(Purpose::PairTyperKey, k),
+        PairRole::Shower => derive(Purpose::PairShowerKey, k),
+    }
+}
+
+/// What a side sends in step 5: its information, with the X25519 half of
+/// its link key, and then the ML-KEM half, each one datagram (D169).
+fn seal_info(k: &[u8; 32], local: &LocalDevice, from: PairRole) -> Vec<Vec<u8>> {
+    let kem = xchacha20poly1305_encrypt(
+        &key_key(k, from),
+        &[0; 24],
+        b"",
+        local.link_key.kem().as_bytes(),
+    );
+    let half = Record::new().with(0, OP_KEY).with(1, kem).encode();
+    vec![seal_info_only(k, local, from), half]
+}
+
+fn seal_info_only(k: &[u8; 32], local: &LocalDevice, from: PairRole) -> Vec<u8> {
+    // field 2 is no longer used: the key and the proof go in the session
+    // (D201). Field 6, the removed key of a device pairing again, is the
+    // shower's only (D270).
+    let removed = match from {
+        PairRole::Shower => local.removed_key,
+        PairRole::Typer => None,
+    };
     let plain = Record::new()
         .with_opt(1, local.identity)
-        .with(2, local.signing_key.public_key())
-        .with(3, local.link_key.to_record())
+        .with(3, *local.link_key.x25519())
         .with(4, local.link_endpoint.to_record())
         .with(5, local.name.as_str())
-        .with_opt(6, proof)
+        .with_opt(6, removed)
         .with_opt(7, local.adds_at)
         .encode();
     let key = derive(Purpose::Pair, k);
@@ -324,7 +428,15 @@ fn seal_info(
         .encode()
 }
 
-fn open_info(k: &[u8; 32], r: &Record, from: PairRole) -> Result<PeerInfo, ContactError> {
+/// A side's information before the ML-KEM half of its link key is put
+/// with it.
+#[derive(Clone)]
+struct Half {
+    info: Record,
+    x25519: [u8; 32],
+}
+
+fn open_info(k: &[u8; 32], r: &Record, from: PairRole) -> Result<Half, ContactError> {
     let bad = |_| ContactError::Malformed("pairing info");
     let nonce = r.bytes_n::<24>(1).map_err(bad)?;
     let ct = r.bytes(2).map_err(bad)?;
@@ -334,35 +446,62 @@ fn open_info(k: &[u8; 32], r: &Record, from: PairRole) -> Result<PeerInfo, Conta
             .map_err(|_| ContactError::Malformed("pairing info decryption"))?,
     );
     let p = Record::decode(&plain).map_err(|_| ContactError::Malformed("pairing info"))?;
-    Ok(PeerInfo {
-        identity: p.opt_bytes_n::<32>(1).map_err(bad)?,
-        signing_key: p.bytes_n::<32>(2).map_err(bad)?,
-        link_key: HybridPublicKey::from_record(p.record(3).map_err(bad)?)
-            .map_err(|_| ContactError::Malformed("pairing link key"))?,
-        endpoint: EndpointAddr::from_record(p.record(4).map_err(bad)?),
-        name: p.opt_text(5).map_err(bad)?.unwrap_or_default().to_string(),
-        proof: p.opt_bytes_n::<64>(6).map_err(bad)?,
-        power: p.opt_uint(7).map_err(bad)?,
+    Ok(Half {
+        x25519: p.bytes_n::<32>(3).map_err(bad)?,
+        info: p,
     })
 }
 
-/// The proof a device with no identity signs, for joining the typer's
-/// identity at the power the typer named.
-fn make_proof(local: &LocalDevice, peer: &PeerInfo) -> Result<Option<[u8; 64]>, ContactError> {
-    match (local.identity, peer.identity) {
-        (None, Some(id)) => {
-            let power = match peer.power {
-                Some(p @ (POWER_DEVICE | POWER_ADMIN)) => p,
-                Some(_) => return Err(ContactError::Malformed("pairing power")),
-                None => return Err(ContactError::Malformed("pairing info without a power")),
-            };
-            Ok(Some(local.signing_key.sign(&proof_message(
-                &id,
-                &local.signing_key.public_key(),
-                power,
-                &local.link_key,
-            ))))
+/// The ML-KEM half of a side's link key, from its `{0: 5, 1: ciphertext}`.
+fn open_key(k: &[u8; 32], r: &Record, from: PairRole) -> Result<Vec<u8>, ContactError> {
+    let ct = r
+        .bytes(1)
+        .map_err(|_| ContactError::Malformed("pairing key"))?;
+    xchacha20poly1305_decrypt(&key_key(k, from), &[0; 24], b"", ct)
+        .map_err(|_| ContactError::Malformed("pairing key decryption"))
+}
+
+/// The two halves put together: the sender's link key is the record
+/// `{1: X25519 half, 2: ML-KEM half}`, checked as any hybrid public key.
+/// A field 6 that is not 32 bytes, or one from the typer, ends the attempt
+/// (D270).
+fn joined(half: &Half, kem: &[u8], from: PairRole) -> Result<PeerInfo, ContactError> {
+    let p = &half.info;
+    let bad = |_| ContactError::Malformed("pairing info");
+    let removed_key = match from {
+        PairRole::Shower => p
+            .opt_bytes_n::<32>(6)
+            .map_err(|_| ContactError::Malformed("a removed key of another length"))?,
+        PairRole::Typer if p.contains(6) => {
+            return Err(ContactError::Malformed("a removed key from the typer"))
         }
+        PairRole::Typer => None,
+    };
+    // a name that travels is at most 256 bytes (D181)
+    if !cardinal_encoding::name_fits(p.opt_text(5).map_err(bad)?.unwrap_or_default()) {
+        return Err(ContactError::Malformed("a name of more than 256 bytes"));
+    }
+    let key = Record::new().with(1, half.x25519).with(2, kem.to_vec());
+    Ok(PeerInfo {
+        identity: p.opt_bytes_n::<32>(1).map_err(bad)?,
+        link_key: HybridPublicKey::from_record(&key)
+            .map_err(|_| ContactError::Malformed("pairing link key"))?,
+        endpoint: EndpointAddr::from_record(p.record(4).map_err(bad)?),
+        name: p.opt_text(5).map_err(bad)?.unwrap_or_default().to_string(),
+        power: p.opt_uint(7).map_err(bad)?,
+        removed_key,
+    })
+}
+
+/// On a device with no identity, the power the typer named, which it
+/// joins at: one of the two, or the attempt ends.
+fn joins_at(local: &LocalDevice, peer: &PeerInfo) -> Result<Option<u64>, ContactError> {
+    match (local.identity, peer.identity) {
+        (None, Some(_)) => match peer.power {
+            Some(p @ (POWER_DEVICE | POWER_ADMIN)) => Ok(Some(p)),
+            Some(_) => Err(ContactError::Malformed("pairing power")),
+            None => Err(ContactError::Malformed("pairing info without a power")),
+        },
         _ => Ok(None),
     }
 }
@@ -420,6 +559,11 @@ struct ShowerAttempt {
     replies: Vec<Vec<u8>>,
     confirmed: bool,
     started: Instant,
+    /// Step 5's two messages from the typer, as they come, and when the
+    /// first of them came (D169).
+    info: Option<Half>,
+    kem: Option<Vec<u8>>,
+    half_at: Option<Instant>,
 }
 
 /// What a message did, on the shower.
@@ -428,8 +572,8 @@ enum Heard {
     Answer(Vec<Vec<u8>>),
     /// The attempt on this channel failed: close it.
     Failed,
-    /// Paired: send the last answer, and done.
-    Done(Box<Paired>, Vec<u8>),
+    /// Paired: send the last answers, and done.
+    Done(Box<Paired>, Vec<Vec<u8>>),
 }
 
 /// The shower's side of the exchange, whatever carries it: one attempt at
@@ -452,12 +596,13 @@ impl ShowerState {
         Ok(())
     }
 
-    /// An attempt not finished in time counts as failed.
+    /// An attempt not finished in time counts as failed: one not
+    /// confirmed in time, or one that has one of step 5's two messages and
+    /// not the other within the same time (D169).
     fn expire(&mut self, now: Instant, within: Duration) -> Result<(), ContactError> {
         if self
-            .attempt
-            .as_ref()
-            .is_some_and(|a| !a.confirmed && a.started + within <= now)
+            .deadline(within)
+            .is_some_and(|deadline| deadline <= now)
         {
             self.attempt = None;
             self.fail()?;
@@ -466,10 +611,12 @@ impl ShowerState {
     }
 
     fn deadline(&self, within: Duration) -> Option<Instant> {
-        self.attempt
-            .as_ref()
-            .filter(|a| !a.confirmed)
-            .map(|a| a.started + within)
+        let a = self.attempt.as_ref()?;
+        match (a.confirmed, a.half_at) {
+            (false, _) => Some(a.started + within),
+            (true, Some(at)) => Some(at + within),
+            (true, None) => None,
+        }
     }
 
     fn heard(&mut self, from: From, bytes: &[u8]) -> Result<Heard, ContactError> {
@@ -481,13 +628,19 @@ impl ShowerState {
                 let Ok(typer) = rec.bytes_n::<RANDOM_LEN>(1) else {
                     return Ok(Heard::Answer(Vec::new()));
                 };
+                // A start that does not say it speaks these labels, as
+                // Cardinal 0.1's says nothing, is answered with nothing and
+                // counts nothing: no guess was made (D313).
+                if rec.opt_uint(2) != Ok(Some(LABELS)) {
+                    return Ok(Heard::Answer(Vec::new()));
+                }
                 // The same start again: the same answer.
                 if let Some(s) = self
                     .starts
                     .iter()
                     .find(|s| s.from == from && s.typer == typer)
                 {
-                    return Ok(Heard::Answer(vec![msg(OP_START, &s.shower)]));
+                    return Ok(Heard::Answer(vec![start_msg(&s.shower)]));
                 }
                 self.starts.retain(|s| s.from != from);
                 if self.starts.len() >= MAX_STARTS {
@@ -499,7 +652,7 @@ impl ShowerState {
                     typer,
                     shower,
                 });
-                Ok(Heard::Answer(vec![msg(OP_START, &shower)]))
+                Ok(Heard::Answer(vec![start_msg(&shower)]))
             }
             OP_SHARE => {
                 let Ok(share) = rec.bytes(1) else {
@@ -538,6 +691,9 @@ impl ShowerState {
                     replies: replies.clone(),
                     confirmed: false,
                     started: Instant::now(),
+                    info: None,
+                    kem: None,
+                    half_at: None,
                 });
                 Ok(Heard::Answer(replies))
             }
@@ -560,31 +716,50 @@ impl ShowerState {
                     Ok(Heard::Failed)
                 }
             }
-            OP_INFO => {
-                let Some(a) = &self.attempt else {
+            OP_INFO | OP_KEY => {
+                let Some(a) = &mut self.attempt else {
                     return Ok(Heard::Answer(Vec::new()));
                 };
                 if a.from != from || !a.confirmed {
                     return Ok(Heard::Answer(Vec::new()));
                 }
-                let Ok(peer) = open_info(&a.k, &rec, PairRole::Typer) else {
+                if op == OP_INFO {
+                    let Ok(half) = open_info(&a.k, &rec, PairRole::Typer) else {
+                        return Ok(Heard::Answer(Vec::new()));
+                    };
+                    a.info = Some(half);
+                } else {
+                    let Ok(kem) = open_key(&a.k, &rec, PairRole::Typer) else {
+                        return Ok(Heard::Answer(Vec::new()));
+                    };
+                    a.kem = Some(kem);
+                }
+                a.half_at.get_or_insert_with(Instant::now);
+                let (Some(half), Some(kem)) = (&a.info, &a.kem) else {
                     return Ok(Heard::Answer(Vec::new()));
+                };
+                // Put together, the link key is checked as any is; one
+                // that is not a key ends the attempt as a wrong tag does.
+                let (peer, k) = (joined(half, kem, PairRole::Typer), a.k.clone());
+                let Ok(peer) = peer else {
+                    self.attempt = None;
+                    self.fail()?;
+                    return Ok(Heard::Failed);
                 };
                 if peer.identity.is_none() && self.local.identity.is_none() {
                     return Err(ContactError::NoIdentity);
                 }
                 // Without a power, or with another value, the attempt ends,
                 // and the pairing with it: the person sees why.
-                let proof = make_proof(&self.local, &peer)?;
-                let joins_at = proof.and(peer.power);
-                let reply = seal_info(&a.k, &self.local, proof, PairRole::Shower);
-                let link_secret = derive(Purpose::Invite, &a.k[..]);
+                let joins_at = joins_at(&self.local, &peer)?;
+                let reply = seal_info(&k, &self.local, PairRole::Shower);
+                let link_secret = derive(Purpose::Invite, &k[..]);
                 Ok(Heard::Done(
                     Box::new(Paired {
                         role: PairRole::Shower,
                         peer,
                         link_secret,
-                        new_device: None,
+                        adds: None,
                         joins_at,
                         channel: None,
                     }),
@@ -686,7 +861,9 @@ impl Shower {
                         }
                         Heard::Failed => {}
                         Heard::Done(paired, reply) => {
-                            let _ = socket.send_to(&reply, from).await;
+                            for m in &reply {
+                                let _ = socket.send_to(m, from).await;
+                            }
                             // Keep answering retransmissions for a little while.
                             tokio::spawn(async move {
                                 let mut b = vec![0u8; MAX_MESSAGE];
@@ -694,10 +871,11 @@ impl Shower {
                                 while let Ok(Ok((n, f))) =
                                     tokio::time::timeout_at(end, socket.recv_from(&mut b)).await
                                 {
-                                    if f == from
-                                        && parse(&b[..n]).is_some_and(|(op, _)| op == OP_INFO)
-                                    {
-                                        let _ = socket.send_to(&reply, f).await;
+                                    let step5 = |(op, _): (u64, Record)| op == OP_INFO || op == OP_KEY;
+                                    if f == from && parse(&b[..n]).is_some_and(step5) {
+                                        for m in &reply {
+                                            let _ = socket.send_to(m, f).await;
+                                        }
                                     }
                                 }
                             });
@@ -734,7 +912,7 @@ impl Shower {
                         }
                         Heard::Failed => {}
                         Heard::Done(paired, reply) => {
-                            write_messages(&mut ch, &[reply]).await?;
+                            write_messages(&mut ch, &reply).await?;
                             let mut paired = *paired;
                             paired.channel = Some(ch);
                             return Ok(paired);
@@ -749,6 +927,26 @@ impl Shower {
                 }
             }
         }
+    }
+}
+
+/// A deadline that may be brought closer while it is waited for: by the
+/// first of step 5's two messages (D169). Shared across an `await`, so
+/// behind a lock.
+struct Deadline(std::sync::Mutex<Instant>);
+
+impl Deadline {
+    fn new(at: Instant) -> Deadline {
+        Deadline(std::sync::Mutex::new(at))
+    }
+
+    fn get(&self) -> Instant {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn closer(&self, at: Instant) {
+        let mut d = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        *d = (*d).min(at);
     }
 }
 
@@ -798,24 +996,37 @@ impl Wire<'_> {
         &mut self,
         ms: &[Vec<u8>],
         deadline: Instant,
+        take: impl FnMut(u64, &Record) -> Result<Option<T>, ContactError>,
+    ) -> Result<T, ContactError> {
+        self.ask_until(ms, &Deadline::new(deadline), take).await
+    }
+
+    /// [`Wire::ask`], with a deadline `take` may bring closer.
+    async fn ask_until<T>(
+        &mut self,
+        ms: &[Vec<u8>],
+        deadline: &Deadline,
         mut take: impl FnMut(u64, &Record) -> Result<Option<T>, ContactError>,
     ) -> Result<T, ContactError> {
         let resend = matches!(self, Wire::Udp(_));
         loop {
             self.send(ms).await?;
-            let until = if resend {
-                (Instant::now() + RETRANSMIT).min(deadline)
-            } else {
-                deadline
-            };
-            while let Some(m) = self.recv(until).await? {
+            let round = Instant::now() + RETRANSMIT;
+            loop {
+                let until = match resend {
+                    true => round.min(deadline.get()),
+                    false => deadline.get(),
+                };
+                let Some(m) = self.recv(until).await? else {
+                    break;
+                };
                 if let Some((op, rec)) = parse(&m) {
                     if let Some(t) = take(op, &rec)? {
                         return Ok(t);
                     }
                 }
             }
-            if Instant::now() >= deadline {
+            if Instant::now() >= deadline.get() {
                 return Err(ContactError::Timeout);
             }
         }
@@ -859,13 +1070,25 @@ async fn typer(
     timeout: Duration,
 ) -> Result<Paired, ContactError> {
     let deadline = Instant::now() + timeout;
-    // Step 1: each side's random value, for the session id.
+    // Step 1: each side's random value, for the session id, and the
+    // labels each speaks (D313).
     let mine: [u8; RANDOM_LEN] = random_bytes();
     let theirs = wire
-        .ask(&[msg(OP_START, &mine)], deadline, |op, rec| {
-            Ok((op == OP_START)
-                .then(|| rec.bytes_n::<RANDOM_LEN>(1).ok())
-                .flatten())
+        .ask(&[start_msg(&mine)], deadline, |op, rec| {
+            if op != OP_START {
+                return Ok(None);
+            }
+            let Ok(theirs) = rec.bytes_n::<RANDOM_LEN>(1) else {
+                return Ok(None);
+            };
+            match rec.opt_uint(2) {
+                Ok(Some(LABELS)) => Ok(Some(theirs)),
+                // Cardinal 0.1: it speaks other labels and says nothing of
+                // them. No share is sent, so no attempt is spent.
+                Ok(None) => Err(ContactError::BeforeFreshStart),
+                Ok(Some(_)) => Err(ContactError::OtherLabels),
+                Err(_) => Ok(None),
+            }
         })
         .await?;
     let sid = session_id(code.channel, &theirs, &mine);
@@ -907,42 +1130,50 @@ async fn typer(
     ) {
         return Err(ContactError::WrongCode);
     }
-    // Step 4: our information, with the power we add a new device at; then
-    // theirs. Over UDP the tag goes again with it, in case it was lost.
-    let info = seal_info(&k, local, None, PairRole::Typer);
+    // Step 5: our information, with the power we add a new device at, and
+    // the rest of our link key; then theirs, in two messages that must
+    // both come within 10 seconds of the first (D169). Over UDP the tag
+    // goes again with them, in case it was lost.
+    let info = seal_info(&k, local, PairRole::Typer);
     let ms = match wire {
-        Wire::Udp(_) => vec![tag_msg, info],
-        Wire::Channel(_) => vec![info],
+        Wire::Udp(_) => [vec![tag_msg], info].concat(),
+        Wire::Channel(_) => info,
     };
+    let until = Deadline::new(deadline);
+    let (mut half, mut kem) = (None, None);
     let peer = wire
-        .ask(&ms, deadline, |op, rec| {
-            Ok((op == OP_INFO)
-                .then(|| open_info(&k, rec, PairRole::Shower).ok())
-                .flatten())
+        .ask_until(&ms, &until, |op, rec| {
+            match op {
+                OP_INFO => half = open_info(&k, rec, PairRole::Shower).ok().or(half.take()),
+                OP_KEY => kem = open_key(&k, rec, PairRole::Shower).ok().or(kem.take()),
+                _ => return Ok(None),
+            }
+            if half.is_some() != kem.is_some() {
+                let first = Instant::now() + HALF_WAIT;
+                until.closer(first);
+            }
+            match (&half, &kem) {
+                (Some(h), Some(m)) => joined(h, m, PairRole::Shower).map(Some),
+                _ => Ok(None),
+            }
         })
         .await?;
-    let new_device = match (peer.identity, peer.proof, local.identity) {
-        (None, Some(proof), Some(id)) => {
-            // Signed for exactly the power named, or refused.
-            let power = local.adds_at.ok_or(ContactError::BadProof)?;
-            let d = NewDevice {
-                identity: id,
-                signing_key: peer.signing_key,
-                power,
-                link_key: peer.link_key.clone(),
-                proof,
-                name: peer.name.clone(),
-            };
-            Some(d.verify().then_some(d).ok_or(ContactError::BadProof)?)
-        }
-        (None, None, _) => return Err(ContactError::BadProof),
+    let adds = match (peer.identity, local.identity) {
+        (None, Some(id)) => Some(Adds {
+            identity: id,
+            // the power sent in field 7, which the new device signs for
+            power: local.adds_at.ok_or(ContactError::BadProof)?,
+            link_key: peer.link_key.clone(),
+            name: peer.name.clone(),
+            replaces: peer.removed_key,
+        }),
         _ => None,
     };
     Ok(Paired {
         role: PairRole::Typer,
         peer,
         link_secret: derive(Purpose::Invite, &k[..]),
-        new_device,
+        adds,
         joins_at: None,
         channel: None,
     })
@@ -951,12 +1182,13 @@ async fn typer(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ContactMessage;
     use cardinal_crypto::HybridKeyPair;
 
     fn device(n: u8, identity: Option<[u8; 32]>, adds_at: Option<u64>) -> LocalDevice {
         LocalDevice {
             identity,
-            signing_key: Arc::new(SigningKey::from_seed(&[n; 32])),
+            signing_key: Arc::new(DeviceKey::from_seed(&[n; 32])),
             link_key: HybridKeyPair::from_seed(&[n; 32]).public_key().clone(),
             link_endpoint: EndpointAddr::new(
                 cardinal_link::CarrierKind::Tcp,
@@ -964,7 +1196,87 @@ mod tests {
             ),
             name: format!("d{n}"),
             adds_at,
+            removed_key: None,
         }
+    }
+
+    /// The enrolled device's proof is the identity's proof of possession:
+    /// `binding || fingerprint(key) || varint(power) || link key`, under
+    /// `cardinal 2 add key`.
+    #[test]
+    fn the_proof_is_the_identitys_proof_of_possession() {
+        let d = device(3, None, None);
+        let m = proof_message(&[7; 32], &d.signing_key.fingerprint(), 2, &d.link_key);
+        let mut expect = [7u8; 32].to_vec();
+        expect.extend_from_slice(&d.signing_key.fingerprint());
+        expect.push(2);
+        expect.extend_from_slice(&d.link_key.encode());
+        assert_eq!(m, expect);
+    }
+
+    /// D201 (`contact.md#pairing`): the new device sends its whole key and
+    /// proof in the session; the typer checks the proof against the link
+    /// key and power of step 5, and refuses a key of the wrong length, a
+    /// weak one, or a proof for anything else.
+    #[test]
+    fn the_typer_checks_the_device_the_session_brings() {
+        let new = device(2, None, None);
+        let adds = Adds {
+            identity: [0xaa; 32],
+            power: POWER_DEVICE,
+            link_key: new.link_key.clone(),
+            name: "phone".into(),
+            replaces: None,
+        };
+        let ContactMessage::Device { key, proof } =
+            device_message(&new, &[0xaa; 32], POWER_DEVICE).unwrap()
+        else {
+            panic!("a device message");
+        };
+        let nd = adds.device(&key, &proof).unwrap();
+        assert_eq!(nd.key(), new.signing_key.fingerprint());
+        assert!(nd.verify());
+        // signed for admin power, where the typer named device power
+        let ContactMessage::Device { proof: admin, .. } =
+            device_message(&new, &[0xaa; 32], POWER_ADMIN).unwrap()
+        else {
+            panic!("a device message");
+        };
+        assert!(matches!(
+            adds.device(&key, &admin),
+            Err(ContactError::BadProof)
+        ));
+        // for another identity, or another link key
+        let ContactMessage::Device { proof: other, .. } =
+            device_message(&new, &[0xbb; 32], POWER_DEVICE).unwrap()
+        else {
+            panic!("a device message");
+        };
+        assert!(adds.device(&key, &other).is_err());
+        let elsewhere = Adds {
+            link_key: device(9, None, None).link_key,
+            ..adds.clone()
+        };
+        assert!(elsewhere.device(&key, &proof).is_err());
+        // a key of another length, or a weak one
+        assert!(adds.device(&key[..1311], &proof).is_err());
+        let mut weak = key.clone();
+        weak[32..].fill(0);
+        assert!(matches!(
+            adds.device(&weak, &proof),
+            Err(ContactError::Malformed(_))
+        ));
+        // and the message reads back as op 4
+        let r = ContactMessage::Device {
+            key: key.clone(),
+            proof: proof.clone(),
+        }
+        .to_record();
+        assert_eq!(r.uint(0).unwrap(), 4);
+        assert_eq!(
+            ContactMessage::from_record(&r).unwrap(),
+            ContactMessage::Device { key, proof }
+        );
     }
 
     #[test]
@@ -977,13 +1289,13 @@ mod tests {
         write_varint(4, &mut ch);
         assert_eq!(
             session_id(4, &a, &b),
-            hash_parts(&[b"cardinal 1 pair", &ch, &a, &b])
+            hash_parts(&[b"cardinal 2 pair", &ch, &a, &b])
         );
     }
 
     #[test]
     fn pairing_messages_are_told_from_link_packets_by_their_first_byte() {
-        assert!(is_pairing_message(&msg(OP_START, &[0; RANDOM_LEN])));
+        assert!(is_pairing_message(&start_msg(&[0; RANDOM_LEN])));
         assert!(is_pairing_message(&msg(OP_SHARE, &[0; 32])));
         for t in 1..=4u8 {
             assert!(!is_pairing_message(&[t, 0, 0, 0]), "link packet type {t}");
@@ -1008,7 +1320,7 @@ mod tests {
         let confirmed = |state: &mut ShowerState, port: u16| -> Result<(), ContactError> {
             let from = From::Udp(SocketAddr::from(([127, 0, 0, 1], port)));
             let typer: [u8; RANDOM_LEN] = random_bytes();
-            let Heard::Answer(a) = state.heard(from, &msg(OP_START, &typer))? else {
+            let Heard::Answer(a) = state.heard(from, &start_msg(&typer))? else {
                 panic!("a start is answered")
             };
             let (_, r) = parse(&a[0]).unwrap();
@@ -1042,57 +1354,392 @@ mod tests {
     fn pairing_information_is_sealed_for_its_direction() {
         let k = [7u8; 32];
         let local = device(3, Some([9; 32]), Some(POWER_DEVICE));
-        let (_, rec) = parse(&seal_info(&k, &local, None, PairRole::Typer)).unwrap();
+        let sent = seal_info(&k, &local, PairRole::Typer);
+        let (_, rec) = parse(&sent[0]).unwrap();
         assert!(open_info(&k, &rec, PairRole::Typer).is_ok());
         assert!(open_info(&k, &rec, PairRole::Shower).is_err());
+        // and the ML-KEM half under the key of its role
+        let (op, rec) = parse(&sent[1]).unwrap();
+        assert_eq!(op, OP_KEY);
+        assert!(open_key(&k, &rec, PairRole::Typer).is_ok());
+        assert!(open_key(&k, &rec, PairRole::Shower).is_err());
     }
 
-    /// A shower that signs for admin power whatever the typer named.
-    #[tokio::test]
-    async fn a_proof_for_another_power_than_named_is_refused() {
-        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let addr = socket.local_addr().unwrap();
+    /// D169 (`contact.md#pairing`, step 5): the ML-KEM half goes alone,
+    /// `{0: 5, 1: ciphertext}` under `derive("pair typer key", K)` or
+    /// `derive("pair shower key", K)` with a zero nonce and nothing
+    /// associated: 1206 bytes. The halves put together are the link key.
+    #[test]
+    fn the_ml_kem_half_is_sealed_alone_with_a_zero_nonce() {
+        let k = [7u8; 32];
+        let local = device(3, None, None);
+        for (role, purpose) in [
+            (PairRole::Typer, Purpose::PairTyperKey),
+            (PairRole::Shower, Purpose::PairShowerKey),
+        ] {
+            let sent = seal_info(&k, &local, role);
+            assert_eq!(sent[1].len(), 1206);
+            let (_, rec) = parse(&sent[1]).unwrap();
+            let plain = xchacha20poly1305_decrypt(
+                &derive(purpose, &k),
+                &[0; 24],
+                b"",
+                rec.bytes(1).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(plain, local.link_key.kem().as_bytes());
+            let (_, info) = parse(&sent[0]).unwrap();
+            let half = open_info(&k, &info, role).unwrap();
+            assert_eq!(half.info.bytes(3).unwrap(), local.link_key.x25519());
+            assert_eq!(
+                joined(&half, &plain, role).unwrap().link_key,
+                local.link_key
+            );
+        }
+    }
+
+    /// Step 5's information as a side seals it, with `plain` for its
+    /// plaintext, as a peer that sends what it likes would.
+    fn sealed(k: &[u8; 32], plain: Record, from: PairRole) -> Vec<u8> {
+        let key = derive(Purpose::Pair, k);
+        let (nonce, ct) = xchacha20poly1305_encrypt_random(&key, info_label(from), &plain.encode());
+        Record::new()
+            .with(0, OP_INFO)
+            .with(1, nonce)
+            .with(2, ct)
+            .encode()
+    }
+
+    /// The plaintext `local` sends, with field 6 set to `six`.
+    fn info_with_six(local: &LocalDevice, six: &[u8]) -> Record {
+        Record::new()
+            .with_opt(1, local.identity)
+            .with(3, *local.link_key.x25519())
+            .with(4, local.link_endpoint.to_record())
+            .with(5, local.name.as_str())
+            .with_opt(7, local.adds_at)
+            .with(6, six.to_vec())
+    }
+
+    /// `vectors/pairing.json` (D270, `contact.md#pairing` step 5): each
+    /// side's two step-5 messages under the pairing key of cpace.json's
+    /// "pairing shape" case, with a fixed nonce, the shower pairing again
+    /// and naming its removed key in field 6. Written with
+    /// `CARDINAL2_WRITE_VECTORS=1`; otherwise the file must be what this
+    /// computes, and each message must open to what it says.
+    #[test]
+    fn the_pairing_vectors() {
+        use serde_json::json;
+        let fixed = |label: &str, n: usize| -> Vec<u8> {
+            let mut h = blake3::Hasher::new();
+            h.update(b"cardinal test vector ");
+            h.update(label.as_bytes());
+            let mut out = vec![0; n];
+            h.finalize_xof().fill(&mut out);
+            out
+        };
+        let k: [u8; 32] =
+            hex::decode("87efc13fe9acded9afd693756b5373449fb9c5efec906b7294bc1235b1a6b465")
+                .unwrap()
+                .try_into()
+                .unwrap();
+        let side = |role: &str, from: PairRole, local: &LocalDevice| {
+            let removed = match from {
+                PairRole::Shower => local.removed_key,
+                PairRole::Typer => None,
+            };
+            let plain = Record::new()
+                .with_opt(1, local.identity)
+                .with(3, *local.link_key.x25519())
+                .with(4, local.link_endpoint.to_record())
+                .with(5, local.name.as_str())
+                .with_opt(6, removed)
+                .with_opt(7, local.adds_at)
+                .encode();
+            let nonce: [u8; 24] = fixed(&format!("pairing {role} nonce"), 24)
+                .try_into()
+                .unwrap();
+            let ct = xchacha20poly1305_encrypt(
+                &derive(Purpose::Pair, &k),
+                &nonce,
+                info_label(from),
+                &plain,
+            );
+            let info = Record::new()
+                .with(0, OP_INFO)
+                .with(1, nonce)
+                .with(2, ct)
+                .encode();
+            let key = seal_info(&k, local, from).pop().unwrap();
+            // each opens to what it says
+            let (_, r) = parse(&info).unwrap();
+            let half = open_info(&k, &r, from).unwrap();
+            let (_, kr) = parse(&key).unwrap();
+            let kem = open_key(&k, &kr, from).unwrap();
+            let peer = joined(&half, &kem, from).unwrap();
+            assert_eq!(peer.link_key, local.link_key);
+            assert_eq!(peer.removed_key, removed);
+            json!({
+                "associated_data": hex::encode(info_label(from)),
+                "plaintext": hex::encode(&plain),
+                "plaintext_text": cardinal_encoding::decode(&plain).unwrap().to_string(),
+                "nonce": hex::encode(nonce),
+                "info_message": hex::encode(&info),
+                "key_message": hex::encode(&key),
+            })
+        };
+        let link = |label: &str| {
+            HybridKeyPair::from_seed(&fixed(label, 32))
+                .public_key()
+                .clone()
+        };
+        let at = |a: &str| EndpointAddr::new(cardinal_link::CarrierKind::Udp, a.parse().unwrap());
+        let shower = LocalDevice {
+            identity: None,
+            signing_key: Arc::new(DeviceKey::from_seed(&[1; 32])),
+            link_key: link("pairing shower link seed"),
+            link_endpoint: at("0.0.0.0:7272"),
+            name: "phone".into(),
+            adds_at: None,
+            removed_key: Some(fixed("pairing removed key", 32).try_into().unwrap()),
+        };
+        let typer = LocalDevice {
+            identity: Some(fixed("pairing identity", 32).try_into().unwrap()),
+            signing_key: Arc::new(DeviceKey::from_seed(&[2; 32])),
+            link_key: link("pairing typer link seed"),
+            link_endpoint: at("192.0.2.1:7272"),
+            name: "laptop".into(),
+            adds_at: Some(POWER_DEVICE),
+            removed_key: None,
+        };
+        let v = json!({
+            "description": "Pairing step 5 (contact.md#pairing): each side's two messages under \
+                the pairing key K of cpace.json's \"pairing shape\" case. The information \
+                message is {0: 3, 1: nonce, 2: XChaCha20-Poly1305 under derive(\"pair\", K) \
+                with the sender's role as associated data, `associated_data`: the ASCII of \
+                \"cardinal 2 pair shower\" or \"cardinal 2 pair typer\"}; the nonce is fixed(\"pairing \
+                <role> nonce\", 24) here, where a device draws it at random. The key message is \
+                {0: 5, 1: the ML-KEM half of its link key, encrypted under the role's key key \
+                (derive(\"pair typer key\" or \"pair shower key\", K)) with a zero nonce and no \
+                associated data} (D169). Link keys are HybridKeyPair::from_seed(fixed(label)). \
+                The shower has no identity and pairs again: field 6 is the fingerprint of its \
+                removed key, fixed(\"pairing removed key\") (D270). The typer has the identity \
+                fixed(\"pairing identity\") and adds the shower as a device (field 7 = 1). Both \
+                are reached over UDP, the shower at the address its packets come from (D360).",
+            "pairing_key_K": hex::encode(k),
+            "shower": side("shower", PairRole::Shower, &shower),
+            "typer": side("typer", PairRole::Typer, &typer),
+        });
+        let text = serde_json::to_string_pretty(&v).unwrap() + "\n";
+        let path = std::env::var_os("CARDINAL2_VECTORS")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../vectors")
+            })
+            .join("pairing.json");
+        if std::env::var_os("CARDINAL2_WRITE_VECTORS").is_some() {
+            std::fs::write(&path, &text).unwrap();
+            return;
+        }
+        let existing = std::fs::read_to_string(&path).unwrap_or_else(|e| {
+            panic!(
+                "{}: {e}; run with CARDINAL2_WRITE_VECTORS=1",
+                path.display()
+            )
+        });
+        assert!(existing == text, "{} is out of date", path.display());
+    }
+
+    /// D270 (`contact.md#pairing`, step 5, field 6): a shower pairing
+    /// again sends the fingerprint of its removed key, the typer gets it;
+    /// a typer never sends it.
+    #[test]
+    fn a_shower_pairing_again_names_its_removed_key_in_field_6() {
+        let k = [7u8; 32];
+        let mut shower = device(2, None, None);
+        shower.removed_key = Some([0x5a; 32]);
+        let sent = seal_info(&k, &shower, PairRole::Shower);
+        let (_, info) = parse(&sent[0]).unwrap();
+        let half = open_info(&k, &info, PairRole::Shower).unwrap();
+        assert_eq!(half.info.bytes(6).unwrap(), &[0x5a; 32][..]);
+        let kem = shower.link_key.kem().as_bytes().to_vec();
+        let peer = joined(&half, &kem, PairRole::Shower).unwrap();
+        assert_eq!(peer.removed_key, Some([0x5a; 32]));
+        // a typer holding one sends none
+        let mut typer = device(3, Some([9; 32]), Some(POWER_DEVICE));
+        typer.removed_key = Some([0x5a; 32]);
+        let sent = seal_info(&k, &typer, PairRole::Typer);
+        let (_, info) = parse(&sent[0]).unwrap();
+        let half = open_info(&k, &info, PairRole::Typer).unwrap();
+        assert!(!half.info.contains(6));
+    }
+
+    /// D270: a field 6 that is not 32 bytes ends the attempt, on the
+    /// typer; so does a field 6 from the typer, on the shower, and the
+    /// attempt counts as failed.
+    #[test]
+    fn a_field_6_of_another_length_or_from_the_typer_ends_the_attempt() {
+        let k = [7u8; 32];
+        let shower = device(2, None, None);
+        let kem = shower.link_key.kem().as_bytes().to_vec();
+        for six in [&[0x5a; 31][..], &[0x5a; 33][..], &[][..]] {
+            let m = sealed(&k, info_with_six(&shower, six), PairRole::Shower);
+            let (_, info) = parse(&m).unwrap();
+            let half = open_info(&k, &info, PairRole::Shower).unwrap();
+            assert!(
+                matches!(
+                    joined(&half, &kem, PairRole::Shower),
+                    Err(ContactError::Malformed(_))
+                ),
+                "{} bytes",
+                six.len()
+            );
+        }
+        // from the typer, even 32 bytes
+        let typer = device(3, Some([9; 32]), Some(POWER_DEVICE));
+        let tkem = typer.link_key.kem().as_bytes().to_vec();
+        let m = sealed(&k, info_with_six(&typer, &[0x5a; 32]), PairRole::Typer);
+        let (_, info) = parse(&m).unwrap();
+        let half = open_info(&k, &info, PairRole::Typer).unwrap();
+        assert!(matches!(
+            joined(&half, &tkem, PairRole::Typer),
+            Err(ContactError::Malformed(_))
+        ));
+
+        // on the shower, the attempt ends and counts as failed
         let code = PairingCode::generate();
-        let local = device(2, None, None);
         let mut state = ShowerState {
             pw: Zeroizing::new(code.password()),
             code: code.clone(),
-            local: local.clone(),
+            local: shower.clone(),
             failures: 0,
             starts: VecDeque::new(),
             attempt: None,
         };
-        let rogue = tokio::spawn(async move {
-            let mut buf = vec![0u8; MAX_MESSAGE];
-            loop {
-                let (n, from) = socket.recv_from(&mut buf).await.unwrap();
-                let m = buf[..n].to_vec();
-                if parse(&m).is_some_and(|(op, _)| op == OP_INFO) {
-                    if let Some(a) = state.attempt.as_ref().filter(|a| a.confirmed) {
-                        let (_, rec) = parse(&m).unwrap();
-                        let peer = open_info(&a.k, &rec, PairRole::Typer).unwrap();
-                        assert_eq!(peer.power, Some(POWER_DEVICE));
-                        let proof = local.signing_key.sign(&proof_message(
-                            &peer.identity.unwrap(),
-                            &local.signing_key.public_key(),
-                            POWER_ADMIN,
-                            &local.link_key,
-                        ));
-                        let reply = seal_info(&a.k, &local, Some(proof), PairRole::Shower);
-                        socket.send_to(&reply, from).await.unwrap();
-                        continue;
-                    }
-                }
-                if let Ok(Heard::Answer(ms)) = state.heard(From::Udp(from), &m) {
-                    for r in ms {
-                        socket.send_to(&r, from).await.unwrap();
-                    }
+        let from = From::Udp(SocketAddr::from(([127, 0, 0, 1], 1)));
+        let typer_r: [u8; RANDOM_LEN] = random_bytes();
+        let Ok(Heard::Answer(a)) = state.heard(from, &start_msg(&typer_r)) else {
+            panic!("a start is answered")
+        };
+        let (_, r) = parse(&a[0]).unwrap();
+        let shower_r = r.bytes_n::<RANDOM_LEN>(1).unwrap();
+        let sid = session_id(code.channel, &shower_r, &typer_r);
+        let cp = Cpace::start(CpaceRole::Initiator, &code.password(), b"", &sid, b"");
+        let share = *cp.share();
+        let Ok(Heard::Answer(a)) = state.heard(from, &msg(OP_SHARE, &share)) else {
+            panic!("a share is answered")
+        };
+        let (_, r) = parse(&a[0]).unwrap();
+        let k = cp.finish(r.bytes(1).unwrap(), b"").unwrap().key32();
+        assert!(state
+            .heard(from, &msg(OP_TAG, &confirm_tag(&k, &share)))
+            .is_ok());
+        let info = sealed(&k, info_with_six(&typer, &[0x5a; 32]), PairRole::Typer);
+        let half = Record::new()
+            .with(0, OP_KEY)
+            .with(
+                1,
+                xchacha20poly1305_encrypt(&key_key(&k, PairRole::Typer), &[0; 24], b"", &tkem),
+            )
+            .encode();
+        assert!(matches!(state.heard(from, &info), Ok(Heard::Answer(_))));
+        assert!(matches!(state.heard(from, &half), Ok(Heard::Failed)));
+        assert!(state.attempt.is_none());
+        assert_eq!(state.failures, 1);
+    }
+
+    /// D313 (`contact.md#pairing` step 3): the shower's answer to a start
+    /// says the labels it speaks, field 2 = 2. A start without field 2, as
+    /// Cardinal 0.1 sends, is answered with nothing and counts nothing: no
+    /// start is kept for it, so a share after it is not taken either.
+    #[test]
+    fn a_shower_answers_only_a_start_that_says_it_speaks_cardinal_2() {
+        let code = PairingCode::generate();
+        let mut state = ShowerState {
+            pw: Zeroizing::new(code.password()),
+            code: code.clone(),
+            local: device(2, None, None),
+            failures: 0,
+            starts: VecDeque::new(),
+            attempt: None,
+        };
+        let r: [u8; RANDOM_LEN] = random_bytes();
+        let from_0_1 = From::Udp(SocketAddr::from(([127, 0, 0, 1], 1)));
+        let bare = Record::new().with(0, OP_START).with(1, r.to_vec()).encode();
+        for _ in 0..5 {
+            let Ok(Heard::Answer(a)) = state.heard(from_0_1, &bare) else {
+                panic!("nothing ends the code")
+            };
+            assert!(a.is_empty(), "a start without field 2 is answered");
+        }
+        assert!(state.starts.is_empty());
+        let share = [9u8; 32];
+        let Ok(Heard::Answer(a)) = state.heard(from_0_1, &msg(OP_SHARE, &share)) else {
+            panic!("a share is passed over")
+        };
+        assert!(a.is_empty());
+        assert!(state.attempt.is_none());
+        assert_eq!(state.failures, 0);
+
+        let from = From::Udp(SocketAddr::from(([127, 0, 0, 1], 2)));
+        let speaks = Record::new()
+            .with(0, OP_START)
+            .with(1, r.to_vec())
+            .with(2, 2u64)
+            .encode();
+        let Ok(Heard::Answer(a)) = state.heard(from, &speaks) else {
+            panic!("a start is answered")
+        };
+        let (op, answer) = parse(&a[0]).unwrap();
+        assert_eq!(op, OP_START);
+        assert_eq!(answer.uint(2).unwrap(), 2, "the answer says its labels");
+        assert_eq!(answer.bytes_n::<RANDOM_LEN>(1).unwrap().len(), RANDOM_LEN);
+        assert_eq!(answer.keys().count(), 3);
+    }
+
+    /// D313: a typer says the labels it speaks in its start, and a shower
+    /// that answers without field 2 is Cardinal 0.1: the attempt ends at
+    /// once, told as such, and no share is sent, so nothing is guessed.
+    #[tokio::test]
+    async fn a_typer_answered_without_field_2_is_told_it_is_cardinal_0_1() {
+        let shower = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let at = shower.local_addr().unwrap();
+        let heard = tokio::spawn(async move {
+            let mut ops = Vec::new();
+            let mut b = vec![0u8; MAX_MESSAGE];
+            let end = Instant::now() + Duration::from_secs(3);
+            while let Ok(Ok((n, from))) =
+                tokio::time::timeout_at(end, shower.recv_from(&mut b)).await
+            {
+                let (op, rec) = parse(&b[..n]).unwrap();
+                ops.push((op, rec.opt_uint(2).unwrap()));
+                if op == OP_START {
+                    // what 0.1.31 answers: no field 2
+                    let r: [u8; RANDOM_LEN] = random_bytes();
+                    let _ = shower.send_to(&msg(OP_START, &r), from).await;
                 }
             }
+            ops
         });
-        let admin = device(1, Some([0xaa; 32]), Some(POWER_DEVICE));
-        let r = pair_typer(&admin, &code, addr, Duration::from_secs(5)).await;
-        assert!(matches!(r, Err(ContactError::BadProof)), "{r:?}");
-        rogue.abort();
+        let code = PairingCode::generate();
+        let began = Instant::now();
+        let r = pair_typer(
+            &device(3, Some([0xbb; 32]), Some(POWER_DEVICE)),
+            &code,
+            at,
+            Duration::from_secs(10),
+        )
+        .await;
+        assert!(matches!(r, Err(ContactError::BeforeFreshStart)), "{r:?}");
+        assert!(began.elapsed() < Duration::from_secs(2), "at once");
+        let ops = heard.await.unwrap();
+        assert!(!ops.is_empty());
+        for (op, labels) in ops {
+            assert_eq!(
+                (op, labels),
+                (OP_START, Some(2)),
+                "only starts, with field 2"
+            );
+        }
     }
 }

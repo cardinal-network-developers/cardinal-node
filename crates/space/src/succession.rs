@@ -15,9 +15,9 @@ use std::sync::Arc;
 use cardinal_encoding::{Record, Value};
 use cardinal_identity::{EntryId, IdentityLog, IdentityState};
 
-use crate::entry::{derived_id, IdentityId, NodeId, SpaceOpBody, OWNER};
+use crate::entry::{derived_id, IdentityId, NodeId, SpaceId, SpaceOpBody, OWNER};
 use crate::space::Space;
-use crate::state::{node_field, reach_node_id, State, ROOT};
+use crate::state::{node_field, reach_node_id, FieldValue, State, ROOT};
 use crate::SpaceOp;
 
 /// `log` as it was at `heads`: its genesis and every entry of its own that
@@ -141,9 +141,9 @@ pub enum Verdict {
     /// Written by an owner this device knows to be frozen: shown as a
     /// space handed on.
     FrozenOwner,
-    /// It does not name the old space, or its cut is not behind every
-    /// `succeed` that names it: the device tells its person, and follows
-    /// nothing.
+    /// It does not name the old space, its cut is not behind any `succeed`
+    /// that names it, or it has another owner than its `succeed` says: the
+    /// device tells its person, and neither follows nor offers it.
     NotWhatItSays(&'static str),
     /// The old space has no owner: it never ends (D106), so no successor
     /// of it stands, and nothing is followed.
@@ -156,6 +156,31 @@ pub enum Verdict {
 /// (`spaces.md#following`). `frozen` says whether this device knows the
 /// old owner to be frozen.
 pub fn verdict(old: &Space, new: &Space, me: &IdentityId, frozen: bool) -> Verdict {
+    verdict_as(old, new, me, frozen, is_move(old, new))
+}
+
+/// Whether `new` is a suite move of `old` (D190,
+/// `spaces.md#moving-to-a-stronger-suite`): its genesis was written by
+/// `old`'s owner and names a suite this software has whose document lists
+/// `old`'s suite as replaced. Never, while this software has suite 1 alone.
+pub fn is_move(old: &Space, new: &Space) -> bool {
+    let (Some(owner), Some(q1), Some(q2)) = (old.owner(), old.suite(), new.suite()) else {
+        return false;
+    };
+    new.creator() == owner
+        && cardinal_identity::suites::reads_space_suite(&q2)
+        && cardinal_identity::suites::space_suite_replaces(&q2, &q1)
+}
+
+/// [`verdict`], told whether `new` is a suite move: a move needs no
+/// `succeed`, and condition 2 does not apply to it (M1).
+pub fn verdict_as(
+    old: &Space,
+    new: &Space,
+    me: &IdentityId,
+    frozen: bool,
+    is_move: bool,
+) -> Verdict {
     let Some(owner) = old.owner() else {
         return Verdict::NoOwner;
     };
@@ -165,18 +190,33 @@ pub fn verdict(old: &Space, new: &Space, me: &IdentityId, frozen: bool) -> Verdi
     if from.succeeds != Some(old.id()) {
         return Verdict::NotWhatItSays("it succeeds another space");
     }
+    // Condition 2: the cut is in the causal past of *some* valid `succeed`
+    // that names it (D190: "each" let one more `succeed` with old parents
+    // veto a succession); a suite move needs none.
     let dag = old.dag();
     let naming = old.succeeds_naming(&new.id());
-    if naming.is_empty() {
-        return Verdict::NotWhatItSays("nothing valid names it");
-    }
-    for s in &naming {
-        if from.cut.iter().any(|c| !dag.is_ancestor(c, s)) {
+    if !is_move {
+        if naming.is_empty() {
+            return Verdict::NotWhatItSays("nothing valid names it");
+        }
+        let behind = |s: &EntryId| from.cut.iter().all(|c| dag.is_ancestor(c, s));
+        if !naming.iter().any(behind) {
             return Verdict::NotWhatItSays("its cut is not behind the end of the space");
         }
     }
     let members = genesis_members(new);
-    let names_owner = members.iter().any(|(w, r)| *w == owner && *r == OWNER);
+    let new_owner = members.iter().find(|(_, r)| *r == OWNER).map(|(w, _)| *w);
+    // Its owner is the one some valid `succeed` that names it says: the new
+    // owner of field 5, or the old owner where there is no field 5 (D334).
+    // A move needs no `succeed`, and has none to match.
+    let says = |s: &EntryId| says_owner(old, s, &new.id(), new_owner);
+    if new_owner.is_some_and(|o| o != new.creator()) {
+        return Verdict::NotWhatItSays("it names an owner who did not write it");
+    }
+    if !is_move && !naming.iter().any(says) {
+        return Verdict::NotWhatItSays("its owner is not who the end of the space says");
+    }
+    let names_owner = new_owner == Some(owner);
     if new.creator() != owner || !names_owner {
         return Verdict::HandedOn;
     }
@@ -187,6 +227,21 @@ pub fn verdict(old: &Space, new: &Space, me: &IdentityId, frozen: bool) -> Verdi
         return Verdict::LeftOut;
     }
     Verdict::Follow
+}
+
+/// Whether the `succeed` `s` of `old` says that the successor `new`, which
+/// it names, has the owner `owner`: the new owner of field 5, none where it
+/// is empty, or `old`'s own where the space is not handed on (D334).
+fn says_owner(old: &Space, s: &EntryId, new: &SpaceId, owner: Option<IdentityId>) -> bool {
+    let Some(e) = old.entry(s) else { return false };
+    e.ops().iter().any(|o| match o.body() {
+        SpaceOpBody::Succeed {
+            successor,
+            new_owner,
+            ..
+        } => successor == new && new_owner.unwrap_or(old.owner()) == owner,
+        _ => false,
+    })
 }
 
 /// The entries whose values or positions a state carried from an earlier
@@ -219,15 +274,45 @@ pub fn carried_entries(state: &State) -> HashSet<EntryId> {
 ///
 /// - Control ops, a `set` of the author's own reach node and a
 ///   `checkpoint` are left out.
+/// - A `delete` or `restore` of somebody else's author-owned node, by which
+///   an owner took it down or put it back, only where its author owns
+///   `into` too (D335).
 /// - A node `into` has is named as it is; one made earlier in the same
 ///   entry by its index in the new entry. A `create` whose parent `into`
 ///   does not have goes under the nearest node above it that `into` has,
 ///   or the root; a field naming a node `into` does not have is left out;
 ///   and an op on such a node is left out.
+/// - What was deleted in `from` since is not brought back, and a field the
+///   author set again since goes as they last set it: the entry that did
+///   either has nothing of its own to send.
 pub fn send_again(from: &Space, entry: &EntryId, into: &Space) -> Option<Vec<SpaceOp>> {
-    let e = from.entry(entry)?;
+    match again(from, from.state(), entry, into) {
+        Again::Ops(ops) => Some(ops),
+        Again::Nothing | Again::Cannot => None,
+    }
+}
+
+/// What can be sent again of an entry ([`again`]).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Again {
+    /// These ops, in a new entry.
+    Ops(Vec<SpaceOp>),
+    /// Nothing, and nothing is missing: what it did was undone since, or
+    /// goes with the entry that made what it changed.
+    Nothing,
+    /// Nothing, though something is missing: it changed what the other
+    /// space does not have, and which is not its author's to make there.
+    Cannot,
+}
+
+/// [`send_again`], by `source`, the state of `from` to go by: its own, or,
+/// for a successor whose genesis does not count, the state as it stood.
+pub fn again(from: &Space, source: &State, entry: &EntryId, into: &Space) -> Again {
+    let Some(e) = from.entry(entry) else {
+        return Again::Nothing;
+    };
     let target = into.state();
-    let source = from.state();
+    let mut cannot = false;
     let profile = into.profile();
     // places of creates of this entry that are kept, by their old place
     let mut made_here: HashMap<NodeId, u32> = HashMap::new();
@@ -256,6 +341,17 @@ pub fn send_again(from: &Space, entry: &EntryId, into: &Space) -> Option<Vec<Spa
         Value::from(ROOT)
     };
     let own_reach = reach_node_id(&e.author());
+    // what an owner took down in `from`, who does not own `into`: with an op
+    // on it the entry would not be accepted there
+    let not_theirs = |n: &NodeId| {
+        let owned = target.owner_of(n).is_some_and(|who| who != e.author());
+        owned && into.owner() != Some(e.author())
+    };
+    // what the author made in `from` goes as it is now, by the entry that
+    // made it; and nothing is to be done to what is gone there by now
+    let theirs = |n: &NodeId| {
+        source.node(n).is_some_and(|x| x.creator == e.author()) || !source.is_visible(n)
+    };
     for (i, op) in e.ops().iter().enumerate() {
         let record = op.record().clone();
         let number = record.get(0).and_then(|v| v.as_uint()).unwrap_or(0);
@@ -270,9 +366,26 @@ pub fn send_again(from: &Space, entry: &EntryId, into: &Space) -> Option<Vec<Spa
                 fields,
                 ..
             } => {
+                let was = source.node(&derived_id(entry, i));
+                if was.is_some_and(|n| !source.is_visible(&n.id)) {
+                    continue;
+                }
                 let parent =
                     name(parent, &made_here).unwrap_or_else(|| nearest(parent, &made_here));
                 let mut fields = fields.clone();
+                for (k, all) in was.iter().flat_map(|n| &n.fields) {
+                    // (a file in conflict keeps its other versions, D383: the
+                    // last this author wrote is what they saved)
+                    let by = |v: &&FieldValue| from.entry(&v.entry).map(|x| x.author());
+                    let theirs = all.iter().filter(|v| by(v) == Some(e.author()));
+                    let last = theirs.max_by_key(|v| (from.dag().position(&v.entry), v.op));
+                    if let Some(v) = last.filter(|v| v.entry != *entry) {
+                        fields = match &v.value {
+                            Some(v) => fields.with(*k, v.clone()),
+                            None => without(fields, *k),
+                        };
+                    }
+                }
                 if let Some(f) = node_field(profile, *kind) {
                     if let Some(id) = fields.get(f).and_then(node_of) {
                         match name(&id, &made_here) {
@@ -296,6 +409,7 @@ pub fn send_again(from: &Space, entry: &EntryId, into: &Space) -> Option<Vec<Spa
                     continue;
                 }
                 let Some(now) = name(node, &made_here) else {
+                    cannot |= !theirs(node);
                     continue;
                 };
                 let mut value = value.clone();
@@ -308,8 +422,22 @@ pub fn send_again(from: &Space, entry: &EntryId, into: &Space) -> Option<Vec<Spa
                         value = name(&id, &made_here).filter(|v| v.as_bytes().is_some());
                     }
                 }
-                // written now: plain, never beside
-                let mut r = without(record.with(1, now), 4);
+                // Written now: plain, and beside only what this entry set
+                // itself, as a save sets the versions that stay before the
+                // new one (D383).
+                let of = |op: &SpaceOp| {
+                    let r = op.record();
+                    (r.get(1).cloned(), r.get(2).cloned())
+                };
+                let same = |op: &SpaceOp| {
+                    matches!(op.body(), SpaceOpBody::Set { .. })
+                        && of(op) == (Some(now.clone()), record.get(2).cloned())
+                };
+                let beside_its_own = ops.iter().any(same);
+                let mut r = record.with(1, now);
+                if !beside_its_own {
+                    r = without(r, 4);
+                }
                 r = match value {
                     Some(v) => r.with(3, v),
                     None => without(r, 3),
@@ -317,13 +445,15 @@ pub fn send_again(from: &Space, entry: &EntryId, into: &Space) -> Option<Vec<Spa
                 ops.push(SpaceOp::from_record(r));
             }
             SpaceOpBody::Delete { node, .. } => {
-                let Some(now) = name(node, &made_here) else {
+                cannot |= name(node, &made_here).is_none() && !theirs(node);
+                let Some(now) = name(node, &made_here).filter(|_| !not_theirs(node)) else {
                     continue;
                 };
                 ops.push(SpaceOp::from_record(without(record.with(1, now), 2)));
             }
             SpaceOpBody::Move { node, parent, .. } => {
                 let Some(now) = name(node, &made_here) else {
+                    cannot |= source.is_visible(node);
                     continue;
                 };
                 let parent =
@@ -331,7 +461,7 @@ pub fn send_again(from: &Space, entry: &EntryId, into: &Space) -> Option<Vec<Spa
                 ops.push(SpaceOp::from_record(record.with(1, now).with(2, parent)));
             }
             SpaceOpBody::Restore { node } => {
-                let Some(now) = name(node, &made_here) else {
+                let Some(now) = name(node, &made_here).filter(|_| !not_theirs(node)) else {
                     continue;
                 };
                 ops.push(SpaceOp::from_record(record.with(1, now)));
@@ -340,7 +470,11 @@ pub fn send_again(from: &Space, entry: &EntryId, into: &Space) -> Option<Vec<Spa
             _ => ops.push(SpaceOp::from_record(record)),
         }
     }
-    (!ops.is_empty()).then_some(ops)
+    match (ops.is_empty(), cannot) {
+        (false, _) => Again::Ops(ops),
+        (true, true) => Again::Cannot,
+        (true, false) => Again::Nothing,
+    }
 }
 
 /// The node a value names, if it is a node id.

@@ -1,6 +1,7 @@
 //! Getting file content onto this device: on demand when a file is read
 //! (interactive priority), and in the background for every file under
-//! "full" retention, or for pinned files under "on demand".
+//! "full" retention, or for pinned files, and the pictures of conversations
+//! and of applications' spaces, under "on demand".
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -59,7 +60,7 @@ impl Fetcher {
 
 /// A member of a group this device is in touch with now, other than its
 /// own person: who is asked for what the group's folder holds.
-fn member_in_touch(d: &Daemon, space: &cardinal_space::SpaceId) -> Option<[u8; 32]> {
+pub(crate) fn member_in_touch(d: &Daemon, space: &cardinal_space::SpaceId) -> Option<[u8; 32]> {
     let members = {
         let core = d.core();
         let me = core.identity.as_ref().map(|i| i.id());
@@ -81,8 +82,7 @@ impl Fetch for Fetcher {
             Some(Others::Group(space)) => member_in_touch(&d, &space),
             None => None,
         };
-        let rt = d.rt.clone();
-        let got = rt.block_on(crate::net::fetch_blobs_from(&d, ids, self.priority, from));
+        let got = d.wait_for(crate::net::fetch_blobs_from(&d, ids, self.priority, from));
         let n: usize = got.iter().map(|(_, b)| b.len()).sum();
         d.progress
             .lock()
@@ -138,26 +138,47 @@ pub fn current_blobs(space: &Space) -> Vec<(String, BlobRef)> {
 /// and keeps the content of kinds it does not know. A node that is
 /// deleted, or beneath one that is, is not current.
 pub fn state_blobs(space: &Space) -> Vec<BlobRef> {
-    state_blobs_by(space, None)
+    let mut seen = HashSet::new();
+    let all = state_blobs_whose(space).into_iter().map(|w| w.blob);
+    all.filter(|b| seen.insert(*b)).collect()
 }
 
-/// [`state_blobs`], or with `by` only those in a value that `by` wrote:
-/// what one person put in a space, as against what the space holds.
-pub fn state_blobs_by(space: &Space, by: Option<[u8; 32]>) -> Vec<BlobRef> {
+/// A blob reference in current state, and who wrote the value it is in.
+pub struct Whose {
+    /// The reference.
+    pub blob: BlobRef,
+    /// The author of the entry that set the value, or, where this device
+    /// does not hold that entry (a succession carried the value over), the
+    /// creator of its node (`blobs.md#whose-copy-it-is`).
+    pub author: [u8; 32],
+    /// The device that signed that entry, where it is held.
+    pub signer: Option<[u8; 32]>,
+}
+
+/// [`state_blobs`], each with who wrote it: once for each value that holds
+/// it.
+pub fn state_blobs_whose(space: &Space) -> Vec<Whose> {
     let st = space.state();
-    let author = |entry: &[u8; 32]| space.entry(entry).map(|e| e.author());
-    let mut out = HashSet::new();
+    let mut out = Vec::new();
     for n in st.nodes().filter(|n| st.is_visible(&n.id)) {
         for v in n.fields.values().flatten() {
-            if by.is_some() && author(&v.entry) != by {
+            let Some(value) = &v.value else { continue };
+            let mut refs = HashSet::new();
+            crate::cleanup::refs_in(value, &mut refs);
+            if refs.is_empty() {
                 continue;
             }
-            if let Some(value) = &v.value {
-                crate::cleanup::refs_in(value, &mut out);
-            }
+            let entry = space.entry(&v.entry);
+            let author = entry.map_or(n.creator, |e| e.author());
+            let signer = entry.map(|e| e.signer());
+            out.extend(refs.into_iter().map(|blob| Whose {
+                blob,
+                author,
+                signer,
+            }));
         }
     }
-    out.into_iter().collect()
+    out
 }
 
 /// Everything that is current in a files space: what the folder shows, and
@@ -181,9 +202,12 @@ const NOT_SHOWN: &str = "(not shown)";
 fn unlisted(space: &Space, listed: &HashSet<[u8; 32]>) -> Vec<(String, BlobRef)> {
     let all = state_blobs(space).into_iter();
     let other = all.filter(|b| !listed.contains(&b.id));
-    other
-        .map(|b| (format!("{NOT_SHOWN}/{}", hex::encode(&b.id[..8])), b))
-        .collect()
+    other.map(not_shown).collect()
+}
+
+/// Something no view of files shows, under the name it is listed by.
+fn not_shown(b: BlobRef) -> Named {
+    (format!("{NOT_SHOWN}/{}", hex::encode(&b.id[..8])), b)
 }
 
 /// Whether something to fetch is what no view shows.
@@ -216,12 +240,13 @@ type Named = (String, BlobRef);
 
 /// What a device fetches of a group it has joined, and from whose
 /// devices: each file of a message from whoever sent it if this person
-/// knows them, and through a member they know if not, who keeps it. What
-/// current state references besides comes through such a member too.
+/// knows them, and through a member they know if not, who keeps it, or if
+/// they sent it themselves, from another device of theirs. What current
+/// state references besides comes through such a member too. The person's
+/// own devices are asked always, and alone where they know no member.
 pub fn wanted_of_group(
     space: &Space,
     base: &str,
-    me: Option<[u8; 32]>,
     known: &dyn Fn(&[u8; 32]) -> bool,
     on_demand: bool,
     pinned: &dyn Fn(&str) -> bool,
@@ -242,7 +267,7 @@ pub fn wanted_of_group(
             let full = format!("{base}/{}", a.name);
             listed.insert(b.id);
             let keep = !on_demand || pinned(&full) || (is_image(&full) && b.size <= IMAGE_KEEP);
-            if keep && Some(m.author) != me {
+            if keep {
                 out.push((from, (full, b)));
             }
         }
@@ -253,6 +278,58 @@ pub fn wanted_of_group(
     out
 }
 
+/// What a device fetches of an application's space, whatever the
+/// application, and from whose devices: a file from whoever put it there if
+/// this person knows them, and through a member they know if not, or if it
+/// is their own. On demand it is the pictures, as of a conversation.
+fn wanted_of_application(
+    space: &Space,
+    known: &dyn Fn(&[u8; 32]) -> bool,
+    on_demand: bool,
+) -> Vec<(Option<[u8; 32]>, Named)> {
+    let through = space.present().into_iter().find(|w| known(w));
+    let mut pictures = HashSet::new();
+    if on_demand {
+        let st = space.state();
+        let nodes = st.nodes().filter(|n| st.is_visible(&n.id));
+        let values = nodes.flat_map(|n| n.fields.values().flatten());
+        let values = values.filter_map(|v| v.value.as_ref());
+        values.for_each(|v| pictures_in(v, &mut pictures));
+    }
+    let all = state_blobs_whose(space).into_iter();
+    let kept =
+        all.filter(|w| !on_demand || (w.blob.size <= IMAGE_KEEP && pictures.contains(&w.blob.id)));
+    let named = |w: Whose| {
+        let from = Some(w.author).filter(|a| known(a)).or(through);
+        (from, not_shown(w.blob))
+    };
+    kept.map(named).collect()
+}
+
+/// The files in a value that may be pictures, at any depth: by the media
+/// type a file has beside its reference, or else by its name
+/// (`profiles.md#the-application-document`). One with neither may be: what
+/// is no picture is given a name (`looks.md#what-the-person-can-do`). The
+/// rule is the window's own, so that it shows none that is not fetched.
+fn pictures_in(v: &cardinal_encoding::Value, out: &mut HashSet<[u8; 32]>) {
+    if let Some(r) = v.as_record() {
+        if let Ok(b) = BlobRef::from_record(r) {
+            let said = |key| r.text(key).ok().map(str::to_owned);
+            let about = look::About {
+                name: said(5),
+                media: said(6),
+                picture: None,
+            };
+            if about.is_picture() {
+                out.insert(b.id);
+            }
+        }
+        r.iter().for_each(|(_, x)| pictures_in(x, out));
+    } else if let Some(list) = v.as_list() {
+        list.iter().for_each(|x| pictures_in(x, out));
+    }
+}
+
 /// Starts the background fetcher, and the sampler of its rate.
 pub fn start(d: Arc<Daemon>) {
     let d2 = d.clone();
@@ -260,7 +337,14 @@ pub fn start(d: Arc<Daemon>) {
     tokio::spawn(async move {
         let mut changed = d.changed.subscribe();
         let mut complete: HashSet<[u8; 32]> = HashSet::new();
+        let mut losses = d.keeping.losses();
         loop {
+            // what was complete may lack something now: a piece found
+            // damaged, or dropped before this device was to keep everything
+            let now = d.keeping.losses();
+            if std::mem::replace(&mut losses, now) != now {
+                complete.clear();
+            }
             let failed = match pass(&d, &mut complete).await {
                 Ok(()) => false,
                 Err(e) => {
@@ -473,6 +557,18 @@ async fn pass(d: &Arc<Daemon>, complete: &mut HashSet<[u8; 32]>) -> anyhow::Resu
         let theirs = wanted(space, shown, on_demand, &keep);
         sources.push((Some(contact), theirs));
     }
+    // Adds what whoever may have it is asked for. Where that is this person's
+    // devices alone, that none of them has it now is no news.
+    let mut more = |from: Option<[u8; 32]>, named: Vec<Named>| {
+        if from.is_none() && quiet == usize::MAX {
+            quiet = sources.len();
+            sources.push((None, Vec::new()));
+        }
+        match sources.get_mut(quiet).filter(|_| from.is_none()) {
+            Some((_, unshown)) => unshown.extend(named),
+            None => sources.push((from, named)),
+        }
+    };
     // A group's messages: each file from whoever sent it if this person
     // knows them, and through a member they know if not, who keeps it.
     {
@@ -480,7 +576,7 @@ async fn pass(d: &Arc<Daemon>, complete: &mut HashSet<[u8; 32]>) -> anyhow::Resu
         let me = core.identity.as_ref().map(|i| i.id());
         let contacts = core.contacts();
         let known = |w: &[u8; 32]| contacts.iter().any(|c| c.identity == *w && c.connects());
-        let mut by: HashMap<Option<[u8; 32]>, Vec<(String, BlobRef)>> = HashMap::new();
+        let mut by: HashMap<Option<[u8; 32]>, Vec<Named>> = HashMap::new();
         for (id, h) in &core.spaces {
             let Some(space) = h.space.as_ref() else {
                 continue;
@@ -493,15 +589,58 @@ async fn pass(d: &Arc<Daemon>, complete: &mut HashSet<[u8; 32]>) -> anyhow::Resu
                 let name = cardinal_space::group::name(space);
                 format!("{}/{name}", crate::onefolder::GROUPS)
             });
-            for (from, x) in wanted_of_group(space, &base, me, &known, on_demand, &pinned) {
+            for (from, x) in wanted_of_group(space, &base, &known, on_demand, &pinned) {
                 by.entry(from).or_default().push(x);
             }
         }
-        sources.extend(by);
+        by.into_iter().for_each(|(from, named)| more(from, named));
+    }
+    // The files of applications' spaces, whatever the application.
+    {
+        let core = d.core();
+        let contacts = core.contacts();
+        let known = |w: &[u8; 32]| contacts.iter().any(|c| c.identity == *w && c.connects());
+        let mut by: HashMap<Option<[u8; 32]>, Vec<Named>> = HashMap::new();
+        for (id, h) in &core.spaces {
+            let Some(space) = h.space.as_ref() else {
+                continue;
+            };
+            let application = matches!(space.profile(), cardinal_space::Profile::Named(_));
+            if application && core.is_joined(id) && !core.is_superseded(id) {
+                for (from, x) in wanted_of_application(space, &known, on_demand) {
+                    by.entry(from).or_default().push(x);
+                }
+            }
+        }
+        by.into_iter().for_each(|(from, named)| more(from, named));
+    }
+    // What waits for a review is live too (D340), so a device that keeps
+    // everything keeps that: from whoever wrote it, or a member this person
+    // knows. Nobody may hold it, which is no news either.
+    if !on_demand {
+        let core = d.core();
+        let contacts = core.contacts();
+        let known = |w: &[u8; 32]| contacts.iter().any(|c| c.identity == *w && c.connects());
+        for (id, h) in &core.spaces {
+            let waits = core.waiting_blobs(id);
+            let (Some(space), false) = (h.space.as_ref(), waits.is_empty()) else {
+                continue;
+            };
+            let through = space.present().into_iter().find(|w| known(w));
+            for w in waits {
+                let from = Some(w.author).filter(|a| known(a)).or(through);
+                more(from, vec![not_shown(w.blob)]);
+            }
+        }
     }
     let mut seen = HashSet::new();
     for (_, blobs) in &mut sources {
         blobs.retain(|(_, b)| seen.insert(b.id));
+        // what this device dropped to make room is not fetched again until
+        // it is opened: that room is for something else
+        if on_demand {
+            blobs.retain(|(p, b)| pinned(p) || !d.keeping.was_let_go(&b.id));
+        }
     }
     {
         let mut pr = lock(&d.progress);
@@ -809,6 +948,27 @@ mod tests {
 
     fn num(i: &[u8; 32]) -> u32 {
         u32::from_le_bytes(i[..4].try_into().unwrap())
+    }
+
+    #[test]
+    fn a_file_with_no_name_may_be_a_picture() {
+        use cardinal_encoding::{Record, Value};
+        let file = |n: u32| {
+            let r = Record::new().with(1, id(n)).with(2, id(9));
+            r.with(3, 10u64).with(4, 0u64)
+        };
+        let all = Value::list([
+            Value::Record(file(1)),
+            Value::Record(file(2).with(5, "beach.JPG")),
+            Value::Record(file(3).with(5, "pattern.pdf")),
+            Value::Record(file(4).with(5, "beach").with(6, "image/png")),
+            Value::Record(file(5).with(5, "a.jpg").with(6, "application/pdf")),
+            Value::Record(file(7).with(5, "pattern")),
+            Value::Record(Record::new().with(1, Value::Record(file(6)))),
+        ]);
+        let mut out = HashSet::new();
+        pictures_in(&all, &mut out);
+        assert_eq!(out, HashSet::from([id(1), id(2), id(4), id(6)]));
     }
 
     /// P14. A reference says how large its blob is, and anyone who writes

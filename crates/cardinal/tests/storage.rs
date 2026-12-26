@@ -1,5 +1,5 @@
 //! What a data directory says of itself, and what is taken out of one: the
-//! format marker (`format.rs`), `cardinal clear` (`clear.rs`), and the
+//! format marker (`format.rs`), `cardinal2 clear` (`clear.rs`), and the
 //! objects that nothing names (`cleanup.rs`).
 //!
 //! Every daemon and command here runs on a directory of its own under a
@@ -29,7 +29,7 @@ fn set_up(root: &Path, name: &'static str) -> Dev {
     let mut d = Dev::new(root, name, free_port());
     // nothing is too new to count
     d.env
-        .push(("CARDINAL_TEST_FREE_MIN_AGE_MS".into(), "0".into()));
+        .push(("CARDINAL2_TEST_FREE_MIN_AGE_MS".into(), "0".into()));
     d.start_with(&["--no-mount"]);
     assert!(!d.home.join("format").exists(), "a marker before a store");
     d.cli(&["init", "--yes", "--name", name]);
@@ -105,7 +105,8 @@ fn said(o: &std::process::Output) -> String {
 
 /// In plain words: which directory, that an earlier version wrote it, that
 /// this version cannot read it, that nothing was changed, and the two
-/// things a person can do.
+/// things a person can do. The service's words, which the apps show as they
+/// are, name no command; the command line's name its own.
 fn says_it_all(text: &str, home: &Path, by: &str) {
     let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
     for part in [
@@ -115,10 +116,18 @@ fn says_it_all(text: &str, home: &Path, by: &str) {
         "Nothing was changed",
         "keep running the version that wrote it",
         "copy out the files you want with that version",
-        "`cardinal clear`",
-        "`cardinal init`",
+        "clear this device's Cardinal data",
+        "start again with this one",
     ] {
         assert!(flat.contains(part), "{flat:?} lacks {part:?}");
+    }
+}
+
+/// [`says_it_all`], as the command line prints it: with its commands.
+fn the_command_line_says_it_all(text: &str, home: &Path, by: &str) {
+    says_it_all(text, home, by);
+    for part in ["`cardinal2 clear`", "`cardinal2 init`"] {
+        assert!(text.contains(part), "{text:?} lacks {part:?}");
     }
 }
 
@@ -127,20 +136,20 @@ fn a_store_of_another_format_is_refused_whole_and_can_be_cleared() {
     let root = tempfile::tempdir().unwrap();
     let mut ana = set_up(root.path(), "ana");
     // Whatever makes a store writes the marker: one number and a newline.
-    assert_eq!(std::fs::read(ana.home.join("format")).unwrap(), b"2\n");
+    assert_eq!(std::fs::read(ana.home.join("format")).unwrap(), b"3\n");
     assert!(ana.cli(&["files"]).contains("ana-film.bin"));
     ana.stop();
 
-    // What 0.1.13 left: an identity, spaces and objects, and no marker.
+    // What 0.1.12 left: an identity, spaces and objects, and no marker.
     std::fs::remove_file(ana.home.join("format")).unwrap();
     let before = everything(&ana.home);
     assert!(before.len() > 5);
-    says_it_all(&refused_daemon(&ana), &ana.home, "an earlier version");
+    the_command_line_says_it_all(&refused_daemon(&ana), &ana.home, "an earlier version");
     // Each command says the same, and not only that no daemon is running.
     for args in [&["status"][..], &["files"], &["init", "--yes"]] {
         let o = ana.try_cli(args);
         assert!(!o.status.success(), "{args:?}");
-        says_it_all(&said(&o), &ana.home, "an earlier version");
+        the_command_line_says_it_all(&said(&o), &ana.home, "an earlier version");
         assert!(!said(&o).contains("not running"), "{args:?}");
     }
     assert_eq!(everything(&ana.home), before, "something was changed");
@@ -153,16 +162,14 @@ fn a_store_of_another_format_is_refused_whole_and_can_be_cleared() {
     assert_eq!(v["store"], "other", "{v}");
     assert_eq!(v["written_by"], "earlier", "{v}");
     assert!(v["holds"]["spaces"].as_u64().unwrap() > 0, "{v}");
-    says_it_all(
-        v["refusal"].as_str().unwrap(),
-        &ana.home,
-        "an earlier version",
-    );
+    let refusal = v["refusal"].as_str().unwrap();
+    says_it_all(refusal, &ana.home, "an earlier version");
+    assert!(!refusal.contains("`cardinal2"), "{refusal}");
     assert_eq!(everything(&ana.home), before, "something was changed");
     // One from a version yet to come is refused as surely.
     std::fs::write(ana.home.join("format"), "7\n").unwrap();
-    says_it_all(&refused_daemon(&ana), &ana.home, "a later version");
-    says_it_all(
+    the_command_line_says_it_all(&refused_daemon(&ana), &ana.home, "a later version");
+    the_command_line_says_it_all(
         &said(&ana.try_cli(&["status"])),
         &ana.home,
         "a later version",
@@ -170,13 +177,13 @@ fn a_store_of_another_format_is_refused_whole_and_can_be_cleared() {
     std::fs::remove_file(ana.home.join("format")).unwrap();
     assert_eq!(everything(&ana.home), before, "something was changed");
 
-    // `cardinal clear` says what is there first, and without the word
+    // `cardinal2 clear` says what is there first, and without the word
     // removes nothing.
     let dry = ana.cli(&["clear", "--dry-run"]);
     for part in [
         &*ana.home.display().to_string(),
         "this device's keys",
-        "2 spaces",
+        "3 spaces",
         "objects (",
         "It leaves your settings",
         "Nothing was removed.",
@@ -208,7 +215,7 @@ fn a_store_of_another_format_is_refused_whole_and_can_be_cleared() {
     // And a device is set up there again.
     ana.start_with(&["--no-mount"]);
     ana.cli(&["init", "--yes", "--name", "ana again"]);
-    assert_eq!(std::fs::read(ana.home.join("format")).unwrap(), b"2\n");
+    assert_eq!(std::fs::read(ana.home.join("format")).unwrap(), b"3\n");
     assert!(!ana.cli(&["files"]).contains("ana-film.bin"));
     assert!(ana.status()["identity"].is_string());
     ana.stop();
@@ -235,7 +242,7 @@ fn clear_waits_for_the_daemon_to_stop_and_leaves_what_is_the_persons_own() {
     assert!(why.contains("daemon is running") && why.contains("Nothing was changed"));
     assert!(ana.cli(&["files"]).contains("ana-film.bin"));
     ana.stop();
-    assert_eq!(std::fs::read(ana.home.join("format")).unwrap(), b"2\n");
+    assert_eq!(std::fs::read(ana.home.join("format")).unwrap(), b"3\n");
     let stopped = everything(&ana.home);
     assert!(stopped.len() >= before.len() - 1);
 
@@ -336,7 +343,7 @@ fn what_nothing_names_is_counted_and_deleted_only_when_that_is_sure() {
     assert_eq!(objects(&ana.home).len(), held.len());
 }
 
-/// D4. `cardinal clear` never removes a store a daemon is running on,
+/// D4. `cardinal2 clear` never removes a store a daemon is running on,
 /// whatever the directory is called this time and wherever this command
 /// looks for the daemon's socket. Here the directory is named with a
 /// trailing slash, and the command looks under a runtime directory the
@@ -352,8 +359,8 @@ fn clear_refuses_while_a_daemon_runs_however_the_directory_is_named() {
     named.push("/");
     let o = ana
         .cmd()
-        .env("CARDINAL_HOME", &named)
-        .env_remove("CARDINAL_SOCKET")
+        .env("CARDINAL2_HOME", &named)
+        .env_remove("CARDINAL2_SOCKET")
         .env("XDG_RUNTIME_DIR", &run)
         .args(["clear", "--yes", "--including-local"])
         .output()
@@ -395,7 +402,7 @@ fn a_second_daemon_on_the_same_directory_does_not_start() {
     let settings = std::fs::read(ana.home.join("config.toml")).unwrap();
     let mut second = ana
         .cmd()
-        .env("CARDINAL_SOCKET", root.path().join("second.sock"))
+        .env("CARDINAL2_SOCKET", root.path().join("second.sock"))
         .args(["daemon", "--no-discovery", "--no-mount", "--listen"])
         .arg(format!("127.0.0.1:{}", free_port()))
         .args(["--name", "other"])
@@ -442,8 +449,8 @@ fn what_nothing_names_can_be_deleted_after_an_old_version_was_freed() {
     let root = tempfile::tempdir().unwrap();
     let mut ana = Dev::new(root.path(), "ana", free_port());
     for (k, v) in [
-        ("CARDINAL_TEST_FREE_MIN_AGE_MS", "0"),
-        ("CARDINAL_TEST_FREE_INTERVAL_MS", "500"),
+        ("CARDINAL2_TEST_FREE_MIN_AGE_MS", "0"),
+        ("CARDINAL2_TEST_FREE_INTERVAL_MS", "500"),
     ] {
         ana.env.push((k.into(), v.into()));
     }
@@ -489,8 +496,8 @@ fn content_that_is_current_again_after_it_was_freed_is_named() {
     let root = tempfile::tempdir().unwrap();
     let mut ana = Dev::new(root.path(), "ana", free_port());
     for (k, v) in [
-        ("CARDINAL_TEST_FREE_MIN_AGE_MS", "0"),
-        ("CARDINAL_TEST_FREE_INTERVAL_MS", "3600000"),
+        ("CARDINAL2_TEST_FREE_MIN_AGE_MS", "0"),
+        ("CARDINAL2_TEST_FREE_INTERVAL_MS", "3600000"),
     ] {
         ana.env.push((k.into(), v.into()));
     }
@@ -529,14 +536,14 @@ fn content_that_is_current_again_after_it_was_freed_is_named() {
 /// S9. A service holds its data directory from before it reads anything
 /// there, and answers on its socket only once it has loaded. In between,
 /// a command is told that it is starting, not that none is running; and
-/// `cardinal init` sets nothing up beside it, on a directory another
+/// `cardinal2 init` sets nothing up beside it, on a directory another
 /// process holds.
 #[test]
 fn a_service_that_is_still_starting_is_said_to_be_starting() {
     let root = tempfile::tempdir().unwrap();
     let mut ana = Dev::new(root.path(), "ana", free_port());
     ana.env
-        .push(("CARDINAL_TEST_STARTING_WAIT_MS".into(), "300".into()));
+        .push(("CARDINAL2_TEST_STARTING_WAIT_MS".into(), "300".into()));
     // What a service that has not bound its socket yet looks like.
     let paths = cardinald::paths::Paths::at(&ana.home);
     let held = cardinald::lock::take(&paths).unwrap().expect("free");

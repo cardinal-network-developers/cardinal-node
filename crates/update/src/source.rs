@@ -84,7 +84,7 @@ impl Source {
                     .https_only(!loopback)
                     .timeout_connect(Some(Duration::from_secs(30)))
                     .timeout_recv_body(Some(Duration::from_secs(300)))
-                    .user_agent(format!("cardinal/{}", crate::build_info::VERSION))
+                    .user_agent(format!("{}/{}", crate::LINE, crate::build_info::VERSION))
                     .build()
                     .into();
                 let resp = agent
