@@ -15,7 +15,7 @@ env:
 jobs:
   test:
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
         with:
@@ -23,6 +23,8 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: cardinal-network-developers/cardinal-core
+          # The specification of this line; `main` there is 0.1.x's.
+          ref: cardinal2
           path: core
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -45,7 +47,7 @@ jobs:
         # What a phone or another client builds: no FUSE, so `fs/none.rs`
         # stands in for `fs/fuse.rs` and has to keep up with it.
         working-directory: node
-        run: cargo check -p cardinald --no-default-features --bin cardinald --locked
+        run: cargo check -p cardinald --no-default-features --bin cardinald2 --locked
       - name: Test
         working-directory: node
         env:
@@ -68,6 +70,6 @@ jobs:
           CC_x86_64_unknown_linux_musl: gcc
         run: |
           cargo build --release --locked --target x86_64-unknown-linux-musl -p cardinal
-          f=target/x86_64-unknown-linux-musl/release/cardinal
+          f=target/x86_64-unknown-linux-musl/release/cardinal2
           ldd "$f" 2>&1 | grep -qE 'statically linked|not a dynamic executable'
           "$f" version

@@ -309,10 +309,7 @@ impl Ops {
         let old_local = if src_local { t.local_path(src) } else { None };
         // A synced file going local: its content first (it may be fetched).
         let going_local = if !src_local && to_local && skind == Kind::File {
-            match self.stage(t, src) {
-                Ok(st) => Some(st),
-                Err(e) => return Err(e),
-            }
+            Some(self.stage(t, src)?)
         } else {
             None
         };

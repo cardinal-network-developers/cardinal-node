@@ -504,7 +504,7 @@ async fn main() {
         objects,
         method.name(),
         window,
-        f((first_ns > 0).then(|| first_ns as f64 / 1e9)),
+        f((first_ns > 0).then_some(first_ns as f64 / 1e9)),
         f(recv_done),
         f(all_done),
         up.iter().sum::<u64>(),

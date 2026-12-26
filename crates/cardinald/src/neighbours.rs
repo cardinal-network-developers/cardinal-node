@@ -141,7 +141,7 @@ pub fn choose(
             .map(|c| c.device)
     };
     let mut order: Vec<&Vec<KeyId>> = groups.iter().collect();
-    order.sort_by_key(|g| g.first().map(&random));
+    order.sort_by_key(|g| g.first().map(random));
     loop {
         let mut more = false;
         for g in &order {

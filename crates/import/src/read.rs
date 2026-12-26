@@ -894,7 +894,7 @@ impl Reader<'_> {
             .filter(|f| asked(k, f));
         if let (Some(f), Some((_, v))) = (of, split) {
             // one of some choices does not go on in the next line
-            self.last = Some(f.key).filter(|_| f.choices.is_empty());
+            self.last = f.choices.is_empty().then_some(f.key);
             // **words:** k2, as a chat window would have it
             let v = match bare.starts_with("**") {
                 true => v.trim_start_matches("**").trim(),

@@ -1061,6 +1061,8 @@ pub(crate) struct FetchTrouble {
 #[cfg(test)]
 impl FetchTrouble {
     /// Waits as told; whether the fetch is to fail.
+    // `fetch_update` is `try_update` in the newest Rust only.
+    #[allow(deprecated)]
     async fn meet(&self, label: &Label) -> bool {
         use std::sync::atomic::Ordering::SeqCst;
         let Some((_, late)) = self.late.lock().unwrap().filter(|(l, _)| l == label) else {

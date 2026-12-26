@@ -197,7 +197,7 @@ release of the same number, so `0.2.0` replaces any `0.2.0-dev.*`.
   `systemctl` stubbed. It uses the deployment-only front end
   `cardinal-deploy` unless `E2E_PACKAGE=cardinal E2E_BIN=cardinal2`.
 
-- `cargo check -p cardinald --no-default-features --bin cardinald --locked`:
+- `cargo check -p cardinald --no-default-features --bin cardinald2 --locked`:
   the build with no folder (no `mount` feature), which phones and other
   clients use. `fs/none.rs` stands in for `fs/fuse.rs` there, and 0.1.13
   shipped with the two apart. CI and `scripts/release.sh` both run it; run

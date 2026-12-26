@@ -332,6 +332,9 @@ struct Relay {
 
 impl Relay {
     /// Takes `n` bytes from the budget, if there is room for them.
+    // The newest Rust calls `fetch_update` `try_update`, which the oldest
+    // one this builds with does not have.
+    #[allow(deprecated)]
     fn spend(&self, n: usize) -> bool {
         let Some(b) = &self.budget else {
             return true;
